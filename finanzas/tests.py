@@ -11497,6 +11497,268 @@ class FacturaProveedorDatosPdfTests(DatosPdfBase):
         self.assertEqual(list_muchas, list_pocas)
 
 
+class FacturaProveedorLigeroEC1015Tests(DatosPdfBase):
+    """EC-1015: ``?ligero=1`` cambia las partidas del listado por ``num_partidas``."""
+
+    LINEAS = "factura_proveedor_detalles"
+    # Cambian entre dos documentos gemelos o entre dos escrituras iguales.
+    VOLATILES = {"id", "factura_proveedor", "created_at", "updated_at", "fecha_cancelacion"}
+
+    def setUp(self):
+        self.empresa, self.sucursal = self.a["empresa"], self.a["sucursal"]
+        self.client_a = self._client(self.a["usuario"])
+        (self.proveedor, self.producto, self.oc, self.oc_detalle, self.recepcion,
+         self.recepcion_detalle, self.vacia) = self._crear_oc_recepcion_y_factura_proveedor(
+            self.empresa, self.sucursal, self.a["usuario"],
+        )
+        FacturaProveedor.objects.filter(pk=self.vacia.pk).update(
+            folio="AA-0", fecha_emision=date(2026, 3, 1), total=Decimal("30.00"))
+        # El orden por número de partidas no coincide con el de omisión (por fecha).
+        self.con_tres = self._factura(3, folio="AA-3", fecha_emision=date(2026, 2, 1), total=Decimal("10.00"))
+        self.con_una = self._factura(1, folio="AA-1", fecha_emision=date(2026, 1, 1), total=Decimal("20.00"))
+
+    def _factura(self, lineas=0, **datos):
+        fp = FacturaProveedor.objects.create(**{
+            "empresa": self.empresa, "sucursal": self.sucursal, "proveedor": self.proveedor, "oc": self.oc,
+            "recepcion": self.recepcion, "moneda": self.moneda, **datos,
+        })
+        for i in range(lineas):
+            # Desde la segunda van sin producto, como las de una SM de OB/OR: también cuentan.
+            FacturaProveedorDetalle.objects.create(
+                factura_proveedor=fp, producto=None if i else self.producto, descripcion=f"Línea {i}",
+                cantidad=1, precio_unitario=Decimal("10.00"), subtotal=Decimal("10.00"), total=Decimal("10.00"),
+            )
+        return fp
+
+    def _sm(self):
+        from produccion.models import OrdenProduccion, SalidaMaquila
+
+        base = {"empresa": self.empresa, "sucursal": self.sucursal}
+        return SalidaMaquila.objects.create(
+            **base, op=OrdenProduccion.objects.create(**base, folio_op="OP-EC1015"),
+            centro_confeccion=self.proveedor, folio="SM-EC1015", fecha_envio=timezone.localdate(),
+        )
+
+    def _superusuario(self, empresa):
+        correo = f"ec1015-{getattr(empresa, 'pk', 'sin-empresa')}@acme.test"
+        return Usuario.objects.get_or_create(
+            email=correo, defaults={"username": correo, "is_superuser": True, "empresa": empresa})[0]
+
+    def _listas(self, client=None, **params):
+        """Ids y filas del listado ligero, tras comprobar contra el completo (mismos
+        filtros) que solo cambian las partidas por ``num_partidas``, en el mismo orden."""
+        client = client or self.client_a
+        completo = client.get(FACTURAS_PROVEEDOR_URL, params)
+        ligero = client.get(FACTURAS_PROVEEDOR_URL, {**params, "ligero": "1"})
+        self.assertEqual((completo.status_code, ligero.status_code), (200, 200), (completo.data, ligero.data))
+        esperado = []
+        for fila in completo.json():
+            lineas = fila.pop(self.LINEAS)
+            esperado.append({**fila, "num_partidas": len(lineas)})
+        self.assertEqual(ligero.json(), esperado)
+        return [f["id"] for f in esperado], ligero.json()
+
+    def _estable(self, data):
+        """``data`` sin los campos de ``VOLATILES``, también en las partidas."""
+        if isinstance(data, list):
+            return [self._estable(d) for d in data]
+        if isinstance(data, dict):
+            return {k: self._estable(v) for k, v in data.items() if k not in self.VOLATILES}
+        return data
+
+    def _assert_misma_respuesta(self, normal, con_ligero, estatus=200):
+        self.assertEqual((normal.status_code, con_ligero.status_code), (estatus, estatus),
+                         (normal.content[:300], con_ligero.content[:300]))
+        self.assertEqual(self._estable(con_ligero.json()), self._estable(normal.json()))
+        self.assertIn(self.LINEAS, con_ligero.json())
+        self.assertNotIn("num_partidas", con_ligero.json())
+
+    def test_solo_cambia_las_partidas_por_num_partidas(self):
+        ids, filas = self._listas()
+        self.assertEqual(ids, [self.vacia.pk, self.con_tres.pk, self.con_una.pk])
+        # 0, varias y 1, sin duplicar facturas; entero también en cero.
+        self.assertEqual([f["num_partidas"] for f in filas], [0, 3, 1])
+        self.assertTrue(all(type(f["num_partidas"]) is int for f in filas))
+        for valor in ("true", "si", "TRUE"):
+            with self.subTest(valor=valor):
+                self.assertEqual(self.client_a.get(FACTURAS_PROVEEDOR_URL, {"ligero": valor}).json(), filas)
+
+    def test_sin_ligero_o_falso_responde_lo_mismo(self):
+        normal = self.client_a.get(FACTURAS_PROVEEDOR_URL)
+        self.assertEqual(
+            {f["id"]: len(f[self.LINEAS]) for f in normal.json()},
+            {self.vacia.pk: 0, self.con_tres.pk: 3, self.con_una.pk: 1},
+        )
+        self.assertFalse([f for f in normal.json() if "num_partidas" in f])
+        for valor in ("", "0", "false", "no"):
+            with self.subTest(valor=valor):
+                resp = self.client_a.get(FACTURAS_PROVEEDOR_URL, {"ligero": valor})
+                self.assertEqual((resp.status_code, resp.content), (200, normal.content))
+
+    def test_valor_invalido_es_400(self):
+        for client in (self.client_a, self._client(self._superusuario(None))):
+            for valor in ("quizas", "2", "-1"):
+                with self.subTest(valor=valor):
+                    resp = client.get(FACTURAS_PROVEEDOR_URL, {"ligero": valor})
+                    self.assertEqual((resp.status_code, resp.json()), (400, {"ligero": "Debe ser true o false."}))
+
+    def test_el_detalle_ignora_ligero(self):
+        url = f"{FACTURAS_PROVEEDOR_URL}{self.con_tres.pk}/"
+        normal = self.client_a.get(url)
+        self.assertEqual(len(normal.json()[self.LINEAS]), 3)
+        for valor in ("1", "quizas"):
+            with self.subTest(valor=valor):
+                resp = self.client_a.get(url, {"ligero": valor})
+                self.assertEqual((resp.status_code, resp.content), (200, normal.content))
+
+    def test_las_escrituras_ignoran_ligero(self):
+        datos = {
+            "sucursal": self.sucursal.pk, "proveedor": self.proveedor.pk, "oc": self.oc.pk,
+            "recepcion": self.recepcion.pk, "moneda": self.moneda.pk,
+        }
+        linea = {
+            "oc_detalle": self.oc_detalle.pk, "recepcion_detalle": self.recepcion_detalle.pk,
+            "producto": self.producto.pk, "cantidad": "1.00", "precio_unitario": "10.00",
+        }
+        for query in ("?ligero=1", "?ligero=quizas"):
+            with self.subTest(query=query):
+                altas = [
+                    self.client_a.post(f"{FACTURAS_PROVEEDOR_URL}{q}", {**datos, self.LINEAS: [linea]}, format="json")
+                    for q in ("", query)
+                ]
+                self._assert_misma_respuesta(*altas, estatus=201)
+                url = f"{FACTURAS_PROVEEDOR_URL}{altas[0].json()['id']}/"
+                self._assert_misma_respuesta(*[
+                    self.client_a.put(f"{url}{q}", datos, format="json") for q in ("", query)])
+                self._assert_misma_respuesta(*[
+                    self.client_a.patch(f"{url}{q}", {"observaciones": "ok"}, format="json") for q in ("", query)])
+                borrado = self.client_a.delete(f"{url}{query}")
+                self.assertEqual(borrado.status_code, 204, borrado.content)
+
+    def test_cancelar_y_ajustar_maquila_ignoran_ligero(self):
+        sm = self._sm()
+        for query in ("?ligero=1", "?ligero=quizas"):
+            with self.subTest(query=query):
+                gemelas = [self._factura(2, folio="GEMELA") for _ in range(2)]
+                self._assert_misma_respuesta(*[
+                    self.client_a.post(f"{FACTURAS_PROVEEDOR_URL}{fp.pk}/cancelar/{q}",
+                                       {"motivo": MOTIVO_PRUEBA}, format="json")
+                    for fp, q in zip(gemelas, ("", query))
+                ])
+                maquila = self._factura(1, oc=None, salida_maquila=sm)
+                cuerpo = {"lineas": [{"id": maquila.factura_proveedor_detalles.get().pk, "precio_unitario": "12.00"}]}
+                self._assert_misma_respuesta(*[
+                    self.client_a.post(f"{FACTURAS_PROVEEDOR_URL}{maquila.pk}/ajustar-maquila/{q}",
+                                       cuerpo, format="json")
+                    for q in ("", query)
+                ])
+
+    def test_filtros_y_alias_dan_las_mismas_filas_en_el_mismo_orden(self):
+        proveedor, _, oc, _, recepcion, _, sobrante = self._crear_oc_recepcion_y_factura_proveedor(
+            self.empresa, self.sucursal, self.a["usuario"],
+        )
+        sobrante.delete()
+        usd = Moneda.objects.create(codigo_iso="USD", nombre="Dólar")
+        sm = self._sm()
+        # Distinta a las demás en todo lo que se filtra.
+        otra = self._factura(
+            2, proveedor=proveedor, oc=oc, recepcion=recepcion, moneda=usd, salida_maquila=sm, folio="ZZ-9",
+            estatus=FacturaProveedor.FacturaProveedorStatus.REGISTRADA, fecha_emision=date(2020, 1, 15),
+            total=Decimal("5.00"),
+        )
+        base = [self.vacia.pk, self.con_tres.pk, self.con_una.pk]
+        solo_otra = {
+            "proveedor": proveedor.pk, "proveedor_id": proveedor.pk, "estatus": "Registrada", "folio": "zz",
+            "moneda": usd.pk, "moneda_id": usd.pk, "oc": oc.pk, "orden_compra": oc.pk, "orden_compra_id": oc.pk,
+            "recepcion": recepcion.pk, "recepcion_id": recepcion.pk, "salida_maquila": sm.pk,
+            "fecha_fin": "2020-12-31", "fecha_hasta": "2020-12-31",
+        }
+        casos = [({k: v}, [otra.pk]) for k, v in solo_otra.items()] + [
+            ({}, base + [otra.pk]),
+            ({"fecha_inicio": "2026-01-01"}, base),
+            ({"fecha_desde": "2026-01-01"}, base),
+            ({"proveedor": self.proveedor.pk, "folio": "AA", "fecha_desde": "2026-02-01"}, base[:2]),
+            ({"ordering": "fecha_emision"}, [otra.pk] + base[::-1]),
+            ({"ordering": "total"}, [otra.pk, self.con_tres.pk, self.con_una.pk, self.vacia.pk]),
+            ({"ordering": "-id"}, sorted(base + [otra.pk], reverse=True)),
+        ]
+        for params, esperado in casos:
+            with self.subTest(params=params):
+                self.assertEqual(self._listas(**params)[0], esperado)
+
+    def test_ordering_no_acepta_num_partidas_ni_duplica_facturas(self):
+        """``ordering`` sale de los campos del serializer: ``num_partidas`` no se suma y
+        las partidas, que ya no están, tampoco. Queda el orden de omisión."""
+        normal = self._listas()[1]
+        for campo in ("num_partidas", "-num_partidas", self.LINEAS):
+            with self.subTest(campo=campo):
+                resp = self.client_a.get(FACTURAS_PROVEEDOR_URL, {"ligero": "1", "ordering": campo})
+                self.assertEqual((resp.status_code, resp.json()), (200, normal))
+
+    def test_alcance_por_empresa(self):
+        ajena = self._crear_oc_recepcion_y_factura_proveedor(
+            self.b["empresa"], self.b["sucursal"], self.b["usuario"],
+        )[-1]
+        propias = [self.vacia.pk, self.con_tres.pk, self.con_una.pk]
+        for nombre, usuario, esperado in (
+            ("usuario de A", self.a["usuario"], propias),
+            ("usuario de B", self.b["usuario"], [ajena.pk]),
+            ("superusuario en A", self._superusuario(self.empresa), propias),
+            ("superusuario en B", self._superusuario(self.b["empresa"]), [ajena.pk]),
+            ("superusuario sin empresa", self._superusuario(None), []),
+        ):
+            with self.subTest(nombre=nombre):
+                self.assertEqual(self._listas(self._client(usuario))[0], esperado)
+
+    def test_sin_empresa_no_ve_facturas(self):
+        admin = Usuario.objects.create(username="ec1015@x.test", email="ec1015@x.test", is_admin_empresa=True)
+        self.assertEqual(self._listas(self._client(admin)), ([], []))
+        # Un usuario normal que se queda sin empresa: lo mismo que en el listado completo.
+        Usuario.objects.filter(pk=self.a["usuario"].pk).update(empresa=None)
+        normal, ligero = (
+            self._client(Usuario.objects.get(pk=self.a["usuario"].pk)).get(FACTURAS_PROVEEDOR_URL, params)
+            for params in ({}, {"ligero": "1"})
+        )
+        self.assertEqual((ligero.status_code, ligero.content), (normal.status_code, normal.content))
+        self.assertNotIn(b"AA-", ligero.content)
+
+    def test_consultas(self):
+        """Una consulta menos que el listado completo, sin leer partidas ni productos,
+        sin el PDF y sin crecer con las filas."""
+        FacturaProveedor.objects.filter(pk=self.con_una.pk).update(pdf_adjunto=b"%PDF-1.4")
+        url = f"{FACTURAS_PROVEEDOR_URL}?ligero=1"
+        self.client_a.get(url)  # calienta lo que se guarda en el usuario autenticado
+        _, completo = self._consultas(self.client_a, FACTURAS_PROVEEDOR_URL)
+        _, pocas = self._consultas(self.client_a, url)
+        self.assertEqual(pocas, completo - 1)
+        for n in range(4):
+            self._factura(n)
+        with CaptureQueriesContext(connection) as ctx:
+            resp = self.client_a.get(url)
+        self.assertEqual((len(resp.json()), len(ctx)), (7, pocas))
+        sqls = [q["sql"] for q in ctx]
+        # Las partidas solo se cuentan, dentro de la consulta de facturas.
+        con_partidas = [s for s in sqls if '"factura_proveedor_detalle"' in s]
+        self.assertEqual(len(con_partidas), 1, con_partidas)
+        self.assertIn('FROM "facturas_proveedor"', con_partidas[0])
+        self.assertNotIn('"cantidad"', con_partidas[0])
+        self.assertFalse([s for s in sqls if f'"{Producto._meta.db_table}"' in s])
+        self.assertFalse([s for s in sqls if '"pdf_adjunto",' in s])
+        self.assertTrue(next(f for f in resp.json() if f["id"] == self.con_una.pk)["tiene_pdf_adjunto"])
+
+    def test_openapi_documenta_ligero_solo_en_el_listado(self):
+        rutas = SchemaGenerator().get_schema(request=None, public=True)["paths"]
+
+        def parametros(ruta, metodo):
+            return {p["name"]: p for p in rutas[ruta][metodo].get("parameters", [])}
+
+        ligero = parametros(FACTURAS_PROVEEDOR_URL, "get")["ligero"]
+        self.assertEqual((ligero["in"], ligero["schema"]["type"]), ("query", "boolean"))
+        self.assertFalse(ligero.get("required", False))
+        self.assertNotIn("ligero", parametros(FACTURAS_PROVEEDOR_URL, "post"))
+        self.assertNotIn("ligero", parametros(f"{FACTURAS_PROVEEDOR_URL}{{id}}/", "get"))
+
+
 class CobroDatosPdfTests(DatosPdfBase):
     """Cobro: id y folio de la factura de cada línea (vía su CxC), sin saldo."""
 
