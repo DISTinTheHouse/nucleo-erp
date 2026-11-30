@@ -430,9 +430,11 @@ class OrdenCompraViewSet(viewsets.ReadOnlyModelViewSet):
                     "recepciondetalle_set",
                     queryset=RecepcionDetalle.objects.select_related(
                         "producto",
-                        # La talla de ``producto_variante_talla`` va en el mismo JOIN.
+                        # ``producto_variante_talla`` y ``producto_variante_color`` (EC-990).
                         "producto_variante__talla",
+                        "producto_variante__color",
                         "variante_produccion__talla",  # renglón de muestra
+                        "variante_produccion__color",
                         "ubicacion",
                         "ubicacion__almacen",
                         "lote",  # lote_codigo / numero_serie (#1122)
@@ -1842,7 +1844,9 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                     queryset=RecepcionDetalle.objects.select_related(
                         "producto",
                         "producto_variante__talla",
+                        "producto_variante__color",
                         "variante_produccion__talla",  # renglón de muestra
+                        "variante_produccion__color",
                         "ubicacion",
                         "ubicacion__almacen",
                         "lote",  # lote_codigo / numero_serie (#1122)

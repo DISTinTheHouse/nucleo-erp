@@ -313,15 +313,15 @@ class RecepcionDetalleResumenSerializer(serializers.ModelSerializer):
     de la OC y, vía ``RecepcionDetalleRetrieveSerializer``, en ``detalles[]`` del
     retrieve de la recepción.
 
-    Las FK que resuelve (producto, variante y su talla, ubicación y su almacén)
-    llegan en el ``select_related`` del ``Prefetch`` de ``recepciondetalle_set``
-    de ambos viewsets: sin consultas por fila. Mantén los dos ``Prefetch`` al
-    día si agregas un campo que cruce otra FK.
+    Las FK que resuelve (producto, variante con su talla y color, ubicación y su
+    almacén) llegan en el ``select_related`` del ``Prefetch`` de
+    ``recepciondetalle_set`` de ambos viewsets: sin consultas por fila. Mantén
+    los dos ``Prefetch`` al día si agregas un campo que cruce otra FK.
 
     Sirve tanto a renglones de OC como de OP. Un renglón de muestra (OP de
-    fabricación especial) no trae ``producto``: ``producto_nombre``, el SKU y la
-    talla salen de ``variante_produccion`` (también en el ``select_related``).
-    En un renglón de OC ``producto_variante``
+    fabricación especial) no trae ``producto``: ``producto_nombre``, el SKU, la
+    talla y el color salen de ``variante_produccion`` (también en el
+    ``select_related``). En un renglón de OC ``producto_variante``
     y ``orden_compra_detalle`` conviven con ``orden_produccion_detalle`` nulo; en
     uno de OP es al revés (``producto_variante`` poblado, ``orden_compra_detalle``
     nulo). La forma expone ``orden_compra_detalle`` pero no
@@ -337,6 +337,9 @@ class RecepcionDetalleResumenSerializer(serializers.ModelSerializer):
     # Mismo nombre que en los renglones de la OC; ``None`` sin variante o sin
     # talla. ``producto_variante__talla`` va en el mismo ``select_related``.
     producto_variante_talla = serializers.CharField(source="articulo_talla", read_only=True, default=None)
+    # EC-990: igual que la talla. Los renglones de SM de OB/OR no llevan ninguna de
+    # las dos: no se toman de la OB/OR.
+    producto_variante_color = serializers.CharField(source="articulo_color", read_only=True, default=None)
     ubicacion_nombre = serializers.SerializerMethodField()
     # #1122: código legible junto al id (``lote``/``serie`` van en el select_related).
     # ``numero_serie`` y no ``serie_codigo``: ese nombre ya es la serie de folios
@@ -356,6 +359,7 @@ class RecepcionDetalleResumenSerializer(serializers.ModelSerializer):
             "producto_variante",
             "producto_variante_sku",
             "producto_variante_talla",
+            "producto_variante_color",
             "variante_produccion",
             "salida_maquila_detalle",
             "ubicacion",
