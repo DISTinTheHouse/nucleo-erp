@@ -80,7 +80,9 @@ def _render_recepcion_pdf(recepcion):
     ]
 
     data = [["Producto", "Cantidad recibida"]]
-    detalles = RecepcionDetalle.objects.filter(recepcion=recepcion).select_related("producto", "producto_variante", "variante_produccion").order_by("id")
+    detalles = RecepcionDetalle.objects.filter(recepcion=recepcion).select_related(
+        "producto", "producto_variante", "variante_produccion", "salida_maquila_detalle",
+    ).order_by("id")
     for d in detalles:
         data.append([_con_sku(d, d.articulo_nombre or "-"), str(d.cantidad_recibida)])
 

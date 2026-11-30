@@ -13,7 +13,7 @@ from django.utils import timezone
 from rest_framework import generics, serializers as drf_serializers, status, viewsets
 from rest_framework.filters import OrderingFilter
 from rest_framework.decorators import action
-from rest_framework.permissions import SAFE_METHODS
+from rest_framework.permissions import SAFE_METHODS, IsAuthenticated
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.response import Response
 from inventarios.services import costeo
@@ -51,7 +51,7 @@ from compras.services.kpi_criterios import (
     porcentaje,
     rechazos_oc,
 )
-from nucleo.permisos import permisos_de_la_peticion
+from nucleo.permisos import LecturaPorCodigo, permisos_de_la_peticion
 from nucleo.kpis import TOPE_DRILL_DOWN, entero_param, marcar_tope, rango_fechas, validar_parametros
 from nucleo.listados import (
     OrdenamientoEstableFilter,
@@ -121,6 +121,7 @@ from compras.services.cancelacion_recepcion import (
     validar_cancelacion_recepcion,
 )
 from terceros.models import Proveedor, Transportista
+from wms.api.views import _SinCodigoFueraDeAccionesMixin
 from wms.services.rfid_scan_service import etiquetas_por_epc, formas_equivalentes_epc, normalizar_epc
 
 logger = logging.getLogger(__name__)
@@ -430,9 +431,11 @@ class OrdenCompraViewSet(viewsets.ReadOnlyModelViewSet):
                     "recepciondetalle_set",
                     queryset=RecepcionDetalle.objects.select_related(
                         "producto",
-                        # La talla de ``producto_variante_talla`` va en el mismo JOIN.
+                        # ``producto_variante_talla`` y ``producto_variante_color`` (EC-990).
                         "producto_variante__talla",
+                        "producto_variante__color",
                         "variante_produccion__talla",  # renglón de muestra
+                        "variante_produccion__color",
                         "ubicacion",
                         "ubicacion__almacen",
                         "lote",  # lote_codigo / numero_serie (#1122)
@@ -1842,7 +1845,10 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                     queryset=RecepcionDetalle.objects.select_related(
                         "producto",
                         "producto_variante__talla",
+                        "producto_variante__color",
                         "variante_produccion__talla",  # renglón de muestra
+                        "variante_produccion__color",
+                        "salida_maquila_detalle",  # nombre del renglón de SM sin producto (EC-990)
                         "ubicacion",
                         "ubicacion__almacen",
                         "lote",  # lote_codigo / numero_serie (#1122)
@@ -3237,7 +3243,7 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
         }
 
 
-class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
+class CalidadInspeccionViewSet(_SinCodigoFueraDeAccionesMixin, viewsets.ReadOnlyModelViewSet):
     """Filtro de calidad entre Recepción y Existencia.
 
     Una ``Recepcion`` sale de ``onboarding()`` en ``EN_CALIDAD`` sin haber
@@ -3250,9 +3256,16 @@ class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
     está definido todavía (ver DOCS/arquitectura/flujo-recepcion-calidad-compras.md).
     """
 
+    # EC-990: el código de Recepciones, con el que también se leen las devoluciones a
+    # proveedor, que eligen aquí su inspección.
+    permission_classes = [IsAuthenticated, LecturaPorCodigo]
+    codigos_lectura = {"list": (PERMISO_LEER_RECEPCIONES,), "retrieve": (PERMISO_LEER_RECEPCIONES,)}
+    # ``onboarding/`` exige el suyo según el método: ``R-`` para leer, ``C-`` para registrar.
+    acciones_sin_codigo = ("onboarding",)
     queryset = CalidadInspeccion.objects.all().select_related(
-        "recepcion", "inspector", "anulada_por",
-        *(f"recepcion__{r}" for r in RELACIONES_PEDIDO),  # pedido(s) de cada recepción
+        "recepcion__proveedor", "recepcion__almacen", "inspector", "anulada_por",
+        # Pedido(s) de cada recepción y, con ellos, su ``origen_folio`` (OC, OP o SM).
+        *(f"recepcion__{r}" for r in RELACIONES_PEDIDO),
     )
     serializer_class = CalidadInspeccionSerializer
     http_method_names = ["get", "post"]
@@ -3281,14 +3294,15 @@ class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        # Producto del renglón en el mismo prefetch: sin él, cada detalle
-        # disparaba 2 consultas (recepcion_detalle y su producto).
+        # Lo que lee ``articulo_nombre`` en el mismo prefetch: sin él, cada detalle
+        # disparaba 2 consultas (recepcion_detalle y su artículo).
         qs = self.queryset.prefetch_related(
             Prefetch(
                 "detalles",
                 queryset=CalidadInspeccionDetalle.objects.select_related(
-                    "recepcion_detalle__producto", "recepcion_detalle__variante_produccion"
-                ),
+                    "recepcion_detalle__producto", "recepcion_detalle__variante_produccion",
+                    "recepcion_detalle__salida_maquila_detalle",
+                ).order_by("id"),
             )
         )
         empresa = getattr(user, "empresa", None)
@@ -3296,7 +3310,8 @@ class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
             return qs.none()
         # EC-973: misma regla que ``devoluciones-proveedor/pendientes/``, en la misma
         # consulta (EXISTS por inspección, sin N+1). La anulada sale ``false``.
-        qs = qs.filter(recepcion__empresa=empresa).annotate(
+        # La de una recepción inactiva no existe (404), como la recepción (EC-990).
+        qs = qs.filter(recepcion__empresa=empresa, recepcion__activo=True).annotate(
             tiene_devolucion_pendiente=Exists(
                 devolucion_proveedor.renglones_devolvibles().filter(
                     calidad_inspeccion=OuterRef("pk"), cantidad_pendiente__gt=0,
@@ -3567,9 +3582,11 @@ class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
                               "movimiento_inventario_id": getattr(salida, "pk", None)},
                 ip=_ip_auditoria(request), user_agent=request.META.get("HTTP_USER_AGENT"),
             )
+            # Con la recepción aún bloqueada, como en el alta (EC-990).
+            calidad_inspeccion = CalidadInspeccionSerializer(self.get_queryset().get(pk=inspeccion.pk)).data
 
         return Response({
-            "calidad_inspeccion": CalidadInspeccionSerializer(self.get_queryset().get(pk=inspeccion.pk)).data,
+            "calidad_inspeccion": calidad_inspeccion,
             "recepcion_estatus": recepcion.estatus,
             "orden_compra_estatus": getattr(oc, "estatus", None),
             "movimiento_id": ev.id_evento if ev else None,
@@ -3654,7 +3671,8 @@ class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
 
     @action(detail=False, methods=["get", "post"], url_path="onboarding")
     def onboarding(self, request):
-        if request.method.lower() == "get":
+        if request.method in SAFE_METHODS:
+            _exigir_permiso_oc(request, PERMISO_LEER_RECEPCIONES)
             return Response(self.handle_get_onboarding(request))
 
         user = request.user
@@ -3795,12 +3813,13 @@ class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
                     user_agent=request.META.get("HTTP_USER_AGENT"),
                 )
 
-        detalles_out = inspeccion.detalles.select_related(
-            "recepcion_detalle__producto", "recepcion_detalle__variante_produccion"
-        ).order_by("id")
+            # Releída con sus precargas: sin consultas por renglón. Aún con la recepción
+            # bloqueada: si se desactivara antes de releer, sería un 500 ya guardado.
+            calidad_inspeccion = CalidadInspeccionSerializer(self.get_queryset().get(pk=inspeccion.pk)).data
+
         return Response(
             {
-                "calidad_inspeccion": CalidadInspeccionSerializer(inspeccion).data,
+                "calidad_inspeccion": calidad_inspeccion,
                 "movimiento_id": ev.id_evento if ev else None,
                 "movimiento_inventario_id": movimiento_formal.pk if movimiento_formal else None,
             },

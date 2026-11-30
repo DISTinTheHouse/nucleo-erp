@@ -16,7 +16,7 @@ from datetime import timedelta
 from decimal import Decimal
 from unittest import mock
 
-from django.db import connection, connections
+from django.db import OperationalError, connection, connections, transaction
 from django.db.models import F
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
@@ -6033,6 +6033,10 @@ class DevolucionProveedorContratoTests(TestCase):
         self.assertEqual(self._client().get(f"{self.CALIDAD_URL}{ajena.pk}/").status_code, 404)
         resp = self._client().get(f"{self.URL}pendientes/", {"calidad_inspeccion": ajena.pk})
         self.assertEqual(resp.status_code, 400)
+        # Sin empresa: 403 sin ``R-WMS-RECEPCIONES`` (EC-990); el superusuario no ve nada.
+        self.assertEqual(self._client(self.sin_empresa).get(self.CALIDAD_URL).status_code, 403)
+        Usuario.objects.filter(pk=self.sin_empresa.pk).update(is_superuser=True)
+        self.sin_empresa.refresh_from_db()
         self.assertEqual(self._inspecciones(self.sin_empresa, devolucion_pendiente="true"), {})
 
     def test_bandera_sin_n_mas_1(self):
@@ -6385,3 +6389,588 @@ class DevolucionProveedorAltaYCancelacion1407Tests(TestCase):
         self.assertEqual(resp.status_code, 400, resp.content[:300])
         self.assertEqual(resp.json(), {"estatus": "La devolución ya está cancelada."})
         self.assertEqual(MovimientoInventario.objects.filter(recepcion_id=inspeccion.recepcion_id).count(), 2)
+
+    def test_recepcion_inactiva_no_admite_devolucion(self):
+        """EC-990: como en Calidad, su inspección no existe para ``pendientes/`` ni para
+        el alta. Con la recepción activa todo sigue igual, y las devoluciones que ya
+        existían se siguen leyendo y cancelando."""
+        from compras.models import DevolucionProveedor
+
+        activa, inactiva = self._inspeccion(), self._inspeccion()
+        previa = self._alta(inactiva.pk, [{"calidad_detalle": inactiva.detalles.get().pk, "cantidad": "1"}])
+        self.assertEqual(previa.status_code, 201, previa.content[:300])
+        dev_id = previa.json()["id"]
+        Recepcion.objects.filter(pk=inactiva.recepcion_id).update(activo=False)
+        antes = (DevolucionProveedor.objects.count(), MovimientoInventario.objects.count())
+
+        for resp in (
+            self._client().get(f"{self.URL}pendientes/", {"calidad_inspeccion": inactiva.pk}),
+            self._alta(inactiva.pk),
+        ):
+            self.assertEqual(resp.status_code, 400, resp.content[:300])
+            self.assertEqual(resp.json(), {"calidad_inspeccion": "Inspección no encontrada."})
+        self.assertEqual((DevolucionProveedor.objects.count(), MovimientoInventario.objects.count()), antes)
+
+        self.assertEqual([f["cantidad_pendiente"] for f in self._pendientes(activa)], ["4.0000"])
+        self.assertEqual(self._alta(activa.pk).status_code, 201)
+
+        self.assertIn(dev_id, [d["id"] for d in self._client().get(self.URL).json()])
+        self.assertEqual(self._client().get(f"{self.URL}{dev_id}/").status_code, 200)
+        resp = self._cancelar(dev_id)
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        self.assertEqual(resp.json()["estatus"], DevolucionProveedor.Estatus.CANCELADA)
+
+
+class CalidadDatosRecepcionTests(TestCase):
+    """EC-990: lo que Calidad cruzaba con el listado de recepciones.
+
+    - La inspección (lista, detalle y POST) trae los datos de su recepción; el folio
+      de origen de una OP recibida con SM es el de la SM (``origen_folio``).
+    - El renglón de la recepción trae ``producto_variante_color``, también en el
+      detalle de la OC. Los de SM de OB/OR no llevan talla ni color.
+    - Las consultas no crecen con las inspecciones ni con los renglones.
+    - Leer calidad exige ``R-WMS-RECEPCIONES``; la inspección de una recepción
+      inactiva no existe, como la recepción.
+
+    Empresas, proveedor, almacén y permisos de ``OrdenCompraCancelacionTests``.
+    """
+
+    CALIDAD_URL = "/api/v1/compras/calidad-inspecciones/"
+    ONBOARDING_URL = f"{CALIDAD_URL}onboarding/"
+    CAMPOS_RECEPCION = (
+        "tipo_origen", "origen_folio", "proveedor_nombre", "almacen_nombre", "recepcion_estatus", "orden_compra",
+    )
+
+    @classmethod
+    def setUpTestData(cls):
+        from catalogo.models import Talla, VarianteProductoProduccion
+        from produccion.models import (
+            OrdenBordadoDetalle, OrdenesBordado, OrdenProduccion, SalidaMaquila, SalidaMaquilaDetalle,
+        )
+        from terceros.models import Cliente
+        from ventas.models import Pedido, PedidoDetalle
+
+        OrdenCompraCancelacionTests.setUpTestData.__func__(cls)
+        empresa, sucursal = cls.a["empresa"], cls.a["sucursal"]
+        base = {"empresa": empresa, "sucursal": sucursal}
+        color = Color.objects.create(nombre="Azul 990", codigo="A90", codigo_hex="#0000ff")
+        talla = Talla.objects.create(nombre="M-990")
+        cls.variante = ProductoVariante.objects.create(
+            producto=cls.a["producto"], empresa=empresa, sku="INS-990-M", color=color, talla=talla, precio_base="1",
+        )
+        cls.muestra = VarianteProductoProduccion.objects.create(
+            empresa=empresa, nombre="Bata muestra", sku="MP-990-M", color=color, talla=talla,
+        )
+        cls.inspectores = {}
+        for clave in ("a", "b"):
+            t = getattr(cls, clave)
+            cls.inspectores[clave] = Empleado.objects.create(
+                empresa=t["empresa"], sucursal=t["sucursal"],
+                departamento=Departamento.objects.create(
+                    empresa=t["empresa"], sucursal=t["sucursal"], codigo="CAL", nombre="Calidad"),
+                puesto=Puesto.objects.create(empresa=t["empresa"], nombre="Inspector"),
+                numero_empleado=f"EMP-990-{clave}", nombre="Ana", apellido_paterno="Lopez",
+                fecha_ingreso=timezone.localdate(),
+            )
+        cls.oc = OrdenCompra.objects.create(
+            **base, moneda=cls.moneda, usuario=cls.a["usuario"], proveedor=cls.a["proveedor"],
+            fecha_oc=timezone.localdate(), folio="OC-990",
+            estatus=OrdenCompra.EstatusOrdenCompra.PARCIALMENTE_RECIBIDA,
+        )
+        cls.op = OrdenProduccion.objects.create(**base, folio_op="OP-990")
+        cls.pedido = Pedido.objects.create(
+            **base, cliente=Cliente.objects.create(empresa=empresa, nombre="Cliente 990"), moneda=cls.moneda,
+            persona_pagos="Pagos", correo_facturas="p@990.test", telefono_pagos="8100000000",
+            forma_pago="03", metodo_pago="PUE", uso_cfdi="G03",
+        )
+        cls.oc.pedidos.add(cls.pedido)
+        ob = OrdenesBordado.objects.create(**base, pedido=cls.pedido, folio_bordado="OB-990")
+
+        def sm(folio, **origen):
+            return SalidaMaquila.objects.create(
+                **base, **origen, centro_confeccion=cls.a["proveedor"], folio=folio,
+                fecha_envio=timezone.localdate(), total_piezas=6, total=6,
+            )
+
+        cls.sm_op = sm("SM-990-OP", op=cls.op)
+        cls.sm_ob = sm("SM-990-OB", ob=ob)
+        # Muestra de la OB: sin producto, pero con talla y color en su renglón de la OB.
+        cls.smds = [
+            SalidaMaquilaDetalle.objects.create(
+                salida=cls.sm_ob, descripcion=f"Bata {i}", cantidad=1, precio_unitario=1, importe=1,
+                ob_detalle=OrdenBordadoDetalle.objects.create(
+                    ob=ob, cantidad=1, talla=talla, color=color,
+                    pedido_detalle=PedidoDetalle.objects.create(
+                        pedido=cls.pedido, producto_nombre_externo=f"Bata {i}"),
+                ),
+            )
+            for i in range(4)
+        ]
+        # Por caso: campos de la recepción y artículo del renglón (``None``: renglón de SM).
+        catalogo = {"producto": cls.a["producto"], "producto_variante": cls.variante}
+        cls.casos = {
+            "oc": ({"tipo_origen": "OC", "orden_compra": cls.oc}, catalogo),
+            "op": ({"tipo_origen": "OP", "op": cls.op, "proveedor": None}, catalogo),
+            "op_con_sm": ({"tipo_origen": "OP", "op": cls.op, "salida_maquila": cls.sm_op}, catalogo),
+            "muestra": ({"tipo_origen": "OP", "op": cls.op, "proveedor": None}, {"variante_produccion": cls.muestra}),
+            "materia_prima": ({"tipo_origen": "OC", "orden_compra": cls.oc}, {"producto": cls.a["producto"]}),
+            "sm_sin_producto": ({"tipo_origen": "SM", "salida_maquila": cls.sm_ob}, None),
+        }
+
+    # --- helpers ---------------------------------------------------------------
+
+    def _client(self, user=None):
+        client = APIClient()
+        client.force_authenticate(user or self.a["usuario"])
+        return client
+
+    def _usuario(self, nombre, *claves, **kwargs):
+        kwargs.setdefault("empresa", self.a["empresa"])
+        usuario = Usuario.objects.create(username=f"{nombre}@990.test", email=f"{nombre}@990.test", **kwargs)
+        _conceder(usuario, *claves)
+        return usuario
+
+    def _get(self, url, user=None):
+        client = self._client(user)
+        with CaptureQueriesContext(connection) as ctx:
+            resp = client.get(url)
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        return resp.json(), [q["sql"] for q in ctx.captured_queries]
+
+    def _recepcion(self, caso="oc", renglones=1, **extra):
+        origen, articulo = self.casos[caso]
+        campos = {
+            "empresa": self.a["empresa"], "sucursal": self.a["sucursal"], "proveedor": self.a["proveedor"],
+            "almacen": self.a["almacen"], "usuario": self.a["usuario"],
+            "folio": f"RC-990-{Recepcion.objects.count() + 1}", "fecha_recepcion": timezone.now(),
+            "estatus": Recepcion.EstatusRecepcion.CERRADA,
+        }
+        recepcion = Recepcion.objects.create(**{**campos, **origen, **extra})
+        for i in range(renglones):
+            RecepcionDetalle.objects.create(
+                recepcion=recepcion, cantidad_recibida=2,
+                **({"salida_maquila_detalle": self.smds[i]} if articulo is None else articulo),
+            )
+        return recepcion
+
+    def _recepcion_ajena(self, estatus=Recepcion.EstatusRecepcion.CERRADA):
+        recepcion = Recepcion.objects.create(
+            empresa=self.b["empresa"], sucursal=self.b["sucursal"], proveedor=self.b["proveedor"],
+            almacen=self.b["almacen"], usuario=self.b["usuario"], fecha_recepcion=timezone.now(),
+            folio=f"RC-990-B-{Recepcion.objects.count() + 1}", estatus=estatus,
+        )
+        RecepcionDetalle.objects.create(recepcion=recepcion, producto=self.b["producto"], cantidad_recibida=2)
+        return recepcion
+
+    def _pendiente(self, caso="oc", renglones=1):
+        return self._recepcion(caso, renglones, estatus=Recepcion.EstatusRecepcion.EN_CALIDAD)
+
+    def _inspeccionar(self, recepcion, tenant="a"):
+        inspeccion = CalidadInspeccion.objects.create(
+            recepcion=recepcion, inspector=self.inspectores[tenant], fecha=timezone.localdate(), estado="aprobada",
+        )
+        for renglon in recepcion.recepciondetalle_set.order_by("id"):
+            CalidadInspeccionDetalle.objects.create(
+                calidad_inspeccion=inspeccion, recepcion_detalle=renglon, cantidad_inspeccionada=2,
+                cantidad_aprobada=2, resultado="liberado",
+            )
+        return inspeccion
+
+    def _inspeccion(self, caso="oc", renglones=1):
+        return self._inspeccionar(self._recepcion(caso, renglones))
+
+    def _post(self, recepcion, user=None):
+        """Inspecciona toda la recepción como rechazada (sin abonar inventario)."""
+        client = self._client(user)
+        body = {"recepcion": recepcion.pk, "inspector": self.inspectores["a"].pk, "detalle": [
+            {"recepcion_detalle": pk, "cantidad_aprobada": "0", "cantidad_rechazada": "2", "resultado": "rechazo"}
+            for pk in recepcion.recepciondetalle_set.order_by("id").values_list("pk", flat=True)
+        ]}
+        with CaptureQueriesContext(connection) as ctx:
+            resp = client.post(self.ONBOARDING_URL, body, format="json")
+        return resp, [q["sql"] for q in ctx.captured_queries]
+
+    def _consultas_de_pedidos(self, sqls):
+        tabla = OrdenCompra.pedidos.through._meta.db_table
+        return sum(f'FROM "{tabla}"' in sql for sql in sqls)
+
+    # --- datos de la recepción -------------------------------------------------
+
+    def test_inspeccion_trae_los_datos_de_su_recepcion(self):
+        proveedor, cerrada = "Proveedor acme-cx", Recepcion.EstatusRecepcion.CERRADA.value
+        esperado = {  # tipo, folio de origen, proveedor, OC y nombre del renglón
+            "oc": ("OC", "OC-990", proveedor, self.oc.pk, "Insumo acme-cx"),
+            "op": ("OP", "OP-990", None, None, "Insumo acme-cx"),
+            # Con SM el origen es la SM, no su OP (decisión de EC-990).
+            "op_con_sm": ("OP", "SM-990-OP", proveedor, None, "Insumo acme-cx"),
+            "muestra": ("OP", "OP-990", None, None, "Bata muestra"),
+            "materia_prima": ("OC", "OC-990", proveedor, self.oc.pk, "Insumo acme-cx"),
+            "sm_sin_producto": ("SM", "SM-990-OB", proveedor, None, "Bata 0"),
+        }
+        self.assertEqual(set(esperado), set(self.casos))
+        inspecciones = {caso: self._inspeccion(caso) for caso in esperado}
+        lista = {fila["id"]: fila for fila in self._get(self.CALIDAD_URL)[0]}
+        for caso, (tipo, folio, nombre_proveedor, oc, articulo) in esperado.items():
+            detalle, _ = self._get(f"{self.CALIDAD_URL}{inspecciones[caso].pk}/")
+            for forma, data in (("lista", lista[inspecciones[caso].pk]), ("detalle", detalle)):
+                with self.subTest(caso=caso, forma=forma):
+                    self.assertEqual({k: data.get(k, "falta") for k in self.CAMPOS_RECEPCION}, {
+                        "tipo_origen": tipo, "origen_folio": folio, "proveedor_nombre": nombre_proveedor,
+                        "almacen_nombre": "Almacen", "recepcion_estatus": cerrada, "orden_compra": oc,
+                    })
+                    self.assertEqual([d["producto_nombre"] for d in data["detalles"]], [articulo])
+
+    def test_post_responde_los_mismos_datos_que_el_detalle(self):
+        for caso, folio in (("oc", "OC-990"), ("op_con_sm", "SM-990-OP"), ("muestra", "OP-990")):
+            with self.subTest(caso=caso):
+                resp, _ = self._post(self._pendiente(caso, renglones=2))
+                self.assertEqual(resp.status_code, 200, resp.content[:300])
+                data = resp.json()["calidad_inspeccion"]
+                self.assertEqual(
+                    (data.get("origen_folio"), data.get("recepcion_estatus")),
+                    (folio, Recepcion.EstatusRecepcion.CERRADA.value),
+                )
+                self.assertEqual(data, self._get(f"{self.CALIDAD_URL}{data['id']}/")[0])
+
+    def test_revertir_responde_el_estatus_actual_de_la_recepcion(self):
+        inspeccion = self._inspeccion()
+        resp = self._client(self._usuario("admin-rev", is_admin_empresa=True)).post(
+            f"{self.CALIDAD_URL}{inspeccion.pk}/revertir/", {"motivo": "Prueba EC-990"}, format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        data = resp.json()
+        self.assertEqual(data["recepcion_estatus"], Recepcion.EstatusRecepcion.EN_CALIDAD.value)
+        self.assertEqual(data["calidad_inspeccion"].get("recepcion_estatus"), data["recepcion_estatus"])
+
+    # --- color del renglón -----------------------------------------------------
+
+    def test_color_por_renglon_en_la_recepcion_y_en_la_oc(self):
+        esperado = {
+            "oc": ("M-990", "Azul 990"),
+            "muestra": ("M-990", "Azul 990"),
+            "materia_prima": (None, None),
+            # El renglón de la OB sí tiene talla y color; a propósito no se toman de ahí.
+            "sm_sin_producto": (None, None),
+        }
+        for caso, valores in esperado.items():
+            with self.subTest(caso=caso):
+                (fila,) = self._get(f"{RECEPCIONES_URL}{self._recepcion(caso).pk}/")[0]["detalles"]
+                self.assertEqual(
+                    (fila["producto_variante_talla"], fila.get("producto_variante_color", "falta")), valores)
+
+        oc, _ = self._get(f"/api/v1/compras/ordenes/{self.oc.pk}/")
+        colores = [d.get("producto_variante_color", "falta") for r in oc["recepciones"] for d in r["detalles"]]
+        self.assertCountEqual(colores, ["Azul 990", None])
+
+    # --- consultas -------------------------------------------------------------
+
+    def test_consultas_de_inspecciones_no_crecen(self):
+        for caso in self.casos:
+            with self.subTest(caso=caso):
+                _, una = self._get(f"{self.CALIDAD_URL}{self._inspeccion(caso, 1).pk}/")
+                data, varias = self._get(f"{self.CALIDAD_URL}{self._inspeccion(caso, 4).pk}/")
+                self.assertEqual(len(data["detalles"]), 4)
+                self.assertEqual(len(una), len(varias))
+
+        for url in (self.CALIDAD_URL, f"{self.CALIDAD_URL}?limit=50"):
+            with self.subTest(url=url):
+                _, antes = self._get(url)
+                for caso in self.casos:
+                    self._inspeccion(caso, 3)
+                self.assertEqual(len(self._get(url)[1]), len(antes))
+
+    def test_post_no_lee_por_renglon_y_calcula_los_pedidos_una_vez(self):
+        sin_altas = {}
+        for renglones in (1, 4):
+            resp, sqls = self._post(self._pendiente("oc", renglones))
+            self.assertEqual(resp.status_code, 200, resp.content[:300])
+            data = resp.json()["calidad_inspeccion"]
+            self.assertEqual(len(data["detalles"]), renglones)
+            self.assertEqual([p["id"] for p in data["pedidos"]], [self.pedido.pk])
+            self.assertEqual(data["pedido_id"], self.pedido.pk)
+            self.assertEqual(self._consultas_de_pedidos(sqls), 1)
+            # Cada renglón sí se da de alta; lo demás no depende de cuántos son.
+            sin_altas[renglones] = [sql for sql in sqls if not sql.startswith("INSERT")]
+        self.assertEqual(len(sin_altas[1]), len(sin_altas[4]))
+
+    def test_detalle_calcula_los_pedidos_una_vez(self):
+        data, sqls = self._get(f"{self.CALIDAD_URL}{self._inspeccion().pk}/")
+        self.assertEqual([p["id"] for p in data["pedidos"]], [self.pedido.pk])
+        self.assertEqual(self._consultas_de_pedidos(sqls), 1)
+
+    def test_consultas_del_detalle_de_recepcion_no_crecen(self):
+        for caso in self.casos:
+            with self.subTest(caso=caso):
+                _, una = self._get(f"{RECEPCIONES_URL}{self._recepcion(caso, 1).pk}/")
+                data, varias = self._get(f"{RECEPCIONES_URL}{self._recepcion(caso, 4).pk}/")
+                self.assertEqual(len(data["detalles"]), 4)
+                self.assertEqual(len(una), len(varias))
+
+    def test_consultas_del_detalle_de_oc_no_crecen(self):
+        url = f"/api/v1/compras/ordenes/{self.oc.pk}/"
+        self._recepcion("oc", 1)
+        _, una = self._get(url)
+        self._recepcion("oc", 4)
+        self._recepcion("materia_prima", 2)
+        # Una muestra en una OC no es un flujo real: solo cubre el JOIN de su color.
+        RecepcionDetalle.objects.create(
+            recepcion=self._recepcion("oc", 0), variante_produccion=self.muestra, cantidad_recibida=1)
+        data, varias = self._get(url)
+        self.assertEqual(sum(len(r["detalles"]) for r in data["recepciones"]), 8)
+        self.assertEqual(len(una), len(varias))
+
+    # --- permiso, empresa y recepción inactiva ---------------------------------
+
+    def test_leer_calidad_exige_r_wms_recepciones(self):
+        urls = (self.CALIDAD_URL, f"{self.CALIDAD_URL}{self._inspeccion().pk}/", self.ONBOARDING_URL)
+        casos = (
+            (self._usuario("sin"), 403),
+            # Registrar no da lectura, como en recepciones y encuadres.
+            (self._usuario("solo-c", "C-WMS-RECEPCIONES"), 403),
+            (self._usuario("con-r", "R-WMS-RECEPCIONES"), 200),
+            (self._usuario("admin", is_admin_empresa=True), 200),
+            (self._usuario("super", is_superuser=True), 200),
+        )
+        for usuario, estatus in casos:
+            for url in urls:
+                with self.subTest(usuario=usuario.username, url=url):
+                    resp = self._client(usuario).get(url)
+                    self.assertEqual(resp.status_code, estatus, resp.content[:300])
+
+    def test_el_post_sigue_exigiendo_solo_c_wms_recepciones(self):
+        resp, _ = self._post(self._pendiente(), self._usuario("post-r", "R-WMS-RECEPCIONES"))
+        self.assertEqual(resp.status_code, 403, resp.content[:300])
+        resp, _ = self._post(self._pendiente(), self._usuario("post-c", "C-WMS-RECEPCIONES"))
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+
+    def test_metodo_no_declarado_sigue_en_405(self):
+        # ``LecturaPorCodigo`` sola respondería 403, también al superusuario (#1505).
+        detalle = f"{self.CALIDAD_URL}{self._inspeccion().pk}/"
+        for usuario in (self._usuario("405-sin"), self._usuario("405-super", is_superuser=True)):
+            for metodo, url in (("get", f"{detalle}revertir/"), ("delete", detalle), ("options", self.CALIDAD_URL)):
+                with self.subTest(usuario=usuario.username, metodo=metodo):
+                    self.assertEqual(getattr(self._client(usuario), metodo)(url).status_code, 405)
+
+    def test_el_detalle_de_recepcion_no_pide_permiso(self):
+        # Lo usan también Compras, Producción y la bitácora.
+        self._get(f"{RECEPCIONES_URL}{self._recepcion().pk}/", self._usuario("rec-sin"))
+
+    def test_otra_empresa_no_se_ve_ni_con_superusuario(self):
+        propia, pendiente = self._inspeccion(), self._pendiente()
+        ajena = self._inspeccionar(self._recepcion_ajena(), tenant="b")
+        pendiente_ajena = self._recepcion_ajena(Recepcion.EstatusRecepcion.EN_CALIDAD)
+        oc_ajena = OrdenCompra.objects.create(
+            empresa=self.b["empresa"], sucursal=self.b["sucursal"], moneda=self.moneda, usuario=self.b["usuario"],
+            fecha_oc=timezone.localdate(),
+        )
+        for usuario in (self.a["usuario"], self._usuario("super-a", is_superuser=True)):
+            with self.subTest(usuario=usuario.username):
+                self.assertEqual([i["id"] for i in self._get(self.CALIDAD_URL, usuario)[0]], [propia.pk])
+                onboarding, _ = self._get(self.ONBOARDING_URL, usuario)
+                self.assertEqual([r["id"] for r in onboarding["recepciones_pendientes"]], [pendiente.pk])
+                for url in (
+                    f"{self.CALIDAD_URL}{ajena.pk}/", f"{RECEPCIONES_URL}{ajena.recepcion_id}/",
+                    f"/api/v1/compras/ordenes/{oc_ajena.pk}/",
+                ):
+                    self.assertEqual(self._client(usuario).get(url).status_code, 404, url)
+                resp, _ = self._post(pendiente_ajena, usuario)
+                self.assertEqual(resp.status_code, 400, resp.content[:300])
+                self.assertIn("recepcion", resp.json())
+
+    def test_sin_empresa_no_ve_inspecciones(self):
+        inspeccion = self._inspeccion()
+        usuario = self._usuario("super-sin", empresa=None, is_superuser=True)
+        self.assertEqual(self._get(self.CALIDAD_URL, usuario)[0], [])
+        self.assertEqual(self._client(usuario).get(f"{self.CALIDAD_URL}{inspeccion.pk}/").status_code, 404)
+        self.assertEqual(self._client(usuario).get(self.ONBOARDING_URL).status_code, 400)
+
+    def test_recepcion_inactiva_no_existe_en_calidad(self):
+        activa, inactiva = self._inspeccion(), self._inspeccion()
+        pendiente, pendiente_inactiva = self._pendiente(), self._pendiente()
+        Recepcion.objects.filter(pk__in=(inactiva.recepcion_id, pendiente_inactiva.pk)).update(activo=False)
+
+        self.assertEqual([i["id"] for i in self._get(self.CALIDAD_URL)[0]], [activa.pk])
+        self.assertEqual(self._get(f"{self.CALIDAD_URL}?limit=10")[0]["count"], 1)
+        onboarding, _ = self._get(self.ONBOARDING_URL)
+        self.assertEqual([r["id"] for r in onboarding["recepciones_pendientes"]], [pendiente.pk])
+        admin = self._client(self._usuario("admin-inactiva", is_admin_empresa=True))
+        self.assertEqual(admin.get(f"{self.CALIDAD_URL}{inactiva.pk}/").status_code, 404)
+        self.assertEqual(admin.get(f"{RECEPCIONES_URL}{inactiva.recepcion_id}/").status_code, 404)
+        # ``revertir/`` busca en el mismo queryset (antes, 400).
+        resp = admin.post(f"{self.CALIDAD_URL}{inactiva.pk}/revertir/", {"motivo": "Prueba"}, format="json")
+        self.assertEqual(resp.status_code, 404, resp.content[:300])
+        inactiva.refresh_from_db()
+        self.assertEqual(inactiva.estado, "aprobada")
+
+
+class CalidadRecepcionDesactivadaConcurrenciaTests(TransactionTestCase):
+    """EC-990, con dos conexiones a Postgres: la recepción se desactiva durante el
+    alta de una devolución o de una inspección, o su reversa. Las tres la bloquean antes
+    de escribir, así que otra transacción solo puede desactivarla antes (y se ve
+    inactiva) o después del COMMIT. Usa la fixture de ``DevolucionProveedorContratoTests``."""
+
+    URL = DevolucionProveedorContratoTests.URL
+    CALIDAD_URL = DevolucionProveedorContratoTests.CALIDAD_URL
+    _client = DevolucionProveedorContratoTests._client
+    _inspeccion = DevolucionProveedorContratoTests._inspeccion
+
+    # Igual que ``EncuadreRFIDLecturasConcurrenciaTests``: repone el contenido inicial
+    # al terminar, para que ``--keepdb`` no deje la base vacía.
+    serialized_rollback = True
+    PAUSA = 0.6
+
+    def setUp(self):
+        DevolucionProveedorContratoTests.setUpTestData.__func__(type(self))
+        super().setUp()
+
+    def _fixture_teardown(self):
+        super()._fixture_teardown()
+        for alias in self._databases_names(include_mirrors=False):
+            contenido = getattr(connections[alias], "_test_serialized_contents", None)
+            if contenido:
+                connections[alias].creation.deserialize_db_from_string(contenido)
+
+    def _intentar_desactivar(self, recepcion_id):
+        """Desactiva la recepción desde otra conexión; ``False`` si está bloqueada."""
+        resultado = []
+
+        def correr():
+            try:
+                with transaction.atomic():
+                    with connection.cursor() as cursor:
+                        cursor.execute("SET LOCAL lock_timeout = '300ms'")
+                    Recepcion.objects.filter(pk=recepcion_id).update(activo=False)
+                resultado.append(True)
+            except OperationalError:
+                resultado.append(False)
+            finally:
+                connection.close()
+
+        hilo = threading.Thread(target=correr)
+        hilo.start()
+        hilo.join(10)
+        self.assertEqual(len(resultado), 1, "La otra conexión no terminó.")
+        return resultado[0]
+
+    def _alta_devolucion(self, inspeccion):
+        return self._client().post(
+            self.URL, {"calidad_inspeccion": inspeccion.pk, "motivo": "Defecto"}, format="json")
+
+    def test_devolucion_rechaza_la_recepcion_desactivada_tras_validar(self):
+        """La otra transacción la desactiva después de la validación y confirma
+        mientras el alta espera el candado: 400, sin devolución ni SALIDA."""
+        from compras.models import DevolucionProveedor
+        from compras.services import devolucion_proveedor as servicio
+
+        inspeccion = self._inspeccion()
+        crear, tomado, hilos = servicio.crear, threading.Event(), []
+
+        def desactivar():
+            try:
+                with transaction.atomic():
+                    Recepcion.objects.filter(pk=inspeccion.recepcion_id).update(activo=False)
+                    tomado.set()
+                    time.sleep(self.PAUSA)
+            finally:
+                connection.close()
+
+        def crear_con_desactivacion_en_curso(**kwargs):
+            hilos.append(threading.Thread(target=desactivar))
+            hilos[0].start()
+            self.assertTrue(tomado.wait(10))
+            return crear(**kwargs)
+
+        with mock.patch.object(servicio, "crear", crear_con_desactivacion_en_curso):
+            resp = self._alta_devolucion(inspeccion)
+        hilos[0].join(10)
+
+        self.assertEqual(resp.status_code, 400, resp.content[:300])
+        self.assertEqual(resp.json(), {"calidad_inspeccion": "Inspección no encontrada."})
+        self.assertFalse(DevolucionProveedor.objects.exists())
+        self.assertFalse(MovimientoInventario.objects.exists())
+
+    def test_devolucion_bloquea_la_recepcion_hasta_confirmar(self):
+        from compras.services import devolucion_proveedor as servicio
+
+        inspeccion = self._inspeccion()
+        pendientes, intentos = servicio.pendientes, []
+
+        def pendientes_con_intento(pk):
+            intentos.append(self._intentar_desactivar(inspeccion.recepcion_id))
+            return pendientes(pk)
+
+        with mock.patch.object(servicio, "pendientes", pendientes_con_intento):
+            resp = self._alta_devolucion(inspeccion)
+        self.assertEqual(intentos, [False])
+        self.assertEqual(resp.status_code, 201, resp.content[:300])
+        self.assertTrue(self._intentar_desactivar(inspeccion.recepcion_id))
+
+    def test_alta_de_inspeccion_responde_lo_guardado(self):
+        """La respuesta se arma con la recepción aún bloqueada: no puede desactivarse
+        entre guardar y releer (antes, 500 con la inspección ya guardada)."""
+        t = self.a
+        recepcion = Recepcion.objects.create(
+            empresa=t["empresa"], sucursal=t["sucursal"], proveedor=t["proveedor"], almacen=t["almacen"],
+            usuario=t["usuario"], folio="RC-990-CONC", fecha_recepcion=timezone.now(),
+            estatus=Recepcion.EstatusRecepcion.EN_CALIDAD,
+        )
+        renglon = RecepcionDetalle.objects.create(recepcion=recepcion, producto=t["producto"], cantidad_recibida=2)
+        get_queryset, intentos = CalidadInspeccionViewSet.get_queryset, []
+
+        def get_queryset_con_intento(view):
+            intentos.append(self._intentar_desactivar(recepcion.pk))
+            return get_queryset(view)
+
+        with mock.patch.object(CalidadInspeccionViewSet, "get_queryset", get_queryset_con_intento):
+            client = self._client()
+            client.raise_request_exception = False  # que un error sea 500, como en producción
+            resp = client.post(f"{self.CALIDAD_URL}onboarding/", {
+                "recepcion": recepcion.pk, "inspector": self.inspectores["a"].pk,
+                "detalle": [{"recepcion_detalle": renglon.pk, "cantidad_aprobada": "2.00",
+                             "cantidad_rechazada": "0.00", "resultado": "liberado"}],
+            }, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        self.assertEqual(intentos, [False])
+        inspeccion = CalidadInspeccion.objects.get(recepcion=recepcion)
+        data = resp.json()["calidad_inspeccion"]
+        self.assertEqual((data["id"], data["estado"]), (inspeccion.pk, "aprobada"))
+        self.assertEqual(data["recepcion_estatus"], Recepcion.EstatusRecepcion.CERRADA.value)
+        self.assertEqual(Existencia.objects.get(almacen=t["almacen"]).cantidad, Decimal("2"))
+        self.assertTrue(self._intentar_desactivar(recepcion.pk))
+
+    def test_revertir_responde_lo_guardado(self):
+        """Como el alta: la reversa arma su respuesta con la recepción aún bloqueada
+        (antes, 500 con la reversa ya guardada)."""
+        inspeccion = self._inspeccion()
+        Recepcion.objects.filter(pk=inspeccion.recepcion_id).update(estatus=Recepcion.EstatusRecepcion.CERRADA)
+        admin = Usuario.objects.create(
+            username="rev@990.test", email="rev@990.test", empresa=self.a["empresa"], is_admin_empresa=True)
+        get_queryset, intentos = CalidadInspeccionViewSet.get_queryset, []
+
+        def get_queryset_con_intento(view):
+            # La primera llamada es ``get_object``, antes de la transacción; la segunda, la relectura.
+            intentos.append(None if not intentos else self._intentar_desactivar(inspeccion.recepcion_id))
+            return get_queryset(view)
+
+        with mock.patch.object(CalidadInspeccionViewSet, "get_queryset", get_queryset_con_intento):
+            client = self._client(admin)
+            client.raise_request_exception = False
+            resp = client.post(
+                f"{self.CALIDAD_URL}{inspeccion.pk}/revertir/", {"motivo": "Liberada por error"}, format="json")
+        inspeccion.refresh_from_db()
+        self.assertEqual(inspeccion.estado, CalidadInspeccion.ESTADO_ANULADA)
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        self.assertEqual(intentos, [None, False])
+        data = resp.json()
+        self.assertEqual(set(data), {
+            "calidad_inspeccion", "recepcion_estatus", "orden_compra_estatus", "movimiento_id",
+            "movimiento_inventario_id",
+        })
+        en_calidad = Recepcion.EstatusRecepcion.EN_CALIDAD.value
+        self.assertEqual(
+            (data["recepcion_estatus"], data["calidad_inspeccion"]["recepcion_estatus"],
+             data["calidad_inspeccion"]["estado"], data["calidad_inspeccion"]["motivo_anulacion"]),
+            (en_calidad, en_calidad, "anulada", "Liberada por error"),
+        )
+        self.assertEqual(Recepcion.objects.get(pk=inspeccion.recepcion_id).estatus, en_calidad)
+        self.assertTrue(self._intentar_desactivar(inspeccion.recepcion_id))

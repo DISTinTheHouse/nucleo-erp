@@ -423,8 +423,9 @@ class RecepcionDetalle(models.Model):
         return str(self.id)
 
     # Nombre/SKU/talla del artículo, sea de catálogo o muestra. Quien los use
-    # trae ``producto``, ``producto_variante__talla`` y
-    # ``variante_produccion__talla`` en su ``select_related``.
+    # trae ``producto``, ``producto_variante__talla``,
+    # ``variante_produccion__talla`` y ``salida_maquila_detalle`` en su
+    # ``select_related``.
     @property
     def articulo_nombre(self):
         if self.producto_id:

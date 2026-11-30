@@ -313,15 +313,15 @@ class RecepcionDetalleResumenSerializer(serializers.ModelSerializer):
     de la OC y, vía ``RecepcionDetalleRetrieveSerializer``, en ``detalles[]`` del
     retrieve de la recepción.
 
-    Las FK que resuelve (producto, variante y su talla, ubicación y su almacén)
-    llegan en el ``select_related`` del ``Prefetch`` de ``recepciondetalle_set``
-    de ambos viewsets: sin consultas por fila. Mantén los dos ``Prefetch`` al
-    día si agregas un campo que cruce otra FK.
+    Las FK que resuelve (producto, variante con su talla y color, ubicación y su
+    almacén) llegan en el ``select_related`` del ``Prefetch`` de
+    ``recepciondetalle_set`` de ambos viewsets: sin consultas por fila. Mantén
+    los dos ``Prefetch`` al día si agregas un campo que cruce otra FK.
 
     Sirve tanto a renglones de OC como de OP. Un renglón de muestra (OP de
-    fabricación especial) no trae ``producto``: ``producto_nombre``, el SKU y la
-    talla salen de ``variante_produccion`` (también en el ``select_related``).
-    En un renglón de OC ``producto_variante``
+    fabricación especial) no trae ``producto``: ``producto_nombre``, el SKU, la
+    talla y el color salen de ``variante_produccion`` (también en el
+    ``select_related``). En un renglón de OC ``producto_variante``
     y ``orden_compra_detalle`` conviven con ``orden_produccion_detalle`` nulo; en
     uno de OP es al revés (``producto_variante`` poblado, ``orden_compra_detalle``
     nulo). La forma expone ``orden_compra_detalle`` pero no
@@ -337,6 +337,11 @@ class RecepcionDetalleResumenSerializer(serializers.ModelSerializer):
     # Mismo nombre que en los renglones de la OC; ``None`` sin variante o sin
     # talla. ``producto_variante__talla`` va en el mismo ``select_related``.
     producto_variante_talla = serializers.CharField(source="articulo_talla", read_only=True, default=None)
+    # EC-990: igual que la talla. Los renglones de SM de OB/OR no llevan ninguna de
+    # las dos: no se toman de la OB/OR.
+    producto_variante_color = serializers.CharField(
+        source="articulo_color", read_only=True, default=None, allow_null=True
+    )
     ubicacion_nombre = serializers.SerializerMethodField()
     # #1122: código legible junto al id (``lote``/``serie`` van en el select_related).
     # ``numero_serie`` y no ``serie_codigo``: ese nombre ya es la serie de folios
@@ -356,6 +361,7 @@ class RecepcionDetalleResumenSerializer(serializers.ModelSerializer):
             "producto_variante",
             "producto_variante_sku",
             "producto_variante_talla",
+            "producto_variante_color",
             "variante_produccion",
             "salida_maquila_detalle",
             "ubicacion",
@@ -768,13 +774,23 @@ class CalidadInspeccionSerializer(serializers.ModelSerializer):
     # ``anulada_por`` va en el ``select_related`` del viewset (#1373).
     anulada_por_nombre = serializers.SerializerMethodField()
     recepcion_folio = serializers.CharField(source="recepcion.folio", read_only=True)
+    # EC-990: datos de su recepción, para no cruzarlos con el listado de recepciones.
+    # Todas las FK van en el ``select_related`` del viewset, sin consultas extra.
+    tipo_origen = serializers.CharField(source="recepcion.tipo_origen", read_only=True)
+    origen_folio = serializers.SerializerMethodField()
+    proveedor_nombre = serializers.CharField(
+        source="recepcion.proveedor.nombre", read_only=True, default=None, allow_null=True
+    )
+    almacen_nombre = serializers.CharField(source="recepcion.almacen.nombre", read_only=True)
+    recepcion_estatus = serializers.IntegerField(source="recepcion.estatus", read_only=True)
+    orden_compra = serializers.IntegerField(source="recepcion.orden_compra_id", read_only=True, allow_null=True)
     detalles = CalidadInspeccionDetalleSerializer(many=True, read_only=True)
     pedido_id = serializers.SerializerMethodField()
     pedido_folio = serializers.SerializerMethodField()
     pedidos = serializers.SerializerMethodField()
     # EC-973: algo rechazado/en cuarentena aún sin devolver al proveedor (la regla de
-    # ``devoluciones-proveedor/pendientes/``). El viewset lo anota; sin anotación
-    # (respuesta de ``onboarding/``) se calcula con 1 consulta.
+    # ``devoluciones-proveedor/pendientes/``). El viewset lo anota; sin anotación se
+    # calcula con 1 consulta.
     tiene_devolucion_pendiente = serializers.SerializerMethodField()
 
     def get_tiene_devolucion_pendiente(self, obj):
@@ -785,14 +801,21 @@ class CalidadInspeccionSerializer(serializers.ModelSerializer):
 
         return renglones_devolvibles().filter(calidad_inspeccion=obj.pk, cantidad_pendiente__gt=0).exists()
 
+    def get_origen_folio(self, obj) -> str | None:
+        """El mismo del onboarding: SM, OC u OP. Con SM es el de la SM, aunque sea de una OP."""
+        from compras.services.recepcion_pedidos import origen_folio
+
+        return origen_folio(obj.recepcion)
+
     def get_pedidos(self, obj):
-        """Pedido(s) maestro(s) de la recepción; el listado los calcula en bloque."""
+        """Pedido(s) maestro(s) de la recepción; el listado los calcula en bloque. Sin
+        ese bloque se calculan una vez: ``pedido_id`` y ``pedido_folio`` los reutilizan."""
         from compras.services.recepcion_pedidos import pedidos_de_recepciones
 
-        mapa = self.context.get("pedidos_por_recepcion")
-        if mapa is None:
-            mapa = pedidos_de_recepciones([obj.recepcion])
-        return mapa.get(obj.recepcion_id, [])
+        mapa = self.context.setdefault("pedidos_por_recepcion", {})
+        if obj.recepcion_id not in mapa:
+            mapa.update(pedidos_de_recepciones([obj.recepcion]))
+        return mapa[obj.recepcion_id]
 
     def get_pedido_id(self, obj):
         lista = self.get_pedidos(obj)
@@ -808,6 +831,12 @@ class CalidadInspeccionSerializer(serializers.ModelSerializer):
             "id",
             "recepcion",
             "recepcion_folio",
+            "tipo_origen",
+            "origen_folio",
+            "proveedor_nombre",
+            "almacen_nombre",
+            "recepcion_estatus",
+            "orden_compra",
             "pedido_id",
             "pedido_folio",
             "pedidos",
