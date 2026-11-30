@@ -2998,6 +2998,7 @@ Seguimiento **informativo** de la OC: la fecha en que compras supo que llegó la
   - `tipo_compra`: `MP` (folio OC) o `PT` (folio O, producto terminado). Omitirlo devuelve ambas; otro valor es `400`. En `GET /recepciones/{id}/` no aplica.
 - **Listado `GET /api/v1/compras/recepciones/`**: cada fila trae el folio del origen, `orden_compra_folio` (`null` si es de OP o si la OC no tiene folio) y `op_folio` (`OrdenProduccion.folio_op`; `null` si es de OC). Ambas llaves vienen siempre (EC-879). Sin consultas extra.
 - **Detalle `GET /api/v1/compras/recepciones/{id}/`**: cada renglón de `detalles[]` trae `producto_variante_sku` (`null` sin variante) y `producto_variante_talla` (nombre de la talla; `null` sin variante, p. ej. materia prima, o con variante sin talla). La cabecera trae el folio del origen con los mismos nombres que el listado y el encuadre RFID (EC-879): `orden_compra_folio` (`OrdenCompra.folio`) y `op_folio` (`OrdenProduccion.folio_op`). Ambas llaves vienen siempre; la que no corresponde a `tipo_origen` es `null`, y `orden_compra_folio` también puede ser `null` si la OC no tiene folio. No expone los ids `orden_compra`/`op`. Sin consultas extra.
+- **Color por renglón (EC-990):** `producto_variante_color` (nombre del color, con las mismas reglas que `producto_variante_talla`) en `GET /compras/recepciones/{id}/` → `detalles[]` y en `GET /compras/ordenes/{id}/` → `recepciones[].detalles[]`. En una muestra (`variante_produccion`), talla y color salen de ella. En los renglones de una SM de OB/OR ambos son `null`: no se toman de la OB/OR. Sin consultas extra; los renglones de SM sin producto tampoco agregan una por renglón.
 - **Código del producto** (para materia prima, que no tiene variante): `producto_codigo` (`Producto.codigo`) y `producto_cod_proscai` (código Proscai) en cada renglón de `GET /compras/ordenes/{id}/` → `detalles[]` y `recepciones[].detalles[]`, y de `GET /compras/recepciones/{id}/` → `detalles[]`. `null` si el producto no lo tiene. Sin consultas extra.
 - **Mismo renglón repetido en `detalle`** (otra ubicación o lote): se suman las cantidades de la petición por `orden_compra_detalle` / `orden_produccion_detalle` y la suma se compara contra lo pendiente. Si la rebasa → `400 {"detalle": "El renglón #N excede la cantidad pendiente por recibir."}` (#1173).
 - **Las O (PT) se reciben igual que las OC**: mismo `POST`, mismo paso por Calidad. Cada orden de `busqueda.ordenes_compra[]` trae `tipo_compra`. En `GET /recepciones/` (y `?tipo_compra=MP|PT`) cada fila trae `orden_compra_tipo_compra` (`null` si es de OP).
@@ -3169,7 +3170,9 @@ Ya NO trae `movimiento_id`/`movimiento_inventario_id` — no hubo movimiento de 
 ### 1) Obtener recepciones pendientes de inspección
 
 - **Endpoint**: `GET /api/v1/compras/calidad-inspecciones/onboarding/`
-- **Sin empresa** (superusuario incluido): `400 {"empresa": "El usuario no tiene empresa asignada."}` en `GET` y `POST` (#875).
+- **Permiso (EC-990)**: `R-WMS-RECEPCIONES`. Superusuario y admin de empresa pasan siempre; sin el código → `403`. `C-WMS-RECEPCIONES` no basta para leer.
+- **Sin empresa** (superusuario incluido): `400 {"empresa": "El usuario no tiene empresa asignada."}` en `GET` y `POST` (#875), si pasa el permiso.
+- Trae las recepciones activas **En calidad** de toda la empresa activa, sin filtrar por sucursal: las 50 más recientes. `inspectores` trae hasta 200.
 - **Respuesta (resumen)**:
   ```json
   {
@@ -3179,11 +3182,16 @@ Ya NO trae `movimiento_id`/`movimiento_inventario_id` — no hubo movimiento de 
         "id": 33,
         "folio": "RC-000033",
         "tipo_origen": "OC",
+        "origen_folio": "OC-000120",
+        "pedido_id": 45,
+        "pedido_folio": "P-00045",
+        "pedidos": [{ "id": 45, "folio": "P-00045" }],
         "proveedor_nombre": "Textiles ACME",
         "almacen_id": 8,
+        "almacen_nombre": "Almacén general",
         "fecha_recepcion": "2026-09-28T12:00:00Z",
         "detalle": [
-          { "id": 101, "producto_id": 1, "producto_nombre": "Tela gabardina", "cantidad_recibida": "1.0000" }
+          { "id": 101, "producto_id": 1, "variante_produccion_id": null, "producto_nombre": "Tela gabardina", "cantidad_recibida": "1.0000" }
         ]
       }
     ],
@@ -3193,10 +3201,16 @@ Ya NO trae `movimiento_id`/`movimiento_inventario_id` — no hubo movimiento de 
   }
   ```
   `inspectores` son filas de `hr.Empleado`, **no** usuarios del sistema — ver nota abajo.
+- **Origen y pedidos (#1272)**:
+  - `origen_folio`: folio de la SM, la OC o la OP, en ese orden. Una OP recibida con SM trae el de la SM. `null` si el documento no tiene folio.
+  - `pedidos`: todos los pedidos de la recepción, el principal primero; `[]` si no hay. `pedido_id` y `pedido_folio` son los del principal (`null` sin pedidos).
+  - `proveedor_nombre`: `null` si la recepción no tiene proveedor (p. ej. una OP recibida sin SM).
+- **Muestras**: el renglón trae `variante_produccion_id` y `producto_id` en `null`; su nombre sale de la variante de producción.
 
 ### 2) Registrar la inspección
 
 - **Endpoint**: `POST /api/v1/compras/calidad-inspecciones/onboarding/`
+- **Permiso**: `C-WMS-RECEPCIONES`.
 
 **Reglas del flujo**
 
@@ -3204,7 +3218,7 @@ Ya NO trae `movimiento_id`/`movimiento_inventario_id` — no hubo movimiento de 
 - **Se inspecciona TODO el detalle de la recepción en un solo POST.** No hay inspección parcial por rondas — si faltó un `recepcion_detalle` o mandaste uno de otra recepción, 400. Una recepción ya inspeccionada no admite un segundo POST.
 - Por renglón: `cantidad_aprobada + cantidad_rechazada` debe ser > 0 y no exceder `cantidad_recibida` de ese renglón.
 - `resultado` es una etiqueta descriptiva (`cuarentena`, `liberado`, `concesion_cc`, `concesion lazzar` **— así, con espacio, no es typo tuyo**, `rechazo`); no fuerza nada sobre el split de cantidades, ese lo controlas tú con `cantidad_aprobada`/`cantidad_rechazada`.
-- Solo `cantidad_aprobada` (la que sea, en cualquier renglón) abona `Existencia` y genera `MovimientoInventario`. `cantidad_rechazada` no entra a almacén — **qué pasa después con esa cantidad no está definido todavía** (no hay flujo de devolución a proveedor ni de scrap).
+- Solo `cantidad_aprobada` (la que sea, en cualquier renglón) abona `Existencia` y genera `MovimientoInventario`. `cantidad_rechazada` no entra a almacén. Lo rechazado o en cuarentena se puede devolver si la recepción tiene proveedor u OC (ver [Devolución a proveedor](#-compras---devolución-a-proveedor-rechazo--cuarentena-de-calidad)). No hay flujo de scrap.
 - Al terminar, la `Recepcion` pasa a `estatus = CERRADA` (5) siempre — sea que se aprobó todo, nada, o mixto.
 - `inspector` es un `id` de `hr.Empleado`, **no** el usuario autenticado — `Usuario` y `Empleado` no están ligados en este sistema. El frontend debe traer el selector de inspectores del catálogo de arriba, no asumir el usuario en sesión.
 
@@ -3229,12 +3243,26 @@ Ya NO trae `movimiento_id`/`movimiento_inventario_id` — no hubo movimiento de 
     "id": 9,
     "recepcion": 33,
     "recepcion_folio": "RC-000033",
+    "tipo_origen": "OC",
+    "origen_folio": "OC-000120",
+    "proveedor_nombre": "Textiles ACME",
+    "almacen_nombre": "Almacén general",
+    "recepcion_estatus": 5,
+    "orden_compra": 120,
+    "pedido_id": 45,
+    "pedido_folio": "P-00045",
+    "pedidos": [{ "id": 45, "folio": "P-00045" }],
     "inspector": 5,
     "inspector_nombre": "Ana Ruiz",
     "fecha": "2026-09-28",
     "estado": "rechazada",
     "estado_label": "Rechazada",
     "observaciones": "Lote con 1 pieza manchada",
+    "motivo_anulacion": "",
+    "fecha_anulacion": null,
+    "anulada_por": null,
+    "anulada_por_nombre": null,
+    "tiene_devolucion_pendiente": true,
     "detalles": [
       {
         "id": 14,
@@ -3254,6 +3282,26 @@ Ya NO trae `movimiento_id`/`movimiento_inventario_id` — no hubo movimiento de 
 ```
 
 `movimiento_id`/`movimiento_inventario_id` salen `null` cuando nada se aprobó (como en este ejemplo); si algo se aprueba, traen los ids reales igual que antes traía `recepciones/onboarding/`.
+
+### 3) Consultar inspecciones
+
+- **Endpoints**: `GET /api/v1/compras/calidad-inspecciones/` y `GET /api/v1/compras/calidad-inspecciones/{id}/`
+- **Permiso (EC-990)**: `R-WMS-RECEPCIONES`. Superusuario y admin de empresa pasan siempre; sin el código → `403 {"detail": "No tienes permiso para consultar esta información."}`.
+- **Alcance**: toda la empresa activa (superusuario incluido), sin filtrar por sucursal. Las de otra empresa y las de una **recepción inactiva** no salen en la lista y dan `404` en el detalle y en `revertir/`, como la recepción (EC-990). Sin empresa: lista vacía.
+- Misma forma que `calidad_inspeccion` en las respuestas del alta y de `revertir/`. `detalles[]` va ordenado por `id`.
+- **Datos de la recepción (EC-990)**, en la lista, el detalle y esas dos respuestas:
+
+  | Campo | Valor |
+  |---|---|
+  | `tipo_origen` | `OC`, `OP` o `SM` |
+  | `origen_folio` | El mismo del onboarding: una OP recibida con SM trae el de la SM. `null` si el documento no tiene folio |
+  | `proveedor_nombre` | `Proveedor.nombre`; `null` sin proveedor |
+  | `almacen_nombre` | Almacén de la recepción |
+  | `recepcion_estatus` | Estatus actual de la recepción, con el mismo nombre que en la respuesta de `revertir/` |
+  | `orden_compra` | Id de la OC; `null` si no viene de una |
+
+- **Consultas**: no crecen con las inspecciones ni con los renglones.
+- **Paginación y filtros**: sin `?limit=` regresa la lista completa; con `?limit=&offset=`, `{count, next, previous, results}` (#1411). `?devolucion_pendiente=true|false` filtra lo pendiente de devolver (ver la sección siguiente).
 
 ---
 
@@ -3394,6 +3442,7 @@ Superuser y admin de empresa pasan siempre. Sin el permiso → `403 {"detail": "
 | Eliminar OC: `DELETE ordenes/{id}/` | `D-COMPRAS-OC` |
 | Aceptar, cancelar y cerrar saldo de OC | `A-COMPRAS-OC` (sin cambio en aceptar y cancelar) |
 | Liberar calidad: `POST calidad-inspecciones/onboarding/` (es lo que mete la mercancía al inventario) | `C-WMS-RECEPCIONES` |
+| Leer calidad: `GET calidad-inspecciones/onboarding/`, listado y detalle de inspecciones (EC-990) | `R-WMS-RECEPCIONES` |
 | Encuadre RFID: crear, `lecturas/`, `aceptar/`, `cancelar/` | `C-WMS-RECEPCIONES` |
 | Encuadre RFID: listado, detalle, `onboarding/` (`GET`, #1439), `resumen/` y `GET lecturas/` (EC-998) | `R-WMS-RECEPCIONES` |
 
@@ -3405,6 +3454,7 @@ Los demás `GET` no cambian.
 - Saca del almacén lo que entró con esa inspección: una **SALIDA** ligada a la recepción, al mismo costo con que entró. Aparece en el kardex y en `reporte-movimientos-periodo` / `reporte-existencias-periodo` (`accion="SALIDA"`, `despues_json.reversa_calidad=true`).
 - La inspección queda `estado="anulada"` (`estado_label: "Anulada"`) con `motivo_anulacion`, `fecha_anulacion`, `anulada_por` y `anulada_por_nombre` (#1373). Sus cantidades dejan de contar en lo recibido y lo rechazado de la OC/OP.
 - La recepción vuelve a **En calidad** (`estatus: 4`): reaparece en `calidad-inspecciones/onboarding/` para inspeccionarla de nuevo, o se cancela con `recepciones/{id}/cancelar/` (ahora sí procede, y `puede_cancelar` vuelve a `true`). El estatus de la OC/OP se recalcula.
+- `404` si la recepción está inactiva (EC-990; antes `400`).
 - `400` si:
   - ya está anulada;
   - la recepción no está cerrada por calidad;
