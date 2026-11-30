@@ -44,6 +44,7 @@ from finanzas.services.factura_proveedor_montos import (
 from finanzas.scope import por_sucursal
 from finanzas.api.permisos import permisos_de_la_peticion
 from finanzas.services.factura_service import FacturaService
+from finanzas.services.factura_vendedor import vendedor_de_la_factura
 from finanzas.services.poliza_service import PolizaService
 from finanzas.services.cuenta_por_pagar_service import (
     CuentaPorPagarService,
@@ -332,6 +333,44 @@ class CuentaPorCobrarSerializer(serializers.ModelSerializer):
         return attrs
 
 
+class CuentaPorCobrarListSerializer(CuentaPorCobrarSerializer):
+    """``GET /cuentas-por-cobrar/`` (EC-1014): la CxC más importes, UUID del CFDI y
+    vendedor de su factura. Solo el listado: el detalle ya trae la factura anidada y
+    las escrituras no cambian. ``CuentaPorCobrarViewSet`` anota y une lo necesario."""
+
+    CAMPOS_DE_LA_FACTURA = ["subtotal", "impuestos", "factura_cfdi_uuid", "vendedor", "vendedor_nombre"]
+
+    subtotal = serializers.DecimalField(
+        source="factura.subtotal", max_digits=18, decimal_places=2, read_only=True, allow_null=True)
+    impuestos = serializers.DecimalField(
+        source="factura.impuestos", max_digits=18, decimal_places=2, read_only=True, allow_null=True)
+    factura_cfdi_uuid = serializers.CharField(source="factura.cfdi_uuid", read_only=True, allow_null=True)
+    vendedor = serializers.SerializerMethodField()
+    vendedor_nombre = serializers.SerializerMethodField()
+
+    class Meta(CuentaPorCobrarSerializer.Meta):
+        fields = CuentaPorCobrarSerializer.Meta.fields + [
+            "subtotal",
+            "impuestos",
+            "factura_cfdi_uuid",
+            "vendedor",
+            "vendedor_nombre",
+        ]
+
+    def get_vendedor(self, obj) -> int | None:
+        return vendedor_de_la_factura(obj.factura, obj)[0]
+
+    def get_vendedor_nombre(self, obj) -> str | None:
+        return vendedor_de_la_factura(obj.factura, obj)[1]
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if instance.factura.empresa_id != instance.empresa_efectiva_id:
+            # Factura de otra empresa: los campos nuevos no muestran nada de ella.
+            data.update(dict.fromkeys(self.CAMPOS_DE_LA_FACTURA))
+        return data
+
+
 class PolizaDetalleRelacionadoSerializer(serializers.ModelSerializer):
     cuenta_contable_id = serializers.IntegerField(read_only=True)
     cuenta_contable_codigo = serializers.CharField(source="cuenta_contable.codigo", read_only=True)
@@ -555,23 +594,11 @@ class FacturaListSerializer(serializers.ModelSerializer):
     cantidad = serializers.SerializerMethodField()
     precio_unitario = serializers.SerializerMethodField()
 
-    def _vendedor(self, obj):
-        # El vendedor del pedido es el de su cotización (mismo criterio que el
-        # alcance de "mis pedidos" en ventas).
-        return getattr(getattr(obj.pedido, 'cotizacion', None), 'vendedor', None)
-
     def get_vendedor(self, obj) -> int | None:
-        vendedor = self._vendedor(obj)
-        if vendedor is not None:
-            return vendedor.pk
-        # Sin cotización: el vendedor asignado al cliente (anotado en el listado).
-        return getattr(obj, 'vendedor_cliente_id', None)
+        return vendedor_de_la_factura(obj, obj)[0]
 
     def get_vendedor_nombre(self, obj) -> str | None:
-        vendedor = self._vendedor(obj)
-        if vendedor is None:
-            return getattr(obj, 'vendedor_cliente_nombre', None)
-        return vendedor.get_full_name() or vendedor.email
+        return vendedor_de_la_factura(obj, obj)[1]
 
     def get_cantidad(self, obj) -> int:
         """Total de piezas facturadas."""

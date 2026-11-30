@@ -1,12 +1,10 @@
-from django.contrib.auth import get_user_model
-from django.db.models.functions import Coalesce, Concat, NullIf, Trim
 from datetime import timedelta
 from django.utils.dateparse import parse_date
 from decimal import Decimal
 from django.db import OperationalError, transaction
 from django.db.models.deletion import ProtectedError, RestrictedError
 from django.db.models import (
-    BooleanField, Case, CharField, Count, DecimalField, Max, Min, OuterRef, Prefetch, Q, Subquery, Sum, Value, When,
+    BooleanField, Case, Count, DecimalField, Max, Min, OuterRef, Prefetch, Q, Subquery, Sum, Value, When,
 )
 from django.http import HttpResponse
 from django.utils import timezone
@@ -77,6 +75,7 @@ from finanzas.api.serializers import (
     CuentaBancariaSerializer,
     CuentaContableSerializer,
     CuentaPorCobrarDetalleSerializer,
+    CuentaPorCobrarListSerializer,
     CuentaPorCobrarSerializer,
     CuentaPorPagarCreateSerializer,
     CuentaPorPagarSerializer,
@@ -117,6 +116,7 @@ from finanzas.services.factura_cancelacion_service import FacturaCancelacionServ
 from finanzas.services.factura_inventario_service import FacturaInventarioService
 from finanzas.services.factura_emision_service import FacturaEmisionService
 from finanzas.services.factura_timbrado_service import PENDIENTE_CFDI, FacturaTimbradoService
+from finanzas.services.factura_vendedor import anotar_vendedor_del_cliente
 from finanzas.services.factura_poliza_service import FacturaPolizaService
 from finanzas.services.factura_proveedor_poliza_service import FacturaProveedorPolizaService
 from finanzas.services.poliza_service import PolizaService
@@ -517,6 +517,8 @@ class CuentaPorCobrarViewSet(FinanzasBaseViewSet):
     def get_serializer_class(self):
         if self.action == 'retrieve':
             return CuentaPorCobrarDetalleSerializer
+        if self.action == 'list':
+            return CuentaPorCobrarListSerializer
         return CuentaPorCobrarSerializer
 
     def get_queryset(self):
@@ -537,7 +539,15 @@ class CuentaPorCobrarViewSet(FinanzasBaseViewSet):
         if self.action == 'retrieve':
             # EC-971: ``cancelado_por_nombre`` de la factura anidada.
             qs = qs.select_related('factura__cancelado_por')
-        qs = qs.filter(CuentaPorCobrar.q_de_la_empresa(empresa)).distinct()
+        if self.action == 'list':
+            # EC-1014: vendedor con la regla de ``facturas/``; el cliente es el de la
+            # factura porque ``CxC.cliente`` se puede editar.
+            qs = anotar_vendedor_del_cliente(
+                qs.select_related('factura__pedido__cotizacion__vendedor'), prefijo='factura__',
+            )
+        # Sin ``distinct()``: alcance y filtros solo siguen FK directas (no duplican filas)
+        # y con las columnas del vendedor duplicaba el tiempo del listado (EC-1014).
+        qs = qs.filter(CuentaPorCobrar.q_de_la_empresa(empresa))
         qs = por_sucursal(qs, user, 'factura__sucursal')
 
         qp = self.request.query_params
@@ -641,18 +651,9 @@ class FacturaViewSet(FinanzasBaseViewSet):
                     output_field=decimal,
                 )
 
-            # Sin cotización (factura por monto o pedido directo) el vendedor cae
-            # al asignado al cliente (``Cliente.vendedores``, el de menor id):
-            # subconsultas en la misma consulta, sin viajes por fila.
-            asignado = (
-                get_user_model().objects.filter(clientes_asignados=OuterRef('cliente_id'))
-                .order_by('id')
-            )
-            qs = qs.select_related('pedido__cotizacion__vendedor').annotate(
-                vendedor_cliente_id=Subquery(asignado.values('id')[:1]),
-                vendedor_cliente_nombre=Subquery(asignado.annotate(_n=Coalesce(
-                    NullIf(Trim(Concat('first_name', Value(' '), 'last_name')), Value('')), 'email', output_field=CharField(),
-                )).values('_n')[:1]),
+            qs = anotar_vendedor_del_cliente(
+                qs.select_related('pedido__cotizacion__vendedor')
+            ).annotate(
                 cantidad_piezas=_por_factura(Sum('cantidad')),
                 precio_minimo=_por_factura(Min('precio_unitario')),
                 precio_maximo=_por_factura(Max('precio_unitario')),
