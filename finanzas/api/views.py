@@ -172,6 +172,19 @@ def _fecha_param(qp, nombre, alias, defecto):
     return fecha
 
 
+def _exigir_rango(fecha_inicio, fecha_fin):
+    """Rango invertido → 400; una fecha vacía (``None``) deja ese lado abierto."""
+    if fecha_inicio and fecha_fin and fecha_inicio > fecha_fin:
+        raise ValidationError({"fecha_fin": "No puede ser anterior a fecha_inicio."})
+
+
+def _cliente_param(qp):
+    """Id de ``?cliente=`` o, si va vacío, de ``?cliente_id=``; los dos vacíos → ``None``;
+    inválido → 400 con la clave ``cliente`` (EC-1016)."""
+    cliente_id = entero_estricto(qp.get("cliente"), "cliente")
+    return entero_estricto(qp.get("cliente_id"), "cliente") if cliente_id is None else cliente_id
+
+
 def _periodo_param(qp):
     """``(fecha_inicio, fecha_fin)`` de un resumen de lectura (resumen de cobros y
     dashboard): por omisión del día 1 del mes a hoy; alias ``fecha_desde`` /
@@ -179,8 +192,7 @@ def _periodo_param(qp):
     hoy = timezone.localdate()
     fecha_inicio = _fecha_param(qp, "fecha_inicio", "fecha_desde", hoy.replace(day=1))
     fecha_fin = _fecha_param(qp, "fecha_fin", "fecha_hasta", hoy)
-    if fecha_inicio > fecha_fin:
-        raise ValidationError({"fecha_fin": "No puede ser anterior a fecha_inicio."})
+    _exigir_rango(fecha_inicio, fecha_fin)
     return fecha_inicio, fecha_fin
 
 
@@ -465,8 +477,12 @@ class FinanzasBaseSimpleViewSet(
 
 
 def _aplicar_filtros_fecha(qs, params, fecha_campo="fecha"):
-    fi = params.get("fecha_inicio") or params.get("fecha_desde")
-    ff = params.get("fecha_fin") or params.get("fecha_hasta")
+    """``?fecha_inicio=``/``?fecha_fin=`` (alias ``fecha_desde``/``fecha_hasta``), ambas
+    inclusive y opcionales. Una fecha mal formada o un rango invertido → 400 (EC-1016):
+    va antes del retorno para quien no tiene empresa, que también lo recibe."""
+    fi = _fecha_param(params, "fecha_inicio", "fecha_desde", None)
+    ff = _fecha_param(params, "fecha_fin", "fecha_hasta", None)
+    _exigir_rango(fi, ff)
     if fi:
         qs = qs.filter(**{f"{fecha_campo}__gte": fi})
     if ff:
@@ -529,6 +545,7 @@ class CuentaPorCobrarViewSet(FinanzasBaseViewSet):
         qp = self.request.query_params
         # EC-1016: solo en el listado y validado antes de mirar la empresa.
         vendedor_id = entero_estricto(qp.get('vendedor'), 'vendedor') if self.action == 'list' else None
+        cliente_id = _cliente_param(qp)
 
         qs = (
             CuentaPorCobrar.objects.select_related(
@@ -539,6 +556,7 @@ class CuentaPorCobrarViewSet(FinanzasBaseViewSet):
                 'factura__sucursal',
             )
         )
+        qs = _aplicar_filtros_fecha(qs, qp, fecha_campo="fecha_emision")
         if empresa is None:
             return CuentaPorCobrar.objects.none()
         if self.action == 'retrieve':
@@ -557,7 +575,6 @@ class CuentaPorCobrarViewSet(FinanzasBaseViewSet):
             # candado, el filtro devolvería la fila y revelaría al vendedor.
             qs = filtrar_por_vendedor(qs.filter(factura__empresa=empresa), vendedor_id, prefijo='factura__')
 
-        cliente_id = qp.get('cliente') or qp.get('cliente_id')
         estatus = (qp.get('estatus') or '').strip()
         saldo_pendiente = qp.get('saldo_pendiente')
         vencidas = qp.get('vencidas')
@@ -565,7 +582,7 @@ class CuentaPorCobrarViewSet(FinanzasBaseViewSet):
         moneda = qp.get('moneda') or qp.get('moneda_id')
         factura_id = qp.get('factura') or qp.get('factura_id')
 
-        if cliente_id:
+        if cliente_id is not None:
             qs = qs.filter(cliente_id=cliente_id)
         if estatus:
             qs = qs.filter(estatus=estatus)
@@ -585,7 +602,6 @@ class CuentaPorCobrarViewSet(FinanzasBaseViewSet):
             qs = qs.filter(factura_id=factura_id)
         if _bool_param(qp.get('cobrable'), "cobrable"):  # lazzar-erp#353: para el selector de cobros
             qs = qs.filter(CuentaPorCobrar.q_cobrable())
-        qs = _aplicar_filtros_fecha(qs, qp, fecha_campo="fecha_emision")
         qs = _aplicar_ordering(qs, qp, ["-fecha_emision", "-id"])
         return qs
 
@@ -667,13 +683,13 @@ class FacturaViewSet(FinanzasBaseViewSet):
         vendedor_id = entero_estricto(qp.get('vendedor'), 'vendedor') if self._es_listado() else None
         if vendedor_id is not None:  # EC-1016
             qs = filtrar_por_vendedor(qs, vendedor_id)
-        cliente_id = qp.get('cliente') or qp.get('cliente_id')
+        cliente_id = _cliente_param(qp)
         estatus = (qp.get('estatus') or '').strip()
         folio = (qp.get('folio') or '').strip()
         moneda = qp.get('moneda') or qp.get('moneda_id')
         pedido = qp.get('pedido') or qp.get('pedido_id')
         saldo_pendiente = qp.get('saldo_pendiente')
-        if cliente_id:
+        if cliente_id is not None:
             qs = qs.filter(cliente_id=cliente_id)
         if estatus:
             qs = qs.filter(estatus=estatus)
@@ -1406,11 +1422,12 @@ class PolizaViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         if self._es_lectura():
             # EC-971: ``cancelado_por_nombre``; EC-1014: ``usuario_creacion_nombre``.
             qs = qs.select_related("cancelado_por", "usuario_creacion")
+        qp = self.request.query_params
+        qs = _aplicar_filtros_fecha(qs, qp, fecha_campo="fecha")
         empresa = getattr(user, "empresa", None)
         if not empresa:
             return qs.none()
         qs = qs.filter(empresa=empresa)
-        qp = self.request.query_params
         tipo = (qp.get("tipo") or "").strip()
         estatus = (qp.get("estatus") or "").strip()
         folio = (qp.get("folio") or "").strip()
@@ -1433,7 +1450,6 @@ class PolizaViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
             qs = qs.filter(origen_tipo=origen_tipo)
         if origen_id:
             qs = qs.filter(origen_id=origen_id)
-        qs = _aplicar_filtros_fecha(qs, qp, fecha_campo="fecha")
         return _aplicar_ordering(qs, qp, ["-fecha", "-folio_consecutivo", "-id"])
 
     # El encabezado y sus renglones entran juntos: las líneas se crean DESPUÉS
@@ -1563,11 +1579,12 @@ class FacturaProveedorViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
             # fila. Sólo al leer, como en ``CobroViewSet``: las escrituras no lo usan.
             # EC-1014: ``oc__usuario`` para ``responsable``.
             qs = qs.select_related("cancelado_por", "oc__usuario")
+        qp = self.request.query_params
+        qs = _aplicar_filtros_fecha(qs, qp, fecha_campo="fecha_emision")
         empresa = getattr(user, "empresa", None)
         if not empresa:
             return qs.none()
         qs = qs.filter(empresa=empresa)
-        qp = self.request.query_params
         proveedor = qp.get("proveedor") or qp.get("proveedor_id")
         estatus = (qp.get("estatus") or "").strip()
         folio = (qp.get("folio") or "").strip()
@@ -1591,7 +1608,6 @@ class FacturaProveedorViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
             qs = qs.filter(oc_id=oc)
         if recepcion:
             qs = qs.filter(recepcion_id=recepcion)
-        qs = _aplicar_filtros_fecha(qs, qp, fecha_campo="fecha_emision")
         return _aplicar_ordering(qs, qp, ["-fecha_emision", "-id"])
 
     # Mismo motivo que en ``PolizaViewSet.perform_create``: los renglones se
@@ -1929,7 +1945,8 @@ class CuentaPorPagarViewSet(FinanzasBaseViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        qs = super().get_queryset()
+        qp = self.request.query_params
+        qs = _aplicar_filtros_fecha(super().get_queryset(), qp, fecha_campo="fecha_emision")
         empresa = getattr(user, "empresa", None)
         if not empresa:
             return qs.none()
@@ -1943,7 +1960,6 @@ class CuentaPorPagarViewSet(FinanzasBaseViewSet):
             qs = qs.select_related(
                 "proveedor", "factura_proveedor__moneda", "factura_proveedor__oc__usuario", "cancelado_por",
             ).defer("factura_proveedor__pdf_adjunto")
-        qp = self.request.query_params
         proveedor = qp.get("proveedor") or qp.get("proveedor_id")
         estatus = (qp.get("estatus") or "").strip()
         saldo_pendiente = qp.get("saldo_pendiente")
@@ -1969,7 +1985,6 @@ class CuentaPorPagarViewSet(FinanzasBaseViewSet):
             qs = qs.filter(factura_proveedor__moneda_id=moneda)
         if factura_proveedor:
             qs = qs.filter(factura_proveedor_id=factura_proveedor)
-        qs = _aplicar_filtros_fecha(qs, qp, fecha_campo="fecha_emision")
         return _aplicar_ordering(qs, qp, ["-fecha_emision", "-id"])
 
     def get_serializer_class(self):
@@ -2418,7 +2433,8 @@ class PagoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        qs = super().get_queryset().filter(activo=True)
+        qp = self.request.query_params
+        qs = _aplicar_filtros_fecha(super().get_queryset().filter(activo=True), qp, fecha_campo="fecha_pago")
         empresa = getattr(user, "empresa", None)
         if not empresa:
             return qs.none()
@@ -2432,7 +2448,6 @@ class PagoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
             qs = qs.select_related("proveedor", "cuenta_bancaria__moneda", "sucursal", "cancelado_por").prefetch_related(
                 Prefetch("pago_detalles", queryset=PagoDetalle.objects.select_related("cxp__factura_proveedor"))
             )
-        qp = self.request.query_params
         proveedor = qp.get("proveedor") or qp.get("proveedor_id")
         metodo_pago = (qp.get("metodo_pago") or "").strip()
         estatus = (qp.get("estatus") or "").strip()
@@ -2450,7 +2465,6 @@ class PagoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
             qs = qs.filter(
                 Q(referencia_operacion__icontains=referencia) | Q(referencia__icontains=referencia)
             )
-        qs = _aplicar_filtros_fecha(qs, qp, fecha_campo="fecha_pago")
         return _aplicar_ordering(qs, qp, ["-fecha_pago", "-id"])
 
     @transaction.atomic
@@ -2541,14 +2555,13 @@ class MovimientoBancarioViewSet(FinanzasBaseViewSet):
 
     def get_queryset(self):
         user = self.request.user
+        qp = self.request.query_params
+        qs = _aplicar_filtros_fecha(MovimientoBancario.objects.all(), qp, fecha_campo="fecha")
         empresa = getattr(user, "empresa", None)
         if empresa is None:
             return MovimientoBancario.objects.none()
         # EC-971: ``cancelado_por`` para ``cancelado_por_nombre``, sin consulta por fila.
-        qs = MovimientoBancario.objects.filter(cuenta_bancaria__empresa=empresa).select_related(
-            "cuenta_bancaria", "cancelado_por"
-        )
-        qp = self.request.query_params
+        qs = qs.filter(cuenta_bancaria__empresa=empresa).select_related("cuenta_bancaria", "cancelado_por")
         cuenta_bancaria = qp.get("cuenta_bancaria") or qp.get("cuenta_bancaria_id")
         tipo_movimiento = (qp.get("tipo_movimiento") or "").strip()
         estatus = (qp.get("estatus") or "").strip()
@@ -2573,7 +2586,6 @@ class MovimientoBancarioViewSet(FinanzasBaseViewSet):
             qs = qs.filter(cobro_id=cobro)
         if pago:
             qs = qs.filter(pago_id=pago)
-        qs = _aplicar_filtros_fecha(qs, qp, fecha_campo="fecha")
         return _aplicar_ordering(qs, qp, ["-fecha", "-id"])
 
     @transaction.atomic
@@ -2808,9 +2820,11 @@ class NotaCreditoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         qp = self.request.query_params
         # EC-1016: solo en el listado y validado antes de mirar la empresa.
         vendedor_id = entero_estricto(qp.get("vendedor"), "vendedor") if self.action == "list" else None
+        cliente_id = _cliente_param(qp)
+        qs = _aplicar_filtros_fecha(NotaCredito.objects.all(), qp, fecha_campo="fecha_emision")
         if empresa is None:
             return NotaCredito.objects.none()
-        qs = NotaCredito.objects.filter(factura__empresa=empresa)
+        qs = qs.filter(factura__empresa=empresa)
         qs = por_sucursal(qs, user, "factura__sucursal")
         if self.action == "list":
             qs = anotar_vendedor(qs, prefijo="factura__")
@@ -2830,13 +2844,12 @@ class NotaCreditoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
                     ),
                 )
             )
-        cliente = qp.get("cliente") or qp.get("cliente_id")
         estatus = (qp.get("estatus") or "").strip()
         folio = (qp.get("folio") or "").strip()
         factura = qp.get("factura") or qp.get("factura_id")
         motivo = (qp.get("motivo") or "").strip()
-        if cliente:
-            qs = qs.filter(cliente_id=cliente)
+        if cliente_id is not None:
+            qs = qs.filter(cliente_id=cliente_id)
         if estatus:
             qs = qs.filter(estatus=estatus)
         if folio:
@@ -2846,7 +2859,6 @@ class NotaCreditoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         # #1397: sólo en el listado; en DELETE y ``cancelar/`` ``?motivo=`` es el de la cancelación.
         if motivo and self.action == "list":
             qs = qs.filter(motivo__icontains=motivo)
-        qs = _aplicar_filtros_fecha(qs, qp, fecha_campo="fecha_emision")
         return _aplicar_ordering(qs, qp, ["-fecha_emision", "-id"])
 
     def perform_create(self, serializer):
