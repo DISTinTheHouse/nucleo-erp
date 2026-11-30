@@ -3310,7 +3310,8 @@ class CalidadInspeccionViewSet(_SinCodigoFueraDeAccionesMixin, viewsets.ReadOnly
             return qs.none()
         # EC-973: misma regla que ``devoluciones-proveedor/pendientes/``, en la misma
         # consulta (EXISTS por inspección, sin N+1). La anulada sale ``false``.
-        qs = qs.filter(recepcion__empresa=empresa).annotate(
+        # La de una recepción inactiva no existe (404), como la recepción (EC-990).
+        qs = qs.filter(recepcion__empresa=empresa, recepcion__activo=True).annotate(
             tiene_devolucion_pendiente=Exists(
                 devolucion_proveedor.renglones_devolvibles().filter(
                     calidad_inspeccion=OuterRef("pk"), cantidad_pendiente__gt=0,
