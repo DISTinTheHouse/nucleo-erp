@@ -148,9 +148,55 @@ DESTINOS = ("BORDADO", "REFLEJANTE", "CORTE_MANGA")
 
 
 def _programar(pedido, destinos=DESTINOS):
-    """Mesa de Control programa el pedido: el POST de onboarding lo exige (#278)."""
-    pedido.programacion_conf = {"programaciones": [{"destino": d, "cantidad": 1} for d in destinos]}
+    """Mesa de Control programa el pedido completo a cada destino: el POST de
+    onboarding lo exige (#278) y el alta no puede pasar de lo programado (09c93181)."""
+    from django.db.models import Sum
+
+    piezas = PedidoDetalleTalla.objects.filter(pedido_detalle__pedido=pedido).aggregate(t=Sum("cantidad"))["t"]
+    pedido.programacion_conf = {
+        "programaciones": [{"destino": d, "cantidad": float(piezas or 0)} for d in destinos]
+    }
     pedido.save(update_fields=["programacion_conf"])
+
+
+def _departamento_produccion(usuario, empresa):
+    """Rol del departamento Producción en ``empresa``: las escrituras de producción
+    de quien no es admin lo exigen (``_require_produccion``; el DELETE de OP desde
+    58f2fedb)."""
+    from seguridad.models import Rol, UsuarioRol
+    from seguridad.role_identity import CLAVE_DEPARTAMENTO_PRODUCCION
+
+    rol = Rol.objects.create(
+        empresa=empresa, codigo=f"prod-{usuario.pk}-{uuid.uuid4().hex[:8]}", nombre="Producción",
+        estatus=Rol.Estatus.ACTIVO, clave_departamento=CLAVE_DEPARTAMENTO_PRODUCCION,
+    )
+    UsuarioRol.objects.create(usuario=usuario, rol=rol, empresa=empresa)
+
+
+class _ClienteAltaOP:
+    """Alta de OP con el cuerpo de la prueba. ``POST orden-produccion/`` responde
+    405 desde 4212036d (toda OP nace de ``pre-ordenes/{id}/crear-op/``), pero esa
+    acción usa el mismo ``_crear_op_desde_request``: aquí se llama por el pipeline
+    de DRF (autenticación, permisos y manejo de errores) para seguir cubriendo sus
+    validaciones de empresa, pedido, sucursal y renglones."""
+
+    def __init__(self, usuario):
+        self.usuario = usuario
+
+    def post(self, url, data=None, format="json"):
+        from rest_framework.test import APIRequestFactory, force_authenticate
+
+        from produccion.api.views import OrdenProduccionViewSet
+
+        peticion = APIRequestFactory().post(url, data, format=format)
+        force_authenticate(peticion, user=self.usuario)
+        resp = OrdenProduccionViewSet.as_view({"post": "_crear_op_desde_request"})(peticion)
+        resp.render()
+        return resp
+
+
+def _alta_op(usuario):
+    return _ClienteAltaOP(usuario)
 
 
 class BaseOrdenTrabajoTests:
@@ -658,9 +704,11 @@ SATELITES = (
     },
 )
 
-#: Lo que exigen hoy los ``SATELITES`` (#1133): lectura por sección y edición o
-#: baja de los de bordado. Las incidencias de reflejante no piden código al escribir.
-CLAVES_SATELITES = ("R-PRODUCCION-OB", "R-PRODUCCION-OR", "E-PRODUCCION-OB", "D-PRODUCCION-OB")
+#: Lo que exigen hoy los ``SATELITES`` (#1133, EC-899): lectura por sección, y
+#: edición o baja con el código de su orden (OB los de bordado, OR los de reflejante).
+CLAVES_SATELITES = (
+    "R-PRODUCCION-OB", "R-PRODUCCION-OR", "E-PRODUCCION-OB", "D-PRODUCCION-OB", "E-PRODUCCION-OR", "D-PRODUCCION-OR",
+)
 
 
 class SatelitesScopeTenantTests(TestCase):
@@ -1025,8 +1073,9 @@ class SatelitesSuperficieEscribibleTests(TestCase):
             empresa=cls.empresa,
             sucursal_default=cls.sucursal,
         )
-        # #1133: el PATCH de avances e incidencias de bordado exige E-PRODUCCION-OB.
-        _conceder_permisos(cls.usuario, cls.empresa, ["E-PRODUCCION-OB"])
+        # #1133: el PATCH de avances e incidencias de bordado exige E-PRODUCCION-OB;
+        # los de reflejante, E-PRODUCCION-OR (EC-899), también al crearlos.
+        _conceder_permisos(cls.usuario, cls.empresa, ["E-PRODUCCION-OB", "E-PRODUCCION-OR"])
         # Dos pedidos: la constraint antiduplicado del bug previo prohíbe dos
         # órdenes activas del mismo tipo sobre un mismo pedido, así que la orden
         # "otra" (destino ilegítimo de la reasignación) vive en su propio pedido.
@@ -1205,8 +1254,9 @@ class SatelitesUsuarioTenantTests(TestCase):
             empresa=cls.empresa_a,
             sucursal_default=cls.sucursal_a,
         )
-        # #1133: el PATCH de avances e incidencias de bordado exige E-PRODUCCION-OB.
-        _conceder_permisos(cls.solicitante, cls.empresa_a, ["E-PRODUCCION-OB"])
+        # #1133: el PATCH de avances e incidencias de bordado exige E-PRODUCCION-OB;
+        # los de reflejante, E-PRODUCCION-OR (EC-899), también al crearlos.
+        _conceder_permisos(cls.solicitante, cls.empresa_a, ["E-PRODUCCION-OB", "E-PRODUCCION-OR"])
         cls.operador_mismo_tenant = Usuario.objects.create(
             username="operador_a", email="operador_a@acme.test", empresa=cls.empresa_a
         )
@@ -1364,6 +1414,8 @@ class SatelitesOrdenPadreTenantTests(TestCase):
             empresa=cls.empresa_a,
             sucursal_default=cls.sucursal_a,
         )
+        # Capturar avances e incidencias exige el código de su orden (EC-899).
+        _conceder_permisos(cls.solicitante, cls.empresa_a, ["E-PRODUCCION-OB", "E-PRODUCCION-OR"])
         cls.superuser_sin_empresa = Usuario.objects.create(
             username="root", email="root@nowhere.test", is_superuser=True
         )
@@ -1515,7 +1567,8 @@ class ReflejanteAvancesContratoTenantTests(TestCase):
         )
         UsuarioRol.objects.create(usuario=usuario, rol=rol, empresa=empresa)
         # #1133: el departamento ya no basta para leer; hace falta el código de OR.
-        _conceder_permisos(usuario, empresa, ["R-PRODUCCION-OR"])
+        # Capturar avances exige además E-PRODUCCION-OR (EC-899).
+        _conceder_permisos(usuario, empresa, ["R-PRODUCCION-OR", "E-PRODUCCION-OR"])
         pedido = Pedido.objects.create(
             empresa=empresa, sucursal=sucursal, cliente=cliente, moneda=cls.moneda,
             persona_pagos="Pagos", correo_facturas=email, telefono_pagos="8100000000",
@@ -4657,7 +4710,7 @@ class OrdenProduccionPedidoOpcionalTests(TestCase):
         return pedido
 
     def test_sin_pedido_sigue_funcionando(self):
-        resp = self._client().post(self.URL, self._body(), format="json")
+        resp = _alta_op(self.usuario).post(self.URL, self._body(), format="json")
         self.assertEqual(resp.status_code, 201, resp.data)
 
     def _segunda_sucursal(self):
@@ -4674,7 +4727,7 @@ class OrdenProduccionPedidoOpcionalTests(TestCase):
         suc = self._segunda_sucursal()
         body = self._body()
         body["sucursal"] = suc.pk
-        resp = self._client().post(self.URL, body, format="json")
+        resp = _alta_op(self.usuario).post(self.URL, body, format="json")
         self.assertEqual(resp.status_code, 201, resp.data)
         self.assertEqual(OrdenProduccion.objects.get(pk=resp.data["op_id"]).sucursal_id, suc.pk)
 
@@ -4682,7 +4735,7 @@ class OrdenProduccionPedidoOpcionalTests(TestCase):
         for pk in (self.otra_sucursal.pk, 999999, "x"):
             body = self._body()
             body["sucursal"] = pk
-            resp = self._client().post(self.URL, body, format="json")
+            resp = _alta_op(self.usuario).post(self.URL, body, format="json")
             self.assertEqual(resp.status_code, 400, resp.data)
             self.assertEqual(str(resp.data["sucursal"]), "Sucursal no válida.")
 
@@ -4692,17 +4745,16 @@ class OrdenProduccionPedidoOpcionalTests(TestCase):
             username="op-lim", email="lim@acme-op.test", empresa=self.empresa,
             sucursal_default=self.sucursal,
         )
-        client = APIClient()
-        client.force_authenticate(user=limitado)
+        _conceder_permisos(limitado, self.empresa, ["C-PRODUCCION-OP"])  # crear OP (EC-899)
         body = self._body()
         body["sucursal"] = suc.pk
-        resp = client.post(self.URL, body, format="json")
+        resp = _alta_op(limitado).post(self.URL, body, format="json")
         self.assertEqual(resp.status_code, 400, resp.data)
         self.assertEqual(str(resp.data["sucursal"]), "Sucursal no válida.")
 
     def test_pedido_de_produccion_especial_confirmado_permite_crear(self):
         pedido = self._pedido_muestra()
-        resp = self._client().post(self.URL, self._body(pedido), format="json")
+        resp = _alta_op(self.usuario).post(self.URL, self._body(pedido), format="json")
         self.assertEqual(resp.status_code, 201, resp.data)
         op = OrdenProduccion.objects.get(pk=resp.data["op_id"])
         self.assertEqual(op.pedido_id, pedido.pk)
@@ -4716,20 +4768,20 @@ class OrdenProduccionPedidoOpcionalTests(TestCase):
         )
         PedidoDetalle.objects.create(pedido=pedido, producto=self.producto)
 
-        resp = self._client().post(self.URL, self._body(pedido), format="json")
+        resp = _alta_op(self.usuario).post(self.URL, self._body(pedido), format="json")
         self.assertEqual(resp.status_code, 400)
         self.assertIn("pedido", resp.data)
         self.assertFalse(OrdenProduccion.objects.filter(pedido=pedido).exists())
 
     def test_pedido_sin_clasificar_rechaza(self):
         pedido = self._pedido_muestra(clasificacion=None, fecha_confirmacion=timezone.now())
-        resp = self._client().post(self.URL, self._body(pedido), format="json")
+        resp = _alta_op(self.usuario).post(self.URL, self._body(pedido), format="json")
         self.assertEqual(resp.status_code, 400)
         self.assertIn("pedido", resp.data)
 
     def test_pedido_sin_fecha_confirmacion_rechaza(self):
         pedido = self._pedido_muestra(clasificacion="B", fecha_confirmacion=None)
-        resp = self._client().post(self.URL, self._body(pedido), format="json")
+        resp = _alta_op(self.usuario).post(self.URL, self._body(pedido), format="json")
         self.assertEqual(resp.status_code, 400)
         self.assertIn("pedido", resp.data)
 
@@ -4737,7 +4789,7 @@ class OrdenProduccionPedidoOpcionalTests(TestCase):
         pedido = self._pedido_muestra(
             empresa=self.otra_empresa, sucursal=self.otra_sucursal, cliente=self.otro_cliente,
         )
-        resp = self._client().post(self.URL, self._body(pedido), format="json")
+        resp = _alta_op(self.usuario).post(self.URL, self._body(pedido), format="json")
         self.assertEqual(resp.status_code, 400)
         self.assertIn("pedido", resp.data)
 
@@ -4745,10 +4797,10 @@ class OrdenProduccionPedidoOpcionalTests(TestCase):
         pedido = self._pedido_muestra(
             empresa=self.otra_empresa, sucursal=self.otra_sucursal, cliente=self.otro_cliente,
         )
-        ajeno = self._client().post(self.URL, self._body(pedido), format="json")
+        ajeno = _alta_op(self.usuario).post(self.URL, self._body(pedido), format="json")
         body = self._body()
         body["pedido"] = pedido.pk + 999
-        inexistente = self._client().post(self.URL, body, format="json")
+        inexistente = _alta_op(self.usuario).post(self.URL, body, format="json")
 
         self.assertEqual(ajeno.status_code, 400)
         self.assertEqual(
@@ -4757,7 +4809,7 @@ class OrdenProduccionPedidoOpcionalTests(TestCase):
         )
 
     def _op_creada(self, pedido=None):
-        resp = self._client().post(self.URL, self._body(pedido), format="json")
+        resp = _alta_op(self.usuario).post(self.URL, self._body(pedido), format="json")
         self.assertEqual(resp.status_code, 201, resp.data)
         return OrdenProduccion.objects.get(pk=resp.data["op_id"])
 
@@ -4840,14 +4892,16 @@ class OnboardingPostScopeTenantTests(TestCase):
         )
         cls.empresa_b = Empresa.objects.create(codigo="globex", razon_social="GLOBEX SA")
         cls.sucursal_b = Sucursal.objects.create(empresa=cls.empresa_b, codigo="GDL", nombre="GDL")
-        # #1133: un operador por sección, cada uno solo con el código de su ``onboarding``.
+        # #1133: un operador por sección, cada uno solo con los códigos de su
+        # ``onboarding``: leerlo y crear órdenes en él (EC-899).
         cls.usuarios = {}
         for i, url in enumerate(cls.URLS):
             cls.usuarios[url] = Usuario.objects.create(
                 username=f"operador-{i}", email=f"operador-{i}@acme.test",
                 empresa=cls.empresa, sucursal_default=cls.sucursal,
             )
-            _conceder_permisos(cls.usuarios[url], cls.empresa, [CODIGO_ONBOARDING[url]])
+            lectura = CODIGO_ONBOARDING[url]
+            _conceder_permisos(cls.usuarios[url], cls.empresa, [lectura, lectura.replace("R-", "C-", 1)])
         cls.pedido, cls.pdt = cls._pedido(cls.empresa, cls.sucursal, 10)
         cls.pedido_b, cls.pdt_b = cls._pedido(cls.empresa_b, cls.sucursal_b, cls.CANTIDAD_AJENA)
         cls.pedido_otra_sucursal, cls.pdt_otra_sucursal = cls._pedido(
@@ -6877,7 +6931,12 @@ class OrdenProduccionDetalleTenantTests(_BomTenantBase, TestCase):
         # EC-870 (b70ee1a): editar y dar de baja la OP exige estos permisos; el
         # aislamiento por empresa se prueba con un usuario que sí los tiene.
         # #1133: leer la OP (detalle y ``onboarding``) exige R-PRODUCCION-OP.
-        _conceder_permisos(cls.usuario, cls.empresa, ["R-PRODUCCION-OP", "E-PRODUCCION-OP", "D-PRODUCCION-OP"])
+        # EC-899: crear exige C-PRODUCCION-OP; 58f2fedb: el DELETE (cancelar) exige
+        # además el departamento Producción.
+        _conceder_permisos(
+            cls.usuario, cls.empresa, ["R-PRODUCCION-OP", "C-PRODUCCION-OP", "E-PRODUCCION-OP", "D-PRODUCCION-OP"],
+        )
+        _departamento_produccion(cls.usuario, cls.empresa)
 
     @classmethod
     def _pedido_muestra(cls, empresa, sucursal, cliente):
@@ -6920,7 +6979,7 @@ class OrdenProduccionDetalleTenantTests(_BomTenantBase, TestCase):
     # --- create ---
 
     def test_create_sin_pedido_detalle_conserva_el_shape(self):
-        resp = self._client().post(self.URL, self._body(), format="json")
+        resp = _alta_op(self.usuario).post(self.URL, self._body(), format="json")
 
         self.assertEqual(resp.status_code, 201, resp.data)
         self.assertEqual(
@@ -6929,7 +6988,7 @@ class OrdenProduccionDetalleTenantTests(_BomTenantBase, TestCase):
         )
 
     def test_create_con_pedido_y_su_propio_renglon(self):
-        resp = self._client().post(
+        resp = _alta_op(self.usuario).post(
             self.URL, self._body(self.pedido, pedido_detalle=self.linea.pk), format="json"
         )
 
@@ -6937,23 +6996,23 @@ class OrdenProduccionDetalleTenantTests(_BomTenantBase, TestCase):
         detalle = OrdenProduccionDetalle.objects.get(op_id=resp.data["op_id"])
         self.assertEqual(detalle.pedido_detalle_id, self.linea.pk)
 
-    def test_create_sin_pedido_acepta_renglon_de_la_propia_empresa(self):
-        # OP sin ``pedido`` + línea con ``pedido_detalle``: sólo se exige la
-        # empresa; rechazar o no esa combinación es decisión de negocio pendiente.
-        resp = self._client().post(self.URL, self._body(pedido_detalle=self.linea.pk), format="json")
+    def test_create_sin_pedido_rechaza_renglon_de_un_pedido(self):
+        # OP sin ``pedido`` + línea con ``pedido_detalle`` de la propia empresa: se
+        # rechaza (#1178, 1a3a8f93); bloqueaba el pedido en Mesa de Control sin que
+        # la OP apareciera en él.
+        resp = _alta_op(self.usuario).post(self.URL, self._body(pedido_detalle=self.linea.pk), format="json")
 
-        self.assertEqual(resp.status_code, 201, resp.data)
-        detalle = OrdenProduccionDetalle.objects.get(op_id=resp.data["op_id"])
-        self.assertEqual(detalle.pedido_detalle_id, self.linea.pk)
+        self.assertIn("liga la orden de producción a ese pedido", str(self._error_linea(resp, "pedido_detalle")))
+        self._sin_efectos()
 
     def test_create_sin_pedido_rechaza_renglon_de_otra_empresa(self):
-        resp = self._client().post(self.URL, self._body(pedido_detalle=self.linea_ajena.pk), format="json")
+        resp = _alta_op(self.usuario).post(self.URL, self._body(pedido_detalle=self.linea_ajena.pk), format="json")
 
         self._error_linea(resp, "pedido_detalle")
         self._sin_efectos()
 
     def test_create_con_pedido_rechaza_renglon_de_otra_empresa(self):
-        resp = self._client().post(
+        resp = _alta_op(self.usuario).post(
             self.URL, self._body(self.pedido, pedido_detalle=self.linea_ajena.pk), format="json"
         )
 
@@ -6961,7 +7020,7 @@ class OrdenProduccionDetalleTenantTests(_BomTenantBase, TestCase):
         self._sin_efectos()
 
     def test_create_con_pedido_rechaza_renglon_de_otro_pedido(self):
-        resp = self._client().post(
+        resp = _alta_op(self.usuario).post(
             self.URL, self._body(self.pedido, pedido_detalle=self.linea_otro_pedido.pk), format="json"
         )
 
@@ -6970,8 +7029,8 @@ class OrdenProduccionDetalleTenantTests(_BomTenantBase, TestCase):
 
     def test_pedido_detalle_ajeno_e_inexistente_responden_igual(self):
         inexistente_pk = self.linea_ajena.pk + 999
-        ajeno = self._client().post(self.URL, self._body(pedido_detalle=self.linea_ajena.pk), format="json")
-        inexistente = self._client().post(self.URL, self._body(pedido_detalle=inexistente_pk), format="json")
+        ajeno = _alta_op(self.usuario).post(self.URL, self._body(pedido_detalle=self.linea_ajena.pk), format="json")
+        inexistente = _alta_op(self.usuario).post(self.URL, self._body(pedido_detalle=inexistente_pk), format="json")
 
         self.assertEqual(
             str(self._error_linea(ajeno, "pedido_detalle")[0]).replace(str(self.linea_ajena.pk), "X"),
@@ -6981,22 +7040,23 @@ class OrdenProduccionDetalleTenantTests(_BomTenantBase, TestCase):
     def test_create_rechaza_producto_variante_de_otra_empresa(self):
         # Pasa el lookup de BOM (hay un BOM propio colgado de la variante
         # ajena): la validación explícita es la única barrera.
-        resp = self._client().post(
+        resp = _alta_op(self.usuario).post(
             self.URL, self._body(producto_variante_id=self.variante_ajena.pk), format="json"
         )
 
         self._error_linea(resp, "producto_variante_id")
         self._sin_efectos()
 
-    def test_onboarding_post_aplica_las_mismas_reglas(self):
-        url = f"{self.URL}onboarding/"
-        ajeno = self._client().post(url, self._body(pedido_detalle=self.linea_ajena.pk), format="json")
-        variante = self._client().post(
-            url, self._body(producto_variante_id=self.variante_ajena.pk), format="json"
-        )
-
-        self._error_linea(ajeno, "pedido_detalle")
-        self._error_linea(variante, "producto_variante_id")
+    def test_alta_manual_y_onboarding_post_estan_deshabilitados(self):
+        # 4212036d: toda OP nace de ``pre-ordenes/{id}/crear-op/``. El POST directo
+        # responde 405 y el de ``onboarding/`` (solo GET) no crea nada: lo rechaza
+        # ``LecturaPorCodigo``, que DRF evalúa antes del 405. Las reglas de alta se
+        # prueban arriba por ``_crear_op_desde_request``.
+        resp = self._client().post(self.URL, self._body(self.pedido, pedido_detalle=self.linea.pk), format="json")
+        self.assertEqual(resp.status_code, 405, resp.data)
+        self.assertIn("pre-ordenes/{id}/crear-op/", str(resp.data["detail"]))
+        resp = self._client().post(f"{self.URL}onboarding/", self._body(self.pedido), format="json")
+        self.assertEqual(resp.status_code, 403, resp.data)
         self._sin_efectos()
 
     def test_superusuario_tampoco_referencia_fks_de_otra_empresa(self):
@@ -7004,8 +7064,8 @@ class OrdenProduccionDetalleTenantTests(_BomTenantBase, TestCase):
             username="ti-root4", email="ti-root4@acme-ti.test", empresa=self.empresa,
             sucursal_default=self.sucursal, is_superuser=True, is_staff=True,
         )
-        ajeno = self._client(root).post(self.URL, self._body(pedido_detalle=self.linea_ajena.pk), format="json")
-        variante = self._client(root).post(
+        ajeno = _alta_op(root).post(self.URL, self._body(pedido_detalle=self.linea_ajena.pk), format="json")
+        variante = _alta_op(root).post(
             self.URL, self._body(producto_variante_id=self.variante_ajena.pk), format="json"
         )
 
@@ -7097,8 +7157,9 @@ class OrdenProduccionDetalleTenantTests(_BomTenantBase, TestCase):
         renglon = self._body(pedido_detalle=self.linea.pk)["orden_produccion_detalle"][0]
 
         def consultas(n):
+            # Con su pedido: sin él, un renglón de pedido se rechaza (#1178).
             serializer = OrdenProduccionSerializer(
-                data={"orden_produccion_detalle": [renglon] * n},
+                data={"pedido": self.pedido.pk, "orden_produccion_detalle": [renglon] * n},
                 context={"request": SimpleNamespace(user=self.usuario)},
             )
             with CaptureQueriesContext(connection) as ctx:
@@ -7244,7 +7305,7 @@ class OrdenProduccionDetalleTenantTests(_BomTenantBase, TestCase):
         ruta_ajena = RutaProduccion.objects.create(empresa=self.otra_empresa, producto=self.producto_ajeno)
         op = self._op()
 
-        create = self._client().post(
+        create = _alta_op(self.usuario).post(
             self.URL, {**self._body(), "ruta_produccion": ruta_ajena.pk}, format="json"
         )
         patch = self._client().patch(
@@ -8526,15 +8587,21 @@ class EditarOrdenServicioTests(TestCase):
         client.force_authenticate(user=self.admin)
         self.assertEqual(client.put(self.url, {}, format="json").status_code, 405)
 
-    def test_sin_departamento_produccion_no_edita_ni_borra(self):
+    def test_sin_codigo_de_la_seccion_no_edita_ni_borra(self):
+        # EC-899 (262f714e): editar y borrar OR exige E-/D-PRODUCCION-OR en lugar
+        # del departamento Producción (#774).
+        estatus = self.orden.estatus_reflejante
         resp = self._patch({"estatus_reflejante": 3}, user=self.usuario)
-        self.assertEqual(resp.status_code, 400)
-        self.assertIn("permiso", resp.data)
+        self.assertEqual(resp.status_code, 403, resp.data)
+        self.assertIn("E-PRODUCCION-OR", str(resp.data["detail"]))
         client = APIClient()
         client.force_authenticate(user=self.usuario)
-        self.assertEqual(client.delete(self.url).status_code, 400)
+        resp = client.delete(self.url)
+        self.assertEqual(resp.status_code, 403, resp.data)
+        self.assertIn("D-PRODUCCION-OR", str(resp.data["detail"]))
         self.orden.refresh_from_db()
         self.assertTrue(self.orden.activo)
+        self.assertEqual(self.orden.estatus_reflejante, estatus)
 
 
 class AvancesPiezasYSkuContratoTests(TestCase):
@@ -9036,7 +9103,7 @@ class OrdenProduccionPedidosLigadosTests(TestCase):
     def _crear(self, *pedidos, client=None):
         body = self._body()
         body["pedidos_ids"] = [p.pk for p in pedidos]
-        return (client or self._client()).post(self.URL, body, format="json")
+        return (client or _alta_op(self.usuario)).post(self.URL, body, format="json")
 
     def test_dos_pedidos_de_la_sucursal_se_ligan(self):
         resp = self._crear(self._pedido_muestra(), self._pedido_muestra())
@@ -9066,12 +9133,11 @@ class OrdenProduccionPedidosLigadosTests(TestCase):
             username="op-lim2", email="lim2@acme-op.test", empresa=self.empresa, sucursal_default=suc,
         )
         limitado.sucursales.add(suc)
-        client = APIClient()
-        client.force_authenticate(user=limitado)
+        _conceder_permisos(limitado, self.empresa, ["C-PRODUCCION-OP"])  # crear OP (EC-899)
         body = self._body()
         body["sucursal"] = suc.pk
         body["pedidos_ids"] = [self._pedido_muestra().pk]  # de la sucursal 1, que no ve
-        resp = client.post(self.URL, body, format="json")
+        resp = _alta_op(limitado).post(self.URL, body, format="json")
         self.assertEqual(resp.status_code, 400, resp.data)
         self.assertNotIn("otra sucursal", str(resp.data))  # mismo mensaje que un pk inexistente
 
@@ -9549,7 +9615,11 @@ class ConsultasAltaYPatchOrdenServicioTests(TestCase):
             clave_departamento=CLAVE_DEPARTAMENTO_PRODUCCION,
         )
         UsuarioRol.objects.create(usuario=cls.operador, rol=rol_depto, empresa=cls.empresa)
-        _conceder_permisos(cls.operador, cls.empresa, ["R-PRODUCCION", "E-PRODUCCION-OB"])
+        # Por sección (#1133, EC-899): leer su ``onboarding``, crear y editar OB/OR/OCM.
+        _conceder_permisos(cls.operador, cls.empresa, [
+            "R-PRODUCCION",
+            *(f"{accion}-PRODUCCION-{seccion}" for accion in ("R", "C", "E") for seccion in ("OB", "OR", "CM")),
+        ])
         cls.moneda = Moneda.objects.create(codigo_iso="MXN", nombre="Peso")
         cls.cliente = Cliente.objects.create(empresa=cls.empresa, nombre="Cliente 889")
         cls.tallas = [Talla.objects.create(nombre=f"T889-{i}") for i in range(3)]
