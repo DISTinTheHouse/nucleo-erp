@@ -561,12 +561,16 @@ class FacturaListSerializer(serializers.ModelSerializer):
         return getattr(getattr(obj.pedido, 'cotizacion', None), 'vendedor', None)
 
     def get_vendedor(self, obj) -> int | None:
-        return getattr(self._vendedor(obj), 'pk', None)
+        vendedor = self._vendedor(obj)
+        if vendedor is not None:
+            return vendedor.pk
+        # Sin cotización: el vendedor asignado al cliente (anotado en el listado).
+        return getattr(obj, 'vendedor_cliente_id', None)
 
     def get_vendedor_nombre(self, obj) -> str | None:
         vendedor = self._vendedor(obj)
         if vendedor is None:
-            return None
+            return getattr(obj, 'vendedor_cliente_nombre', None)
         return vendedor.get_full_name() or vendedor.email
 
     def get_cantidad(self, obj) -> int:

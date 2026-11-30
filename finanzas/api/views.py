@@ -1,10 +1,12 @@
+from django.contrib.auth import get_user_model
+from django.db.models.functions import Coalesce, Concat, NullIf, Trim
 from datetime import timedelta
 from django.utils.dateparse import parse_date
 from decimal import Decimal
 from django.db import OperationalError, transaction
 from django.db.models.deletion import ProtectedError, RestrictedError
 from django.db.models import (
-    BooleanField, Case, Count, DecimalField, Max, Min, OuterRef, Prefetch, Q, Subquery, Sum, Value, When,
+    BooleanField, Case, CharField, Count, DecimalField, Max, Min, OuterRef, Prefetch, Q, Subquery, Sum, Value, When,
 )
 from django.http import HttpResponse
 from django.utils import timezone
@@ -639,7 +641,18 @@ class FacturaViewSet(FinanzasBaseViewSet):
                     output_field=decimal,
                 )
 
+            # Sin cotización (factura por monto o pedido directo) el vendedor cae
+            # al asignado al cliente (``Cliente.vendedores``, el de menor id):
+            # subconsultas en la misma consulta, sin viajes por fila.
+            asignado = (
+                get_user_model().objects.filter(clientes_asignados=OuterRef('cliente_id'))
+                .order_by('id')
+            )
             qs = qs.select_related('pedido__cotizacion__vendedor').annotate(
+                vendedor_cliente_id=Subquery(asignado.values('id')[:1]),
+                vendedor_cliente_nombre=Subquery(asignado.annotate(_n=Coalesce(
+                    NullIf(Trim(Concat('first_name', Value(' '), 'last_name')), Value('')), 'email', output_field=CharField(),
+                )).values('_n')[:1]),
                 cantidad_piezas=_por_factura(Sum('cantidad')),
                 precio_minimo=_por_factura(Min('precio_unitario')),
                 precio_maximo=_por_factura(Max('precio_unitario')),
