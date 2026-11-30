@@ -10292,6 +10292,14 @@ class FacturaTipoCambioTests(MotorPolizasBase):
         self.assertIn("tipo_cambio", resp.data)
         self.assertFalse(Factura.objects.filter(moneda=self.usd).exists())
 
+    def test_pendiente_de_cobro_en_usd_sin_captura_toma_el_oficial_de_banxico(self):  # EC-585
+        from unittest import mock
+
+        with mock.patch("finanzas.services.banxico.tipo_cambio_oficial", return_value=Decimal("18.2345")):
+            resp = self._pendiente(self.usd)
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual(Factura.objects.get(pk=resp.data["factura"]["id"]).tipo_cambio, Decimal("18.2345"))
+
     def test_pendiente_de_cobro_en_usd_guarda_el_tipo_de_cambio_y_la_poliza_va_en_pesos(self):
         resp = self._pendiente(self.usd, tipo_cambio="17.5")
 
@@ -14318,6 +14326,41 @@ class PolizaOrigenEC1014Tests(RelacionesEnListadosBase):
                     t for t, tabla in self.TABLAS.items() if any(f'FROM "{tabla}"' in q["sql"] for q in ctx)
                 }
                 self.assertEqual(consultadas, set(list(self.TABLAS)[:presentes]))
+
+
+class BanxicoTipoCambioTests(SimpleTestCase):
+    """EC-585: FIX publicado en el DOF (SF60653), el último hasta un día antes."""
+
+    def _llamar(self, datos=None, token="t", error=None):
+        from datetime import date
+        from unittest import mock
+
+        from django.core.cache import cache
+
+        from finanzas.services import banxico
+
+        cache.clear()
+        resp = mock.Mock()
+        resp.json.return_value = {"bmx": {"series": [{"datos": datos or []}]}}
+        if error:
+            resp.raise_for_status.side_effect = error
+        with mock.patch.object(banxico, "config", return_value=token),                 mock.patch.object(banxico.requests, "get", return_value=resp) as get:
+            valor = banxico.tipo_cambio_oficial(date(2026, 12, 1))
+        return valor, get
+
+    def test_toma_el_ultimo_publicado_hasta_el_dia_anterior(self):
+        valor, get = self._llamar([{"fecha": "27/11/2026", "dato": "18.1000"},
+                                   {"fecha": "30/11/2026", "dato": "18.2345"}, {"fecha": "30/11/2026", "dato": "N/E"}])
+        self.assertEqual(valor, Decimal("18.2345"))
+        self.assertIn("/SF60653/datos/2026-11-20/2026-11-30", get.call_args.args[0])
+        self.assertEqual(get.call_args.kwargs["headers"], {"Bmx-Token": "t"})
+
+    def test_sin_token_o_si_falla_devuelve_none(self):
+        import requests
+
+        self.assertEqual(self._llamar(token="")[0], None)
+        self.assertEqual(self._llamar(error=requests.HTTPError("500"))[0], None)
+        self.assertEqual(self._llamar([{"dato": "N/E"}])[0], None)
 
 
 class DiferenciaCambiariaCobroTests(SimpleTestCase):

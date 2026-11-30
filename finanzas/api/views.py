@@ -786,6 +786,10 @@ class FacturaViewSet(FinanzasBaseViewSet):
         tipo_cambio = None
         if (moneda.codigo_iso or '').upper() != 'MXN':
             tipo_cambio = data.get('tipo_cambio')
+            if tipo_cambio is None and (moneda.codigo_iso or '').upper() == 'USD':
+                from finanzas.services.banxico import tipo_cambio_oficial  # EC-585
+
+                tipo_cambio = tipo_cambio_oficial(timezone.localdate())
             if tipo_cambio is None:
                 raise ValidationError({'tipo_cambio': f'La factura está en {moneda.codigo_iso}: indica su tipo de cambio.'})
 
