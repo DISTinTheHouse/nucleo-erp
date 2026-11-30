@@ -250,7 +250,8 @@ def completo_sql(pedidas, comprometidas):
 DESTINOS = tuple(Picking.ProgramacionDestino.values)
 
 # ``?ordering=``: columnas simples del pedido, nunca cifras anotadas (EC-988).
-CAMPOS_ORDEN = ("id", "folio", "cliente_nombre", "created_at", "fecha_confirmacion")
+# ``sucursal__nombre`` (#1486) es un JOIN por FK, en las dos pestañas.
+CAMPOS_ORDEN = ("id", "folio", "cliente_nombre", "created_at", "fecha_confirmacion", "sucursal__nombre")
 
 _CAMPOS_FILA = ("id", "folio", "cliente_nombre", "sucursal_id", "estatus", "fecha_confirmacion",
                 "created_at", "empresa_id")

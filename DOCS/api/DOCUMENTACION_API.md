@@ -6333,7 +6333,7 @@ Las banderas (`por_surtir`, `completo`, `pendientes`) aceptan `1`, `true` o `si`
 | `cliente` | Id del cliente del pedido. No numérico → `400`. |
 | `destino` | `APARTADO`, `BORDADO`, `CORTE_MANGA`, `REFLEJANTE` o `EMBARQUE`, uno o varios separados por coma: pasa si **alguna** programación va a ese destino. Fuera de catálogo → `400`. |
 | `etapa` | `SIN_SURTIR`, `PARCIAL`, `SURTIDO` o `DESPACHADO`, una o varias separadas por coma, con la misma regla que la `etapa` de la fila. Fuera de catálogo → `400`. |
-| `ordering` | `id`, `folio`, `cliente_nombre`, `created_at` o `fecha_confirmacion`, `-` para descendente; desempate por `id` y los vacíos al final. Sin él (o con un campo fuera de la lista), `-id`. No se ordena por cifras. |
+| `ordering` | `id`, `folio`, `cliente_nombre`, `created_at`, `fecha_confirmacion` o `sucursal__nombre` (#1486, en las dos pestañas), `-` para descendente; desempate por `id` y los vacíos al final. Sin él (o con un campo fuera de la lista), `-id`. No se ordena por cifras. |
 
 - **Con `por_surtir=1`**, cada fila trae además `sucursal_nombre` y `programaciones: [{destino, cantidad, comentarios, almacen_sugerido, surtido, pendiente}]`, la misma forma que `pedidos[]` del onboarding de picking.
 - **Consultas**: 2 por petición (`count` + página) sin importar el tamaño de página; 4 con `por_surtir=1` (almacenes sugeridos y surtido por programación de la página, en bloque).
