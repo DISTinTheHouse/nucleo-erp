@@ -10,7 +10,7 @@ from rest_framework import mixins, status
 from rest_framework.decorators import action
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.filters import OrderingFilter, SearchFilter
-from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.permissions import SAFE_METHODS, AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.viewsets import GenericViewSet
 from wms.api.serializers import (
@@ -352,7 +352,7 @@ class PickingViewSet(_ReleerAltaMixin, mixins.RetrieveModelMixin, mixins.ListMod
 
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
-        if request.method == "GET":
+        if request.method in SAFE_METHODS:  # HEAD también llega aquí: es lectura
             pedido_id = request.query_params.get("pedido") or request.query_params.get("pedido_id")
             almacen_origen_id = request.query_params.get("almacen_origen") or request.query_params.get("almacen_origen_id")
             almacen_destino_id = request.query_params.get("almacen_destino") or request.query_params.get("almacen_destino_id")
@@ -516,7 +516,7 @@ class PackingViewSet(ExportacionArchivoMixin, _ReleerAltaMixin, mixins.ListModel
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
         _exigir_codigo(request, CODIGO_WMS_PACKING_ALTA)
-        if request.method == "GET":
+        if request.method in SAFE_METHODS:  # HEAD también llega aquí: es lectura
             picking_id = request.query_params.get("picking") or request.query_params.get(
                 "picking_id"
             )
@@ -684,7 +684,7 @@ class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveMo
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
         _exigir_codigo(request, CODIGO_WMS_ENVIO_ALTA)
-        if request.method == "GET":
+        if request.method in SAFE_METHODS:  # HEAD también llega aquí: es lectura
             packing_id = request.query_params.get("packing") or request.query_params.get(
                 "packing_id"
             )
