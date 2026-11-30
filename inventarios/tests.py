@@ -1610,7 +1610,7 @@ class ExistenciasPorAlmacenTests(TestCase):
     def test_filtro_de_mes_en_hora_de_mexico(self):
         self.assertEqual(sorted(self._ids(mes="2026-10")), self._set("full100", "ok80"))
         self.assertEqual(self._ids(mes="2026-11"), [self.e["full81"].pk])
-        for invalido in ("2026-13", "2026-1", "oct"):
+        for invalido in ("2026-13", "2026-1", "oct", "0000-01"):  # año 0: antes 500 (#1504)
             self.assertEqual(self._get({"almacen_id": self.alm.pk, "mes": invalido}).status_code, 400, invalido)
 
     def test_estado_y_su_filtro_en_los_bordes(self):

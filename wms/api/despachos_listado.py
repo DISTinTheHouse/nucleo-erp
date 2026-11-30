@@ -15,7 +15,6 @@ from django.db.models import (
 from django.db.models.functions import Coalesce, Concat, JSONObject, NullIf, Trunc
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter
-from rest_framework.exceptions import ValidationError
 
 from nucleo.kpis import entero_param
 from nucleo.listados import (
@@ -262,8 +261,6 @@ def filtrar(request, qs):
     mes = mes_param(request, "mes")
     if mes:
         anio, numero_mes = mes
-        if anio < 1:  # ``mes_param`` acepta 0000, que no es un año de ``datetime``
-            raise ValidationError({"mes": "Formato AAAA-MM."})
         # ``USE_TZ``: año y mes en ``America/Mexico_City`` (``TIME_ZONE``).
         qs = qs.filter(created_at__year=anio, created_at__month=numero_mes)
 
