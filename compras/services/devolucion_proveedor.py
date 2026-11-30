@@ -20,6 +20,7 @@ from rest_framework.exceptions import ValidationError
 from auditoria.models import AuditoriaEvento
 from compras.models import (
     CalidadInspeccion, CalidadInspeccionDetalle, DevolucionProveedor, DevolucionProveedorDetalle, OrdenCompraDetalle,
+    Recepcion,
 )
 from inventarios.models import MovimientoInventario, MovimientoInventarioDetalle
 from inventarios.services import costeo
@@ -163,6 +164,12 @@ def _movimiento(dev, tipo, renglones, observaciones, user):
 @transaction.atomic
 def crear(*, inspeccion, motivo, renglones, user, ip=None, user_agent=None):
     """``renglones``: ``[{"calidad_detalle": id, "cantidad": x}]``; vacío = todo lo pendiente."""
+    # Recepción y luego inspección, como ``revertir/`` (al revés, interbloqueo). Se
+    # relee activa bajo su candado: la vista la validó antes de la transacción (EC-990).
+    if not Recepcion.objects.select_for_update(of=("self",)).filter(
+        calidad_inspecciones=inspeccion.pk, activo=True,
+    ).first():
+        raise ValidationError({"calidad_inspeccion": "Inspección no encontrada."})
     inspeccion = (
         CalidadInspeccion.objects.select_for_update(of=("self",))
         .select_related("recepcion__orden_compra").get(pk=inspeccion.pk)
