@@ -339,7 +339,9 @@ class RecepcionDetalleResumenSerializer(serializers.ModelSerializer):
     producto_variante_talla = serializers.CharField(source="articulo_talla", read_only=True, default=None)
     # EC-990: igual que la talla. Los renglones de SM de OB/OR no llevan ninguna de
     # las dos: no se toman de la OB/OR.
-    producto_variante_color = serializers.CharField(source="articulo_color", read_only=True, default=None)
+    producto_variante_color = serializers.CharField(
+        source="articulo_color", read_only=True, default=None, allow_null=True
+    )
     ubicacion_nombre = serializers.SerializerMethodField()
     # #1122: código legible junto al id (``lote``/``serie`` van en el select_related).
     # ``numero_serie`` y no ``serie_codigo``: ese nombre ya es la serie de folios
@@ -776,7 +778,9 @@ class CalidadInspeccionSerializer(serializers.ModelSerializer):
     # Todas las FK van en el ``select_related`` del viewset, sin consultas extra.
     tipo_origen = serializers.CharField(source="recepcion.tipo_origen", read_only=True)
     origen_folio = serializers.SerializerMethodField()
-    proveedor_nombre = serializers.CharField(source="recepcion.proveedor.nombre", read_only=True, default=None)
+    proveedor_nombre = serializers.CharField(
+        source="recepcion.proveedor.nombre", read_only=True, default=None, allow_null=True
+    )
     almacen_nombre = serializers.CharField(source="recepcion.almacen.nombre", read_only=True)
     recepcion_estatus = serializers.IntegerField(source="recepcion.estatus", read_only=True)
     orden_compra = serializers.IntegerField(source="recepcion.orden_compra_id", read_only=True, allow_null=True)
