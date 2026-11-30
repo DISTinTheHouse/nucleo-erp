@@ -26,18 +26,20 @@ class OrdenCompraDetalleReadSerializer(serializers.ModelSerializer):
     # patrón que ``RecepcionDetalleResumenSerializer.producto_nombre``).
     producto_nombre = serializers.CharField(source='producto.nombre', read_only=True)
     # Identifica la materia prima, que no tiene variante (``producto`` va en el select_related).
-    producto_codigo = serializers.CharField(source='producto.codigo', read_only=True, default=None)
-    producto_cod_proscai = serializers.CharField(source='producto.cod_proscai', read_only=True, default=None)
+    producto_codigo = serializers.CharField(source='producto.codigo', read_only=True, default=None, allow_null=True)
+    producto_cod_proscai = serializers.CharField(
+        source='producto.cod_proscai', read_only=True, default=None, allow_null=True
+    )
     producto_variante_sku = serializers.CharField(
-        source='producto_variante.sku', read_only=True, default=None
+        source='producto_variante.sku', read_only=True, default=None, allow_null=True
     )
     # Mismos nombres que el onboarding de recepciones; ``None`` en renglones
     # de MP o legados sin variante.
     producto_variante_color = serializers.CharField(
-        source='producto_variante.color.nombre', read_only=True, default=None
+        source='producto_variante.color.nombre', read_only=True, default=None, allow_null=True
     )
     producto_variante_talla = serializers.CharField(
-        source='producto_variante.talla.nombre', read_only=True, default=None
+        source='producto_variante.talla.nombre', read_only=True, default=None, allow_null=True
     )
 
     class Meta:
@@ -117,8 +119,8 @@ class OrdenCompraSerializer(serializers.ModelSerializer):
     sucursal_nombre = serializers.CharField(source='sucursal.nombre', read_only=True)
     # Dirección de entrega para el proveedor: la de la sucursal de la OC.
     sucursal_direccion = serializers.SerializerMethodField()
-    sucursal_telefono = serializers.CharField(source='sucursal.telefono', read_only=True, default=None)
-    almacen_nombre = serializers.CharField(source='almacen.nombre', read_only=True, default=None)
+    sucursal_telefono = serializers.CharField(source='sucursal.telefono', read_only=True, default=None, allow_null=True)
+    almacen_nombre = serializers.CharField(source='almacen.nombre', read_only=True, default=None, allow_null=True)
     usuario_nombre = serializers.SerializerMethodField()
     # ``cerrada_por`` va en el ``select_related`` de cada queryset (#1373).
     cerrada_por_nombre = serializers.SerializerMethodField()
@@ -294,13 +296,13 @@ class OrdenCompraSerializer(serializers.ModelSerializer):
 
 class OrdenCompraDetalleSerializer(serializers.ModelSerializer):
     producto_variante_sku = serializers.CharField(
-        source='producto_variante.sku', read_only=True, default=None
+        source='producto_variante.sku', read_only=True, default=None, allow_null=True
     )
     producto_variante_color = serializers.CharField(
-        source='producto_variante.color.nombre', read_only=True, default=None
+        source='producto_variante.color.nombre', read_only=True, default=None, allow_null=True
     )
     producto_variante_talla = serializers.CharField(
-        source='producto_variante.talla.nombre', read_only=True, default=None
+        source='producto_variante.talla.nombre', read_only=True, default=None, allow_null=True
     )
 
     class Meta:
@@ -328,15 +330,19 @@ class RecepcionDetalleResumenSerializer(serializers.ModelSerializer):
     ``orden_produccion_detalle``.
     """
 
-    producto_nombre = serializers.CharField(source="articulo_nombre", read_only=True, default=None)
+    producto_nombre = serializers.CharField(source="articulo_nombre", read_only=True, default=None, allow_null=True)
     # Identifica la materia prima, que no tiene variante (``producto`` va en el select_related).
-    producto_codigo = serializers.CharField(source="producto.codigo", read_only=True, default=None)
-    producto_cod_proscai = serializers.CharField(source="producto.cod_proscai", read_only=True, default=None)
+    producto_codigo = serializers.CharField(source="producto.codigo", read_only=True, default=None, allow_null=True)
+    producto_cod_proscai = serializers.CharField(
+        source="producto.cod_proscai", read_only=True, default=None, allow_null=True
+    )
     # ``producto_variante`` viene en el ``select_related`` de ambos retrieves.
-    producto_variante_sku = serializers.CharField(source="articulo_sku", read_only=True, default=None)
+    producto_variante_sku = serializers.CharField(source="articulo_sku", read_only=True, default=None, allow_null=True)
     # Mismo nombre que en los renglones de la OC; ``None`` sin variante o sin
     # talla. ``producto_variante__talla`` va en el mismo ``select_related``.
-    producto_variante_talla = serializers.CharField(source="articulo_talla", read_only=True, default=None)
+    producto_variante_talla = serializers.CharField(
+        source="articulo_talla", read_only=True, default=None, allow_null=True
+    )
     # EC-990: igual que la talla. Los renglones de SM de OB/OR no llevan ninguna de
     # las dos: no se toman de la OB/OR.
     producto_variante_color = serializers.CharField(
@@ -346,8 +352,8 @@ class RecepcionDetalleResumenSerializer(serializers.ModelSerializer):
     # #1122: código legible junto al id (``lote``/``serie`` van en el select_related).
     # ``numero_serie`` y no ``serie_codigo``: ese nombre ya es la serie de folios
     # en el encabezado de la recepción.
-    lote_codigo = serializers.CharField(source="lote.codigo", read_only=True, default=None)
-    numero_serie = serializers.CharField(source="serie.codigo", read_only=True, default=None)
+    lote_codigo = serializers.CharField(source="lote.codigo", read_only=True, default=None, allow_null=True)
+    numero_serie = serializers.CharField(source="serie.codigo", read_only=True, default=None, allow_null=True)
 
     class Meta:
         model = RecepcionDetalle
@@ -381,11 +387,11 @@ class RecepcionRelacionadaSerializer(serializers.ModelSerializer):
     estatus_label = serializers.CharField(source="get_estatus_display", read_only=True)
     sucursal_nombre = serializers.CharField(source="sucursal.nombre", read_only=True)
     proveedor_nombre = serializers.CharField(
-        source="proveedor.nombre", read_only=True, default=None
+        source="proveedor.nombre", read_only=True, default=None, allow_null=True
     )
     almacen_nombre = serializers.CharField(source="almacen.nombre", read_only=True)
     transportista_nombre = serializers.CharField(
-        source="transportista.nombre", read_only=True, default=None
+        source="transportista.nombre", read_only=True, default=None, allow_null=True
     )
     detalles = RecepcionDetalleResumenSerializer(
         many=True,
@@ -535,7 +541,9 @@ class _OrigenSalidaMaquilaMixin(serializers.Serializer):
     ``salida_maquila`` y sus ``ob``/``orden_r``/``op`` van en el ``select_related``
     del viewset: sin consultas extra. Todo ``null`` si no es recepción de SM."""
 
-    salida_maquila_folio = serializers.CharField(source="salida_maquila.folio", read_only=True, default=None)
+    salida_maquila_folio = serializers.CharField(
+        source="salida_maquila.folio", read_only=True, default=None, allow_null=True
+    )
     salida_maquila_origen = serializers.SerializerMethodField()
     salida_maquila_origen_folio = serializers.SerializerMethodField()
 
@@ -575,14 +583,14 @@ class RecepcionListSerializer(_OrigenSalidaMaquilaMixin, RecepcionSerializer):
 
     almacen_nombre = serializers.CharField(source="almacen.nombre", read_only=True)
     proveedor_nombre = serializers.CharField(
-        source="proveedor.nombre", read_only=True, default=None
+        source="proveedor.nombre", read_only=True, default=None, allow_null=True
     )
     orden_compra_folio = serializers.CharField(
-        source="orden_compra.folio", read_only=True, default=None
+        source="orden_compra.folio", read_only=True, default=None, allow_null=True
     )
-    op_folio = serializers.CharField(source="op.folio_op", read_only=True, default=None)
+    op_folio = serializers.CharField(source="op.folio_op", read_only=True, default=None, allow_null=True)
     orden_compra_tipo_compra = serializers.CharField(
-        source="orden_compra.tipo_compra", read_only=True, default=None
+        source="orden_compra.tipo_compra", read_only=True, default=None, allow_null=True
     )
     # Anotados por ``_anotar_listado_recepciones`` (misma consulta del listado).
     piezas_recibidas = serializers.DecimalField(max_digits=18, decimal_places=4, read_only=True, coerce_to_string=False)
@@ -634,16 +642,16 @@ class RecepcionRetrieveSerializer(_OrigenSalidaMaquilaMixin, _CancelacionRecepci
 
     estatus_label = serializers.CharField(source="get_estatus_display", read_only=True)
     orden_compra_folio = serializers.CharField(
-        source="orden_compra.folio", read_only=True, default=None
+        source="orden_compra.folio", read_only=True, default=None, allow_null=True
     )
-    op_folio = serializers.CharField(source="op.folio_op", read_only=True, default=None)
+    op_folio = serializers.CharField(source="op.folio_op", read_only=True, default=None, allow_null=True)
     sucursal_nombre = serializers.CharField(source="sucursal.nombre", read_only=True)
     proveedor_nombre = serializers.CharField(
-        source="proveedor.nombre", read_only=True, default=None
+        source="proveedor.nombre", read_only=True, default=None, allow_null=True
     )
     almacen_nombre = serializers.CharField(source="almacen.nombre", read_only=True)
     transportista_nombre = serializers.CharField(
-        source="transportista.nombre", read_only=True, default=None
+        source="transportista.nombre", read_only=True, default=None, allow_null=True
     )
     detalles = RecepcionDetalleRetrieveSerializer(
         many=True,
@@ -752,7 +760,9 @@ class RecepcionOnboardingSerializer(serializers.Serializer):
 
 
 class CalidadInspeccionDetalleSerializer(serializers.ModelSerializer):
-    producto_nombre = serializers.CharField(source="recepcion_detalle.articulo_nombre", read_only=True, default=None)
+    producto_nombre = serializers.CharField(
+        source="recepcion_detalle.articulo_nombre", read_only=True, default=None, allow_null=True
+    )
 
     class Meta:
         model = CalidadInspeccionDetalle
@@ -884,9 +894,9 @@ class CalidadInspeccionInputSerializer(serializers.Serializer):
 
 
 class RecepcionRFIDLecturaSerializer(serializers.ModelSerializer):
-    producto_nombre = serializers.CharField(source="producto.nombre", read_only=True, default=None)
+    producto_nombre = serializers.CharField(source="producto.nombre", read_only=True, default=None, allow_null=True)
     producto_variante_nombre = serializers.CharField(
-        source="producto_variante.nombre", read_only=True, default=None
+        source="producto_variante.nombre", read_only=True, default=None, allow_null=True
     )
     # EC-982: el EPC de la pieza (= ``codigo_tag``) si la lectura llegó por
     # ``epc``; ``null`` si llegó por ``codigo_tag``. Sin consultas extra.
@@ -910,9 +920,11 @@ class RecepcionRFIDLecturaSerializer(serializers.ModelSerializer):
 
 
 class RecepcionRFIDEncuadreSerializer(_CancelacionRecepcionMixin, serializers.ModelSerializer):
-    orden_compra_folio = serializers.CharField(source="orden_compra.folio", read_only=True, default=None)
-    op_folio = serializers.CharField(source="op.folio_op", read_only=True, default=None)
-    proveedor_nombre = serializers.CharField(source="proveedor.nombre", read_only=True, default=None)
+    orden_compra_folio = serializers.CharField(
+        source="orden_compra.folio", read_only=True, default=None, allow_null=True
+    )
+    op_folio = serializers.CharField(source="op.folio_op", read_only=True, default=None, allow_null=True)
+    proveedor_nombre = serializers.CharField(source="proveedor.nombre", read_only=True, default=None, allow_null=True)
     almacen_nombre = serializers.CharField(source="almacen.nombre", read_only=True, default=None)
     estatus_label = serializers.CharField(source="get_estatus_display", read_only=True)
     lecturas = RecepcionRFIDLecturaSerializer(many=True, read_only=True)
