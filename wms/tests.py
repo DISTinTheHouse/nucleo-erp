@@ -2164,20 +2164,9 @@ class PickingTrasladoTests(TestCase):
         self.assertEqual(muchas, pocas)
         self.assertEqual(actuales["PK-4"], (self.apartados.pk, "Apartados"))
 
-class PackingDespachoEC574Tests(TestCase):
-    """Crear el picking ya surte lo asignado; empacar solo registra lo empacado
-    con lo surtido como tope. Lo empacado siempre se despacha; sin embarque
-    parcial el onboarding solo avisa lo que falta por empacar (WM-02).
-
-    Todo por la API sobre un picking creado con ``PickingService``: ninguna
-    prueba fija ``cantidad_surtida`` a mano.
-    """
-
-    # Patrones con los que el front trata un 400 como "dato desactualizado"
-    # (useCreatePacking.ts / useCreateShipping.ts): los rechazos nuevos no
-    # deben calzar con ellos.
-    STALE_PACKING_RE = re.compile(r"ya no tiene cantidad pendiente|excede lo pendiente", re.I)
-    STALE_DESPACHO_RE = re.compile(r"ya fue despachad", re.I)
+class _SurtidoPorEmpacarTestCase(TestCase):
+    """Picking surtido y en APARTADOS (creado con ``PickingService``), listo para
+    empacar y despachar por la API."""
 
     @classmethod
     def setUpTestData(cls):
@@ -2274,6 +2263,22 @@ class PackingDespachoEC574Tests(TestCase):
     def _mensaje(self, resp, campo):
         cuerpo = resp.json()[campo]
         return cuerpo if isinstance(cuerpo, str) else cuerpo[0]
+
+
+class PackingDespachoEC574Tests(_SurtidoPorEmpacarTestCase):
+    """Crear el picking ya surte lo asignado; empacar solo registra lo empacado
+    con lo surtido como tope. Lo empacado siempre se despacha; sin embarque
+    parcial el onboarding solo avisa lo que falta por empacar (WM-02).
+
+    Todo por la API sobre un picking creado con ``PickingService``: ninguna
+    prueba fija ``cantidad_surtida`` a mano.
+    """
+
+    # Patrones con los que el front trata un 400 como "dato desactualizado"
+    # (useCreatePacking.ts / useCreateShipping.ts): los rechazos nuevos no
+    # deben calzar con ellos.
+    STALE_PACKING_RE = re.compile(r"ya no tiene cantidad pendiente|excede lo pendiente", re.I)
+    STALE_DESPACHO_RE = re.compile(r"ya fue despachad", re.I)
 
     # --- WM-01 -------------------------------------------------------------
     def test_picking_nuevo_nace_surtido(self):
@@ -2508,6 +2513,8 @@ class PackingDespachoEC574Tests(TestCase):
             username="ec574-x@example.com", email="ec574-x@example.com",
             empresa=Empresa.objects.create(codigo="ec574x", razon_social="Otra SA"),
         )
+        # EC-986: con los códigos del alta; lo que lo rechaza es la empresa.
+        _conceder_codigos(intruso, "C-WMS-PACKING", "C-WMS-ENVIO")
         api = APIClient()
         api.force_authenticate(intruso)
         with patch.object(Pedido.objects, "select_for_update", wraps=Pedido.objects.select_for_update) as lock:
@@ -2772,7 +2779,7 @@ class DocumentosWmsAlcanceSuperusuarioTests(TestCase):
             empresa=self.ajena["empresa"],
             sucursal_default=sucursal,
         )
-        _conceder_lectura(user, "R-WMS-PACKING")  # EC-986
+        _conceder_codigos(user, "R-WMS-PACKING")  # EC-986
         return user
 
     def test_usuario_normal_ve_su_sucursal_y_no_otra_empresa(self):
@@ -6399,7 +6406,7 @@ class EtiquetasRFIDListadoServidorEC989Tests(TestCase):
         self.assertEqual(client.get(f"{self.URL}{self.ib.pk}/", {"search": "PP01"}).status_code, 404)
 
 
-def _conceder_lectura(user, *claves):
+def _conceder_codigos(user, *claves):
     from seguridad.models import Permiso, UsuarioPermiso
 
     for clave in claves:
@@ -6414,7 +6421,7 @@ def _usuario_wms(empresa, sucursal, nombre, *claves, **extra):
         username=f"ec986-{nombre}", email=f"ec986-{nombre}@example.com", empresa=empresa,
         sucursal_default=sucursal, **extra,
     )
-    _conceder_lectura(user, *claves)
+    _conceder_codigos(user, *claves)
     return user
 
 
@@ -6455,7 +6462,8 @@ def _despacho_wms(d, packing, **campos):
 
 class LecturaPackingsDespachosEC986Tests(TestCase):
     """EC-986: los GET piden el código de su pantalla en el front (lectura plana); el
-    detalle de packing, además, los de ``/orders/[id]``, desde donde también se abre."""
+    detalle y el PDF de packing, además, los de ``/orders/[id]``, desde donde también se
+    abren. Los ``onboarding/`` piden el código del alta."""
 
     @classmethod
     def setUpTestData(cls):
@@ -6466,12 +6474,19 @@ class LecturaPackingsDespachosEC986Tests(TestCase):
         cls.seccion_packing = (
             f"{base}/packings/", f"{base}/packings/?vista=lista&limit=5", f"{base}/packings/kpis/",
         )
-        cls.detalle_packing = (f"{base}/packings/{cls.packing.pk}/",)
+        # El PDF trae lo mismo que el detalle: siempre la misma respuesta.
+        cls.detalle_packing = (
+            f"{base}/packings/{cls.packing.pk}/", f"{base}/packings/{cls.packing.pk}/pdf/",
+        )
+        cls.alta_packing = (f"{base}/packings/onboarding/",)
+        cls.alta_envio = (f"{base}/despachos/onboarding/",)
         cls.seccion_envio = (
             f"{base}/despachos/", f"{base}/despachos/?vista=lista&limit=5", f"{base}/despachos/filtros/",
             f"{base}/despachos/{cls.despacho.pk}/",
         )
-        cls.todas = cls.seccion_packing + cls.detalle_packing + cls.seccion_envio
+        cls.todas = (
+            cls.seccion_packing + cls.detalle_packing + cls.seccion_envio + cls.alta_packing + cls.alta_envio
+        )
 
     def _usuario(self, nombre, *claves, **extra):
         return _usuario_wms(self.d["empresa"], self.d["sucursal"], nombre, *claves, **extra)
@@ -6488,7 +6503,8 @@ class LecturaPackingsDespachosEC986Tests(TestCase):
             # El de módulo sólo abre ``/wms``, igual que en el front.
             "modulo": (("R-WMS",), set()),
             # Escribir no da lectura: son códigos distintos también en el front.
-            "escribe": (("C-WMS-PACKING", "C-WMS-ENVIO"), set()),
+            "alta-packing": (("C-WMS-PACKING",), set(self.alta_packing)),
+            "alta-envio": (("C-WMS-ENVIO",), set(self.alta_envio)),
             "packing": (("R-WMS-PACKING",), {*self.seccion_packing, *self.detalle_packing}),
             # ``R-WMS-ENVIO`` es uno de los códigos de ``/orders/[id]``.
             "envio": (("R-WMS-ENVIO",), {*self.seccion_envio, *self.detalle_packing}),
@@ -6532,18 +6548,54 @@ class LecturaPackingsDespachosEC986Tests(TestCase):
             with self.subTest(url=url):
                 self.assertIn(APIClient().get(url).status_code, (401, 403))
 
-    def test_onboarding_y_pdf_siguen_sin_codigo(self):
-        api = _api_de(self._usuario("sin-codigo"))
-        for url in (
-            "/api/v1/wms/packings/onboarding/", "/api/v1/wms/despachos/onboarding/",
-            f"/api/v1/wms/packings/{self.packing.pk}/pdf/",
+    def test_el_pdf_conserva_su_alcance(self):
+        """El código no abre el PDF de otra empresa ni el de otra sucursal: 404, como el detalle."""
+        ajena = _documentos_wms("B")
+        otra = Sucursal.objects.create(empresa=self.d["empresa"], codigo="SA2", nombre="Sucursal A2")
+        de_otra_sucursal = _usuario_wms(self.d["empresa"], otra, "otra-suc", "R-WMS-PACKING")
+        for user, packing in (
+            (self._usuario("pdf", "R-WMS-PACKING"), ajena["packing"]),
+            (self._usuario("pdf-super", is_superuser=True), ajena["packing"]),
+            (de_otra_sucursal, self.packing),
         ):
-            with self.subTest(url=url):
-                self.assertEqual(api.get(url).status_code, 200)
+            with self.subTest(user=user.username):
+                resp = _api_de(user).get(f"/api/v1/wms/packings/{packing.pk}/pdf/")
+                self.assertEqual(resp.status_code, 404)
+        resp = _api_de(self._usuario("pdf-ok", "R-WMS-PACKING")).get(f"/api/v1/wms/packings/{self.packing.pk}/pdf/")
+        self.assertEqual((resp.status_code, resp["Content-Type"]), (200, "application/pdf"))
+
+    def test_preflight_cors_no_da_403(self):
+        """``LecturaPorCodigo`` niega ``OPTIONS``, pero el preflight del navegador (sin
+        sesión) lo contesta ``CorsMiddleware`` antes de llegar a la vista."""
+        from django.conf import settings
+        from django.test import Client
+
+        origenes = (settings.FRONTEND_ORIGINS_PRODUCCION[0], settings.FRONTEND_ORIGINS_DESARROLLO[0])
+        casos = [(url.split("?")[0], "GET") for url in self.todas] + [
+            (f"/api/v1/wms/{recurso}/{accion}", "POST")
+            for recurso in ("packings", "despachos") for accion in ("", "onboarding/")
+        ]
+        for origen in origenes:
+            for url, metodo in casos:
+                with self.subTest(origen=origen, url=url, metodo=metodo):
+                    resp = Client().options(
+                        url, secure=True, HTTP_ORIGIN=origen, HTTP_ACCESS_CONTROL_REQUEST_METHOD=metodo,
+                        HTTP_ACCESS_CONTROL_REQUEST_HEADERS="authorization,content-type",
+                    )
+                    self.assertEqual(resp.status_code, 200)
+                    self.assertEqual(resp["Access-Control-Allow-Origin"], origen)
+                    self.assertIn(metodo, resp["Access-Control-Allow-Methods"])
+                    self.assertIn("authorization", resp["Access-Control-Allow-Headers"])
+        # Un origen fuera de la lista no recibe el permiso.
+        resp = Client().options(
+            casos[0][0], secure=True, HTTP_ORIGIN="https://ajeno.example.com",
+            HTTP_ACCESS_CONTROL_REQUEST_METHOD="GET",
+        )
+        self.assertNotIn("Access-Control-Allow-Origin", resp)
 
     def test_las_escrituras_no_piden_el_codigo_de_lectura(self):
         """Sin ``R-*``, cada escritura sigue con su propia regla (aquí, hasta validar el body)."""
-        api = _api_de(self._usuario("escritor", "C-WMS-ENVIO", "WMS-CANCELAR"))
+        api = _api_de(self._usuario("escritor", "C-WMS-PACKING", "C-WMS-ENVIO", "WMS-CANCELAR"))
         for url in (
             "/api/v1/wms/packings/", "/api/v1/wms/packings/onboarding/",
             f"/api/v1/wms/packings/{self.packing.pk}/cancelar/",
@@ -6554,6 +6606,160 @@ class LecturaPackingsDespachosEC986Tests(TestCase):
                 self.assertEqual(api.post(url, {}, format="json").status_code, 400)
         resp = api.post(f"/api/v1/wms/despachos/{self.despacho.pk}/entregar/", {}, format="json")
         self.assertEqual(resp.status_code, 200, resp.content)
+
+
+class AltaPackingsDespachosEC986Tests(_SurtidoPorEmpacarTestCase):
+    """EC-986: el alta y su ``onboarding/`` (GET y POST) piden ``C-WMS-PACKING`` o
+    ``C-WMS-ENVIO``, como los botones del front. El código no amplía el alcance."""
+
+    BASE = "/api/v1/wms"
+
+    def _usuario(self, nombre, *claves, **extra):
+        return _usuario_wms(self.empresa, self.sucursal, nombre, *claves, **extra)
+
+    def _body_packing(self):
+        return {
+            "picking": self.picking.pk,
+            "packing_detalle": [{"picking_detalle": self.linea_m.pk, "cantidad_empacada": "1"}],
+        }
+
+    def _body_despacho(self, packing):
+        return {
+            "packing": packing["id"], "tipo_envio": "PAQUETERIA", "paqueteria": "ESTAFETA", "guia": "G-986",
+            "despacho_detalle": [{"packing_detalle": x["id"]} for x in packing["packing_detalle"]],
+        }
+
+    def _casos(self):
+        """``(url, código, body válido)`` de las cuatro altas."""
+        for accion in ("", "onboarding/"):
+            yield f"{self.BASE}/packings/{accion}", "C-WMS-PACKING", self._body_packing()
+            yield (
+                f"{self.BASE}/despachos/{accion}", "C-WMS-ENVIO",
+                self._body_despacho(self._empacar_ok((self.linea_m, 1))),
+            )
+
+    @staticmethod
+    def _escrito():
+        """Lo que escriben las altas, inventario incluido."""
+        from inventarios.models import Existencia, MovimientoInventario
+        from wms.models import Despacho, DespachoDetalle, Packing, PackingDetalle
+
+        modelos = (Packing, PackingDetalle, Despacho, DespachoDetalle, MovimientoInventario)
+        existencias = sorted(Existencia.objects.values_list("pk", "cantidad"))
+        return [m.objects.count() for m in modelos], existencias
+
+    def _assert_403(self, resp, codigo):
+        self.assertEqual(resp.status_code, 403, resp.content)
+        self.assertEqual(resp.json(), {"detail": f"No tienes permiso para esta acción ({codigo})."})
+
+    def test_un_usuario_con_solo_el_codigo_da_de_alta(self):
+        for n, (url, codigo, body) in enumerate(self._casos()):
+            with self.subTest(url=url):
+                resp = _api_de(self._usuario(f"alta-{n}", codigo)).post(url, body, format="json")
+                self.assertEqual(resp.status_code, 201, resp.content)
+
+    def test_admin_y_superusuario_dan_de_alta_sin_codigo(self):
+        for extra in ({"is_admin_empresa": True}, {"is_superuser": True}):
+            api = _api_de(self._usuario(next(iter(extra)), **extra))
+            for url in (f"{self.BASE}/packings/onboarding/", f"{self.BASE}/despachos/onboarding/"):
+                with self.subTest(url=url, **extra):
+                    self.assertEqual(api.get(url).status_code, 200)
+            for recurso in ("packings", "despachos"):
+                for accion in ("", "onboarding/"):
+                    with self.subTest(recurso=recurso, accion=accion, **extra):
+                        # Pasa el permiso y llega a validar el body.
+                        resp = api.post(f"{self.BASE}/{recurso}/{accion}", {}, format="json")
+                        self.assertEqual(resp.status_code, 400, resp.content)
+            packing = api.post(f"{self.BASE}/packings/", self._body_packing(), format="json")
+            self.assertEqual(packing.status_code, 201, packing.content)
+            despacho = api.post(
+                f"{self.BASE}/despachos/", self._body_despacho(packing.json()), format="json",
+            )
+            self.assertEqual(despacho.status_code, 201, despacho.content)
+
+    def test_sin_el_codigo_es_403_y_no_escribe_nada(self):
+        """Ni con el de lectura, el de la otra sección, el de surtido o el de cancelar.
+        Con un body válido o vacío: el permiso se revisa antes."""
+        otros = {
+            "C-WMS-PACKING": ("R-WMS", "R-WMS-PACKING", "C-WMS-ENVIO", "C-WMS-PICKING", "WMS-CANCELAR"),
+            "C-WMS-ENVIO": ("R-WMS", "R-WMS-ENVIO", "C-WMS-PACKING", "C-WMS-PICKING", "WMS-CANCELAR"),
+        }
+        apis = {
+            codigo: (
+                _api_de(self._usuario(f"sin-{codigo.lower()}")),
+                _api_de(self._usuario(f"otros-{codigo.lower()}", *claves)),
+            )
+            for codigo, claves in otros.items()
+        }
+        casos = list(self._casos())
+        antes = self._escrito()
+        for url, codigo, body in casos:
+            for n, api in enumerate(apis[codigo]):
+                with self.subTest(url=url, con_otros=bool(n)):
+                    self._assert_403(api.post(url, body, format="json"), codigo)
+                    self._assert_403(api.post(url, {}, format="json"), codigo)
+                    if url.endswith("onboarding/"):
+                        self._assert_403(api.get(url), codigo)
+        self.assertEqual(self._escrito(), antes)
+
+    def test_un_deny_gana_y_el_codigo_de_otra_empresa_no_cuenta(self):
+        from seguridad.models import Permiso, UsuarioPermiso
+
+        otra = Empresa.objects.create(codigo="ec986-otra", razon_social="Otra SA")
+        casos = list(self._casos())
+        antes = self._escrito()
+        for n, (url, codigo, body) in enumerate(casos):
+            negado = self._usuario(f"deny-{n}", codigo)
+            UsuarioPermiso.objects.create(
+                usuario=negado, permiso=Permiso.objects.get(clave=codigo),
+                tipo=UsuarioPermiso.TIPO_DENY, empresa=self.empresa,
+            )
+            ajeno = self._usuario(f"ajeno-{n}", codigo)
+            ajeno.overrides_permisos.update(empresa=otra)
+            for user in (negado, ajeno):
+                with self.subTest(url=url, user=user.username):
+                    self._assert_403(_api_de(user).post(url, body, format="json"), codigo)
+        self.assertEqual(self._escrito(), antes)
+
+    def test_sin_sesion_no_entra(self):
+        for url, _, body in list(self._casos()):
+            with self.subTest(url=url):
+                self.assertIn(APIClient().post(url, body, format="json").status_code, (401, 403))
+
+    def test_el_codigo_no_amplia_el_alcance(self):
+        """Con el código, otra empresa u otra sucursal siguen sin ver candidatos ni dar de alta."""
+        otra_empresa = Empresa.objects.create(codigo="ec986-b", razon_social="Empresa B")
+        matriz_b = Sucursal.objects.create(empresa=otra_empresa, codigo="B", nombre="B")
+        otra_sucursal = Sucursal.objects.create(empresa=self.empresa, codigo="NTE", nombre="Norte")
+        casos = list(self._casos())
+        packing_id = next(body["packing"] for url, _, body in casos if "despachos" in url)
+        codigos = ("C-WMS-PACKING", "C-WMS-ENVIO")
+        antes = self._escrito()
+        for user in (
+            _usuario_wms(otra_empresa, matriz_b, "empresa-b", *codigos),
+            _usuario_wms(otra_empresa, matriz_b, "super-b", is_superuser=True),
+            _usuario_wms(self.empresa, otra_sucursal, "sucursal-nte", *codigos),
+        ):
+            api = _api_de(user)
+            for recurso, lista, params in (
+                ("packings", "pickings", {"picking": self.picking.pk}),
+                ("despachos", "packings", {"packing": packing_id}),
+            ):
+                with self.subTest(user=user.username, recurso=recurso):
+                    url = f"{self.BASE}/{recurso}/onboarding/"
+                    self.assertEqual(api.get(url).json()[lista], [])
+                    self.assertEqual(api.get(url, params).status_code, 400)
+            for url, _, body in casos:
+                with self.subTest(user=user.username, url=url):
+                    self.assertEqual(api.post(url, body, format="json").status_code, 400)
+        self.assertEqual(self._escrito(), antes)
+
+        # En su sucursal, el mismo código sí ofrece el picking y el packing.
+        api = _api_de(self._usuario("sucursal-mtz", *codigos))
+        pickings = api.get(f"{self.BASE}/packings/onboarding/").json()["pickings"]
+        self.assertEqual([p["id"] for p in pickings], [self.picking.pk])
+        packings = api.get(f"{self.BASE}/despachos/onboarding/").json()["packings"]
+        self.assertIn(packing_id, [p["id"] for p in packings])
 
 
 class _ListadoWmsEC986Mixin:
