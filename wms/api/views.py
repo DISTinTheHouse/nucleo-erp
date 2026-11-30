@@ -515,8 +515,8 @@ class PackingViewSet(ExportacionArchivoMixin, _ReleerAltaMixin, mixins.ListModel
 
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
+        _exigir_codigo(request, CODIGO_WMS_PACKING_ALTA)
         if request.method == "GET":
-            _exigir_codigo(request, CODIGO_WMS_PACKING_ALTA)
             picking_id = request.query_params.get("picking") or request.query_params.get(
                 "picking_id"
             )
@@ -532,6 +532,7 @@ class PackingViewSet(ExportacionArchivoMixin, _ReleerAltaMixin, mixins.ListModel
         return Response(PackingSerializer(self._releer(packing_instance)).data, status=status.HTTP_201_CREATED)
 
     def create(self, request):
+        _exigir_codigo(request, CODIGO_WMS_PACKING_ALTA)
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         packing_instance = PackingService.handle_store(serializer.validated_data, request.user)
@@ -682,8 +683,8 @@ class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveMo
 
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
+        _exigir_codigo(request, CODIGO_WMS_ENVIO_ALTA)
         if request.method == "GET":
-            _exigir_codigo(request, CODIGO_WMS_ENVIO_ALTA)
             packing_id = request.query_params.get("packing") or request.query_params.get(
                 "packing_id"
             )
@@ -699,6 +700,7 @@ class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveMo
         return Response(DespachoSerializer(self._releer(despacho_instance)).data, status=status.HTTP_201_CREATED)
 
     def create(self, request):
+        _exigir_codigo(request, CODIGO_WMS_ENVIO_ALTA)
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         despacho_instance = DespachoService.handle_store(serializer.validated_data, request.user)
