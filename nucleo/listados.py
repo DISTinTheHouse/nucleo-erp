@@ -128,6 +128,34 @@ class OrdenamientoNullsAlFinal(OrdenamientoEstableFilter):
         return F(nombre).desc(nulls_last=True) if campo.startswith("-") else F(nombre).asc(nulls_last=True)
 
 
+class OrdenamientoPorColumnas(OrdenamientoNullsAlFinal):
+    """``OrdenamientoNullsAlFinal`` con los nombres de columna del front (EC-986):
+    ``rutas`` (``{columna: ruta del ORM o anotación}``) traduce la lista blanca de la
+    vista, y ``anotaciones`` (``{alias: expresión}``) se agregan sólo cuando el orden
+    las pide."""
+
+    rutas = {}
+    anotaciones = {}
+
+    def get_ordering(self, request, queryset, view):
+        ordering = super().get_ordering(request, queryset, view)
+        if not ordering:
+            return ordering
+        signos = {}
+        for campo in ordering:
+            nombre = campo.lstrip("-")
+            # Manda la primera aparición de cada ruta; repetirla no ordena nada.
+            signos.setdefault(self.rutas.get(nombre, nombre), "-" if campo.startswith("-") else "")
+        return [f"{signo}{ruta}" for ruta, signo in signos.items()]
+
+    def filter_queryset(self, request, queryset, view):
+        pedidas = {campo.lstrip("-") for campo in self.get_ordering(request, queryset, view) or ()}
+        anotaciones = {alias: expr for alias, expr in self.anotaciones.items() if alias in pedidas}
+        if anotaciones:
+            queryset = queryset.annotate(**anotaciones)
+        return super().filter_queryset(request, queryset, view)
+
+
 def _admite_null(modelo, ruta):
     """``True`` si ``ruta`` (``campo`` o ``fk__campo``) puede valer NULL en la
     consulta: algún campo del camino es ``null=True`` (las relaciones inversas
