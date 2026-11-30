@@ -6594,12 +6594,65 @@ Lectura (list, retrieve y respuesta del alta): `cajas = [{id, numero, peso, larg
 ### 3) Listar Packings
 
 - **Endpoint**: `GET /api/v1/wms/packings/`
-- **Descripción**: devuelve los packings visibles para la empresa y sucursales del usuario autenticado.
+- **Descripción**: devuelve los packings visibles para la empresa y sucursales del usuario autenticado, el más reciente primero (`-created_at`, `-id`).
+- **Permiso (EC-986)**: `R-WMS-PACKING`, el código de `/wms/packing` en el frontend (`R-WMS` solo abre el módulo). Superusuario y admin de empresa pasan siempre; sin el código → `403`.
+- **Sin parámetros**: arreglo completo, cada fila con la forma del detalle (`packing_detalle` y `cajas` anidados), como siempre.
+- **Modo servidor (EC-986, `wms/api/packings_listado.py`; mismo mecanismo que pickings)**, combinables entre sí:
+  - `vista=lista`: filas ligeras. Otro valor se ignora.
+  - `limit` (máx. 500) y `offset`: responde `{count, next, previous, results}`; `count` cuenta el conjunto filtrado. Sin `limit`, arreglo. `limit` u `offset` inválidos → `400`. **`vista` y `limit` no dependen uno del otro**: `vista=lista` sin `limit` es el arreglo completo de filas ligeras, y `limit` sin `vista` pagina filas completas.
+  - `search`: contiene, en el folio del packing, del surtido (`picking_folio`) o del pedido, o en `operador_nombre` (el correo solo cuenta si el operador no tiene nombre). Varias palabras: cada una debe coincidir en algún campo.
+  - `ordering`: `id`, `folio`, `picking_folio`, `pedido_folio`, `estado`, `numero_cajas`, `operador_nombre`, `created_at`; `-` para descendente y varios separados por coma. Los nulos van al final en ambas direcciones y el desempate es `id` en la dirección del primer campo (se acepta `-id` explícito). Un campo fuera de la lista se ignora; antes, `ordering=packing_detalle` repetía el packing por cada renglón.
+- **Costo**: con `vista=lista`, 1 consulta, o 2 con `limit`; la fila completa sigue en 3 (4 con `limit`). Un usuario que no es superusuario ni admin suma 1, la de sus permisos.
+
+Fila de `vista=lista` (mismos nombres y valores que el detalle, más `piezas`):
+
+```json
+{
+  "id": 7,
+  "folio": "PACK-000007",
+  "picking_folio": "PICK-000014",
+  "pedido": 120,
+  "pedido_folio": "PED-000120",
+  "pedido_vinculado": {
+    "id": 120,
+    "folio": "PED-000120",
+    "cliente": {"id": 9, "nombre": "Cliente", "razon_social": "Cliente SA de CV", "rfc": "CLI010101AAA"}
+  },
+  "estado": "PENDIENTE",
+  "numero_cajas": 2,
+  "peso_total": "10.125",
+  "piezas": 7.5,
+  "operador_nombre": "Ana López",
+  "created_at": "2026-11-30T08:06:14.744925-06:00"
+}
+```
+
+- `piezas` (número): Σ `cantidad_empacada` de todos los renglones, también en los packings cancelados. `peso_total` sigue siendo decimal como texto.
+
+### 3.1) KPIs de Embarque (EC-986)
+
+- **Endpoint**: `GET /api/v1/wms/packings/kpis/`
+- **Permiso**: `R-WMS-PACKING`.
+- **Descripción**: las tarjetas de Embarque sobre **todo lo visible** para el usuario (mismo alcance que el listado), sin los packings `CANCELADO`. No recibe parámetros: `search`, `limit`, `offset`, `ordering` y `vista` se ignoran. Una consulta (más la de permisos).
+
+```json
+{
+  "generado_en": "2026-11-30T14:06:15.905267Z",
+  "total_lineas_empacadas": 7,
+  "total_cajas": 6,
+  "peso_total": "12.625"
+}
+```
+
+- `total_lineas_empacadas`: renglones con `cantidad_empacada > 0`, sea cual sea el estado del renglón.
+- `total_cajas`: Σ `numero_cajas` del encabezado (no cuenta los registros de caja).
+- `peso_total`: Σ `peso_total` del encabezado, decimal como texto (`"0.000"` sin packings).
 
 ### 4) Detalle de Packing
 
 - **Endpoint**: `GET /api/v1/wms/packings/{id}/`
-- **Descripción**: devuelve encabezado y `packing_detalle` del empaque registrado. El listado y el alta responden la misma forma.
+- **Descripción**: devuelve encabezado y `packing_detalle` del empaque registrado. El alta y el listado sin `vista=lista` responden la misma forma. Los parámetros del listado no lo afectan.
+- **Permiso (EC-986)**: `R-WMS-PACKING` o cualquiera de los códigos de `/orders/[id]` (`CODIGOS_PEDIDO_NEUTRO`, p. ej. `R-CRM-PEDIDOS` o `R-COMPRAS-OC`): el detalle también se abre desde los documentos del pedido. `packings/{id}/pdf/` y `packings/onboarding/` (GET) no piden código.
 - **Alcance (EC-882)**: la empresa activa (`user.empresa`), superusuario incluido; dentro de ella el superusuario y el admin ven todas las sucursales y el resto `sucursales_permitidas()`. Otra empresa → `404` en el detalle, `[]` en el listado.
 - **Cliente (EC-882)**: `pedido_vinculado: {id, folio, cliente: {id, nombre, razon_social, rfc}}`, la misma forma y regla que en los detalles de OP, OB, OR y OCM (EC-880): el cliente sale en bloque de la foto que guarda el pedido o, sin foto, del cliente vivo. `pedido` y `pedido_folio` no cambian.
 - **Renglones (EC-882)**: cada renglón se lee de su `picking_detalle`, con la misma regla que picking: `sku`, `color_id`/`color_nombre` y `talla_id`/`talla_nombre` salen siempre de la misma variante, la surtida en la línea: su `producto_variante` (catálogo) o, si no tiene, su `variante_produccion` (muestra, con su propio SKU, color y talla). Nunca de la variante que hoy tenga la talla del pedido: editar el pedido después del picking no cambia el renglón. Si esa variante no trae talla, `talla_*` va en `null`. Sólo cuando la línea no tiene ninguna de las dos variantes, `talla_*` sale de la talla del pedido (`pedido_detalle_talla.talla`) y `sku`/`color_*` van en `null`. `sku_muestra` es siempre el SKU de la muestra: en una línea de muestra es igual a `sku`; si la línea tiene las dos variantes, `sku` es el de catálogo (lo surtido) y `sku_muestra` el de la muestra, y pueden diferir. `producto_nombre` es el nombre del producto o, sin producto, el de la muestra; en una línea de muestra `producto`, `producto_variante` y `producto_variante_nombre` vienen en `null`. Agrega además `variante_produccion` (id). `talla_id` viaja siempre (antes se omitía si faltaba la talla del pedido).
@@ -6840,12 +6893,84 @@ Lectura (list, retrieve y respuesta del alta): `cajas = [{id, numero, peso, larg
 ### 3) Listar Despachos
 
 - **Endpoint**: `GET /api/v1/wms/despachos/`
-- **Descripción**: devuelve los despachos visibles para la empresa y sucursales del usuario autenticado.
+- **Descripción**: devuelve los despachos visibles para la empresa y sucursales del usuario autenticado, primero los del packing más reciente (`-packing.created_at`, `-id`).
+- **Permiso (EC-986)**: `R-WMS-ENVIO`, el código de `/wms/shipping` en el frontend (`R-WMS` solo abre el módulo). Superusuario y admin de empresa pasan siempre; sin el código → `403`.
+- **Alcance**: la empresa activa (`user.empresa`), superusuario incluido; dentro de ella el superusuario y el admin ven todas las sucursales y el resto `sucursales_permitidas()`, por la sucursal del packing. Fuera de alcance → `[]` en el listado, `404` en el detalle.
+- **Sin parámetros**: arreglo completo, cada fila con la forma del detalle (`despacho_detalle` anidado), como siempre.
+- **Modo servidor (EC-986, `wms/api/despachos_listado.py`; mismo mecanismo que pickings)**, combinables entre sí:
+  - `vista=lista`: filas ligeras. Otro valor se ignora.
+  - `limit` (máx. 500) y `offset`: responde `{count, next, previous, results}`; `count` cuenta el conjunto filtrado. Sin `limit`, arreglo. `limit` u `offset` inválidos → `400`. **`vista` y `limit` no dependen uno del otro.**
+  - `search`: contiene, en el folio del packing o del pedido, el nombre actual del cliente, la guía, la etiqueta de transporte o el nombre del chofer. Varias palabras: cada una debe coincidir en algún campo.
+  - `ordering`: `id`, `packing_folio`, `fecha_creacion`, `cliente` (por `"{pedido_folio} {cliente_nombre}"`), `transporte` (por `"{etiqueta} {chofer_nombre}"`), `guia` y `contenido` (por `piezas`, incluidos los cancelados); `-` para descendente y varios separados por coma. Los nulos van al final en ambas direcciones y el desempate es `id` en la dirección del primer campo (se acepta `-id` explícito). Un campo fuera de la lista se ignora; antes, `ordering=despacho_detalle` repetía el despacho por cada renglón.
+- **Costo**: con `vista=lista`, 1 consulta, o 2 con `limit`; la fila completa sigue en 2 (3 con `limit`). Un usuario que no es superusuario ni admin suma 1, la de sus permisos (las sucursales ya no cuestan una aparte).
+
+**Etiqueta de transporte** (búsqueda y orden) y su valor en `transporte` (filtro y opciones); gana la primera que se cumple:
+
+| Caso | Etiqueta | Valor |
+|---|---|---|
+| `tipo_envio = LOCAL` | `Local` | `LOCAL` |
+| Con `paqueteria` | su `paqueteria_display` | su código (`ESTAFETA`, `FEDEX`, `DHL`, `PAQUETEXPRESS`, `UPS`, `99MINUTOS`, `OTRA`) |
+| Sin paquetería y con guía | `Paquetería` | `PAQUETERIA` |
+| Lo demás | `Sin dato` | `SIN_DATO` |
+
+**Filtros** (solo en el listado; no afectan el detalle ni las acciones). Vacío = sin filtro; en los nuevos, un valor inválido → `400 {"<filtro>": ...}`:
+
+| Parámetro | Regla |
+|---|---|
+| `estado` | `ACTIVO` o `CANCELADO`; otro valor se ignora. Un entregado sigue `ACTIVO` |
+| `entregado` | `true`/`false`: con o sin `fecha_entrega`; otro valor → `400` |
+| `mes` | `AAAA-MM`: mes de `fecha_creacion` en hora de México. Sin fecha, no entra en ningún mes |
+| `cliente` | Id del cliente del pedido |
+| `transporte` | Uno o varios valores de la tabla anterior, separados por coma (mayúsculas) |
+| `con_guia` | `true`/`false`: la guía tiene texto o no (los espacios no cuentan) |
+| `piezas_min`, `piezas_max` | Mínimo **inclusivo** y máximo **exclusivo**, hasta 4 decimales. Con cualquiera de los dos no salen los cancelados |
+
+Fila de `vista=lista` (mismos nombres y valores que el detalle, más `piezas`, `lineas` y `cajas`):
+
+```json
+{
+  "id": 54,
+  "estado": "ACTIVO",
+  "packing_folio": "PACK-000007",
+  "fecha_entrega": null,
+  "fecha_creacion": "2026-11-30T08:06:14.744925-06:00",
+  "usuario_nombre": "Ana López",
+  "pedido": 120,
+  "pedido_folio": "PED-000120",
+  "cliente_nombre": "Cliente",
+  "tipo_envio": "PAQUETERIA",
+  "paqueteria_display": "FedEx",
+  "guia": "GUIA-77",
+  "chofer_nombre": null,
+  "piezas": 51.0,
+  "lineas": 3,
+  "cajas": 2
+}
+```
+
+- `piezas` (número): Σ `cantidad_empacada` de los renglones; `lineas`: cuántos renglones; `cajas`: `caja_numero` distintos, sin contar los renglones sin caja. Un despacho cancelado conserva sus totales.
+
+### 3.1) Opciones de los filtros de Envíos (EC-986)
+
+- **Endpoint**: `GET /api/v1/wms/despachos/filtros/?estado=ACTIVO`
+- **Permiso**: `R-WMS-ENVIO`.
+- **Descripción**: los valores presentes en los despachos visibles con ese `estado` (sin él, o con otro valor, todos). Ignora los demás filtros, `search` y la paginación. Una consulta (más la de permisos).
+
+```json
+{
+  "mes": [{"value": "2026-11", "label": "Noviembre 2026"}],
+  "clientes": [{"id": 9, "nombre": "Cliente"}],
+  "transportes": [{"value": "FEDEX", "label": "FedEx"}, {"value": "SIN_DATO", "label": "Sin dato"}]
+}
+```
+
+- `mes`: el más reciente primero, en hora de México. `clientes`: uno por id (los homónimos salen por separado), con su nombre actual y en orden alfabético. `transportes`: por etiqueta.
 
 ### 4) Detalle de Despacho
 
 - **Endpoint**: `GET /api/v1/wms/despachos/{id}/`
-- **Descripción**: devuelve encabezado y `despacho_detalle` del despacho registrado.
+- **Descripción**: devuelve encabezado y `despacho_detalle` del despacho registrado. Los parámetros del listado no lo afectan.
+- **Permiso (EC-986)**: `R-WMS-ENVIO`. `despachos/onboarding/` (GET) no pide código.
 
 ---
 
