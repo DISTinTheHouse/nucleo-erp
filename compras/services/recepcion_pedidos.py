@@ -9,9 +9,16 @@
 El principal va primero. Quien llama trae en ``select_related``
 ``RELACIONES_PEDIDO``; aquí solo se consultan las dos tablas de varios pedidos
 (OC y OP), en bloque: dos consultas sin importar cuántas recepciones.
+
+``ligadas_a``, ``sin_pedido`` y ``pedidos_ligados`` son la misma regla en SQL
+(EC-1017): si cambia una, cambian las demás.
 """
+from django.db.models import Exists, OuterRef, Q
+from django.db.models.functions import Coalesce
+
 from compras.models import OrdenCompra
 from produccion.models import OrdenProduccionPedido
+from ventas.models import Pedido
 
 RELACIONES_PEDIDO = (
     "orden_compra__pedido", "op__pedido", "salida_maquila__ob__pedido", "salida_maquila__orden_r__pedido",
@@ -68,3 +75,41 @@ def pedidos_de_recepciones(recepciones):
                 lista.append({"id": pid, "folio": folio})
         out[r.pk] = lista
     return out
+
+
+# ``pedido_principal`` en SQL: mismos documentos y mismo orden. Se agrega con
+# ``qs.alias(**ALIAS_PEDIDO_PRINCIPAL)`` antes de ``ligadas_a`` o ``sin_pedido``.
+ALIAS_PEDIDO_PRINCIPAL = {"pedido_principal_id": Coalesce(*(f"{relacion}_id" for relacion in RELACIONES_PEDIDO))}
+
+
+def ligadas_a(pedidos):
+    """``Q`` de las recepciones ligadas a alguno de ``pedidos`` (ids o subconsulta de
+    ids), sea el principal u otro. Por subconsultas: no repite filas."""
+    return (
+        Q(pedido_principal_id__in=pedidos)
+        | Q(orden_compra__in=OrdenCompra.pedidos.through.objects.filter(pedido__in=pedidos).values("ordencompra"))
+        | Q(op__in=OrdenProduccionPedido.objects.filter(pedido__in=pedidos).values("op"))
+    )
+
+
+def sin_pedido():
+    """``Q`` de las recepciones sin ningún pedido ligado."""
+    de_oc = OrdenCompra.pedidos.through.objects.filter(ordencompra=OuterRef("orden_compra"))
+    de_op = OrdenProduccionPedido.objects.filter(op=OuterRef("op"))
+    return Q(pedido_principal_id__isnull=True) & ~Exists(de_oc) & ~Exists(de_op)
+
+
+def pedidos_ligados(recepciones):
+    """Pedidos ligados a alguna recepción del queryset ``recepciones``, sin repetir."""
+    recepciones = recepciones.order_by()
+    principales = (
+        recepciones.annotate(**ALIAS_PEDIDO_PRINCIPAL)
+        .filter(pedido_principal_id__isnull=False).values("pedido_principal_id")
+    )
+    de_oc = OrdenCompra.pedidos.through.objects.filter(
+        ordencompra__in=recepciones.filter(orden_compra__isnull=False).values("orden_compra")
+    ).values("pedido")
+    de_op = OrdenProduccionPedido.objects.filter(
+        op__in=recepciones.filter(op__isnull=False).values("op")
+    ).values("pedido")
+    return Pedido.objects.filter(pk__in=principales.union(de_oc, de_op))
