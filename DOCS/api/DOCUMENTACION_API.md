@@ -6817,6 +6817,7 @@ Lectura (list, retrieve y respuesta del alta): `cajas = [{id, numero, peso, larg
       "talla_nombre": "M",
       "color_id": 2,
       "color_nombre": "Negro",
+      "sku": "PDF-NEG-M",
       "ubicacion": null,
       "ubicacion_nombre": null,
       "caja": null,
@@ -6830,6 +6831,7 @@ Lectura (list, retrieve y respuesta del alta): `cajas = [{id, numero, peso, larg
 
 **Notas para Next.js**
 
+- `producto_nombre`, `sku`, `talla_*` y `color_*` de cada renglón salen de la variante surtida en su picking, con las mismas reglas que `packing_detalle` (#1498): la de catálogo (`producto_variante`) o, en una muestra, su `variante_produccion`. `talla_id` y `color_id` viajan siempre (en `null` si no hay).
 - El flujo recomendado es `GET /despachos/onboarding/` -> seleccionar `packing` -> seleccionar `envio` -> `POST /despachos/onboarding/`.
 - Si todavía no existe `envio`, frontend puede crear el `despacho` solo con `packing` + `despacho_detalle` y asociar el envío después en otro paso operativo.
 - El frontend no necesita recalcular si una línea ya fue despachada; el backend ya devuelve `ya_despachado` y `disponible_para_despacho`.
