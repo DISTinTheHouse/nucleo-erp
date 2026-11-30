@@ -34,13 +34,18 @@ def ve_clientes_sin_asignacion(user):
     return bool(getattr(user, "is_superuser", False) or getattr(user, "is_admin_empresa", False))
 
 
-def ve_cartera_de_todos(user):
+def ve_cartera_de_todos(user, permisos=None):
     """Facturación y cartera (CxC) de cualquier cliente de la empresa (EC-789): superusuario,
     admin de empresa y Contabilidad (``R-CONTABILIDAD`` o su departamento). Mesa de Control
-    ve todos los clientes, pero sus importes solo de los que tiene asignados."""
+    ve todos los clientes, pero sus importes solo de los que tiene asignados.
+
+    ``permisos``: los ya resueltos en la petición (``permisos_de_la_peticion``); así no se
+    repite la consulta que ``LecturaPorCodigo`` ya hizo (#1020)."""
     from nucleo.permisos import permisos_efectivos
 
-    if ve_clientes_sin_asignacion(user) or "R-CONTABILIDAD" in permisos_efectivos(user):
+    if ve_clientes_sin_asignacion(user):
+        return True
+    if "R-CONTABILIDAD" in (permisos if permisos is not None else permisos_efectivos(user)):
         return True
     # ``empresa_id`` y no ``empresa``: no hace falta cargar la empresa (#1025).
     empresa_id = getattr(user, "empresa_id", None)

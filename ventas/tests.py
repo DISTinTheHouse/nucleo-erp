@@ -5591,6 +5591,9 @@ class PedidoDocumentosTests(TestCase):
         cuenta = CuentaBancaria.objects.create(
             empresa=empresa, banco=Banco.objects.create(empresa=empresa, nombre="Banco"), moneda=self.moneda,
         )
+        # Con líneas, la sucursal del cobro es la de sus facturas (EC-874); sin ella
+        # solo lo veía quien no está acotado por sucursal (#1078).
+        extra.setdefault("sucursal", factura.sucursal)
         cobro = Cobro.objects.create(
             empresa=empresa, cliente=factura.cliente, cuenta_bancaria=cuenta, moneda=moneda,
             folio=self._siguiente("C"), **extra,
@@ -5712,7 +5715,8 @@ class PedidoDocumentosTests(TestCase):
         data = self._data(pedido, self._con_grants("conta@acme.test", "R-CONTABILIDAD"))
         self.assertEqual((len(data["facturas"]), len(data["cobros"])), (1, 1))
 
-        data = self._data(pedido, self._con_grants("op@acme.test", "R-PRODUCCION-OP"))
+        # ``op@acme.test`` ya es ``self.usuario`` (fixture de trazabilidad).
+        data = self._data(pedido, self._con_grants("produccion-op@acme.test", "R-PRODUCCION-OP"))
         self.assertEqual([s["id"] for s in data["salidas_maquila"]], [sm.pk])
         self.assertIsNone(data["salidas_maquila"][0]["total"])
 
@@ -5732,7 +5736,7 @@ class PedidoDocumentosTests(TestCase):
         un cobro con una línea de una factura de otra sucursal no se ve (#1078)."""
         from produccion.models import SalidaMaquila
 
-        otra = Sucursal.objects.create(empresa=self.empresa, codigo="MTY", nombre="MTY")
+        otra = Sucursal.objects.create(empresa=self.empresa, codigo="SLT", nombre="SLT")  # MTY es la del fixture
         pedido = self._pedido(lleva_bordado=True)
         sm = self._sm(pedido)
         sm_ajena = self._sm(pedido)
@@ -5821,7 +5825,8 @@ class PedidoDocumentosTests(TestCase):
     def test_total_de_sm_solo_con_permiso_de_costos(self):
         pedido = self._pedido(lleva_bordado=True)
         sm = self._sm(pedido)
-        sin = self._data(pedido, self.usuario)["salidas_maquila"]
+        # Sin ``R-PRODUCCION-OP`` la sección entera es null (#1243): aquí se mide el total.
+        sin = self._data(pedido, self._con_grants("op-sin-costos@acme.test", "R-PRODUCCION-OP"))["salidas_maquila"]
         self.assertEqual([s["id"] for s in sin], [sm.pk])
         self.assertIn("total", sin[0])
         self.assertIsNone(sin[0]["total"])

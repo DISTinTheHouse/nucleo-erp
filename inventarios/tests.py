@@ -1752,6 +1752,14 @@ class ExistenciasPorAlmacenTests(TestCase):
 REPORTE_EXISTENCIAS_PERIODO_URL = f"{EXISTENCIAS_URL}reporte-existencias-periodo/"
 REPORTE_MOVIMIENTOS_PERIODO_URL = f"{MOVIMIENTOS_URL}reporte-movimientos-periodo/"
 PERIODO_REPORTE = {"fecha_inicio": "2026-01-01", "fecha_final": "2026-06-30"}
+# Columna "Cantidad" del XLSX de movimientos: después de Origen, Folio y SKU (6d640bc2).
+COLUMNA_CANTIDAD_XLSX_MOVIMIENTOS = 8
+
+
+def _totales_resumen(resumen):
+    """Los tres totales de ``resumen``; desde 6d640bc2 trae también ``por_tipo``,
+    netos y desgloses, que estas pruebas no miden."""
+    return {k: resumen[k] for k in ("total_movimientos", "total_registros", "total_cantidad")}
 
 
 def _fecha_reporte(anio, mes, dia):
@@ -2082,7 +2090,9 @@ class ReporteMovimientosPeriodoTests(ReportesPeriodoBase):
         self.assertEqual(data["tipo_movimiento"], "ENTRADA")
         self.assertEqual(data["count"], 3)
         self.assertEqual({f["almacen_codigo"] for f in data["results"]}, {"acme-rp-PT"})
-        self.assertEqual(data["resumen"], {"total_movimientos": 3, "total_registros": 3, "total_cantidad": "14.0000"})
+        self.assertEqual(
+            _totales_resumen(data["resumen"]), {"total_movimientos": 3, "total_registros": 3, "total_cantidad": "14.0000"},
+        )
         self.assertEqual(data["results"][0]["usuario_nombre"], "Ana acme-rp")
 
     def test_entrada_sin_n_mas_1_por_almacen_del_documento(self):
@@ -2113,7 +2123,7 @@ class ReporteMovimientosPeriodoTests(ReportesPeriodoBase):
             {"tipo_movimiento": "ENTRADA", "almacen": self.a["almacen"].pk},
         ).json()
         self.assertEqual((data["count"], data["results"]), (0, []))
-        self.assertEqual(data["filtros"], {"almacen_id": self.a["almacen"].pk})
+        self.assertEqual(data["filtros"]["almacen_id"], self.a["almacen"].pk)
 
     # --- EC-820: transferencias sin ubicación y ``detalle.almacen`` --------------
 
@@ -2132,7 +2142,9 @@ class ReporteMovimientosPeriodoTests(ReportesPeriodoBase):
         self.assertEqual(filas, [("acme-rp-PT", "3.0000")])
         self.assertEqual(data["results"][0]["transferencia_folio"], "TR-RP-1")
         self.assertIsNone(data["results"][0]["ubicacion_id"])
-        self.assertEqual(data["resumen"], {"total_movimientos": 1, "total_registros": 1, "total_cantidad": "3.0000"})
+        self.assertEqual(
+            _totales_resumen(data["resumen"]), {"total_movimientos": 1, "total_registros": 1, "total_cantidad": "3.0000"},
+        )
         # Por origen y por destino: la fila sale con el almacén pedido.
         self.assertEqual(self._filas_mov(self.a["usuario"], "TRANSFERENCIA", almacen=self.a["almacen"].pk)[0], [("acme-rp-PT", "3.0000")])
         self.assertEqual(self._filas_mov(self.a["usuario"], "TRANSFERENCIA", almacen=apartados.pk)[0], [("acme-rp-AP", "3.0000")])
@@ -2285,7 +2297,10 @@ class ReporteMovimientosPeriodoTests(ReportesPeriodoBase):
         resp = self._get(self.a["usuario"], REPORTE_MOVIMIENTOS_PERIODO_URL, {"tipo_movimiento": "OTRO"})
         self.assertEqual(resp.status_code, 400)
         self.assertIn("tipo_movimiento", resp.json())
-        resp = self._get(self.a["usuario"], REPORTE_MOVIMIENTOS_PERIODO_URL)
+        # ``_get`` siempre manda el periodo: aquí la petición va sin tipo ni fechas.
+        client = APIClient()
+        client.force_authenticate(user=self.a["usuario"])
+        resp = client.get(REPORTE_MOVIMIENTOS_PERIODO_URL)
         self.assertEqual(resp.status_code, 400)
         self.assertIn("fecha_inicio", resp.json())
         resp = self._get(self.a["usuario"], REPORTE_MOVIMIENTOS_PERIODO_URL, {"tipo_movimiento": "SALIDA", "fecha_inicio": ""})
@@ -2347,9 +2362,12 @@ class ExportacionReportesPeriodoTests(ReportesPeriodoBase):
         resp = self._get(self.a["usuario"], REPORTE_MOVIMIENTOS_EXPORTAR_URL, {**params, "formato": "XLSX"})
         self.assertEqual((resp.status_code, resp["Content-Type"]), (200, CONTENT_TYPE_XLSX))
         encabezado, filas = self._tabla_xlsx(resp.content, "Fecha")
-        self.assertEqual(encabezado, ["Fecha", "Tipo", "Producto", "Almacén", "Ubicación", "Cantidad", "Costo Total", "Usuario"])
+        self.assertEqual(encabezado, [
+            "Fecha", "Tipo", "Producto", "Almacén", "Ubicación", "Origen", "Folio", "SKU",
+            "Cantidad", "Costo Total", "Usuario",
+        ])
         self.assertEqual(len(filas), 2)
-        self.assertEqual([f[5] for f in filas], [2, 10])
+        self.assertEqual([f[COLUMNA_CANTIDAD_XLSX_MOVIMIENTOS] for f in filas], [2, 10])
         # Hora de México, sin zona (Excel no la guarda): 18:00 UTC = 12:00.
         self.assertEqual(filas[-1][0], datetime(2026, 2, 1, 12, 0))
 
@@ -2361,9 +2379,16 @@ class ExportacionReportesPeriodoTests(ReportesPeriodoBase):
         self._movimiento(a, "SALIDA", cantidad="7")  # sin almacén: fuera
         self._transferencia(self.b, self.b["almacen"], self.b["almacen_norte"], folio="TR-RP-EXP-B")
         for tipo, esperado in (("TRANSFERENCIA", [4]), ("SALIDA", [6])):
+            json_filas = self._get(a["usuario"], REPORTE_MOVIMIENTOS_PERIODO_URL, {"tipo_movimiento": tipo}).json()["results"]
+            self.assertEqual([Decimal(f["cantidad"]) for f in json_filas], esperado, tipo)
             resp = self._get(a["usuario"], REPORTE_MOVIMIENTOS_EXPORTAR_URL, {"tipo_movimiento": tipo, "formato": "xlsx"})
             _, filas = self._tabla_xlsx(resp.content, "Fecha")
-            self.assertEqual([f[5] for f in filas], esperado, tipo)
+            # El XLSX lleva ``cantidad_signed`` del JSON: sin filtro de almacén una
+            # transferencia vale 0 (no entra al neto, 09c752c5) y una salida resta.
+            self.assertEqual(
+                [f[COLUMNA_CANTIDAD_XLSX_MOVIMIENTOS] for f in filas],
+                [Decimal(f["cantidad_signed"]) for f in json_filas], tipo,
+            )
             self.assertEqual({f[3] for f in filas}, {"PRODUCTO TERMINADO acme-rp"}, tipo)
             texto = self._texto_pdf(self._get(a["usuario"], REPORTE_MOVIMIENTOS_EXPORTAR_URL, {"tipo_movimiento": tipo}).content)
             # El PDF parte el nombre del almacén en dos líneas.
@@ -2375,7 +2400,8 @@ class ExportacionReportesPeriodoTests(ReportesPeriodoBase):
         casos = (
             (REPORTE_EXISTENCIAS_EXPORTAR_URL, REPORTE_EXISTENCIAS_PERIODO_URL, {"fecha_inicio": ""}),
             (REPORTE_EXISTENCIAS_EXPORTAR_URL, REPORTE_EXISTENCIAS_PERIODO_URL, {"fecha_final": "2025-01-01"}),
-            (REPORTE_MOVIMIENTOS_EXPORTAR_URL, REPORTE_MOVIMIENTOS_PERIODO_URL, {}),
+            # Sin tipo ya no es 400 (son los cuatro, 6d640bc2); un tipo desconocido sí.
+            (REPORTE_MOVIMIENTOS_EXPORTAR_URL, REPORTE_MOVIMIENTOS_PERIODO_URL, {"tipo_movimiento": "OTRO"}),
             (REPORTE_MOVIMIENTOS_EXPORTAR_URL, REPORTE_MOVIMIENTOS_PERIODO_URL, {"tipo_movimiento": "SALIDA", "fecha_final": ""}),
         )
         for exportar, json_url, params in casos:
@@ -2679,7 +2705,7 @@ class PermisoYValidacionReportesPeriodoTests(ReportesPeriodoBase):
                 self.assertEqual(resp.status_code, 200, (url, almacen))
                 data = resp.json()
                 self.assertEqual((data["count"], data["results"]), (0, []), (url, almacen))
-                self.assertEqual(data["filtros"], {"almacen_id": almacen}, (url, almacen))
+                self.assertEqual(data["filtros"]["almacen_id"], almacen, (url, almacen))
             # El archivo también sale vacío, en los dos formatos.
             for url, extra, encabezado, vacio in (
                 (REPORTE_EXISTENCIAS_EXPORTAR_URL, {}, "SKU", "Sin existencias en el periodo."),

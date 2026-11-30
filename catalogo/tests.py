@@ -1804,6 +1804,14 @@ class ProductoCategoriaListadoTests(CatalogoSelectorBase):
         cls.p_industrial = Producto.objects.create(
             empresa=cls.empresa_a, nombre="Overol", codigo="OV001", categoria_producto=cls.cat_industrial,
         )
+        # Alta y onboarding exigen C-PRODUCCION-OP o C-CONFIGURACION (a1901444); aquí
+        # se miden los campos de la respuesta, no ese permiso.
+        from seguridad.models import Permiso, UsuarioPermiso
+
+        permiso, _ = Permiso.objects.get_or_create(clave="C-CONFIGURACION", defaults={"nombre": "C-CONFIGURACION"})
+        UsuarioPermiso.objects.create(
+            usuario=cls.user_a, permiso=permiso, tipo=UsuarioPermiso.TIPO_GRANT, empresa=cls.empresa_a,
+        )
 
     def _filas(self, user=None, **params):
         data = self._ok(PRODUCTOS_URL, user, **params)

@@ -41,7 +41,7 @@ from finanzas.services.facturama.client import FacturamaClient
 from finanzas.services.facturama.exceptions import FacturamaAPIException
 from terceros.scope import clientes_base, clientes_con_cartera_visible, clientes_visibles, ve_cartera_de_todos
 import logging
-from nucleo.permisos import CODIGOS_CLIENTES, CODIGOS_PEDIDO_NEUTRO, LecturaPorCodigo
+from nucleo.permisos import CODIGOS_CLIENTES, CODIGOS_PEDIDO_NEUTRO, LecturaPorCodigo, permisos_de_la_peticion
 
 logger = logging.getLogger(__name__)
 
@@ -171,7 +171,9 @@ class ClienteViewSet(viewsets.ModelViewSet):
         # Las claves de departamento ya las consultó el alcance (``clientes_visibles``)
         # y quedaron guardadas en el usuario: no se consultan dos veces.
         ver_importes = puede_ver_contabilidad(self.request.user)
-        ver_cartera = ve_cartera_de_todos(self.request.user) or cliente.vendedores.filter(
+        ver_cartera = ve_cartera_de_todos(
+            self.request.user, permisos_de_la_peticion(self.request)
+        ) or cliente.vendedores.filter(
             id=self.request.user.id
         ).exists()
 
@@ -304,7 +306,7 @@ class ClienteViewSet(viewsets.ModelViewSet):
         # toda la empresa. Import local: ver nota en ``_resumen_comercial``.
         clientes_qs = clientes_visibles(clientes_base(), user)
         # Facturación y cartera (EC-789): Contabilidad, de todos; el resto, de sus clientes.
-        ve_todos = ve_cartera_de_todos(user)
+        ve_todos = ve_cartera_de_todos(user, permisos_de_la_peticion(request))
         con_importes = clientes_con_cartera_visible(clientes_qs, user, ve_todos)
         data = {
             "generado_en": timezone.now(),
