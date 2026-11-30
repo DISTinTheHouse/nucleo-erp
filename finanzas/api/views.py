@@ -91,6 +91,7 @@ from finanzas.api.serializers import (
     FacturaProveedorSerializer,
     MovimientoBancarioSerializer,
     NotaCreditoLecturaSerializer,
+    NotaCreditoListSerializer,
     NotaCreditoSerializer,
     PagoLecturaSerializer,
     PagoSerializer,
@@ -2796,6 +2797,11 @@ class NotaCreditoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
     # Crear, editar, borrar, emitir y cancelar mueven la CxC y la póliza (#752).
     mensaje_sin_permiso_escritura = "No tienes permiso para registrar o cancelar notas de crédito."
 
+    def get_serializer_class(self):
+        if self.action == "list":
+            return NotaCreditoListSerializer
+        return super().get_serializer_class()
+
     def get_queryset(self):
         user = self.request.user
         empresa = getattr(user, "empresa", None)
@@ -2806,6 +2812,8 @@ class NotaCreditoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
             return NotaCredito.objects.none()
         qs = NotaCredito.objects.filter(factura__empresa=empresa)
         qs = por_sucursal(qs, user, "factura__sucursal")
+        if self.action == "list":
+            qs = anotar_vendedor(qs, prefijo="factura__")
         if vendedor_id is not None:
             qs = filtrar_por_vendedor(qs, vendedor_id, prefijo="factura__")
         if self._es_lectura():

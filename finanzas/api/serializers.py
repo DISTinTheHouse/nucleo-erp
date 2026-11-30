@@ -126,6 +126,20 @@ class ResponsableFacturaProveedorMixin(serializers.Serializer):
         return nombre_para_mostrar_usuario(responsable_de_factura_proveedor(self.factura_del_responsable(obj)))
 
 
+class VendedorAnotadoMixin(serializers.Serializer):
+    """``vendedor`` y ``vendedor_nombre``, de solo lectura, de una factura o de un documento
+    que cuelga de ella (EC-1014, EC-1016). Su queryset pasa por ``anotar_vendedor``."""
+
+    vendedor = serializers.SerializerMethodField()
+    vendedor_nombre = serializers.SerializerMethodField()
+
+    def get_vendedor(self, obj) -> int | None:
+        return vendedor_anotado(obj)[0]
+
+    def get_vendedor_nombre(self, obj) -> str | None:
+        return vendedor_anotado(obj)[1]
+
+
 # Bodies de las cancelaciones (#1399). Solo documentan el esquema OpenAPI: la vista
 # lee ``motivo`` con ``cancelacion_auditoria.motivo_requerido`` y ``motivo_sat`` con
 # ``FacturaTimbradoService``, que validan lo mismo.
@@ -356,7 +370,7 @@ class CuentaPorCobrarSerializer(serializers.ModelSerializer):
         return attrs
 
 
-class CuentaPorCobrarListSerializer(CuentaPorCobrarSerializer):
+class CuentaPorCobrarListSerializer(VendedorAnotadoMixin, CuentaPorCobrarSerializer):
     """``GET /cuentas-por-cobrar/`` (EC-1014): la CxC más importes, UUID del CFDI y
     vendedor de su factura. Solo el listado: el detalle ya trae la factura anidada y
     las escrituras no cambian. ``CuentaPorCobrarViewSet`` anota y une lo necesario."""
@@ -368,8 +382,6 @@ class CuentaPorCobrarListSerializer(CuentaPorCobrarSerializer):
     impuestos = serializers.DecimalField(
         source="factura.impuestos", max_digits=18, decimal_places=2, read_only=True, allow_null=True)
     factura_cfdi_uuid = serializers.CharField(source="factura.cfdi_uuid", read_only=True, allow_null=True)
-    vendedor = serializers.SerializerMethodField()
-    vendedor_nombre = serializers.SerializerMethodField()
 
     class Meta(CuentaPorCobrarSerializer.Meta):
         fields = CuentaPorCobrarSerializer.Meta.fields + [
@@ -379,12 +391,6 @@ class CuentaPorCobrarListSerializer(CuentaPorCobrarSerializer):
             "vendedor",
             "vendedor_nombre",
         ]
-
-    def get_vendedor(self, obj) -> int | None:
-        return vendedor_anotado(obj)[0]
-
-    def get_vendedor_nombre(self, obj) -> str | None:
-        return vendedor_anotado(obj)[1]
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
@@ -600,7 +606,7 @@ class FacturaRetrieveSerializer(FacturaSerializer):
         return data
 
 
-class FacturaListSerializer(serializers.ModelSerializer):
+class FacturaListSerializer(VendedorAnotadoMixin, serializers.ModelSerializer):
     """Serializer minimalista para el LISTADO de facturas.
 
     Campos planos de la tabla del frontend, sin ``factura_detalles``: los
@@ -612,16 +618,8 @@ class FacturaListSerializer(serializers.ModelSerializer):
     pedido_folio = serializers.CharField(source='pedido.folio', read_only=True, default=None)
     cliente_nombre = serializers.CharField(source='cliente.nombre', read_only=True)
     moneda_nombre = serializers.CharField(source='moneda.codigo_iso', read_only=True)
-    vendedor = serializers.SerializerMethodField()
-    vendedor_nombre = serializers.SerializerMethodField()
     cantidad = serializers.SerializerMethodField()
     precio_unitario = serializers.SerializerMethodField()
-
-    def get_vendedor(self, obj) -> int | None:
-        return vendedor_anotado(obj)[0]
-
-    def get_vendedor_nombre(self, obj) -> str | None:
-        return vendedor_anotado(obj)[1]
 
     def get_cantidad(self, obj) -> int:
         """Total de piezas facturadas."""
@@ -1732,6 +1730,11 @@ class NotaCreditoLecturaSerializer(NotaCreditoSerializer):
         source="factura.tipo_cambio_mxn", max_digits=18, decimal_places=6, read_only=True, allow_null=True
     )
     factura_uuid = serializers.CharField(source="factura.cfdi_uuid", read_only=True, default=None)
+
+
+class NotaCreditoListSerializer(VendedorAnotadoMixin, NotaCreditoLecturaSerializer):
+    """``GET /notas-credito/`` (EC-1016): la lectura más el vendedor de su factura. El
+    detalle y las escrituras no cambian."""
 
 
 class AlertaMoraSerializer(serializers.ModelSerializer):
