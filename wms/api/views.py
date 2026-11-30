@@ -707,12 +707,13 @@ class DespachoViewSet(
             if entregado not in {"true", "false"}:
                 raise ValidationError({"entregado": "Usa true o false."})
             qs = qs.filter(fecha_entrega__isnull=entregado == "false")
+        if not (getattr(user, "is_superuser", False) or getattr(user, "is_admin_empresa", False)):
+            # ``sucursales_permitidas()`` como subconsulta, sin un viaje aparte a la BD.
+            qs = qs.filter(sucursales_permitidas_q(user, "packing__sucursal_id"))
+        # Después del alcance: el filtro de piezas sólo suma los despachos visibles.
         if self.action == "list":
             qs = despachos_listado.filtrar(self.request, qs)
-        if getattr(user, "is_superuser", False) or getattr(user, "is_admin_empresa", False):
-            return qs
-        # ``sucursales_permitidas()`` como subconsulta, sin un viaje aparte a la BD.
-        return qs.filter(sucursales_permitidas_q(user, "packing__sucursal_id"))
+        return qs
 
     def get_serializer_class(self):
         if self.action in {"create", "onboarding"} and self.request.method == "POST":

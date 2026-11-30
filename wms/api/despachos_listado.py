@@ -237,14 +237,17 @@ def _filtrar_piezas(qs, minimo, maximo):
 
     Un despacho sin renglones (0 piezas) no sale en los grupos: si el 0 entra en el
     rango, se excluyen los que quedan fuera en vez de incluir los que quedan dentro.
-    Los grupos no llevan alcance: sólo acotan ``qs``, que ya lo trae."""
+
+    Sólo suma los despachos de ``qs``, que ya trae el alcance (empresa y sucursal) y los
+    demás filtros: sin eso leería los renglones de todas las empresas."""
     rango = Q()
     if minimo is not None:
         rango &= Q(suma__gte=minimo)
     if maximo is not None:
         rango &= Q(suma__lt=maximo)
     grupos = (
-        DespachoDetalle.objects.order_by().values("despacho")
+        DespachoDetalle.objects.filter(despacho__in=qs.order_by().values("pk"))
+        .order_by().values("despacho")
         .annotate(suma=Sum("packing_detalle__cantidad_empacada"))
     )
     if (minimo is None or minimo <= 0) and (maximo is None or maximo > 0):
@@ -254,7 +257,8 @@ def _filtrar_piezas(qs, minimo, maximo):
 
 def filtrar(request, qs):
     """Filtros de columna del listado: ``mes``, ``cliente``, ``transporte``, ``con_guia``,
-    ``piezas_min`` (inclusivo) y ``piezas_max`` (exclusivo). Inválidos → 400."""
+    ``piezas_min`` (inclusivo) y ``piezas_max`` (exclusivo). Inválidos → 400. ``qs`` ya
+    viene con el alcance aplicado (lo usa ``_filtrar_piezas``)."""
     mes = mes_param(request, "mes")
     if mes:
         anio, numero_mes = mes
