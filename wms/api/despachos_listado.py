@@ -231,6 +231,27 @@ def ligero(qs):
     )
 
 
+def _filtrar_piezas(qs, minimo, maximo):
+    """``minimo`` ≤ piezas < ``maximo`` con una sola suma agrupada por despacho
+    (``HAVING``): comparar cada extremo con ``PIEZAS`` repetía su subconsulta por fila.
+
+    Un despacho sin renglones (0 piezas) no sale en los grupos: si el 0 entra en el
+    rango, se excluyen los que quedan fuera en vez de incluir los que quedan dentro.
+    Los grupos no llevan alcance: sólo acotan ``qs``, que ya lo trae."""
+    rango = Q()
+    if minimo is not None:
+        rango &= Q(suma__gte=minimo)
+    if maximo is not None:
+        rango &= Q(suma__lt=maximo)
+    grupos = (
+        DespachoDetalle.objects.order_by().values("despacho")
+        .annotate(suma=Sum("packing_detalle__cantidad_empacada"))
+    )
+    if (minimo is None or minimo <= 0) and (maximo is None or maximo > 0):
+        return qs.exclude(pk__in=grupos.filter(~rango).values("despacho"))
+    return qs.filter(pk__in=grupos.filter(rango).values("despacho"))
+
+
 def filtrar(request, qs):
     """Filtros de columna del listado: ``mes``, ``cliente``, ``transporte``, ``con_guia``,
     ``piezas_min`` (inclusivo) y ``piezas_max`` (exclusivo). Inválidos → 400."""
@@ -258,11 +279,7 @@ def filtrar(request, qs):
     maximo = decimal_param(request, "piezas_max", PackingDetalle, "cantidad_empacada")
     if minimo is not None or maximo is not None:
         # Las piezas de un cancelado regresaron al almacén: no entra en ningún rango.
-        qs = qs.exclude(estado=Despacho.Estado.CANCELADO).annotate(piezas=PIEZAS)
-        if minimo is not None:
-            qs = qs.filter(piezas__gte=minimo)
-        if maximo is not None:
-            qs = qs.filter(piezas__lt=maximo)
+        qs = _filtrar_piezas(qs.exclude(estado=Despacho.Estado.CANCELADO), minimo, maximo)
     return qs
 
 
