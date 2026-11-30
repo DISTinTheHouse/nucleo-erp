@@ -3731,7 +3731,7 @@ No agregan consultas: el listado une cliente, cuenta y moneda y trae las líneas
 
 Los cobros aplicados del periodo, agrupados por el código de la moneda de la cuenta bancaria, legibles con `R-CONTABILIDAD-CXC`.
 
-- **Parámetros**: `fecha_inicio` / `fecha_fin` (`AAAA-MM-DD`; alias `fecha_desde` / `fecha_hasta`). Por omisión, del día 1 del mes en curso a hoy, igual que el dashboard. Fecha mal formada → `400 {"<parámetro>": "Usa el formato AAAA-MM-DD."}`, con la clave `fecha_inicio` / `fecha_fin` aunque llegue por su alias; `fecha_inicio` posterior a `fecha_fin` → `400 {"fecha_fin": "No puede ser anterior a fecha_inicio."}` (mismo mensaje que `reportes-contables/`). Sin `fecha_fin`, un `fecha_inicio` futuro también es rango invertido.
+- **Parámetros**: `fecha_inicio` / `fecha_fin` (solo `AAAA-MM-DD`; alias `fecha_desde` / `fecha_hasta`, que solo se leen si el nombre principal va vacío o con solo espacios). Por omisión, del día 1 del mes en curso a hoy, igual que el dashboard. Fecha mal formada → `400 {"<parámetro>": "Usa el formato AAAA-MM-DD."}`, con la clave `fecha_inicio` / `fecha_fin` aunque llegue por su alias; `fecha_inicio` posterior a `fecha_fin` → `400 {"fecha_fin": "No puede ser anterior a fecha_inicio."}` (mismo mensaje que `reportes-contables/`). Sin `fecha_fin`, un `fecha_inicio` futuro también es rango invertido.
 - **Mismas reglas en `dashboard/`** (EC-849): sus fechas se validan igual (alias, valores por omisión y los mismos `400`), y `moneda_id` (alias `moneda`) que no es un entero no negativo → `400 {"moneda_id": "Debe ser un entero válido."}`. Antes esos casos daban `500` y el rango invertido `200`. En ambos endpoints los parámetros se validan antes de mirar la empresa, así que los `400` aplican también sin empresa.
 - **Empresa** (EC-849): siempre la empresa activa del usuario, superusuario incluido. `empresa_id` / `empresa` ya no se leen (se ignoran, sin `400`): aquí, en `dashboard/`, en `reportes-contables/` y en `POST alertas-mora/generar/` (ni en el body ni en el query). Sin empresa activa, `cobros/resumen/` responde `200` con `por_moneda: []` y `dashboard/` `200` con su forma de siempre en cero (`cantidad`/`total_documentos` en `0`, montos en `"0.00"`, `top_clientes`, `top_proveedores`, `cuentas` y `saldos_por_moneda` vacíos, `por_dia: {}`, `alertas_mora` en `0`); antes el dashboard daba `403`. `reportes-contables/` y `alertas-mora/generar/` siguen respondiendo `403` sin empresa.
 - **Respuesta**:
@@ -3896,7 +3896,8 @@ si la cuenta es de otra empresa, está de baja o es de agrupación.
 
 **Fechas (EC-1016).** Aplica a facturas, cuentas por cobrar, notas de crédito, pólizas, facturas de proveedor, cuentas por pagar, cobros, pagos y movimientos bancarios:
 
-- `fecha_inicio` y `fecha_fin` (alias `fecha_desde` y `fecha_hasta`), en formato `AAAA-MM-DD`. Son opcionales e incluyen ambos extremos. Vacías no filtran.
+- `fecha_inicio` y `fecha_fin` (alias `fecha_desde` y `fecha_hasta`), solo en formato `AAAA-MM-DD` (`20260101` o `2026-W01-1` → `400`). Son opcionales e incluyen ambos extremos. Vacías o con solo espacios no filtran.
+- `fecha_inicio` y `fecha_fin` tienen prioridad sobre su alias. El alias solo se lee, y se valida, si el nombre principal va vacío o con solo espacios.
 - Filtran por `fecha_emision`, salvo en pólizas y movimientos bancarios (`fecha`), cobros (`fecha_cobro`) y pagos (`fecha_pago`).
 - Fecha mal formada o inexistente → `400 {"fecha_inicio": "Usa el formato AAAA-MM-DD."}`, o con la clave `fecha_fin`. La clave es esa aunque se use el alias.
 - Rango invertido → `400 {"fecha_fin": "No puede ser anterior a fecha_inicio."}` (antes, lista vacía).
@@ -3906,7 +3907,8 @@ si la cuenta es de otra empresa, está de baja o es de agrupación.
 - `vendedor={id}`: devuelve las filas cuyo campo `vendedor` es ese id, con la regla de `GET /facturas/`. Solo filtra el listado (en facturas, también `onboarding/` sin `?pedido=`); el detalle lo ignora.
 - En notas de crédito, el vendedor es el de su factura. En cuentas por cobrar también: puede no ser el del `cliente` de la CxC, que es editable. Si la factura es de otra empresa, la CxC no sale con este filtro, porque su `vendedor` es `null`.
 - Si no hay coincidencias, responde `200 []`, exista o no el usuario y sea de la empresa que sea. No hay un valor para filtrar las filas sin vendedor.
-- `vendedor`, `cliente` o `cliente_id` inválido → `400 {"vendedor": "Debe ser un entero válido."}` o `400 {"cliente": "Debe ser un entero válido."}`. La clave es `cliente` también para `cliente_id`. El mensaje es un texto, no una lista. Vacíos no filtran; si `cliente` va vacío, se usa `cliente_id`.
+- `vendedor`, `cliente` o `cliente_id` inválido → `400 {"vendedor": "Debe ser un entero válido."}` o `400 {"cliente": "Debe ser un entero válido."}`. La clave es `cliente` también para `cliente_id`. El mensaje es un texto, no una lista. Vacíos o con solo espacios no filtran.
+- `cliente` tiene prioridad sobre `cliente_id`, que solo se lee, y se valida, si `cliente` va vacío o con solo espacios: `?cliente=5&cliente_id=abc` filtra por el cliente 5.
 
 Estos `400` también llegan a un usuario sin empresa. Salvo el de `vendedor`, también se validan en el detalle.
 
