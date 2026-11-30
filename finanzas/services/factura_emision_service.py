@@ -29,6 +29,14 @@ class FacturaEmisionService:
             )
         if (bloqueada.total or 0) <= 0:
             raise ErrorDeNegocio({"total": "La factura debe tener un total mayor a 0 para emitirse."})
+        if bloqueada.tipo_cambio_mxn() is None and (bloqueada.moneda.codigo_iso or "").upper() == "USD":
+            # EC-585: sin captura, el oficial de Banxico (DOF del día anterior a la emisión).
+            from finanzas.services.banxico import tipo_cambio_oficial
+
+            oficial = tipo_cambio_oficial(timezone.localdate())
+            if oficial is not None:
+                bloqueada.tipo_cambio = oficial
+                bloqueada.save(update_fields=["tipo_cambio", "updated_at"])
         if bloqueada.tipo_cambio_mxn() is None:  # EC-581: la póliza va en pesos
             raise ErrorDeNegocio(
                 {"tipo_cambio": f"La factura está en {bloqueada.moneda.codigo_iso}: captura su tipo de cambio antes de emitirla."}

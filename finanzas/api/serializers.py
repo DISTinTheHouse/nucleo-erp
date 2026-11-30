@@ -1440,6 +1440,13 @@ class CobroSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin, Crea
             else:
                 previo = self.instance if self.instance and self.instance.moneda_id == cta.moneda_id else None
                 tc = attrs.get("tipo_cambio", previo.tipo_cambio if previo else None)
+                if tc is None and cta.moneda.codigo_iso.upper() == "USD":
+                    from finanzas.services.banxico import tipo_cambio_oficial  # EC-585
+                    from django.utils import timezone
+
+                    tc = tipo_cambio_oficial(attrs.get("fecha_cobro") or timezone.localdate())
+                    if tc is not None:
+                        attrs["tipo_cambio"] = tc
                 if tc is None or tc <= 0:
                     raise ValidationError({"tipo_cambio": f"Indica el tipo de cambio (MXN por {cta.moneda.codigo_iso})."})
         return attrs
