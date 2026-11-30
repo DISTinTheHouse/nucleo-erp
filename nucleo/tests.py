@@ -2612,3 +2612,91 @@ class NombreParaMostrarSqlTests(TestCase):
         for u in Usuario.objects.filter(username__startswith="nps").annotate(n=nombre_para_mostrar_sql("")):
             with self.subTest(first=u.first_name, last=u.last_name):
                 self.assertEqual(u.n, nombre_para_mostrar(u.first_name, u.last_name, u.email))
+
+
+class DomicilioFiscalTests(TestCase):
+    """``empresa-actual/domicilio-fiscal/`` (#1053, #1079): siempre la empresa activa."""
+
+    URL = "/api/v1/nucleo/empresa-actual/domicilio-fiscal/"
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.a = Empresa.objects.create(
+            codigo="DF-A", razon_social="DF A SA", fiscal_calle="Juárez", fiscal_colonia="Centro",
+            fiscal_codigo_postal="64000", fiscal_pais="MEX",
+        )
+        cls.b = Empresa.objects.create(codigo="DF-B", razon_social="DF B SA", fiscal_calle="Hidalgo")
+        cls.admin = Usuario.objects.create(username="df-admin", email="df-admin@x.test", empresa=cls.a, is_admin_empresa=True)
+        cls.normal = Usuario.objects.create(username="df-normal", email="df-normal@x.test", empresa=cls.a)
+        cls.root = Usuario.objects.create(username="df-root", email="df-root@x.test", empresa=cls.a, is_superuser=True)
+        cls.sin_empresa = Usuario.objects.create(username="df-sin", email="df-sin@x.test", is_admin_empresa=True)
+
+    def _cli(self, user):
+        c = APIClient()
+        c.force_authenticate(user=user)
+        return c
+
+    def test_get_devuelve_la_empresa_activa(self):
+        for user in (self.normal, self.admin, self.root):
+            with self.subTest(user=user.username):
+                resp = self._cli(user).get(self.URL)
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.json()["calle"], "Juárez")
+                self.assertEqual(resp.json()["codigo_postal"], "64000")
+
+    def test_sin_empresa_responde_400(self):
+        c = self._cli(self.sin_empresa)
+        for metodo in ("get", "patch", "put"):
+            with self.subTest(metodo=metodo):
+                resp = getattr(c, metodo)(self.URL, {"calle": "X"}, format="json")
+                self.assertEqual(resp.status_code, 400)
+                self.assertIn("empresa", resp.json())
+
+    def test_no_admin_no_escribe(self):
+        c = self._cli(self.normal)
+        for metodo in ("patch", "put"):
+            with self.subTest(metodo=metodo):
+                self.assertEqual(getattr(c, metodo)(self.URL, {"calle": "X"}, format="json").status_code, 403)
+        self.a.refresh_from_db()
+        self.assertEqual(self.a.fiscal_calle, "Juárez")
+
+    def test_codigo_postal_de_5_digitos(self):
+        c = self._cli(self.admin)
+        for cp in ("6400", "640000", "64A00", "64 00"):
+            with self.subTest(cp=cp):
+                resp = c.patch(self.URL, {"codigo_postal": cp}, format="json")
+                self.assertEqual(resp.status_code, 400)
+                self.assertIn("codigo_postal", resp.json())
+        self.a.refresh_from_db()
+        self.assertEqual(self.a.fiscal_codigo_postal, "64000")
+        self.assertEqual(c.patch(self.URL, {"codigo_postal": " 01000 "}, format="json").json()["codigo_postal"], "01000")
+
+    def test_put_reemplaza_todo_y_pais_por_omision_mex(self):
+        self.a.fiscal_pais = "USA"
+        self.a.save(update_fields=["fiscal_pais"])
+        resp = self._cli(self.admin).put(self.URL, {"calle": "Morelos"}, format="json")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["pais"], "MEX")
+        self.a.refresh_from_db()
+        self.assertEqual((self.a.fiscal_calle, self.a.fiscal_colonia, self.a.fiscal_codigo_postal, self.a.fiscal_pais),
+                         ("Morelos", "", "", "MEX"))
+
+    def test_patch_parcial_no_toca_otros_campos(self):
+        resp = self._cli(self.root).patch(self.URL, {"colonia": "Obispado", "pais": "usa"}, format="json")
+        self.assertEqual(resp.status_code, 200)
+        self.a.refresh_from_db()
+        self.assertEqual((self.a.fiscal_calle, self.a.fiscal_colonia, self.a.fiscal_codigo_postal, self.a.fiscal_pais),
+                         ("Juárez", "Obispado", "64000", "USA"))
+
+    def test_nunca_escribe_en_otra_empresa(self):
+        """Ni con un ``empresa``/``id`` en el cuerpo: solo la empresa activa."""
+        for user in (self.admin, self.root):
+            with self.subTest(user=user.username):
+                resp = self._cli(user).patch(
+                    self.URL, {"calle": f"Calle {user.pk}", "empresa": self.b.pk, "id": self.b.pk}, format="json",
+                )
+                self.assertEqual(resp.status_code, 200)
+                self.a.refresh_from_db()
+                self.assertEqual(self.a.fiscal_calle, f"Calle {user.pk}")
+        self.b.refresh_from_db()
+        self.assertEqual(self.b.fiscal_calle, "Hidalgo")
