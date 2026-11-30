@@ -123,6 +123,15 @@ class DevolucionProveedorViewSet(viewsets.ReadOnlyModelViewSet):
         if not self.request.user.tiene_permiso(clave):
             raise PermissionDenied(f"No tienes permiso para esta acción ({clave}).")
 
+    @staticmethod
+    def _exigir_inspeccion(empresa, pk):
+        """400 si la inspección no existe, es de otra empresa o su recepción está
+        inactiva: el mismo alcance que ``calidad-inspecciones/`` (EC-990)."""
+        if not empresa or not pk or not CalidadInspeccion.objects.filter(
+            pk=pk, recepcion__empresa=empresa, recepcion__activo=True,
+        ).exists():
+            raise ValidationError({"calidad_inspeccion": "Inspección no encontrada."})
+
     def initial(self, request, *args, **kwargs):
         super().initial(request, *args, **kwargs)
         if request.method == "GET":
@@ -137,15 +146,12 @@ class DevolucionProveedorViewSet(viewsets.ReadOnlyModelViewSet):
             pk = int(request.data.get("calidad_inspeccion") or 0)
         except (TypeError, ValueError):
             pk = 0
-        inspeccion = CalidadInspeccion(pk=pk) if empresa and pk and CalidadInspeccion.objects.filter(
-            pk=pk, recepcion__empresa=empresa).exists() else None
-        if inspeccion is None:
-            raise ValidationError({"calidad_inspeccion": "Inspección no encontrada."})
+        self._exigir_inspeccion(empresa, pk)
         detalles = request.data.get("detalles") or []
         if not isinstance(detalles, list):
             raise ValidationError({"detalles": "Debe ser una lista."})
         dev = servicio.crear(
-            inspeccion=inspeccion, motivo=motivo, renglones=detalles, user=request.user,
+            inspeccion=CalidadInspeccion(pk=pk), motivo=motivo, renglones=detalles, user=request.user,
             ip=ip_auditoria(request), user_agent=request.META.get("HTTP_USER_AGENT"),
         )
         return Response(self.get_serializer(self.get_queryset().get(pk=dev.pk)).data, status=status.HTTP_201_CREATED)
@@ -169,8 +175,7 @@ class DevolucionProveedorViewSet(viewsets.ReadOnlyModelViewSet):
         importar los renglones."""
         empresa = getattr(request.user, "empresa", None)
         pk = entero_param(request, "calidad_inspeccion")  # no entero → 400 (#1402)
-        if not empresa or not pk or not CalidadInspeccion.objects.filter(pk=pk, recepcion__empresa=empresa).exists():
-            raise ValidationError({"calidad_inspeccion": "Inspección no encontrada."})
+        self._exigir_inspeccion(empresa, pk)
         filas = []
         for k, (f, v) in servicio.pendientes(pk).items():
             if v <= 0:  # ya devuelto completo: el POST no lo acepta

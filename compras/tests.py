@@ -6390,6 +6390,36 @@ class DevolucionProveedorAltaYCancelacion1407Tests(TestCase):
         self.assertEqual(resp.json(), {"estatus": "La devolución ya está cancelada."})
         self.assertEqual(MovimientoInventario.objects.filter(recepcion_id=inspeccion.recepcion_id).count(), 2)
 
+    def test_recepcion_inactiva_no_admite_devolucion(self):
+        """EC-990: como en Calidad, su inspección no existe para ``pendientes/`` ni para
+        el alta. Con la recepción activa todo sigue igual, y las devoluciones que ya
+        existían se siguen leyendo y cancelando."""
+        from compras.models import DevolucionProveedor
+
+        activa, inactiva = self._inspeccion(), self._inspeccion()
+        previa = self._alta(inactiva.pk, [{"calidad_detalle": inactiva.detalles.get().pk, "cantidad": "1"}])
+        self.assertEqual(previa.status_code, 201, previa.content[:300])
+        dev_id = previa.json()["id"]
+        Recepcion.objects.filter(pk=inactiva.recepcion_id).update(activo=False)
+        antes = (DevolucionProveedor.objects.count(), MovimientoInventario.objects.count())
+
+        for resp in (
+            self._client().get(f"{self.URL}pendientes/", {"calidad_inspeccion": inactiva.pk}),
+            self._alta(inactiva.pk),
+        ):
+            self.assertEqual(resp.status_code, 400, resp.content[:300])
+            self.assertEqual(resp.json(), {"calidad_inspeccion": "Inspección no encontrada."})
+        self.assertEqual((DevolucionProveedor.objects.count(), MovimientoInventario.objects.count()), antes)
+
+        self.assertEqual([f["cantidad_pendiente"] for f in self._pendientes(activa)], ["4.0000"])
+        self.assertEqual(self._alta(activa.pk).status_code, 201)
+
+        self.assertIn(dev_id, [d["id"] for d in self._client().get(self.URL).json()])
+        self.assertEqual(self._client().get(f"{self.URL}{dev_id}/").status_code, 200)
+        resp = self._cancelar(dev_id)
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        self.assertEqual(resp.json()["estatus"], DevolucionProveedor.Estatus.CANCELADA)
+
 
 class CalidadDatosRecepcionTests(TestCase):
     """EC-990: lo que Calidad cruzaba con el listado de recepciones.
