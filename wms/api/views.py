@@ -10,7 +10,7 @@ from rest_framework import mixins, status
 from rest_framework.decorators import action
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.filters import OrderingFilter, SearchFilter
-from rest_framework.permissions import AllowAny
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.viewsets import GenericViewSet
 from wms.api.serializers import (
@@ -49,6 +49,12 @@ from wms.models import (
 )
 from nucleo.kpis import entero_param
 from nucleo.listados import PaginacionOpcionalLimitOffset
+from nucleo.permisos import (
+    CODIGOS_PEDIDO_NEUTRO,
+    CODIGOS_WMS_ENVIO,
+    CODIGOS_WMS_PACKING,
+    LecturaPorCodigo,
+)
 from nucleo.scope import empresa_ids_lectura, sucursales_permitidas_q
 from wms.api.lectores_rfid import lectores_visibles
 from wms.api import etiquetas_rfid_listado, pickings_listado
@@ -398,6 +404,15 @@ class PickingViewSet(_ReleerAltaMixin, mixins.RetrieveModelMixin, mixins.ListMod
         return Response(response_data, status=status.HTTP_201_CREATED)
 
 class PackingViewSet(ExportacionArchivoMixin, _ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet):
+    # EC-986: el detalle también se abre desde los documentos de ``/orders/[id]``, como
+    # los de clientes y cotizaciones (#1020).
+    permission_classes = [IsAuthenticated, LecturaPorCodigo]
+    codigos_lectura = {
+        "list": CODIGOS_WMS_PACKING,
+        "retrieve": CODIGOS_WMS_PACKING + CODIGOS_PEDIDO_NEUTRO,
+    }
+    # GET sin código, como antes (``LecturaPorCodigo`` niega los no declarados).
+    acciones_sin_codigo = ("onboarding", "pdf")
     queryset = Packing.objects.all()
     serializer_class = PackingSerializer
 
@@ -489,6 +504,11 @@ class PackingViewSet(ExportacionArchivoMixin, _ReleerAltaMixin, mixins.ListModel
 
 
 class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet):
+    # EC-986: ninguna otra pantalla abre el detalle de un despacho.
+    permission_classes = [IsAuthenticated, LecturaPorCodigo]
+    codigos_lectura = {"list": CODIGOS_WMS_ENVIO, "retrieve": CODIGOS_WMS_ENVIO}
+    # GET sin código, como antes (``LecturaPorCodigo`` niega los no declarados).
+    acciones_sin_codigo = ("onboarding",)
     queryset = Despacho.objects.all()
     serializer_class = DespachoSerializer
 

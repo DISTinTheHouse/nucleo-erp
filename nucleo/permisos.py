@@ -280,3 +280,9 @@ CODIGOS_PRODUCCION_OP = ("R-PRODUCCION-OP",)
 CODIGOS_PRODUCCION_OB = ("R-PRODUCCION-OB",)
 CODIGOS_PRODUCCION_OR = ("R-PRODUCCION-OR",)
 CODIGOS_PRODUCCION_CM = ("R-PRODUCCION-CM",)
+
+# Lecturas de WMS Embarque y Envíos (EC-986): lectura plana, el código de la sección
+# en ``routePermissions.ts`` (``/wms/packing`` y ``/wms/shipping``). ``R-WMS`` solo abre
+# el módulo.
+CODIGOS_WMS_PACKING = ("R-WMS-PACKING",)
+CODIGOS_WMS_ENVIO = ("R-WMS-ENVIO",)
