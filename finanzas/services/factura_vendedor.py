@@ -1,4 +1,5 @@
-"""Vendedor de una factura: la misma regla para ``facturas/`` y ``cuentas-por-cobrar/`` (EC-1014).
+"""Vendedor de una factura: la misma regla para ``facturas/``, ``cuentas-por-cobrar/`` (EC-1014)
+y ``notas-credito/``, y para su filtro ``?vendedor=`` (EC-1016).
 
 1. El vendedor de la cotización de su pedido (mismo criterio que "mis pedidos" en ventas).
 2. Si no hay, el asignado al cliente de la factura (``Cliente.vendedores``, el de menor id).
@@ -15,16 +16,18 @@ from django.db.models.functions import Coalesce, Concat, NullIf, Trim
 from finanzas.services.facturama.cfdi_payload import q_factura_del_pedido
 
 
-def anotar_vendedor(qs, prefijo=""):
-    """Anota lo que lee ``vendedor_anotado``, sin viajes por fila y sin traer las filas
-    completas de pedido, cotización y usuario (sus JSON pesan). ``prefijo`` es la ruta
-    hasta la factura (``""`` sobre ``Factura``, ``"factura__"`` sobre ``CuentaPorCobrar``)."""
+def _vendedor_cotizacion_id(prefijo):
+    """Paso 1 de la regla: id del vendedor de la cotización, o ``NULL``."""
     cotizacion = f"{prefijo}pedido__cotizacion__"
-    vendedor = f"{cotizacion}vendedor__"
     cotizacion_valida = q_factura_del_pedido(prefijo) & (
         Q(**{f"{cotizacion}empresa__isnull": True}) | Q(**{f"{cotizacion}empresa_id": F(f"{prefijo}empresa_id")})
     )
-    asignado = (
+    return Case(When(cotizacion_valida, then=F(f"{cotizacion}vendedor_id")))
+
+
+def _asignados_al_cliente(prefijo):
+    """Usuarios asignados al cliente de la factura, el de menor id primero."""
+    return (
         get_user_model().objects.filter(
             Q(clientes_asignados__empresa__isnull=True)
             | Q(clientes_asignados__empresa_id=OuterRef(f"{prefijo}empresa_id")),
@@ -32,20 +35,42 @@ def anotar_vendedor(qs, prefijo=""):
         )
         .order_by("id")
     )
+
+
+def _vendedor_cliente_id(prefijo):
+    """Paso 2 de la regla: id del vendedor asignado al cliente, o ``NULL``."""
+    return Subquery(_asignados_al_cliente(prefijo).values("id")[:1])
+
+
+def anotar_vendedor(qs, prefijo=""):
+    """Anota lo que lee ``vendedor_anotado``, sin viajes por fila y sin traer las filas
+    completas de pedido, cotización y usuario (sus JSON pesan). ``prefijo`` es la ruta
+    hasta la factura (``""`` sobre ``Factura``, ``"factura__"`` sobre ``CuentaPorCobrar``
+    y ``NotaCredito``)."""
+    vendedor = f"{prefijo}pedido__cotizacion__vendedor__"
     return qs.annotate(
-        vendedor_cotizacion_id=Case(When(cotizacion_valida, then=F(f"{cotizacion}vendedor_id"))),
+        vendedor_cotizacion_id=_vendedor_cotizacion_id(prefijo),
         vendedor_cotizacion_nombre=F(f"{vendedor}first_name"),
         vendedor_cotizacion_apellido=F(f"{vendedor}last_name"),
         vendedor_cotizacion_correo=F(f"{vendedor}email"),
-        vendedor_cliente_id=Subquery(asignado.values("id")[:1]),
-        vendedor_cliente_nombre=Subquery(asignado.annotate(_n=Coalesce(
+        vendedor_cliente_id=_vendedor_cliente_id(prefijo),
+        vendedor_cliente_nombre=Subquery(_asignados_al_cliente(prefijo).annotate(_n=Coalesce(
             NullIf(Trim(Concat("first_name", Value(" "), "last_name")), Value("")), "email", output_field=CharField(),
         )).values("_n")[:1]),
     )
 
 
+def filtrar_por_vendedor(qs, vendedor_id, prefijo=""):
+    """Filas cuyo ``vendedor_anotado`` es ``vendedor_id`` (EC-1016): los mismos dos pasos
+    en el mismo orden. No necesita ``anotar_vendedor``, ni agrega columnas, ni duplica
+    filas. No decide si quien consulta puede ver al vendedor: eso es de la vista."""
+    return qs.alias(
+        vendedor_resuelto_id=Coalesce(_vendedor_cotizacion_id(prefijo), _vendedor_cliente_id(prefijo)),
+    ).filter(vendedor_resuelto_id=vendedor_id)
+
+
 def vendedor_anotado(fila):
-    """``(id, nombre)`` del vendedor, o ``(None, None)``. ``fila`` (la factura o su CxC)
+    """``(id, nombre)`` del vendedor, o ``(None, None)``. ``fila`` (factura, CxC o nota)
     viene de ``anotar_vendedor``. Sin nombre va el correo."""
     if fila.vendedor_cotizacion_id is not None:
         # Igual que ``Usuario.get_full_name()``, sin cargar al usuario.

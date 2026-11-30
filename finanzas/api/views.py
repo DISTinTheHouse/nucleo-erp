@@ -117,7 +117,7 @@ from finanzas.services.factura_cancelacion_service import FacturaCancelacionServ
 from finanzas.services.factura_inventario_service import FacturaInventarioService
 from finanzas.services.factura_emision_service import FacturaEmisionService
 from finanzas.services.factura_timbrado_service import PENDIENTE_CFDI, FacturaTimbradoService
-from finanzas.services.factura_vendedor import anotar_vendedor
+from finanzas.services.factura_vendedor import anotar_vendedor, filtrar_por_vendedor
 from finanzas.services.factura_poliza_service import FacturaPolizaService
 from finanzas.services.factura_proveedor_poliza_service import FacturaProveedorPolizaService
 from finanzas.services.poliza_service import PolizaService
@@ -525,6 +525,9 @@ class CuentaPorCobrarViewSet(FinanzasBaseViewSet):
     def get_queryset(self):
         user = self.request.user
         empresa = getattr(user, 'empresa', None)
+        qp = self.request.query_params
+        # EC-1016: solo en el listado y validado antes de mirar la empresa.
+        vendedor_id = entero_estricto(qp.get('vendedor'), 'vendedor') if self.action == 'list' else None
 
         qs = (
             CuentaPorCobrar.objects.select_related(
@@ -548,8 +551,11 @@ class CuentaPorCobrarViewSet(FinanzasBaseViewSet):
         # y con las columnas del vendedor duplicaba el tiempo del listado (EC-1014).
         qs = qs.filter(CuentaPorCobrar.q_de_la_empresa(empresa))
         qs = por_sucursal(qs, user, 'factura__sucursal')
+        if vendedor_id is not None:
+            # Con factura de otra empresa el listado deja ``vendedor`` en null: sin este
+            # candado, el filtro devolvería la fila y revelaría al vendedor.
+            qs = filtrar_por_vendedor(qs.filter(factura__empresa=empresa), vendedor_id, prefijo='factura__')
 
-        qp = self.request.query_params
         cliente_id = qp.get('cliente') or qp.get('cliente_id')
         estatus = (qp.get('estatus') or '').strip()
         saldo_pendiente = qp.get('saldo_pendiente')
@@ -657,6 +663,9 @@ class FacturaViewSet(FinanzasBaseViewSet):
             )
         qs = por_sucursal(_aplicar_scope_empresa(qs, user, lookup="empresa"), user, "sucursal")
         qp = self.request.query_params
+        vendedor_id = entero_estricto(qp.get('vendedor'), 'vendedor') if self._es_listado() else None
+        if vendedor_id is not None:  # EC-1016
+            qs = filtrar_por_vendedor(qs, vendedor_id)
         cliente_id = qp.get('cliente') or qp.get('cliente_id')
         estatus = (qp.get('estatus') or '').strip()
         folio = (qp.get('folio') or '').strip()
@@ -2790,10 +2799,15 @@ class NotaCreditoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
     def get_queryset(self):
         user = self.request.user
         empresa = getattr(user, "empresa", None)
+        qp = self.request.query_params
+        # EC-1016: solo en el listado y validado antes de mirar la empresa.
+        vendedor_id = entero_estricto(qp.get("vendedor"), "vendedor") if self.action == "list" else None
         if empresa is None:
             return NotaCredito.objects.none()
         qs = NotaCredito.objects.filter(factura__empresa=empresa)
         qs = por_sucursal(qs, user, "factura__sucursal")
+        if vendedor_id is not None:
+            qs = filtrar_por_vendedor(qs, vendedor_id, prefijo="factura__")
         if self._es_lectura():
             # EC-904: cliente, factura (moneda) y líneas con su renglón de factura en
             # bloque. Antes el listado hacía ~3 consultas por nota.
@@ -2808,7 +2822,6 @@ class NotaCreditoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
                     ),
                 )
             )
-        qp = self.request.query_params
         cliente = qp.get("cliente") or qp.get("cliente_id")
         estatus = (qp.get("estatus") or "").strip()
         folio = (qp.get("folio") or "").strip()
