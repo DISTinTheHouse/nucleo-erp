@@ -3811,10 +3811,13 @@ class CalidadInspeccionViewSet(_SinCodigoFueraDeAccionesMixin, viewsets.ReadOnly
                     user_agent=request.META.get("HTTP_USER_AGENT"),
                 )
 
-        # Releída con sus precargas, como en ``revertir``: sin consultas por renglón.
+            # Releída con sus precargas: sin consultas por renglón. Aún con la recepción
+            # bloqueada: si se desactivara antes de releer, sería un 500 ya guardado.
+            calidad_inspeccion = CalidadInspeccionSerializer(self.get_queryset().get(pk=inspeccion.pk)).data
+
         return Response(
             {
-                "calidad_inspeccion": CalidadInspeccionSerializer(self.get_queryset().get(pk=inspeccion.pk)).data,
+                "calidad_inspeccion": calidad_inspeccion,
                 "movimiento_id": ev.id_evento if ev else None,
                 "movimiento_inventario_id": movimiento_formal.pk if movimiento_formal else None,
             },

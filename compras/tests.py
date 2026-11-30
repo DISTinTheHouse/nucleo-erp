@@ -16,7 +16,7 @@ from datetime import timedelta
 from decimal import Decimal
 from unittest import mock
 
-from django.db import connection, connections
+from django.db import OperationalError, connection, connections, transaction
 from django.db.models import F
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
@@ -6801,3 +6801,139 @@ class CalidadDatosRecepcionTests(TestCase):
         self.assertEqual(resp.status_code, 404, resp.content[:300])
         inactiva.refresh_from_db()
         self.assertEqual(inactiva.estado, "aprobada")
+
+
+class CalidadRecepcionDesactivadaConcurrenciaTests(TransactionTestCase):
+    """EC-990, con dos conexiones a Postgres: la recepción se desactiva durante el
+    alta de una devolución o de una inspección. Las dos altas la bloquean antes de
+    escribir, así que otra transacción solo puede desactivarla antes (y el alta la ve
+    inactiva) o después del COMMIT. Usa la fixture de ``DevolucionProveedorContratoTests``."""
+
+    URL = DevolucionProveedorContratoTests.URL
+    CALIDAD_URL = DevolucionProveedorContratoTests.CALIDAD_URL
+    _client = DevolucionProveedorContratoTests._client
+    _inspeccion = DevolucionProveedorContratoTests._inspeccion
+
+    # Igual que ``EncuadreRFIDLecturasConcurrenciaTests``: repone el contenido inicial
+    # al terminar, para que ``--keepdb`` no deje la base vacía.
+    serialized_rollback = True
+    PAUSA = 0.6
+
+    def setUp(self):
+        DevolucionProveedorContratoTests.setUpTestData.__func__(type(self))
+        super().setUp()
+
+    def _fixture_teardown(self):
+        super()._fixture_teardown()
+        for alias in self._databases_names(include_mirrors=False):
+            contenido = getattr(connections[alias], "_test_serialized_contents", None)
+            if contenido:
+                connections[alias].creation.deserialize_db_from_string(contenido)
+
+    def _intentar_desactivar(self, recepcion_id):
+        """Desactiva la recepción desde otra conexión; ``False`` si está bloqueada."""
+        resultado = []
+
+        def correr():
+            try:
+                with transaction.atomic():
+                    with connection.cursor() as cursor:
+                        cursor.execute("SET LOCAL lock_timeout = '300ms'")
+                    Recepcion.objects.filter(pk=recepcion_id).update(activo=False)
+                resultado.append(True)
+            except OperationalError:
+                resultado.append(False)
+            finally:
+                connection.close()
+
+        hilo = threading.Thread(target=correr)
+        hilo.start()
+        hilo.join(10)
+        self.assertEqual(len(resultado), 1, "La otra conexión no terminó.")
+        return resultado[0]
+
+    def _alta_devolucion(self, inspeccion):
+        return self._client().post(
+            self.URL, {"calidad_inspeccion": inspeccion.pk, "motivo": "Defecto"}, format="json")
+
+    def test_devolucion_rechaza_la_recepcion_desactivada_tras_validar(self):
+        """La otra transacción la desactiva después de la validación y confirma
+        mientras el alta espera el candado: 400, sin devolución ni SALIDA."""
+        from compras.models import DevolucionProveedor
+        from compras.services import devolucion_proveedor as servicio
+
+        inspeccion = self._inspeccion()
+        crear, tomado, hilos = servicio.crear, threading.Event(), []
+
+        def desactivar():
+            try:
+                with transaction.atomic():
+                    Recepcion.objects.filter(pk=inspeccion.recepcion_id).update(activo=False)
+                    tomado.set()
+                    time.sleep(self.PAUSA)
+            finally:
+                connection.close()
+
+        def crear_con_desactivacion_en_curso(**kwargs):
+            hilos.append(threading.Thread(target=desactivar))
+            hilos[0].start()
+            self.assertTrue(tomado.wait(10))
+            return crear(**kwargs)
+
+        with mock.patch.object(servicio, "crear", crear_con_desactivacion_en_curso):
+            resp = self._alta_devolucion(inspeccion)
+        hilos[0].join(10)
+
+        self.assertEqual(resp.status_code, 400, resp.content[:300])
+        self.assertEqual(resp.json(), {"calidad_inspeccion": "Inspección no encontrada."})
+        self.assertFalse(DevolucionProveedor.objects.exists())
+        self.assertFalse(MovimientoInventario.objects.exists())
+
+    def test_devolucion_bloquea_la_recepcion_hasta_confirmar(self):
+        from compras.services import devolucion_proveedor as servicio
+
+        inspeccion = self._inspeccion()
+        pendientes, intentos = servicio.pendientes, []
+
+        def pendientes_con_intento(pk):
+            intentos.append(self._intentar_desactivar(inspeccion.recepcion_id))
+            return pendientes(pk)
+
+        with mock.patch.object(servicio, "pendientes", pendientes_con_intento):
+            resp = self._alta_devolucion(inspeccion)
+        self.assertEqual(intentos, [False])
+        self.assertEqual(resp.status_code, 201, resp.content[:300])
+        self.assertTrue(self._intentar_desactivar(inspeccion.recepcion_id))
+
+    def test_alta_de_inspeccion_responde_lo_guardado(self):
+        """La respuesta se arma con la recepción aún bloqueada: no puede desactivarse
+        entre guardar y releer (antes, 500 con la inspección ya guardada)."""
+        t = self.a
+        recepcion = Recepcion.objects.create(
+            empresa=t["empresa"], sucursal=t["sucursal"], proveedor=t["proveedor"], almacen=t["almacen"],
+            usuario=t["usuario"], folio="RC-990-CONC", fecha_recepcion=timezone.now(),
+            estatus=Recepcion.EstatusRecepcion.EN_CALIDAD,
+        )
+        renglon = RecepcionDetalle.objects.create(recepcion=recepcion, producto=t["producto"], cantidad_recibida=2)
+        get_queryset, intentos = CalidadInspeccionViewSet.get_queryset, []
+
+        def get_queryset_con_intento(view):
+            intentos.append(self._intentar_desactivar(recepcion.pk))
+            return get_queryset(view)
+
+        with mock.patch.object(CalidadInspeccionViewSet, "get_queryset", get_queryset_con_intento):
+            client = self._client()
+            client.raise_request_exception = False  # que un error sea 500, como en producción
+            resp = client.post(f"{self.CALIDAD_URL}onboarding/", {
+                "recepcion": recepcion.pk, "inspector": self.inspectores["a"].pk,
+                "detalle": [{"recepcion_detalle": renglon.pk, "cantidad_aprobada": "2.00",
+                             "cantidad_rechazada": "0.00", "resultado": "liberado"}],
+            }, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        self.assertEqual(intentos, [False])
+        inspeccion = CalidadInspeccion.objects.get(recepcion=recepcion)
+        data = resp.json()["calidad_inspeccion"]
+        self.assertEqual((data["id"], data["estado"]), (inspeccion.pk, "aprobada"))
+        self.assertEqual(data["recepcion_estatus"], Recepcion.EstatusRecepcion.CERRADA.value)
+        self.assertEqual(Existencia.objects.get(almacen=t["almacen"]).cantidad, Decimal("2"))
+        self.assertTrue(self._intentar_desactivar(recepcion.pk))
