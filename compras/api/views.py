@@ -1847,6 +1847,7 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                         "producto_variante__color",
                         "variante_produccion__talla",  # renglón de muestra
                         "variante_produccion__color",
+                        "salida_maquila_detalle",  # nombre del renglón de SM sin producto (EC-990)
                         "ubicacion",
                         "ubicacion__almacen",
                         "lote",  # lote_codigo / numero_serie (#1122)
@@ -3285,14 +3286,15 @@ class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        # Producto del renglón en el mismo prefetch: sin él, cada detalle
-        # disparaba 2 consultas (recepcion_detalle y su producto).
+        # Lo que lee ``articulo_nombre`` en el mismo prefetch: sin él, cada detalle
+        # disparaba 2 consultas (recepcion_detalle y su artículo).
         qs = self.queryset.prefetch_related(
             Prefetch(
                 "detalles",
                 queryset=CalidadInspeccionDetalle.objects.select_related(
-                    "recepcion_detalle__producto", "recepcion_detalle__variante_produccion"
-                ),
+                    "recepcion_detalle__producto", "recepcion_detalle__variante_produccion",
+                    "recepcion_detalle__salida_maquila_detalle",
+                ).order_by("id"),
             )
         )
         empresa = getattr(user, "empresa", None)
