@@ -1,6 +1,6 @@
 from decimal import Decimal
 
-from django.db.models import Q, Sum
+from django.db.models import Manager, Q, Sum
 from rest_framework import serializers
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema_field
@@ -47,6 +47,7 @@ from finanzas.api.permisos import permisos_de_la_peticion
 from finanzas.services.factura_proveedor_responsable import responsable_de_factura_proveedor
 from finanzas.services.factura_service import FacturaService
 from finanzas.services.factura_vendedor import vendedor_de_la_factura
+from finanzas.services.poliza_origen_service import folios_de_origen
 from finanzas.services.poliza_service import PolizaService
 from finanzas.services.cuenta_por_pagar_service import (
     CuentaPorPagarService,
@@ -1631,8 +1632,35 @@ class PolizaDetalleLecturaSerializer(PolizaDetalleSerializer):
     cuenta_contable_nombre = serializers.CharField(source="cuenta_contable.nombre", read_only=True, default=None)
 
 
+class PolizaLecturaListSerializer(serializers.ListSerializer):
+    """Busca una sola vez los folios de origen de todo el listado (EC-1014)."""
+
+    def to_representation(self, data):
+        polizas = list(data.all() if isinstance(data, Manager) else data)
+        self.child.folios_de_origen = folios_de_origen(polizas)
+        return super().to_representation(polizas)
+
+
 class PolizaLecturaSerializer(PolizaSerializer):
     poliza_detalles = PolizaDetalleLecturaSerializer(many=True, read_only=True)
+    # EC-1014: ``usuario_creacion`` viene en ``select_related``; ``origen_folio`` se
+    # calcula al leer (``poliza_origen_service``).
+    usuario_creacion_nombre = serializers.SerializerMethodField()
+    origen_folio = serializers.SerializerMethodField()
+
+    # El mapa del listado, que llena ``PolizaLecturaListSerializer``. En el detalle es
+    # ``None`` y se busca solo el de esa póliza.
+    folios_de_origen = None
+
+    class Meta(PolizaSerializer.Meta):
+        list_serializer_class = PolizaLecturaListSerializer
+
+    def get_usuario_creacion_nombre(self, obj) -> str | None:
+        return nombre_para_mostrar_usuario(obj.usuario_creacion)
+
+    def get_origen_folio(self, obj) -> str | None:
+        folios = folios_de_origen([obj]) if self.folios_de_origen is None else self.folios_de_origen
+        return folios.get((obj.empresa_id, obj.origen_tipo, obj.origen_id))
 
 
 class FacturaProveedorDetalleLecturaSerializer(FacturaProveedorDetalleSerializer):

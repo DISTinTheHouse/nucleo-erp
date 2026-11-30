@@ -1398,7 +1398,8 @@ class PolizaViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
             lineas = Prefetch(lineas, queryset=PolizaDetalle.objects.select_related("cuenta_contable"))
         qs = super().get_queryset().prefetch_related(lineas)
         if self._es_lectura():
-            qs = qs.select_related("cancelado_por")  # EC-971: ``cancelado_por_nombre``
+            # EC-971: ``cancelado_por_nombre``; EC-1014: ``usuario_creacion_nombre``.
+            qs = qs.select_related("cancelado_por", "usuario_creacion")
         empresa = getattr(user, "empresa", None)
         if not empresa:
             return qs.none()
