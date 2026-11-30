@@ -2868,6 +2868,19 @@ class DocumentosWmsLineasVarianteTests(TestCase):
     def test_transferencia(self):
         self._assert_lineas(self._detalle("transferencias", self.d["transferencia"])["transferencia_detalle"])
 
+    def test_despacho_con_muestra_igual_que_packing(self):
+        """#1498: el despacho lee la variante surtida (antes la muestra salía sin producto, talla ni color)."""
+        from wms.models import Despacho, DespachoDetalle
+
+        despacho = Despacho.objects.create(packing=self.d["packing"])
+        for linea in self.d["packing"].packing_detalle.order_by("id"):
+            DespachoDetalle.objects.create(despacho=despacho, packing_detalle=linea)
+        catalogo, muestra = self._detalle("despachos", despacho)["despacho_detalle"]
+        sin_campos_de_packing = ("sku_muestra", "variante_produccion")
+        for linea, esperado in ((catalogo, self._esperado_catalogo()), (muestra, self._esperado_muestra())):
+            esperado = {k: v for k, v in esperado.items() if k not in sin_campos_de_packing}
+            self.assertEqual({k: linea[k] for k in esperado}, esperado)
+
     def test_los_listados_de_picking_y_packing_traen_los_mismos_campos(self):
         api = _api_de(self.d["usuario"])
         (picking,) = api.get("/api/v1/wms/pickings/").json()

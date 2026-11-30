@@ -845,7 +845,12 @@ class PackingCreateSerializer(serializers.ModelSerializer):
         ]
 
 
-class DespachoDetalleReadSerializer(serializers.ModelSerializer):
+class DespachoDetalleReadSerializer(_VarianteDeLineaWmsMixin, serializers.ModelSerializer):
+    """Renglón anidado de un despacho: producto, ``sku``, talla y color salen de la
+    variante surtida en su ``packing_detalle.picking_detalle``, igual que en packing
+    (``_VarianteDeLineaWmsMixin``, #1498). En una muestra caen a su
+    ``variante_produccion``; ``talla_id``/``color_id`` viajan en ``null`` si no hay."""
+
     picking_detalle = serializers.IntegerField(
         source="packing_detalle.picking_detalle_id", read_only=True
     )
@@ -858,32 +863,11 @@ class DespachoDetalleReadSerializer(serializers.ModelSerializer):
     producto = serializers.IntegerField(
         source="packing_detalle.picking_detalle.producto_id", read_only=True
     )
-    producto_nombre = serializers.CharField(
-        source="packing_detalle.picking_detalle.producto.nombre", read_only=True, default=None
-    )
     producto_variante = serializers.IntegerField(
         source="packing_detalle.picking_detalle.producto_variante_id", read_only=True
     )
     producto_variante_nombre = serializers.CharField(
         source="packing_detalle.picking_detalle.producto_variante.nombre",
-        read_only=True,
-        default=None,
-    )
-    talla_id = serializers.IntegerField(
-        source="packing_detalle.picking_detalle.pedido_detalle_talla.variante.talla_id",
-        read_only=True,
-    )
-    talla_nombre = serializers.CharField(
-        source="packing_detalle.picking_detalle.pedido_detalle_talla.variante.talla.nombre",
-        read_only=True,
-        default=None,
-    )
-    color_id = serializers.IntegerField(
-        source="packing_detalle.picking_detalle.pedido_detalle_talla.variante.color_id",
-        read_only=True,
-    )
-    color_nombre = serializers.CharField(
-        source="packing_detalle.picking_detalle.pedido_detalle_talla.variante.color.nombre",
         read_only=True,
         default=None,
     )
@@ -911,6 +895,9 @@ class DespachoDetalleReadSerializer(serializers.ModelSerializer):
     def get_ubicacion_nombre(self, obj):
         ubicacion = getattr(obj.packing_detalle.picking_detalle, "ubicacion", None)
         return str(ubicacion) if ubicacion else None
+
+    def _linea_wms(self, obj):
+        return obj.packing_detalle.picking_detalle
 
 
 class DespachoSerializer(_CanceladoPorNombreMixin, serializers.ModelSerializer):
