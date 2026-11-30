@@ -3230,7 +3230,7 @@ Ya NO trae `movimiento_id`/`movimiento_inventario_id` — no hubo movimiento de 
   "inspector": 5,
   "observaciones": "Lote con 1 pieza manchada",
   "detalle": [
-    { "recepcion_detalle": 101, "cantidad_aprobada": "0.0000", "cantidad_rechazada": "1.0000", "resultado": "rechazo", "motivo_rechazo": "mancha de aceite" }
+    { "recepcion_detalle": 101, "cantidad_aprobada": "0.00", "cantidad_rechazada": "1.00", "resultado": "rechazo", "motivo_rechazo": "mancha de aceite" }
   ]
 }
 ```
@@ -3434,7 +3434,7 @@ Respuesta `200`:
 
 ### Permisos que ahora valida el servidor
 
-Superuser y admin de empresa pasan siempre. Sin el permiso → `403 {"detail": "No tienes permiso para esta acción (CLAVE)."}`.
+Superuser y admin de empresa pasan siempre. Sin el permiso → `403 {"detail": "No tienes permiso para esta acción (CLAVE)."}`, salvo en las filas que indican otro mensaje.
 
 | Acción | Permiso |
 |---|---|
@@ -3443,7 +3443,8 @@ Superuser y admin de empresa pasan siempre. Sin el permiso → `403 {"detail": "
 | Eliminar OC: `DELETE ordenes/{id}/` | `D-COMPRAS-OC` |
 | Aceptar, cancelar y cerrar saldo de OC | `A-COMPRAS-OC` (sin cambio en aceptar y cancelar) |
 | Liberar calidad: `POST calidad-inspecciones/onboarding/` (es lo que mete la mercancía al inventario) | `C-WMS-RECEPCIONES` |
-| Leer calidad: `GET calidad-inspecciones/onboarding/`, listado y detalle de inspecciones (EC-990) | `R-WMS-RECEPCIONES` |
+| Calidad: `GET calidad-inspecciones/onboarding/` (EC-990) | `R-WMS-RECEPCIONES` |
+| Calidad: listado y detalle de inspecciones (EC-990) | `R-WMS-RECEPCIONES`; `403 {"detail": "No tienes permiso para consultar esta información."}` |
 | Encuadre RFID: crear, `lecturas/`, `aceptar/`, `cancelar/` | `C-WMS-RECEPCIONES` |
 | Encuadre RFID: listado, detalle, `onboarding/` (`GET`, #1439), `resumen/` y `GET lecturas/` (EC-998) | `R-WMS-RECEPCIONES` |
 
