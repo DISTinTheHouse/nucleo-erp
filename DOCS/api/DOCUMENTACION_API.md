@@ -6375,6 +6375,7 @@ GET /api/v1/wms/surtido-pedidos/?estatus=todos&completo=1&etapa=DESPACHADO
 ### 1) Onboarding de Packing
 
 - **Endpoint**: `GET /api/v1/wms/packings/onboarding/`
+- **Permiso (EC-986)**: `C-WMS-PACKING`, el código de "Nuevo embarque" en el frontend. Superusuario y admin de empresa pasan siempre; sin el código → `403 {"detail": "No tienes permiso para esta acción (C-WMS-PACKING)."}`. `R-WMS-PACKING` no basta.
 - **Objetivo**: dar a frontend los `pickings` disponibles para empacar y, al seleccionar uno, devolver exactamente qué líneas siguen pendientes.
 
 **Flujo**
@@ -6453,7 +6454,8 @@ GET /api/v1/wms/surtido-pedidos/?estatus=todos&completo=1&etapa=DESPACHADO
 
 ### 2) Crear Packing desde Onboarding
 
-- **Endpoint**: `POST /api/v1/wms/packings/onboarding/`
+- **Endpoint**: `POST /api/v1/wms/packings/onboarding/` (o `POST /api/v1/wms/packings/`)
+- **Permiso (EC-986)**: `C-WMS-PACKING`, con la misma regla y el mismo `403` que el onboarding; se revisa antes que el body.
 - **Objetivo**: registrar el empaque real de una o más líneas de un `picking`, validando contra el pendiente histórico para evitar sobre-empaque.
 
 **Flujo actual**
@@ -6589,7 +6591,7 @@ GET /api/v1/wms/surtido-pedidos/?estatus=todos&completo=1&etapa=DESPACHADO
 
 Lectura (list, retrieve y respuesta del alta): `cajas = [{id, numero, peso, largo, ancho, alto, volumen, piezas, contenido: [{picking_detalle, sku, producto_nombre, color_nombre, talla_nombre, cantidad}]}]` y `caja_numero` en cada renglón de `packing_detalle`. Costo fijo: 3 consultas en list/retrieve sin importar cajas ni renglones.
 
-`GET /api/v1/wms/packings/{id}/pdf/` → `application/pdf`: lista de empaque agrupada por caja (los renglones sin caja van en "Sin caja") y una página de etiqueta por caja ("Caja 1 de 2", folio, pedido, cliente, peso, piezas). Mismo alcance que el detalle (404 fuera de alcance).
+`GET /api/v1/wms/packings/{id}/pdf/` → `application/pdf`: lista de empaque agrupada por caja (los renglones sin caja van en "Sin caja") y una página de etiqueta por caja ("Caja 1 de 2", folio, pedido, cliente, peso, piezas). Mismo permiso (EC-986: `R-WMS-PACKING` o `CODIGOS_PEDIDO_NEUTRO`; sin ellos, `403`) y mismo alcance que el detalle (404 fuera de alcance).
 
 ### 3) Listar Packings
 
@@ -6652,7 +6654,7 @@ Fila de `vista=lista` (mismos nombres y valores que el detalle, más `piezas`):
 
 - **Endpoint**: `GET /api/v1/wms/packings/{id}/`
 - **Descripción**: devuelve encabezado y `packing_detalle` del empaque registrado. El alta y el listado sin `vista=lista` responden la misma forma. Los parámetros del listado no lo afectan.
-- **Permiso (EC-986)**: `R-WMS-PACKING` o cualquiera de los códigos de `/orders/[id]` (`CODIGOS_PEDIDO_NEUTRO`, p. ej. `R-CRM-PEDIDOS` o `R-COMPRAS-OC`): el detalle también se abre desde los documentos del pedido. `packings/{id}/pdf/` y `packings/onboarding/` (GET) no piden código.
+- **Permiso (EC-986)**: `R-WMS-PACKING` o cualquiera de los códigos de `/orders/[id]` (`CODIGOS_PEDIDO_NEUTRO`, p. ej. `R-CRM-PEDIDOS` o `R-COMPRAS-OC`): el detalle también se abre desde los documentos del pedido. `packings/{id}/pdf/` usa la misma regla.
 - **Alcance (EC-882)**: la empresa activa (`user.empresa`), superusuario incluido; dentro de ella el superusuario y el admin ven todas las sucursales y el resto `sucursales_permitidas()`. Otra empresa → `404` en el detalle, `[]` en el listado.
 - **Cliente (EC-882)**: `pedido_vinculado: {id, folio, cliente: {id, nombre, razon_social, rfc}}`, la misma forma y regla que en los detalles de OP, OB, OR y OCM (EC-880): el cliente sale en bloque de la foto que guarda el pedido o, sin foto, del cliente vivo. `pedido` y `pedido_folio` no cambian.
 - **Renglones (EC-882)**: cada renglón se lee de su `picking_detalle`, con la misma regla que picking: `sku`, `color_id`/`color_nombre` y `talla_id`/`talla_nombre` salen siempre de la misma variante, la surtida en la línea: su `producto_variante` (catálogo) o, si no tiene, su `variante_produccion` (muestra, con su propio SKU, color y talla). Nunca de la variante que hoy tenga la talla del pedido: editar el pedido después del picking no cambia el renglón. Si esa variante no trae talla, `talla_*` va en `null`. Sólo cuando la línea no tiene ninguna de las dos variantes, `talla_*` sale de la talla del pedido (`pedido_detalle_talla.talla`) y `sku`/`color_*` van en `null`. `sku_muestra` es siempre el SKU de la muestra: en una línea de muestra es igual a `sku`; si la línea tiene las dos variantes, `sku` es el de catálogo (lo surtido) y `sku_muestra` el de la muestra, y pueden diferir. `producto_nombre` es el nombre del producto o, sin producto, el de la muestra; en una línea de muestra `producto`, `producto_variante` y `producto_variante_nombre` vienen en `null`. Agrega además `variante_produccion` (id). `talla_id` viaja siempre (antes se omitía si faltaba la talla del pedido).
@@ -6675,6 +6677,7 @@ Fila de `vista=lista` (mismos nombres y valores que el detalle, más `piezas`):
 ### 1) Onboarding de Despacho
 
 - **Endpoint**: `GET /api/v1/wms/despachos/onboarding/`
+- **Permiso (EC-986)**: `C-WMS-ENVIO`, el código de "Nuevo envío" en el frontend. Superusuario y admin de empresa pasan siempre; sin el código → `403 {"detail": "No tienes permiso para esta acción (C-WMS-ENVIO)."}`. `R-WMS-ENVIO` no basta.
 - **Objetivo**: dar a frontend los `packings` disponibles para despacho y, al seleccionar uno, devolver los `envios` del mismo pedido y las líneas `packing_detalle` que siguen pendientes por despachar.
 
 **Ligado al modelo**
@@ -6769,7 +6772,8 @@ Fila de `vista=lista` (mismos nombres y valores que el detalle, más `piezas`):
 
 ### 2) Crear Despacho desde Onboarding
 
-- **Endpoint**: `POST /api/v1/wms/despachos/onboarding/`
+- **Endpoint**: `POST /api/v1/wms/despachos/onboarding/` (o `POST /api/v1/wms/despachos/`)
+- **Permiso (EC-986)**: `C-WMS-ENVIO`, con la misma regla y el mismo `403` que el onboarding; se revisa antes que el body.
 - **Objetivo**: registrar qué líneas empacadas salen hacia logística, con o sin `envio` asociado en ese momento.
 
 **Flujo actual**
@@ -6970,7 +6974,7 @@ Fila de `vista=lista` (mismos nombres y valores que el detalle, más `piezas`, `
 
 - **Endpoint**: `GET /api/v1/wms/despachos/{id}/`
 - **Descripción**: devuelve encabezado y `despacho_detalle` del despacho registrado. Los parámetros del listado no lo afectan.
-- **Permiso (EC-986)**: `R-WMS-ENVIO`. `despachos/onboarding/` (GET) no pide código.
+- **Permiso (EC-986)**: `R-WMS-ENVIO`.
 
 ---
 
