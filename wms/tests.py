@@ -3464,6 +3464,13 @@ class SurtidoPedidosPestanasEC988Tests(TestCase):
         self.assertEqual(folios, sorted(folios, reverse=True))
         clientes = [x["cliente_nombre"] for x in self._lista(estatus="todos", ordering="cliente_nombre")["results"]]
         self.assertEqual(clientes, sorted(clientes))
+        # #1486: por nombre de sucursal en las dos pestañas, aunque sólo ``por_surtir`` lo anote.
+        nombre = {self.matriz.pk: "Matriz 988", self.norte.pk: "Norte 988"}
+        for params in ({"estatus": "todos"}, {"por_surtir": 1}):
+            for orden, al_reves in (("sucursal__nombre", False), ("-sucursal__nombre", True)):
+                sucursales = [nombre[x["sucursal_id"]] for x in self._lista(ordering=orden, **params)["results"]]
+                self.assertEqual(sucursales, sorted(sucursales, reverse=al_reves), (params, orden))
+                self.assertEqual(len(set(sucursales)), 2, (params, orden))
         # Fuera de la lista (una cifra anotada): se ignora, queda ``-id``.
         ids = self._ids(estatus="todos", ordering="pedidas")
         self.assertEqual(ids, sorted(ids, reverse=True))
