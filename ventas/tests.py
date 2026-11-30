@@ -11925,3 +11925,124 @@ class StockDigitalTests(TestCase):
             return len(ctx.captured_queries)
 
         self.assertEqual(consultas(1), consultas(3))
+
+    # --- Rechazos de Calidad (#1424) y ``estatus_display`` (#1426), pruebas de #1467 ---
+
+    def _recepcion_oc(self, recibida, folio="RC-SD-OC"):
+        """Recepción parcial de la OC autorizada (5 de ``PLA-SD-M``) con ``recibida`` piezas."""
+        from compras.models import OrdenCompra, OrdenCompraDetalle, Recepcion, RecepcionDetalle
+
+        det = OrdenCompraDetalle.objects.select_related("orden_compra").get(
+            orden_compra__empresa=self.empresa, orden_compra__estatus=OrdenCompra.EstatusOrdenCompra.AUTORIZADA,
+        )
+        recepcion = Recepcion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, almacen=Almacen.objects.get(empresa=self.empresa, codigo="ALM-00"),
+            usuario=self.admin, folio=folio, fecha_recepcion=timezone.now(),
+            tipo_origen=Recepcion.TipoOrigen.ORDEN_COMPRA, orden_compra=det.orden_compra,
+            proveedor=det.orden_compra.proveedor, estatus=Recepcion.EstatusRecepcion.PARCIAL,
+        )
+        return RecepcionDetalle.objects.create(
+            recepcion=recepcion, producto=det.producto, producto_variante=self.var_m, orden_compra_detalle=det,
+            cantidad_recibida=recibida,
+        )
+
+    def _rechazo(self, recepcion_detalle, rechazada, estado="rechazada"):
+        """Inspección de Calidad de la recepción con ``rechazada`` piezas rechazadas."""
+        from compras.models import CalidadInspeccion, CalidadInspeccionDetalle
+        from hr.models import Empleado, Puesto
+        from nucleo.models import Departamento
+
+        inspector = Empleado.objects.filter(empresa=self.empresa).first() or Empleado.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal,
+            departamento=Departamento.objects.create(
+                empresa=self.empresa, sucursal=self.sucursal, codigo="CAL-SD", nombre="Calidad",
+            ),
+            puesto=Puesto.objects.create(empresa=self.empresa, nombre="Inspector SD"),
+            numero_empleado="EMP-SD", nombre="Ana", apellido_paterno="Lopez", fecha_ingreso=timezone.localdate(),
+        )
+        inspeccion = CalidadInspeccion.objects.create(
+            recepcion=recepcion_detalle.recepcion, inspector=inspector, fecha=timezone.localdate(), estado=estado,
+        )
+        CalidadInspeccionDetalle.objects.create(
+            calidad_inspeccion=inspeccion, recepcion_detalle=recepcion_detalle,
+            cantidad_inspeccionada=rechazada, cantidad_rechazada=rechazada, resultado="rechazo",
+        )
+
+    def _recepcion_op(self):
+        from compras.models import RecepcionDetalle
+
+        return RecepcionDetalle.objects.get(recepcion__folio="RC-SD-1")  # 2 de los 6 de OP-SD-1
+
+    def test_rechazos_de_calidad_vuelven_a_por_recibir(self):
+        """OP: 2 recibidas − 1 rechazada → en producción 6 − 1 = 5; la inspección anulada no resta.
+        OC: 3 recibidas − 1 rechazada → en compra 5 − 2 = 3. Disponibilidad digital 10 + 5 + 3 − 3."""
+        from compras.models import CalidadInspeccion
+
+        self._rechazo(self._recepcion_op(), 1)
+        self._rechazo(self._recepcion_op(), 1, estado=CalidadInspeccion.ESTADO_ANULADA)
+        self._rechazo(self._recepcion_oc(3), 1)
+        m = self._filas(STOCK_DIGITAL_URL)[self.var_m.pk]
+        self.assertEqual((m["en_produccion"], m["en_compra"], m["disponible_digital"]), (5, 3, 15))
+        detalle = self._get(f"{STOCK_DIGITAL_URL}{self.var_m.pk}/").data
+        (op,) = detalle["entradas_produccion"]
+        self.assertEqual((op["cantidad"], op["recibido"], op["pendiente"]), (6, 1, 5))
+        (oc,) = detalle["entradas_compra"]
+        self.assertEqual((oc["cantidad"], oc["recibido"], oc["pendiente"]), (5, 2, 3))
+        for clave in ("en_produccion", "en_compra", "disponible_digital"):
+            self.assertEqual(detalle[clave], m[clave], clave)
+
+    def test_recepcion_cancelada_o_inactiva_no_cuenta_ni_sus_rechazos(self):
+        from compras.models import Recepcion
+
+        renglon = self._recepcion_oc(3)
+        self._rechazo(renglon, 1)
+        for cambios in ({"estatus": Recepcion.EstatusRecepcion.CANCELADA}, {"activo": False}):
+            Recepcion.objects.filter(pk=renglon.recepcion_id).update(
+                **{"estatus": Recepcion.EstatusRecepcion.PARCIAL, "activo": True, **cambios}
+            )
+            with self.subTest(**{k: str(v) for k, v in cambios.items()}):
+                self.assertEqual(self._filas(STOCK_DIGITAL_URL)[self.var_m.pk]["en_compra"], 5)
+
+    def test_pendiente_nunca_negativo(self):
+        """Recibido de más: la OC sale de las entradas (pendiente 0, no −2); un rechazo la regresa."""
+        renglon = self._recepcion_oc(7)
+        self.assertEqual(self._filas(STOCK_DIGITAL_URL)[self.var_m.pk]["en_compra"], 0)
+        self.assertEqual(self._get(f"{STOCK_DIGITAL_URL}{self.var_m.pk}/").data["entradas_compra"], [])
+        self._rechazo(renglon, 4)  # neto 3 de 5
+        self.assertEqual(self._filas(STOCK_DIGITAL_URL)[self.var_m.pk]["en_compra"], 2)
+
+    def test_consultas_no_crecen_con_rechazos(self):
+        def consultas(url):
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(self._get(url).status_code, 200)
+            return len(ctx.captured_queries)
+
+        urls = (f"{STOCK_DIGITAL_URL}?page_size=3", f"{STOCK_DIGITAL_URL}{self.var_m.pk}/")
+        antes = [consultas(url) for url in urls]
+        self._rechazo(self._recepcion_op(), 1)
+        self._rechazo(self._recepcion_oc(3), 1)
+        self.assertEqual([consultas(url) for url in urls], antes)
+
+    def test_estatus_display_en_tipo_oracion(self):
+        """El código sigue en ``estatus``; ``estatus_display`` en tipo oración y con acentos."""
+        from compras.models import OrdenCompra
+
+        Pedido.objects.filter(pk=self.pedido.pk).update(estatus=Pedido.ESTATUS_EN_PROCESO)
+        OrdenCompra.objects.filter(
+            empresa=self.empresa, estatus=OrdenCompra.EstatusOrdenCompra.AUTORIZADA,
+        ).update(estatus=OrdenCompra.EstatusOrdenCompra.PARCIALMENTE_RECIBIDA)
+        E = OrdenProduccion.EstatusOrdenProduccion
+        for estatus, etiqueta in ((E.PREPARACION, "Preparación"), (E.BORDANDO, "En producción"), (E.REVISION, "Revisión")):
+            OrdenProduccion.objects.filter(folio_op="OP-SD-1").update(estatus_op=estatus)
+            detalle = self._get(f"{STOCK_DIGITAL_URL}{self.var_m.pk}/").data
+            (op,) = detalle["entradas_produccion"]
+            self.assertEqual((op["estatus"], op["estatus_display"]), (estatus, etiqueta))
+        (compromiso,) = detalle["compromisos"]
+        self.assertEqual(
+            (compromiso["estatus"], compromiso["estatus_display"]), (Pedido.ESTATUS_EN_PROCESO, "En proceso"),
+        )
+        (oc,) = detalle["entradas_compra"]
+        self.assertEqual(
+            (oc["estatus"], oc["estatus_display"]),
+            (OrdenCompra.EstatusOrdenCompra.PARCIALMENTE_RECIBIDA, "Parcialmente recibida"),
+        )
