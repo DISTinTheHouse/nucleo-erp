@@ -78,6 +78,7 @@ from finanzas.services.facturama.exceptions import FacturamaAPIException
 from finanzas.services.cuenta_por_pagar_service import CuentaPorPagarService
 from finanzas.services.plan_contable_service import PlanContableService
 from finanzas.services.factura_poliza_service import FacturaPolizaService
+from finanzas.services.factura_vendedor import filtrar_por_vendedor
 from finanzas.services.poliza_motor_service import PolizaMotorService
 from finanzas.services.poliza_service import PolizaService
 from inventarios.models import Almacen
@@ -12988,11 +12989,8 @@ class RelacionesEnListadosBase(DatosPdfBase):
         return pocas
 
 
-class VendedorFacturasYCxcEC1014Tests(RelacionesEnListadosBase):
-    """Una sola regla de vendedor para ``facturas/`` y ``cuentas-por-cobrar/``, y los
-    importes y el UUID de la factura en el listado de CxC."""
-
-    NUEVOS = {"subtotal", "impuestos", "factura_cfdi_uuid", "vendedor", "vendedor_nombre"}
+class VendedorEnListadosBase(RelacionesEnListadosBase):
+    """Facturas con su CxC para probar la regla de vendedor (EC-1014, EC-1016)."""
 
     def _cliente(self, *vendedores, empresa=None):
         cliente = Cliente.objects.create(empresa=empresa or self.empresa, nombre=f"Cliente {self._n()}")
@@ -13022,6 +13020,13 @@ class VendedorFacturasYCxcEC1014Tests(RelacionesEnListadosBase):
         return CuentaPorCobrar.objects.create(
             empresa=self.empresa, cliente=cliente, factura=f, total=f.total, saldo=f.total,
         )
+
+
+class VendedorFacturasYCxcEC1014Tests(VendedorEnListadosBase):
+    """Una sola regla de vendedor para ``facturas/`` y ``cuentas-por-cobrar/``, y los
+    importes y el UUID de la factura en el listado de CxC."""
+
+    NUEVOS = {"subtotal", "impuestos", "factura_cfdi_uuid", "vendedor", "vendedor_nombre"}
 
     def _assert_vendedor(self, cxc, vendedor, nombre):
         """El mismo vendedor en los dos listados."""
@@ -13174,11 +13179,18 @@ class VendedorFacturasYCxcEC1014Tests(RelacionesEnListadosBase):
     def test_filtros_no_duplican_filas(self):
         cliente = self._cliente(*[self._usuario() for _ in range(3)])
         cxc = self._cxc(cliente=cliente)
-        for params in ({}, {"cobrable": "true"}, {"saldo_pendiente": "true"}, {"folio": cxc.factura.folio},
-                       {"moneda": self.moneda.pk}, {"cliente": cliente.pk}):
+        # No coincide con ningún filtro: otro cliente, vendedor, folio y moneda, y sin saldo.
+        otra = self._cxc()
+        Factura.objects.filter(pk=otra.factura_id).update(
+            moneda=Moneda.objects.create(codigo_iso="USD", nombre="Dólar"))
+        CuentaPorCobrar.objects.filter(pk=otra.pk).update(saldo=Decimal("0.00"))
+        self.assertCountEqual([f["id"] for f in self._filas(self.client_a.get(CXC_URL).data)], [cxc.pk, otra.pk])
+        for params in ({"cobrable": "true"}, {"saldo_pendiente": "true"}, {"folio": cxc.factura.folio},
+                       {"moneda": self.moneda.pk}, {"cliente": cliente.pk}, {"cliente_id": cliente.pk},
+                       {"vendedor": min(cliente.vendedores.values_list("pk", flat=True))}):
             with self.subTest(params=params):
                 filas = self._filas(self.client_a.get(CXC_URL, params).data)
-                self.assertEqual([f["id"] for f in filas].count(cxc.pk), 1)
+                self.assertEqual([f["id"] for f in filas], [cxc.pk])
 
     def test_consultas_constantes(self):
         def crear():
@@ -13194,6 +13206,345 @@ class VendedorFacturasYCxcEC1014Tests(RelacionesEnListadosBase):
             with self.subTest(url=url):
                 self._assert_consultas_constantes(
                     url, lambda: self._cxc(cliente=self._cliente(self._usuario(), self._usuario())))
+
+
+class FiltroVendedorEC1016Tests(VendedorEnListadosBase):
+    """``?vendedor=`` en facturas, CxC y notas de crédito: devuelve exactamente las filas
+    cuyo ``vendedor`` serializado es ese id."""
+
+    LISTADOS = (FACTURAS_URL, CXC_URL, NOTAS_CREDITO_URL)
+
+    def _documentos(self, cxc=None, **datos):
+        """``{url: id}`` de una factura con su CxC y su nota de crédito."""
+        cxc = cxc or self._cxc(**datos)
+        nota = NotaCredito.objects.create(
+            factura=cxc.factura, cliente=cxc.factura.cliente, folio=f"NC-EC1016-{self._n()}")
+        return {FACTURAS_URL: cxc.factura_id, CXC_URL: cxc.pk, NOTAS_CREDITO_URL: nota.pk}
+
+    def _listar(self, url, client=None, **params):
+        resp = (client or self.client_a).get(url, params)
+        self.assertEqual(resp.status_code, 200, resp.data)
+        return self._filas(resp.data)
+
+    def _ids(self, url, client=None, **params):
+        return [f["id"] for f in self._listar(url, client, **params)]
+
+    def _documentos_de_b(self, vendedor):
+        b = self.b
+        b["cliente"].vendedores.add(vendedor)
+        factura = Factura.objects.create(
+            empresa=b["empresa"], sucursal=b["sucursal"], cliente=b["cliente"], moneda=self.moneda, folio="F-B")
+        return self._documentos(CuentaPorCobrar.objects.create(
+            empresa=b["empresa"], cliente=b["cliente"], factura=factura, total=Decimal("1"), saldo=Decimal("1")))
+
+    # -- paridad con el serializer -----------------------------------------
+
+    def test_paridad_con_el_vendedor_serializado(self):
+        ana, luis, eva, ivo = (self._usuario(n) for n in ("Ana", "Luis", "Eva", "Ivo"))
+        otra = self.b["empresa"]
+        cot_sin_empresa = self._cxc(cotizacion_de=ana, cliente=self._cliente(luis))
+        Cotizacion.objects.filter(pk=cot_sin_empresa.factura.pedido.cotizacion_id).update(empresa=None)
+        cli_sin_empresa = self._cxc(cliente=self._cliente(luis))
+        Cliente.objects.filter(pk=cli_sin_empresa.factura.cliente_id).update(empresa=None)
+        casos = {
+            "cotización antes que cliente": (self._documentos(cotizacion_de=ana, cliente=self._cliente(luis)), ana),
+            "sin pedido, el del cliente": (self._documentos(cliente=self._cliente(luis)), luis),
+            "cotización sin vendedor": (
+                self._documentos(empresa_pedido=self.empresa, cliente=self._cliente(luis)), luis),
+            "varios del cliente: menor id": (self._documentos(cliente=self._cliente(ivo, eva)), eva),
+            "sin vendedor": (self._documentos(), None),
+            "pedido de otra empresa": (
+                self._documentos(cotizacion_de=ana, empresa_pedido=otra, cliente=self._cliente(luis)), luis),
+            "cotización de otra empresa": (
+                self._documentos(cotizacion_de=ana, empresa_cotizacion=otra, cliente=self._cliente(luis)), luis),
+            "cotización de otra empresa, sin respaldo": (
+                self._documentos(cotizacion_de=ana, empresa_cotizacion=otra), None),
+            "cliente de otra empresa": (self._documentos(cliente=self._cliente(luis, empresa=otra)), None),
+            "cotización sin empresa": (self._documentos(cot_sin_empresa), ana),
+            "cliente sin empresa": (self._documentos(cli_sin_empresa), luis),
+        }
+        for url in self.LISTADOS:
+            serializado = {f["id"]: f["vendedor"] for f in self._listar(url)}
+            self.assertEqual(
+                serializado, {ids[url]: (v.pk if v else None) for ids, v in casos.values()})
+            for vendedor in (ana, luis, eva, ivo):
+                with self.subTest(url=url, vendedor=vendedor.first_name):
+                    filas = self._listar(url, vendedor=vendedor.pk)
+                    self.assertCountEqual(
+                        [f["id"] for f in filas], [pk for pk, v in serializado.items() if v == vendedor.pk])
+                    self.assertLessEqual({f["vendedor"] for f in filas}, {vendedor.pk})
+
+    def test_cxc_con_cliente_editado_filtra_por_el_de_la_factura(self):
+        correcto, otro = self._usuario("Eva"), self._usuario("Ivo")
+        cxc = self._cxc(cliente=self._cliente(correcto))
+        CuentaPorCobrar.objects.filter(pk=cxc.pk).update(cliente=self._cliente(otro))
+        self.assertEqual(self._ids(CXC_URL, vendedor=correcto.pk), [cxc.pk])
+        self.assertEqual(self._ids(CXC_URL, vendedor=otro.pk), [])
+
+    def test_vendedor_que_cambio_de_empresa_activa_se_sigue_encontrando(self):
+        ana = self._usuario("Ana")
+        ids = self._documentos(cotizacion_de=ana)
+        Usuario.objects.filter(pk=ana.pk).update(empresa=self.b["empresa"])
+        for url in self.LISTADOS:
+            with self.subTest(url=url):
+                self.assertEqual(self._ids(url, vendedor=ana.pk), [ids[url]])
+
+    def test_se_combina_con_los_demas_filtros_sin_duplicar(self):
+        ana = self._usuario("Ana")
+        cliente = self._cliente(self._usuario(), self._usuario())
+        ids = self._documentos(cotizacion_de=ana, cliente=cliente)
+        self._documentos(cotizacion_de=ana)  # mismo vendedor, otro cliente
+        self._documentos(cliente=cliente)  # mismo cliente, otro vendedor
+        for url in self.LISTADOS:
+            with self.subTest(url=url):
+                self.assertEqual(self._ids(url, vendedor=ana.pk, cliente=cliente.pk), [ids[url]])
+        for url in (FACTURAS_URL, CXC_URL):
+            with self.subTest(url=url, filtro="saldo_pendiente"):
+                self.assertEqual(
+                    self._ids(url, vendedor=ana.pk, cliente=cliente.pk, saldo_pendiente="true"), [ids[url]])
+
+    # -- empresa y sucursal ------------------------------------------------
+
+    def test_cxc_con_factura_de_otra_empresa_no_sale_ni_muestra_su_vendedor(self):
+        ana, luis = self._usuario("Ana"), self._usuario("Luis")
+        por_cotizacion = self._cxc(cotizacion_de=ana)
+        por_cliente = self._cxc(cliente=self._cliente(luis))
+        ajenas = (por_cotizacion, por_cliente)
+        for cxc in ajenas:
+            Factura.objects.filter(pk=cxc.factura_id).update(empresa=self.b["empresa"])
+        # La regla, por sí sola, sí resolvería un vendedor: todo lo demás es de B.
+        Pedido.objects.filter(pk=por_cotizacion.factura.pedido_id).update(empresa=self.b["empresa"])
+        Cotizacion.objects.filter(pk=por_cotizacion.factura.pedido.cotizacion_id).update(empresa=self.b["empresa"])
+        Cliente.objects.filter(pk=por_cliente.factura.cliente_id).update(empresa=self.b["empresa"])
+        for vendedor, cxc in ((ana, por_cotizacion), (luis, por_cliente)):
+            self.assertIn(cxc, filtrar_por_vendedor(CuentaPorCobrar.objects.all(), vendedor.pk, "factura__"))
+        propia = self._cxc(cotizacion_de=ana)
+        for client in (self.client_a, self._client(self._superusuario())):
+            sin_filtro = {f["id"]: f["vendedor"] for f in self._listar(CXC_URL, client)}
+            self.assertEqual(sin_filtro, {**{c.pk: None for c in ajenas}, propia.pk: ana.pk})
+            self.assertEqual(self._ids(CXC_URL, client, vendedor=ana.pk), [propia.pk])
+            self.assertEqual(self._ids(CXC_URL, client, vendedor=luis.pk), [])
+
+    def test_cxc_sin_empresa_propia_si_sale(self):
+        ana = self._usuario("Ana")
+        cxc = self._cxc(cotizacion_de=ana)
+        CuentaPorCobrar.objects.filter(pk=cxc.pk).update(empresa=None)
+        self.assertEqual(self._ids(CXC_URL, vendedor=ana.pk), [cxc.pk])
+
+    def test_respeta_el_alcance_por_sucursal(self):
+        ana = self._usuario("Ana")
+        visible, oculta = self._documentos(cotizacion_de=ana), self._documentos(cotizacion_de=ana)
+        sucursal = Sucursal.objects.create(empresa=self.empresa, codigo="QRO", nombre="Querétaro")
+        Factura.objects.filter(pk=oculta[FACTURAS_URL]).update(sucursal=sucursal)
+        superusuario = self._client(self._superusuario())
+        for url in self.LISTADOS:
+            with self.subTest(url=url):
+                self.assertEqual(self._ids(url, vendedor=ana.pk), [visible[url]])
+                self.assertCountEqual(
+                    self._ids(url, superusuario, vendedor=ana.pk), [visible[url], oculta[url]])
+
+    def test_vendedor_inexistente_o_de_otra_empresa_da_lista_vacia(self):
+        ajeno = self.b["usuario"]
+        de_b = self._documentos_de_b(ajeno)
+        self._documentos(cotizacion_de=self._usuario("Ana"))
+        self._documentos()  # sin vendedor: tampoco coincide con un id
+        client_b = self._client(ajeno)
+        for url in self.LISTADOS:
+            for vendedor in (ajeno.pk, 0, 999999999, 2**63 - 1):
+                with self.subTest(url=url, vendedor=vendedor):
+                    self.assertEqual(self._listar(url, vendedor=vendedor), [])
+            self.assertEqual(self._ids(url, client_b, vendedor=ajeno.pk), [de_b[url]])
+
+    # -- dónde aplica ------------------------------------------------------
+
+    def test_el_detalle_ignora_vendedor(self):
+        ids = self._documentos(cotizacion_de=self._usuario("Ana"))
+        for url in self.LISTADOS:
+            detalle = f"{url}{ids[url]}/"
+            esperado = self.client_a.get(detalle).data
+            for vendedor in ("999999999", "abc"):
+                with self.subTest(url=url, vendedor=vendedor):
+                    resp = self.client_a.get(detalle, {"vendedor": vendedor})
+                    self.assertEqual(resp.status_code, 200, resp.data)
+                    self.assertEqual(resp.data, esperado)
+
+    def test_onboarding_con_pedido_ignora_vendedor_y_sin_pedido_filtra_como_el_listado(self):
+        ana = self._usuario("Ana")
+        ids = self._documentos(cotizacion_de=ana)
+        self._documentos(cotizacion_de=self._usuario("Luis"))
+        params = {"pedido": self.a["pedido"].pk}
+        esperado = self.client_a.get(ONBOARDING_URL, params)
+        self.assertEqual(esperado.status_code, 200, esperado.data)
+        for vendedor in ("999999999", "abc"):
+            resp = self.client_a.get(ONBOARDING_URL, {**params, "vendedor": vendedor})
+            self.assertEqual((resp.status_code, resp.data), (200, esperado.data))
+
+        filas = self._listar(ONBOARDING_URL, vendedor=ana.pk)
+        self.assertEqual([f["id"] for f in filas], [ids[FACTURAS_URL]])
+        self.assertEqual(filas, self._listar(FACTURAS_URL, vendedor=ana.pk))
+        self.assertEqual(self.client_a.get(ONBOARDING_URL, {"vendedor": "abc"}).status_code, 400)
+
+    # -- notas de crédito --------------------------------------------------
+
+    def test_notas_traen_vendedor_solo_en_el_listado(self):
+        ana, sin_nombre = self._usuario("Ana", "Ruiz"), self._usuario()
+        casos = (
+            (self._documentos(cotizacion_de=ana), (ana.pk, "Ana Ruiz")),
+            (self._documentos(cliente=self._cliente(sin_nombre)), (sin_nombre.pk, sin_nombre.email)),
+            (self._documentos(), (None, None)),
+        )
+        for ids, esperado in casos:
+            fila = self._fila(NOTAS_CREDITO_URL, ids[NOTAS_CREDITO_URL])
+            self.assertEqual((fila["vendedor"], fila["vendedor_nombre"]), esperado)
+        url = f"{NOTAS_CREDITO_URL}{ids[NOTAS_CREDITO_URL]}/"
+        detalle = self.client_a.get(url).data
+        self.assertEqual(set(fila) - set(detalle), {"vendedor", "vendedor_nombre"})
+        self.assertFalse(set(detalle) - set(fila))
+        resp = self.client_a.patch(url, {"observaciones": "ok", "vendedor": ana.pk}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertFalse({"vendedor", "vendedor_nombre"} & set(resp.data))
+
+    def test_notas_no_traen_los_json_del_pedido_ni_la_cotizacion(self):
+        self._documentos(cotizacion_de=self._usuario("Ana"))
+        with CaptureQueriesContext(connection) as ctx:
+            self.assertEqual(len(self._listar(NOTAS_CREDITO_URL)), 1)
+        for columna in ('"programacion_conf"', '"aprobado_snapshot"'):
+            self.assertFalse([q["sql"] for q in ctx if columna in q["sql"]])
+
+    # -- consultas ---------------------------------------------------------
+
+    def test_consultas_constantes_con_y_sin_filtro(self):
+        ana = self._usuario("Ana")
+
+        def crear():
+            # Las dos rutas de la regla para el mismo vendedor, y una fila que se excluye.
+            self._documentos(cotizacion_de=ana)
+            self._documentos(cliente=self._cliente(ana, self._usuario()))
+            self._documentos(cotizacion_de=self._usuario("Luis"))
+
+        crear()
+        for url in self.LISTADOS:
+            self.client_a.get(url)  # calienta lo que se guarda en el usuario autenticado
+        con_filtro = {url: f"{url}?vendedor={ana.pk}" for url in self.LISTADOS}
+        pocas = {u: self._consultas(self.client_a, u)[1] for par in con_filtro.items() for u in par}
+        for _ in range(3):
+            crear()
+        for url, filtrada in con_filtro.items():
+            with self.subTest(url=url):
+                for u, filas in ((url, 12), (filtrada, 8)):
+                    resp, muchas = self._consultas(self.client_a, u)
+                    self.assertEqual(len(self._filas(resp.data)), filas)
+                    self.assertEqual(muchas, pocas[u])
+                self.assertEqual(pocas[filtrada], pocas[url])
+
+    def test_el_filtro_no_agrega_columnas_ni_une_usuarios(self):
+        for modelo, prefijo in ((Factura, ""), (CuentaPorCobrar, "factura__"), (NotaCredito, "factura__")):
+            with self.subTest(modelo=modelo.__name__):
+                qs = filtrar_por_vendedor(modelo.objects.all(), 1, prefijo)
+                self.assertFalse(qs.query.annotation_select)
+                # El único ``usuarios`` es el ``FROM`` de la subconsulta del cliente.
+                self.assertNotIn('JOIN "usuarios"', str(qs.query))
+
+
+class FiltrosInvalidosEC1016Tests(VendedorEnListadosBase):
+    """Filtros mal formados → 400, también para quien no tiene empresa."""
+
+    CON_VENDEDOR = (FACTURAS_URL, CXC_URL, NOTAS_CREDITO_URL)
+    # Todos los listados que usan ``_aplicar_filtros_fecha``.
+    CON_FECHAS = (
+        FACTURAS_URL, CXC_URL, NOTAS_CREDITO_URL, POLIZAS_URL, FACTURAS_PROVEEDOR_URL,
+        CUENTAS_POR_PAGAR_URL, COBROS_URL, PAGOS_URL, MOVIMIENTOS_URL,
+    )
+    FORMATO = "Usa el formato AAAA-MM-DD."
+    RANGO = "No puede ser anterior a fecha_inicio."
+
+    def _clientes(self):
+        sin_empresa = Usuario.objects.create(
+            username="ec1016-sin@x.test", email="ec1016-sin@x.test", is_superuser=True)
+        return {"con empresa": self.client_a, "sin empresa": self._client(sin_empresa)}
+
+    def _assert_400(self, client, url, params, campo, mensaje):
+        resp = client.get(url, params)
+        self.assertEqual(resp.status_code, 400, resp.data)
+        # Texto, no lista.
+        self.assertEqual(resp.json(), {campo: mensaje})
+
+    def test_ids_invalidos(self):
+        invalidos = ("abc", "1.5", "-1", "+1", "1_0", "٣", "1,2", "9" * 20, str(2**63))
+        for usuario, client in self._clientes().items():
+            for url in self.CON_VENDEDOR:
+                for param, campo in (("vendedor", "vendedor"), ("cliente", "cliente"), ("cliente_id", "cliente")):
+                    for valor in invalidos:
+                        with self.subTest(usuario=usuario, url=url, param=param, valor=valor):
+                            self._assert_400(client, url, {param: valor}, campo, "Debe ser un entero válido.")
+
+    def test_ids_vacios_no_filtran_y_el_alias_sirve_si_cliente_va_vacio(self):
+        cxc, otra = self._cxc(), self._cxc()
+        for vacio in ("", " "):
+            for param in ("vendedor", "cliente", "cliente_id"):
+                with self.subTest(param=param, vacio=vacio):
+                    filas = self._filas(self.client_a.get(CXC_URL, {param: vacio}).data)
+                    self.assertCountEqual([f["id"] for f in filas], [cxc.pk, otra.pk])
+            filas = self._filas(
+                self.client_a.get(CXC_URL, {"cliente": vacio, "cliente_id": cxc.cliente_id}).data)
+            self.assertEqual([f["id"] for f in filas], [cxc.pk])
+        for url in self.CON_VENDEDOR:
+            for valor in (0, 2**63 - 1):
+                with self.subTest(url=url, cliente=valor):
+                    resp = self.client_a.get(url, {"cliente": valor})
+                    self.assertEqual((resp.status_code, self._filas(resp.data)), (200, []))
+
+    def test_el_detalle_tambien_valida_cliente_y_fechas(self):
+        cxc = self._cxc()
+        url = f"{CXC_URL}{cxc.pk}/"
+        self._assert_400(self.client_a, url, {"cliente": "abc"}, "cliente", "Debe ser un entero válido.")
+        self._assert_400(self.client_a, url, {"fecha_desde": "abc"}, "fecha_inicio", self.FORMATO)
+
+    def test_fechas_invalidas_y_rango_invertido_en_los_nueve_listados(self):
+        casos = [
+            ({"fecha_inicio": "abc"}, "fecha_inicio", self.FORMATO),
+            ({"fecha_desde": "2026-13-01"}, "fecha_inicio", self.FORMATO),
+            ({"fecha_desde": "2026-01-01T00:00:00"}, "fecha_inicio", self.FORMATO),
+            ({"fecha_fin": "31/12/2026"}, "fecha_fin", self.FORMATO),
+            ({"fecha_hasta": "2026-02-30"}, "fecha_fin", self.FORMATO),
+            ({"fecha_inicio": "2026-02-01", "fecha_fin": "2026-01-31"}, "fecha_fin", self.RANGO),
+            ({"fecha_desde": "2026-02-01", "fecha_hasta": "2026-01-31"}, "fecha_fin", self.RANGO),
+            ({"fecha_inicio": "2026-02-01", "fecha_hasta": "2026-01-31"}, "fecha_fin", self.RANGO),
+        ]
+        for usuario, client in self._clientes().items():
+            for url in self.CON_FECHAS:
+                for params, campo, mensaje in casos:
+                    with self.subTest(usuario=usuario, url=url, params=params):
+                        self._assert_400(client, url, params, campo, mensaje)
+                for params in ({}, {"fecha_desde": "", "fecha_hasta": " "}, {"fecha_inicio": "2026-01-01"},
+                               {"fecha_fin": "2026-01-01"},
+                               {"fecha_desde": "2026-01-01", "fecha_hasta": "2026-01-01"}):
+                    with self.subTest(usuario=usuario, url=url, validos=params):
+                        self.assertEqual(client.get(url, params).status_code, 200)
+
+    def test_el_rango_valido_incluye_los_extremos(self):
+        _, _, centro_costo = self._crear_cuentas_contables(self.empresa)
+        ids = {FACTURAS_URL: [], CXC_URL: [], NOTAS_CREDITO_URL: [], POLIZAS_URL: []}
+        for dia in (date(2026, 1, d) for d in (1, 2, 3, 4)):
+            cxc = self._cxc(fecha_emision=dia)
+            CuentaPorCobrar.objects.filter(pk=cxc.pk).update(fecha_emision=dia)
+            nota = NotaCredito.objects.create(factura=cxc.factura, cliente=cxc.cliente)
+            NotaCredito.objects.filter(pk=nota.pk).update(fecha_emision=dia)
+            poliza = Poliza.objects.create(
+                empresa=self.empresa, sucursal=self.sucursal, centro_costo=centro_costo,
+                folio=f"POL-{dia}", folio_consecutivo=dia.day, fecha=dia)
+            for url, pk in ((FACTURAS_URL, cxc.factura_id), (CXC_URL, cxc.pk), (NOTAS_CREDITO_URL, nota.pk),
+                            (POLIZAS_URL, poliza.pk)):
+                ids[url].append(pk)
+        for url, (uno, dos, tres, cuatro) in ids.items():
+            for params, esperado in (
+                ({"fecha_desde": "2026-01-02", "fecha_hasta": "2026-01-03"}, [tres, dos]),
+                ({"fecha_inicio": "2026-01-03"}, [cuatro, tres]),
+                ({"fecha_fin": "2026-01-01"}, [uno]),
+            ):
+                with self.subTest(url=url, params=params):
+                    filas = self._filas(self.client_a.get(url, params).data)
+                    self.assertEqual([f["id"] for f in filas], esperado)
 
 
 class ResponsableProveedorEC1014Tests(RelacionesEnListadosBase):
