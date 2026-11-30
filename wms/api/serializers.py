@@ -958,6 +958,23 @@ class DespachoSerializer(_CanceladoPorNombreMixin, serializers.ModelSerializer):
         fields = "__all__"
 
 
+class DespachoListSerializer(DespachoSerializer):
+    """Fila de ``?vista=lista`` (EC-986): lo que pintan y exportan las columnas del
+    front, con los nombres y valores del detalle. ``piezas``, ``lineas`` y ``cajas``
+    las anota ``despachos_listado.ligero``."""
+
+    piezas = serializers.DecimalField(max_digits=18, decimal_places=4, read_only=True, coerce_to_string=False)
+    lineas = serializers.IntegerField(read_only=True)
+    cajas = serializers.IntegerField(read_only=True)
+
+    class Meta(DespachoSerializer.Meta):
+        fields = [
+            "id", "estado", "packing_folio", "fecha_entrega", "fecha_creacion", "usuario_nombre",
+            "pedido", "pedido_folio", "cliente_nombre", "tipo_envio", "paqueteria_display", "guia",
+            "chofer_nombre", "piezas", "lineas", "cajas",
+        ]
+
+
 class DespachoCreateSerializer(serializers.ModelSerializer):
     class DespachoCreateDetalleInputSerializer(serializers.Serializer):
         packing_detalle = serializers.IntegerField(min_value=1)
