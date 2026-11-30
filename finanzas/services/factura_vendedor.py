@@ -48,15 +48,19 @@ def anotar_vendedor(qs, prefijo=""):
     hasta la factura (``""`` sobre ``Factura``, ``"factura__"`` sobre ``CuentaPorCobrar``
     y ``NotaCredito``)."""
     vendedor = f"{prefijo}pedido__cotizacion__vendedor__"
-    return qs.annotate(
-        vendedor_cotizacion_id=_vendedor_cotizacion_id(prefijo),
+
+    def sin_cotizacion(subconsulta):
+        # Postgres solo ejecuta la subconsulta del cliente si la cotización no dio vendedor.
+        return Case(When(vendedor_cotizacion_id__isnull=True, then=subconsulta))
+
+    return qs.annotate(vendedor_cotizacion_id=_vendedor_cotizacion_id(prefijo)).annotate(
         vendedor_cotizacion_nombre=F(f"{vendedor}first_name"),
         vendedor_cotizacion_apellido=F(f"{vendedor}last_name"),
         vendedor_cotizacion_correo=F(f"{vendedor}email"),
-        vendedor_cliente_id=_vendedor_cliente_id(prefijo),
-        vendedor_cliente_nombre=Subquery(_asignados_al_cliente(prefijo).annotate(_n=Coalesce(
+        vendedor_cliente_id=sin_cotizacion(_vendedor_cliente_id(prefijo)),
+        vendedor_cliente_nombre=sin_cotizacion(Subquery(_asignados_al_cliente(prefijo).annotate(_n=Coalesce(
             NullIf(Trim(Concat("first_name", Value(" "), "last_name")), Value("")), "email", output_field=CharField(),
-        )).values("_n")[:1]),
+        )).values("_n")[:1])),
     )
 
 
