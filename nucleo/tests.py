@@ -24,7 +24,7 @@ from catalogo.models import Color, Producto, ProductoVariante, Talla, TipoProduc
 from finanzas.models import Factura
 from nucleo.api.search import REGISTRO
 from nucleo.models import Empresa, EmpresaSatConfig, Moneda, Sucursal
-from nucleo.permisos import permisos_efectivos
+from nucleo.permisos import LecturaPorCodigo, permisos_efectivos
 from produccion.models import OrdenesBordado, OrdenesCorteManga, OrdenesReflejante
 from seguridad.models import Permiso, Rol, RolPermiso, UsuarioPermiso, UsuarioRol
 from terceros.models import Cliente
@@ -2700,3 +2700,32 @@ class DomicilioFiscalTests(TestCase):
                 self.assertEqual(self.a.fiscal_calle, f"Calle {user.pk}")
         self.b.refresh_from_db()
         self.assertEqual(self.b.fiscal_calle, "Hidalgo")
+
+
+class LecturaPorCodigoMetodosTests(SimpleTestCase):
+    """#1505: un método que la ruta del ViewSet no tiene llega al 405 de DRF y ``OPTIONS``
+    sin preflight (``metadata``) describe el endpoint, en vez de un 403 que parecía de
+    permisos. Una ``APIView`` (sin ``action`` ni ``action_map``) se sigue negando (#1108)."""
+
+    def _permite(self, metodo, **vista):
+        from types import SimpleNamespace
+
+        return LecturaPorCodigo().has_permission(SimpleNamespace(method=metodo), SimpleNamespace(**vista))
+
+    def test_viewset_sin_accion_para_el_metodo_pasa_al_405(self):
+        for metodo in ("DELETE", "PUT", "PATCH", "POST", "GET"):
+            with self.subTest(metodo=metodo):
+                self.assertTrue(self._permite(metodo, action=None, action_map={"get": "list"}))
+
+    def test_metadata_pasa_sin_codigo(self):
+        self.assertTrue(self._permite("OPTIONS", action="metadata", action_map={"get": "list"}, codigos_lectura={}))
+
+    def test_apiview_se_sigue_negando(self):
+        self.assertFalse(self._permite("GET"))
+        self.assertFalse(self._permite("GET", action=None))
+
+    def test_lectura_no_declarada_se_sigue_negando(self):
+        vista = {"action": "kpis", "action_map": {"get": "kpis"}, "codigos_lectura": {"list": ("R-X",)}}
+        self.assertFalse(self._permite("GET", **vista))
+        self.assertFalse(self._permite("HEAD", **vista))
+        self.assertTrue(self._permite("GET", acciones_sin_codigo=("kpis",), **vista))

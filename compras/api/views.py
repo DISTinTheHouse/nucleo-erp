@@ -121,7 +121,6 @@ from compras.services.cancelacion_recepcion import (
     validar_cancelacion_recepcion,
 )
 from terceros.models import Proveedor, Transportista
-from wms.api.views import _SinCodigoFueraDeAccionesMixin
 from wms.services.rfid_scan_service import etiquetas_por_epc, formas_equivalentes_epc, normalizar_epc
 
 logger = logging.getLogger(__name__)
@@ -3243,7 +3242,7 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
         }
 
 
-class CalidadInspeccionViewSet(_SinCodigoFueraDeAccionesMixin, viewsets.ReadOnlyModelViewSet):
+class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
     """Filtro de calidad entre Recepción y Existencia.
 
     Una ``Recepcion`` sale de ``onboarding()`` en ``EN_CALIDAD`` sin haber
