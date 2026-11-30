@@ -1,12 +1,10 @@
-from django.contrib.auth import get_user_model
-from django.db.models.functions import Coalesce, Concat, NullIf, Trim
 from datetime import timedelta
 from django.utils.dateparse import parse_date
 from decimal import Decimal
 from django.db import OperationalError, transaction
 from django.db.models.deletion import ProtectedError, RestrictedError
 from django.db.models import (
-    BooleanField, Case, CharField, Count, DecimalField, Max, Min, OuterRef, Prefetch, Q, Subquery, Sum, Value, When,
+    BooleanField, Case, Count, DecimalField, Max, Min, OuterRef, Prefetch, Q, Subquery, Sum, Value, When,
 )
 from django.http import HttpResponse
 from django.utils import timezone
@@ -77,8 +75,10 @@ from finanzas.api.serializers import (
     CuentaBancariaSerializer,
     CuentaContableSerializer,
     CuentaPorCobrarDetalleSerializer,
+    CuentaPorCobrarListSerializer,
     CuentaPorCobrarSerializer,
     CuentaPorPagarCreateSerializer,
+    CuentaPorPagarLecturaSerializer,
     CuentaPorPagarSerializer,
     ConfiguracionContableSerializer,
     ParametrosContabilidadSerializer,
@@ -117,6 +117,7 @@ from finanzas.services.factura_cancelacion_service import FacturaCancelacionServ
 from finanzas.services.factura_inventario_service import FacturaInventarioService
 from finanzas.services.factura_emision_service import FacturaEmisionService
 from finanzas.services.factura_timbrado_service import PENDIENTE_CFDI, FacturaTimbradoService
+from finanzas.services.factura_vendedor import anotar_vendedor
 from finanzas.services.factura_poliza_service import FacturaPolizaService
 from finanzas.services.factura_proveedor_poliza_service import FacturaProveedorPolizaService
 from finanzas.services.poliza_service import PolizaService
@@ -517,6 +518,8 @@ class CuentaPorCobrarViewSet(FinanzasBaseViewSet):
     def get_serializer_class(self):
         if self.action == 'retrieve':
             return CuentaPorCobrarDetalleSerializer
+        if self.action == 'list':
+            return CuentaPorCobrarListSerializer
         return CuentaPorCobrarSerializer
 
     def get_queryset(self):
@@ -537,7 +540,13 @@ class CuentaPorCobrarViewSet(FinanzasBaseViewSet):
         if self.action == 'retrieve':
             # EC-971: ``cancelado_por_nombre`` de la factura anidada.
             qs = qs.select_related('factura__cancelado_por')
-        qs = qs.filter(CuentaPorCobrar.q_de_la_empresa(empresa)).distinct()
+        if self.action == 'list':
+            # EC-1014: vendedor con la regla de ``facturas/``; el cliente es el de la
+            # factura porque ``CxC.cliente`` se puede editar.
+            qs = anotar_vendedor(qs, prefijo='factura__')
+        # Sin ``distinct()``: alcance y filtros solo siguen FK directas (no duplican filas)
+        # y con las columnas del vendedor duplicaba el tiempo del listado (EC-1014).
+        qs = qs.filter(CuentaPorCobrar.q_de_la_empresa(empresa))
         qs = por_sucursal(qs, user, 'factura__sucursal')
 
         qp = self.request.query_params
@@ -641,18 +650,7 @@ class FacturaViewSet(FinanzasBaseViewSet):
                     output_field=decimal,
                 )
 
-            # Sin cotización (factura por monto o pedido directo) el vendedor cae
-            # al asignado al cliente (``Cliente.vendedores``, el de menor id):
-            # subconsultas en la misma consulta, sin viajes por fila.
-            asignado = (
-                get_user_model().objects.filter(clientes_asignados=OuterRef('cliente_id'))
-                .order_by('id')
-            )
-            qs = qs.select_related('pedido__cotizacion__vendedor').annotate(
-                vendedor_cliente_id=Subquery(asignado.values('id')[:1]),
-                vendedor_cliente_nombre=Subquery(asignado.annotate(_n=Coalesce(
-                    NullIf(Trim(Concat('first_name', Value(' '), 'last_name')), Value('')), 'email', output_field=CharField(),
-                )).values('_n')[:1]),
+            qs = anotar_vendedor(qs).annotate(
                 cantidad_piezas=_por_factura(Sum('cantidad')),
                 precio_minimo=_por_factura(Min('precio_unitario')),
                 precio_maximo=_por_factura(Max('precio_unitario')),
@@ -1396,7 +1394,8 @@ class PolizaViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
             lineas = Prefetch(lineas, queryset=PolizaDetalle.objects.select_related("cuenta_contable"))
         qs = super().get_queryset().prefetch_related(lineas)
         if self._es_lectura():
-            qs = qs.select_related("cancelado_por")  # EC-971: ``cancelado_por_nombre``
+            # EC-971: ``cancelado_por_nombre``; EC-1014: ``usuario_creacion_nombre``.
+            qs = qs.select_related("cancelado_por", "usuario_creacion")
         empresa = getattr(user, "empresa", None)
         if not empresa:
             return qs.none()
@@ -1552,7 +1551,8 @@ class FacturaProveedorViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         if self._es_lectura():
             # EC-971: ``cancelado_por`` para ``cancelado_por_nombre``, sin consulta por
             # fila. Sólo al leer, como en ``CobroViewSet``: las escrituras no lo usan.
-            qs = qs.select_related("cancelado_por")
+            # EC-1014: ``oc__usuario`` para ``responsable``.
+            qs = qs.select_related("cancelado_por", "oc__usuario")
         empresa = getattr(user, "empresa", None)
         if not empresa:
             return qs.none()
@@ -1929,9 +1929,10 @@ class CuentaPorPagarViewSet(FinanzasBaseViewSet):
             qs = CuentaPorPagarService.annotate_has_linked_payments(qs)
             # Proveedor, factura y moneda del serializer en la misma consulta (antes
             # eran tres por fila); el PDF binario de la factura no viaja.
-            qs = qs.select_related("proveedor", "factura_proveedor__moneda", "cancelado_por").defer(
-                "factura_proveedor__pdf_adjunto"
-            )
+            # EC-1014: ``oc__usuario`` de la factura para ``responsable``.
+            qs = qs.select_related(
+                "proveedor", "factura_proveedor__moneda", "factura_proveedor__oc__usuario", "cancelado_por",
+            ).defer("factura_proveedor__pdf_adjunto")
         qp = self.request.query_params
         proveedor = qp.get("proveedor") or qp.get("proveedor_id")
         estatus = (qp.get("estatus") or "").strip()
@@ -1967,6 +1968,8 @@ class CuentaPorPagarViewSet(FinanzasBaseViewSet):
         # CuentaPorPagarCreateSerializer.
         if self.action == "create":
             return CuentaPorPagarCreateSerializer
+        if self.action in ("list", "retrieve"):
+            return CuentaPorPagarLecturaSerializer
         return super().get_serializer_class()
 
     @staticmethod

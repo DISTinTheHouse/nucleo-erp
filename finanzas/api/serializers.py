@@ -1,11 +1,12 @@
 from decimal import Decimal
 
-from django.db.models import Q, Sum
+from django.db.models import Manager, Q, Sum
 from rest_framework import serializers
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema_field
 from rest_framework.exceptions import ValidationError
 
+from nucleo.listados import nombre_para_mostrar_usuario
 from nucleo.models import Sucursal
 from terceros.models import Cliente, Proveedor
 from finanzas.models import (
@@ -43,7 +44,10 @@ from finanzas.services.factura_proveedor_montos import (
 )
 from finanzas.scope import por_sucursal
 from finanzas.api.permisos import permisos_de_la_peticion
+from finanzas.services.factura_proveedor_responsable import responsable_de_factura_proveedor
 from finanzas.services.factura_service import FacturaService
+from finanzas.services.factura_vendedor import vendedor_anotado
+from finanzas.services.poliza_origen_service import folios_de_origen
 from finanzas.services.poliza_service import PolizaService
 from finanzas.services.cuenta_por_pagar_service import (
     CuentaPorPagarService,
@@ -100,6 +104,26 @@ class CanceladoPorNombreMixin(serializers.Serializer):
     @extend_schema_field({"type": "string", "nullable": True})
     def get_cancelado_por_nombre(self, obj):
         return nombre_cancelado_por(obj)
+
+
+class ResponsableFacturaProveedorMixin(serializers.Serializer):
+    """``responsable`` y ``responsable_nombre`` (EC-1014), de solo lectura, para lecturas
+    de una factura de proveedor o de un documento que cuelga de ella. El viewset une
+    ``oc__usuario`` de la factura: sin consulta extra por fila."""
+
+    responsable = serializers.SerializerMethodField()
+    responsable_nombre = serializers.SerializerMethodField()
+
+    def factura_del_responsable(self, obj):
+        """La factura de proveedor de ``obj``; ``None`` si no se debe leer."""
+        return obj
+
+    def get_responsable(self, obj) -> int | None:
+        usuario = responsable_de_factura_proveedor(self.factura_del_responsable(obj))
+        return usuario.pk if usuario else None
+
+    def get_responsable_nombre(self, obj) -> str | None:
+        return nombre_para_mostrar_usuario(responsable_de_factura_proveedor(self.factura_del_responsable(obj)))
 
 
 # Bodies de las cancelaciones (#1399). Solo documentan el esquema OpenAPI: la vista
@@ -332,6 +356,44 @@ class CuentaPorCobrarSerializer(serializers.ModelSerializer):
         return attrs
 
 
+class CuentaPorCobrarListSerializer(CuentaPorCobrarSerializer):
+    """``GET /cuentas-por-cobrar/`` (EC-1014): la CxC más importes, UUID del CFDI y
+    vendedor de su factura. Solo el listado: el detalle ya trae la factura anidada y
+    las escrituras no cambian. ``CuentaPorCobrarViewSet`` anota y une lo necesario."""
+
+    CAMPOS_DE_LA_FACTURA = ["subtotal", "impuestos", "factura_cfdi_uuid", "vendedor", "vendedor_nombre"]
+
+    subtotal = serializers.DecimalField(
+        source="factura.subtotal", max_digits=18, decimal_places=2, read_only=True, allow_null=True)
+    impuestos = serializers.DecimalField(
+        source="factura.impuestos", max_digits=18, decimal_places=2, read_only=True, allow_null=True)
+    factura_cfdi_uuid = serializers.CharField(source="factura.cfdi_uuid", read_only=True, allow_null=True)
+    vendedor = serializers.SerializerMethodField()
+    vendedor_nombre = serializers.SerializerMethodField()
+
+    class Meta(CuentaPorCobrarSerializer.Meta):
+        fields = CuentaPorCobrarSerializer.Meta.fields + [
+            "subtotal",
+            "impuestos",
+            "factura_cfdi_uuid",
+            "vendedor",
+            "vendedor_nombre",
+        ]
+
+    def get_vendedor(self, obj) -> int | None:
+        return vendedor_anotado(obj)[0]
+
+    def get_vendedor_nombre(self, obj) -> str | None:
+        return vendedor_anotado(obj)[1]
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if instance.factura.empresa_id != instance.empresa_efectiva_id:
+            # Factura de otra empresa: los campos nuevos no muestran nada de ella.
+            data.update(dict.fromkeys(self.CAMPOS_DE_LA_FACTURA))
+        return data
+
+
 class PolizaDetalleRelacionadoSerializer(serializers.ModelSerializer):
     cuenta_contable_id = serializers.IntegerField(read_only=True)
     cuenta_contable_codigo = serializers.CharField(source="cuenta_contable.codigo", read_only=True)
@@ -555,23 +617,11 @@ class FacturaListSerializer(serializers.ModelSerializer):
     cantidad = serializers.SerializerMethodField()
     precio_unitario = serializers.SerializerMethodField()
 
-    def _vendedor(self, obj):
-        # El vendedor del pedido es el de su cotización (mismo criterio que el
-        # alcance de "mis pedidos" en ventas).
-        return getattr(getattr(obj.pedido, 'cotizacion', None), 'vendedor', None)
-
     def get_vendedor(self, obj) -> int | None:
-        vendedor = self._vendedor(obj)
-        if vendedor is not None:
-            return vendedor.pk
-        # Sin cotización: el vendedor asignado al cliente (anotado en el listado).
-        return getattr(obj, 'vendedor_cliente_id', None)
+        return vendedor_anotado(obj)[0]
 
     def get_vendedor_nombre(self, obj) -> str | None:
-        vendedor = self._vendedor(obj)
-        if vendedor is None:
-            return getattr(obj, 'vendedor_cliente_nombre', None)
-        return vendedor.get_full_name() or vendedor.email
+        return vendedor_anotado(obj)[1]
 
     def get_cantidad(self, obj) -> int:
         """Total de piezas facturadas."""
@@ -1273,6 +1323,27 @@ class CuentaPorPagarCreateSerializer(CuentaPorPagarSerializer):
         read_only_fields = ("saldo", "estatus")
 
 
+class CuentaPorPagarLecturaSerializer(ResponsableFacturaProveedorMixin, CuentaPorPagarSerializer):
+    """``list`` y ``retrieve`` de CxP (EC-1014): suma importes y responsable de su
+    factura de proveedor. Las escrituras siguen con ``CuentaPorPagarSerializer``."""
+
+    subtotal = serializers.DecimalField(
+        source="factura_proveedor.subtotal", max_digits=18, decimal_places=2, read_only=True, allow_null=True)
+    impuestos = serializers.DecimalField(
+        source="factura_proveedor.impuestos", max_digits=18, decimal_places=2, read_only=True, allow_null=True)
+
+    def factura_del_responsable(self, obj):
+        factura = obj.factura_proveedor
+        return factura if factura.empresa_id == obj.empresa_id else None
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if self.factura_del_responsable(instance) is None:
+            # Factura de otra empresa: tampoco se muestran sus importes.
+            data.update(subtotal=None, impuestos=None)
+        return data
+
+
 class CobroDetalleSerializer(serializers.ModelSerializer):
     class Meta:
         model = CobroDetalle
@@ -1561,8 +1632,35 @@ class PolizaDetalleLecturaSerializer(PolizaDetalleSerializer):
     cuenta_contable_nombre = serializers.CharField(source="cuenta_contable.nombre", read_only=True, default=None)
 
 
+class PolizaLecturaListSerializer(serializers.ListSerializer):
+    """Busca una sola vez los folios de origen de todo el listado (EC-1014)."""
+
+    def to_representation(self, data):
+        polizas = list(data.all() if isinstance(data, Manager) else data)
+        self.child.folios_de_origen = folios_de_origen(polizas)
+        return super().to_representation(polizas)
+
+
 class PolizaLecturaSerializer(PolizaSerializer):
     poliza_detalles = PolizaDetalleLecturaSerializer(many=True, read_only=True)
+    # EC-1014: ``usuario_creacion`` viene en ``select_related``; ``origen_folio`` se
+    # calcula al leer (``poliza_origen_service``).
+    usuario_creacion_nombre = serializers.SerializerMethodField()
+    origen_folio = serializers.SerializerMethodField()
+
+    # El mapa del listado, que llena ``PolizaLecturaListSerializer``. En el detalle es
+    # ``None`` y se busca solo el de esa póliza.
+    folios_de_origen = None
+
+    class Meta(PolizaSerializer.Meta):
+        list_serializer_class = PolizaLecturaListSerializer
+
+    def get_usuario_creacion_nombre(self, obj) -> str | None:
+        return nombre_para_mostrar_usuario(obj.usuario_creacion)
+
+    def get_origen_folio(self, obj) -> str | None:
+        folios = folios_de_origen([obj]) if self.folios_de_origen is None else self.folios_de_origen
+        return folios.get((obj.empresa_id, obj.origen_tipo, obj.origen_id))
 
 
 class FacturaProveedorDetalleLecturaSerializer(FacturaProveedorDetalleSerializer):
@@ -1583,7 +1681,7 @@ class AjusteMaquilaSerializer(serializers.Serializer):
     lineas = AjusteLineaMaquilaSerializer(many=True, allow_empty=False)
 
 
-class FacturaProveedorLecturaSerializer(FacturaProveedorSerializer):
+class FacturaProveedorLecturaSerializer(ResponsableFacturaProveedorMixin, FacturaProveedorSerializer):
     factura_proveedor_detalles = FacturaProveedorDetalleLecturaSerializer(many=True, read_only=True)
 
 
