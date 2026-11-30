@@ -1683,6 +1683,22 @@ class FacturaProveedorLecturaSerializer(ResponsableFacturaProveedorMixin, Factur
     factura_proveedor_detalles = FacturaProveedorDetalleLecturaSerializer(many=True, read_only=True)
 
 
+class FacturaProveedorLigeraSerializer(FacturaProveedorLecturaSerializer):
+    """``GET /facturas-proveedor/?ligero=1`` (EC-1015): la lectura con ``num_partidas``,
+    que anota ``FacturaProveedorViewSet``, en lugar de las partidas."""
+
+    factura_proveedor_detalles = None  # quita el campo heredado
+    # Método y no ``IntegerField``: con ``source`` propio, ``?ordering=`` lo aceptaría.
+    num_partidas = serializers.SerializerMethodField()
+
+    def get_num_partidas(self, obj) -> int:
+        return obj.num_partidas
+
+    def get_tiene_pdf_adjunto(self, obj) -> bool:
+        # Mismo valor que el heredado: solo le da su tipo en el OpenAPI.
+        return super().get_tiene_pdf_adjunto(obj)
+
+
 class CobroDetalleLecturaSerializer(CobroDetalleSerializer):
     # Factura de la CxC, con los nombres de ``CuentaPorCobrarSerializer``. Sin saldo.
     factura_id = serializers.IntegerField(source="cxc.factura_id", read_only=True)

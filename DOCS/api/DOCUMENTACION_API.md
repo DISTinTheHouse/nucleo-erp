@@ -3946,8 +3946,16 @@ Cada CxC trae `factura_cfdi_cancelado`, `factura_cfdi_cancelacion_solicitada`, `
 - `moneda`, `moneda_id`
 - `oc`, `orden_compra`, `orden_compra_id`
 - `recepcion`, `recepcion_id`
+- `salida_maquila`
 - `fecha_inicio`, `fecha_fin`
 - `ordering`
+- `ligero` (EC-1015)
+
+`ligero` no filtra: cambia lo que trae cada factura. Es opcional y solo aplica al listado; el detalle, las escrituras, `cancelar/` y `ajustar-maquila/` lo ignoran. Con los mismos filtros, y sin `ordering` o con uno válido en los dos modos, trae las mismas facturas en el mismo orden, salvo los empates de `ordering`, cuyo orden no está garantizado. `ordering=factura_proveedor_detalles` no es válido con `ligero=true`.
+
+- `true` (`1`, `si`, `yes`): cada factura trae `num_partidas` en lugar de `factura_proveedor_detalles`. Los demás campos no cambian. `num_partidas` es un entero con el total de partidas (`0` si no tiene) y no sirve para `ordering`.
+- `false` (`0`, `no`), vacío o sin el parámetro: el listado completo, con las partidas.
+- Otro valor → `400 {"ligero": "Debe ser true o false."}`.
 
 #### Cuentas por pagar
 

@@ -6,6 +6,7 @@ from django.db.models.deletion import ProtectedError, RestrictedError
 from django.db.models import (
     BooleanField, Case, Count, DecimalField, Max, Min, OuterRef, Prefetch, Q, Subquery, Sum, Value, When,
 )
+from django.db.models.functions import Coalesce
 from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import status, viewsets
@@ -22,7 +23,9 @@ from finanzas.services.facturama.service import FacturamaService
 from finanzas.services.facturama.exceptions import FacturamaAPIException
 from finanzas.services.pdf_fusion_service import fusionar_pdf_factura_proveedor
 from finanzas.services.factura_proveedor_montos import completar_linea, recalcular_encabezado
-from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
+from drf_spectacular.utils import (
+    OpenApiParameter, PolymorphicProxySerializer, extend_schema, extend_schema_view,
+)
 from finanzas.services.syncfy.client import SyncfyClient
 from finanzas.services.syncfy.exceptions import SyncfyAPIException
 from finanzas.exceptions import (
@@ -88,6 +91,7 @@ from finanzas.api.serializers import (
     FacturaDesdePedidoInputSerializer,
     FacturaPendienteCobroInputSerializer,
     FacturaProveedorLecturaSerializer,
+    FacturaProveedorLigeraSerializer,
     FacturaProveedorSerializer,
     MovimientoBancarioSerializer,
     NotaCreditoLecturaSerializer,
@@ -1545,10 +1549,33 @@ def _vacio_como_nulo(value):
     return None if value == "" else value
 
 
+@extend_schema_view(list=extend_schema(
+    parameters=[OpenApiParameter(
+        "ligero", bool, OpenApiParameter.QUERY, required=False,
+        description="EC-1015: con `true`, cada factura trae `num_partidas` (entero) en lugar de "
+                    "`factura_proveedor_detalles`. Por omisión, `false`.",
+    )],
+    # Todas las filas completas o todas ligeras, como los listados de WMS.
+    responses=PolymorphicProxySerializer(
+        component_name="FacturasProveedorListado",
+        serializers=[FacturaProveedorLecturaSerializer(many=True), FacturaProveedorLigeraSerializer(many=True)],
+        resource_type_field_name=None,
+        many=False,
+    ),
+))
 class FacturaProveedorViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
     queryset = FacturaProveedor.objects.all()
     serializer_class = FacturaProveedorSerializer
     serializer_lectura = FacturaProveedorLecturaSerializer
+
+    def _es_listado_ligero(self):
+        """``?ligero=1`` (EC-1015), solo en el listado; un valor inválido responde 400."""
+        return self.action == "list" and _bool_param(self.request.query_params.get("ligero"), "ligero")
+
+    def get_serializer_class(self):
+        if self._es_listado_ligero():
+            return FacturaProveedorLigeraSerializer
+        return super().get_serializer_class()
 
     def get_queryset(self):
         user = self.request.user
@@ -1558,14 +1585,6 @@ class FacturaProveedorViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         qs = (
             super().get_queryset()
             .select_related("proveedor", "moneda", "oc", "recepcion", "salida_maquila")
-            # EC-904: al leer, el producto de cada línea en la misma consulta de las líneas.
-            .prefetch_related(
-                Prefetch(
-                    "factura_proveedor_detalles",
-                    queryset=FacturaProveedorDetalle.objects.select_related("producto"),
-                )
-                if self._es_lectura() else "factura_proveedor_detalles"
-            )
             .defer("pdf_adjunto")
             .annotate(
                 _tiene_pdf=Case(
@@ -1575,6 +1594,24 @@ class FacturaProveedorViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
                 )
             )
         )
+        if self._es_listado_ligero():
+            # EC-1015: por subconsulta, no uniendo partidas: ni ``GROUP BY`` ni filas
+            # duplicadas. Cuenta todas, como el prefetch de abajo.
+            partidas = (
+                FacturaProveedorDetalle.objects.filter(factura_proveedor=OuterRef("pk"))
+                .order_by()
+                .values("factura_proveedor")
+            )
+            qs = qs.annotate(num_partidas=Coalesce(Subquery(partidas.annotate(n=Count("pk")).values("n")), 0))
+        else:
+            # EC-904: al leer, el producto de cada línea en la misma consulta de las líneas.
+            qs = qs.prefetch_related(
+                Prefetch(
+                    "factura_proveedor_detalles",
+                    queryset=FacturaProveedorDetalle.objects.select_related("producto"),
+                )
+                if self._es_lectura() else "factura_proveedor_detalles"
+            )
         if self._es_lectura():
             # EC-971: ``cancelado_por`` para ``cancelado_por_nombre``, sin consulta por
             # fila. Sólo al leer, como en ``CobroViewSet``: las escrituras no lo usan.
