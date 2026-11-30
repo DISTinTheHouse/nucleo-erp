@@ -772,6 +772,14 @@ class CalidadInspeccionSerializer(serializers.ModelSerializer):
     # ``anulada_por`` va en el ``select_related`` del viewset (#1373).
     anulada_por_nombre = serializers.SerializerMethodField()
     recepcion_folio = serializers.CharField(source="recepcion.folio", read_only=True)
+    # EC-990: datos de su recepción, para no cruzarlos con el listado de recepciones.
+    # Todas las FK van en el ``select_related`` del viewset, sin consultas extra.
+    tipo_origen = serializers.CharField(source="recepcion.tipo_origen", read_only=True)
+    origen_folio = serializers.SerializerMethodField()
+    proveedor_nombre = serializers.CharField(source="recepcion.proveedor.nombre", read_only=True, default=None)
+    almacen_nombre = serializers.CharField(source="recepcion.almacen.nombre", read_only=True)
+    recepcion_estatus = serializers.IntegerField(source="recepcion.estatus", read_only=True)
+    orden_compra = serializers.IntegerField(source="recepcion.orden_compra_id", read_only=True, allow_null=True)
     detalles = CalidadInspeccionDetalleSerializer(many=True, read_only=True)
     pedido_id = serializers.SerializerMethodField()
     pedido_folio = serializers.SerializerMethodField()
@@ -788,6 +796,12 @@ class CalidadInspeccionSerializer(serializers.ModelSerializer):
         from compras.services.devolucion_proveedor import renglones_devolvibles
 
         return renglones_devolvibles().filter(calidad_inspeccion=obj.pk, cantidad_pendiente__gt=0).exists()
+
+    def get_origen_folio(self, obj) -> str | None:
+        """El mismo del onboarding: SM, OC u OP. Con SM es el de la SM, aunque sea de una OP."""
+        from compras.services.recepcion_pedidos import origen_folio
+
+        return origen_folio(obj.recepcion)
 
     def get_pedidos(self, obj):
         """Pedido(s) maestro(s) de la recepción; el listado los calcula en bloque."""
@@ -812,6 +826,12 @@ class CalidadInspeccionSerializer(serializers.ModelSerializer):
             "id",
             "recepcion",
             "recepcion_folio",
+            "tipo_origen",
+            "origen_folio",
+            "proveedor_nombre",
+            "almacen_nombre",
+            "recepcion_estatus",
+            "orden_compra",
             "pedido_id",
             "pedido_folio",
             "pedidos",

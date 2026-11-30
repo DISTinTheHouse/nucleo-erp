@@ -3256,8 +3256,9 @@ class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
     """
 
     queryset = CalidadInspeccion.objects.all().select_related(
-        "recepcion", "inspector", "anulada_por",
-        *(f"recepcion__{r}" for r in RELACIONES_PEDIDO),  # pedido(s) de cada recepción
+        "recepcion__proveedor", "recepcion__almacen", "inspector", "anulada_por",
+        # Pedido(s) de cada recepción y, con ellos, su ``origen_folio`` (OC, OP o SM).
+        *(f"recepcion__{r}" for r in RELACIONES_PEDIDO),
     )
     serializer_class = CalidadInspeccionSerializer
     http_method_names = ["get", "post"]
