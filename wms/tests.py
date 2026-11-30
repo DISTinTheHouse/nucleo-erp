@@ -6593,6 +6593,51 @@ class LecturaPackingsDespachosEC986Tests(TestCase):
         )
         self.assertNotIn("Access-Control-Allow-Origin", resp)
 
+    def test_metodo_no_declarado_es_405(self):
+        """Como antes de los permisos de lectura, con o sin códigos; sin sesión, 401/403."""
+        usuarios = (self._usuario("405-super", is_superuser=True), self._usuario("405-sin"))
+        detalles = (
+            f"/api/v1/wms/packings/{self.packing.pk}/", f"/api/v1/wms/despachos/{self.despacho.pk}/",
+        )
+        casos = [(url, metodo) for url in detalles for metodo in ("delete", "put", "patch", "post")] + [
+            (f"{detalles[0]}cancelar/", "get"), (f"{detalles[1]}entregar/", "get"),
+            (self.seccion_packing[-1], "post"), (self.seccion_envio[2], "post"),
+            (self.seccion_packing[0], "delete"), (self.seccion_envio[0], "delete"),
+        ]
+        for url, metodo in casos:
+            for user in usuarios:
+                with self.subTest(url=url, metodo=metodo, user=user.username):
+                    resp = getattr(_api_de(user), metodo)(url, {}, format="json")
+                    self.assertEqual(resp.status_code, 405, resp.content)
+            with self.subTest(url=url, metodo=metodo, user="anónimo"):
+                self.assertIn(getattr(APIClient(), metodo)(url).status_code, (401, 403))
+        self.packing.refresh_from_db()
+        self.despacho.refresh_from_db()
+
+    def test_options_sin_preflight_no_da_403_ni_datos(self):
+        """``OPTIONS`` sin ``Access-Control-Request-Method`` llega a la vista: describe el
+        endpoint sin pedir el código de lectura y sin traer el documento."""
+        usuarios = (self._usuario("opt-super", is_superuser=True), self._usuario("opt-sin"))
+        for url in self.todas:
+            for user in usuarios:
+                with self.subTest(url=url, user=user.username):
+                    resp = _api_de(user).options(url)
+                    self.assertEqual(resp.status_code, 200)
+                    self.assertNotIn(self.packing.folio, resp.content.decode())
+            with self.subTest(url=url, user="anónimo"):
+                self.assertIn(APIClient().options(url).status_code, (401, 403))
+
+    def test_head_pide_el_mismo_codigo_que_get(self):
+        """Quitar el código fuera de las acciones no abre ninguna lectura por ``HEAD``."""
+        for nombre, claves in (
+            ("sin", ()), ("packing", ("R-WMS-PACKING",)), ("envio", ("R-WMS-ENVIO",)),
+            ("altas", ("C-WMS-PACKING", "C-WMS-ENVIO")),
+        ):
+            api = _api_de(self._usuario(f"head-{nombre}", *claves))
+            for url in self.todas:
+                with self.subTest(nombre=nombre, url=url):
+                    self.assertEqual(api.head(url).status_code, api.get(url).status_code)
+
     def test_las_escrituras_no_piden_el_codigo_de_lectura(self):
         """Sin ``R-*``, cada escritura sigue con su propia regla (aquí, hasta validar el body)."""
         api = _api_de(self._usuario("escritor", "C-WMS-PACKING", "C-WMS-ENVIO", "WMS-CANCELAR"))
@@ -6657,6 +6702,21 @@ class AltaPackingsDespachosEC986Tests(_SurtidoPorEmpacarTestCase):
             with self.subTest(url=url):
                 resp = _api_de(self._usuario(f"alta-{n}", codigo)).post(url, body, format="json")
                 self.assertEqual(resp.status_code, 201, resp.content)
+
+    def test_head_en_onboarding_es_lectura(self):
+        """DRF manda ``HEAD`` al handler del GET: nunca entra a la rama del alta, ni con
+        un body válido. En packing y despacho pide el mismo código que el GET."""
+        casos = [(url, codigo, body) for url, codigo, body in self._casos() if url.endswith("onboarding/")]
+        con_codigos = _api_de(self._usuario("head-alta", "C-WMS-PACKING", "C-WMS-ENVIO"))
+        sin_codigos = _api_de(self._usuario("head-sin", "R-WMS-PACKING", "R-WMS-ENVIO"))
+        antes = self._escrito()
+        for url, codigo, body in [*casos, (f"{self.BASE}/pickings/onboarding/", None, {})]:
+            with self.subTest(url=url):
+                self.assertEqual(con_codigos.head(url).status_code, 200)
+                resp = con_codigos.generic("HEAD", url, json.dumps(body), content_type="application/json")
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(sin_codigos.head(url).status_code, 403 if codigo else 200)
+        self.assertEqual(self._escrito(), antes)
 
     def test_admin_y_superusuario_dan_de_alta_sin_codigo(self):
         for extra in ({"is_admin_empresa": True}, {"is_superuser": True}):
@@ -7327,6 +7387,36 @@ class DespachosListadoEC986Tests(_ListadoWmsEC986Mixin, TestCase):
             with self.subTest(**params):
                 self._assert_filtra(esperados, **params)
 
+    def test_piezas_en_cero_y_limites_negativos(self):
+        """Sin renglones o con renglones en 0 son 0 piezas: entran sólo si el rango
+        incluye el 0. Igual que comparar la suma de cada despacho no cancelado."""
+        en_cero = _despacho_wms(self.d, _packing_wms(self.d, "PACK-D0", [0, 0]))
+        _despacho_wms(self.d, _packing_wms(self.d, "PACK-DC"), estado="CANCELADO")
+        piezas = {f["id"]: Decimal(str(f["piezas"])) for f in self._lista() if f["estado"] != "CANCELADO"}
+        self.assertEqual({pk for pk, n in piezas.items() if n == 0}, {en_cero.pk, self.sin_fecha.pk})
+        limites = (None, "-5", "0", "0.0001", "50", "51", "200", "201", "1000")
+        for minimo in limites:
+            for maximo in limites:
+                if minimo is None and maximo is None:
+                    continue
+                params = {k: v for k, v in (("piezas_min", minimo), ("piezas_max", maximo)) if v is not None}
+                esperados = {
+                    pk for pk, n in piezas.items()
+                    if (minimo is None or n >= Decimal(minimo)) and (maximo is None or n < Decimal(maximo))
+                }
+                with self.subTest(**params):
+                    self.assertEqual(set(self._ids(**params)), esperados)
+                    self.assertEqual(self._lista(limit=1, **params)["count"], len(esperados))
+
+    def test_piezas_conserva_el_alcance(self):
+        """La suma se agrupa sin alcance; quien acota es el listado."""
+        de_sucursal = _usuario_wms(self.d["empresa"], self.otra_sucursal, "piezas-suc", "R-WMS-ENVIO")
+        for params in ({"piezas_min": 1}, {"piezas_min": 0}, {"piezas_max": 1000}):
+            with self.subTest(**params):
+                self.assertEqual(self._ids(self.ajena["usuario"], **params), [self.ajeno.pk])
+                self.assertEqual(self._ids(de_sucursal, **params), [self.sin_dato.pk])
+                self.assertNotIn(self.ajeno.pk, self._ids(**params))
+
     def test_los_filtros_se_combinan_con_busqueda_y_orden(self):
         self._assert_filtra(
             {self.fedex}, mes="2026-11", con_guia="true", search="pack", piezas_max=100, ordering="-contenido",
@@ -7391,6 +7481,33 @@ class DespachosListadoEC986Tests(_ListadoWmsEC986Mixin, TestCase):
         # "P-A Ávila Uniformes" antes que "P-A Cliente A".
         self.assertEqual(self._ids(ordering="cliente")[0], self.fedex.pk)
         self.assertEqual(self._ids(ordering="-cliente")[-1], self.fedex.pk)
+
+    def test_orden_por_cliente_deja_los_pedidos_sin_folio_al_final(self):
+        """Primero si hay folio (en ambas direcciones), luego el texto y al final el id."""
+        from terceros.models import Cliente
+        from ventas.models import Pedido
+
+        pedido_3 = Pedido.objects.create(
+            empresa=self.d["empresa"], sucursal=self.d["sucursal"], folio=None,
+            moneda=self.d["pedido"].moneda,
+            cliente=Cliente.objects.create(empresa=self.d["empresa"], nombre="Bordados"),
+        )
+        bordados = _despacho_wms(self.d, _packing_wms(self.d, "PACK-D8", pedido=pedido_3))
+        avila = _despacho_wms(self.d, _packing_wms(self.d, "PACK-D9", pedido=self.pedido_2))
+        con_folio = sorted(self.todos - {self.fedex.pk})
+        for ordering, esperado in (
+            ("cliente", [*con_folio, self.fedex.pk, avila.pk, bordados.pk]),
+            ("-cliente", [*reversed(con_folio), bordados.pk, avila.pk, self.fedex.pk]),
+            # Desempate explícito del front.
+            ("cliente,-id", [*reversed(con_folio), avila.pk, self.fedex.pk, bordados.pk]),
+            ("-cliente,-id", [*reversed(con_folio), bordados.pk, avila.pk, self.fedex.pk]),
+        ):
+            with self.subTest(ordering=ordering):
+                self.assertEqual(self._ids(ordering=ordering), esperado)
+                self.assertEqual([f["id"] for f in self._get(ordering=ordering)], esperado)
+                self._assert_paginas_estables(ordering)
+        # El término interno no es parte de la lista blanca.
+        self.assertEqual(self._ids(ordering="orden_sin_folio"), self._ids())
 
     def test_sin_fecha_al_final_en_ambas_direcciones(self):
         for ordering in ("fecha_creacion", "-fecha_creacion"):
