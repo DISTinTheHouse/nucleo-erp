@@ -6215,3 +6215,159 @@ class DevolucionProveedorContratoTests(TestCase):
         self.assertEqual(DevolucionProveedor.objects.get(pk=ajena.pk).estatus, DevolucionProveedor.Estatus.APLICADA)
         # Su empresa sí la ve.
         self.assertEqual(self._client(self.b["usuario"]).get(f"{self.URL}{ajena.pk}/").status_code, 200)
+
+
+class DevolucionProveedorAltaYCancelacion1407Tests(TestCase):
+    """#1407: alta y cancelación de devoluciones a proveedor (#1357) que
+    ``DevolucionProveedorContratoTests`` no cubre: un renglón parcial y luego el
+    resto, renglones repetidos contra el pendiente, inspección anulada, de otra
+    empresa o inexistente, los movimientos de delta 0 (SALIDA al alta, ENTRADA al
+    cancelar) y la cancelación con motivo y auditoría. Usa su fixture."""
+
+    URL = DevolucionProveedorContratoTests.URL
+    _client = DevolucionProveedorContratoTests._client
+    _inspeccion = DevolucionProveedorContratoTests._inspeccion
+    _pendientes = DevolucionProveedorContratoTests._pendientes
+
+    @classmethod
+    def setUpTestData(cls):
+        DevolucionProveedorContratoTests.setUpTestData.__func__(cls)
+        # Folios de la serie: sin ella son la hora con microsegundos y dos altas
+        # seguidas podrían repetirlo (``folio`` es único).
+        SerieFolio.objects.create(
+            empresa=cls.a["empresa"], sucursal=cls.a["sucursal"], tipo_documento="DEVOLUCION_PROVEEDOR", serie="DVP",
+        )
+
+    def _alta(self, inspeccion_id, detalles=None):
+        datos = {"calidad_inspeccion": inspeccion_id, "motivo": "Defecto"}
+        if detalles is not None:
+            datos["detalles"] = detalles
+        return self._client().post(self.URL, datos, format="json")
+
+    def _cancelar(self, dev_id, motivo="Error de captura"):
+        datos = {} if motivo is None else {"motivo": motivo}
+        return self._client().post(f"{self.URL}{dev_id}/cancelar/", datos, format="json")
+
+    def test_parcial_y_luego_el_resto_sin_detalles(self):
+        """Un renglón parcial y luego, sin ``detalles``, todo lo que falta. Ya sin
+        pendiente, el alta es 400 y no escribe nada."""
+        from compras.models import DevolucionProveedor
+
+        inspeccion = self._inspeccion()
+        cd = inspeccion.detalles.get().pk
+
+        resp = self._alta(inspeccion.pk, [{"calidad_detalle": cd, "cantidad": "1.5"}])
+        self.assertEqual(resp.status_code, 201, resp.content[:300])
+        self.assertEqual([(r["calidad_detalle"], r["cantidad"]) for r in resp.json()["detalles"]], [(cd, "1.5000")])
+        self.assertEqual(self._pendientes(inspeccion)[0]["cantidad_pendiente"], "2.5000")
+
+        resp = self._alta(inspeccion.pk)  # sin ``detalles``: todo lo pendiente
+        self.assertEqual(resp.status_code, 201, resp.content[:300])
+        self.assertEqual([(r["calidad_detalle"], r["cantidad"]) for r in resp.json()["detalles"]], [(cd, "2.5000")])
+        self.assertEqual(self._pendientes(inspeccion), [])
+
+        resp = self._alta(inspeccion.pk)
+        self.assertEqual(resp.status_code, 400, resp.content[:300])
+        self.assertEqual(resp.json(), {"detalles": "No hay nada rechazado ni en cuarentena pendiente de devolver."})
+        self.assertEqual(DevolucionProveedor.objects.filter(calidad_inspeccion=inspeccion).count(), 2)
+
+    def test_renglones_repetidos_se_suman_contra_el_pendiente(self):
+        """El mismo renglón dos veces cuenta por la suma: 3 + 2 pasa de los 4
+        pendientes (400, nada se escribe); 3 + 1 queda en un solo renglón de 4."""
+        from compras.models import DevolucionProveedor
+
+        inspeccion = self._inspeccion()
+        cd = inspeccion.detalles.get().pk
+
+        def renglones(*cantidades):
+            return [{"calidad_detalle": cd, "cantidad": c} for c in cantidades]
+
+        resp = self._alta(inspeccion.pk, renglones("3", "2"))
+        self.assertEqual(resp.status_code, 400, resp.content[:300])
+        self.assertEqual(resp.json(), {"detalles": (
+            "Insumo acme-cx (SKU INS-973-M, talla M-973, color Azul 973): se pueden devolver hasta 4.")})
+        self.assertFalse(DevolucionProveedor.objects.exists())
+
+        resp = self._alta(inspeccion.pk, renglones("3", "1"))
+        self.assertEqual(resp.status_code, 201, resp.content[:300])
+        self.assertEqual([(r["calidad_detalle"], r["cantidad"]) for r in resp.json()["detalles"]], [(cd, "4.0000")])
+        self.assertEqual(self._pendientes(inspeccion), [])
+
+    def test_inspeccion_anulada_ajena_o_inexistente_es_400(self):
+        """Anulada: 400 aunque tenga renglones rechazados. De otra empresa,
+        inexistente o no entera: 400 "Inspección no encontrada." (no 500 ni 404).
+        Nada se escribe."""
+        from compras.models import DevolucionProveedor
+
+        resp = self._alta(self._inspeccion(estado=CalidadInspeccion.ESTADO_ANULADA).pk)
+        self.assertEqual(resp.status_code, 400, resp.content[:300])
+        self.assertEqual(resp.json(), {"calidad_inspeccion": "La inspección está anulada."})
+
+        ajena = self._inspeccion(tenant="b")
+        for pk in (ajena.pk, ajena.pk + 1000, "abc"):
+            with self.subTest(calidad_inspeccion=pk):
+                resp = self._alta(pk)
+                self.assertEqual(resp.status_code, 400, resp.content[:300])
+                self.assertEqual(resp.json(), {"calidad_inspeccion": "Inspección no encontrada."})
+        self.assertFalse(DevolucionProveedor.objects.exists())
+
+    def test_alta_y_cancelacion_con_movimientos_de_delta_0(self):
+        """Lo rechazado nunca entró a ``Existencia``: el alta deja una SALIDA y la
+        cancelación una ENTRADA, ligadas a la recepción, con la existencia de antes
+        igual a la de después, y el stock no cambia. Cancelar pide motivo, guarda
+        quién y cuándo, audita el movimiento, devuelve el pendiente y no se repite."""
+        from compras.models import DevolucionProveedor
+
+        inspeccion = self._inspeccion()
+        existencia = Existencia.objects.create(
+            producto=self.a["producto"], producto_variante=self.variante, almacen=self.a["almacen"],
+            cantidad=Decimal("7"),
+        )
+
+        def renglon(mov, tipo):
+            self.assertEqual(
+                (mov.tipo_movimiento, mov.recepcion_id, mov.empresa_id),
+                (tipo, inspeccion.recepcion_id, self.a["empresa"].pk),
+            )
+            r = mov.detalles.get()
+            self.assertEqual(
+                (r.producto_id, r.producto_variante_id, r.cantidad, r.cantidad_antes, r.cantidad_despues),
+                (self.a["producto"].pk, self.variante.pk, Decimal("4"), Decimal("7"), Decimal("7")),
+            )
+
+        resp = self._alta(inspeccion.pk)
+        self.assertEqual(resp.status_code, 201, resp.content[:300])
+        dev_id, salida_id = resp.json()["id"], resp.json()["movimiento_inventario"]
+        renglon(MovimientoInventario.objects.get(pk=salida_id), "SALIDA")
+
+        resp = self._cancelar(dev_id, motivo=None)
+        self.assertEqual(resp.status_code, 400, resp.content[:300])
+        self.assertEqual(resp.json(), {"motivo": "Indica el motivo de la cancelación."})
+        self.assertEqual(DevolucionProveedor.objects.get(pk=dev_id).estatus, DevolucionProveedor.Estatus.APLICADA)
+
+        resp = self._cancelar(dev_id)
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        data = resp.json()
+        self.assertEqual(
+            (data["estatus"], data["motivo_cancelacion"], data["movimiento_inventario"]),
+            (DevolucionProveedor.Estatus.CANCELADA, "Error de captura", salida_id),
+        )
+        self.assertIsNotNone(data["fecha_cancelacion"])
+        self.assertEqual(DevolucionProveedor.objects.get(pk=dev_id).cancelado_por_id, self.a["usuario"].pk)
+        evento = AuditoriaEvento.objects.get(
+            modulo="compras", accion="CANCELAR", tabla=DevolucionProveedor._meta.db_table, id_registro=str(dev_id),
+        )
+        self.assertEqual(
+            (evento.usuario_id, evento.antes_json, evento.despues_json["estatus"], evento.despues_json["motivo"]),
+            (self.a["usuario"].pk, {"estatus": "aplicada"}, "cancelada", "Error de captura"),
+        )
+        renglon(MovimientoInventario.objects.get(pk=evento.despues_json["movimiento_inventario_id"]), "ENTRADA")
+        existencia.refresh_from_db()
+        self.assertEqual(existencia.cantidad, Decimal("7"))
+        # La cancelada ya no cuenta como devuelta: vuelve a estar pendiente.
+        self.assertEqual(self._pendientes(inspeccion)[0]["cantidad_pendiente"], "4.0000")
+
+        resp = self._cancelar(dev_id)
+        self.assertEqual(resp.status_code, 400, resp.content[:300])
+        self.assertEqual(resp.json(), {"estatus": "La devolución ya está cancelada."})
+        self.assertEqual(MovimientoInventario.objects.filter(recepcion_id=inspeccion.recepcion_id).count(), 2)
