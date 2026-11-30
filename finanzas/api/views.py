@@ -117,7 +117,7 @@ from finanzas.services.factura_cancelacion_service import FacturaCancelacionServ
 from finanzas.services.factura_inventario_service import FacturaInventarioService
 from finanzas.services.factura_emision_service import FacturaEmisionService
 from finanzas.services.factura_timbrado_service import PENDIENTE_CFDI, FacturaTimbradoService
-from finanzas.services.factura_vendedor import anotar_vendedor_del_cliente
+from finanzas.services.factura_vendedor import anotar_vendedor
 from finanzas.services.factura_poliza_service import FacturaPolizaService
 from finanzas.services.factura_proveedor_poliza_service import FacturaProveedorPolizaService
 from finanzas.services.poliza_service import PolizaService
@@ -543,9 +543,7 @@ class CuentaPorCobrarViewSet(FinanzasBaseViewSet):
         if self.action == 'list':
             # EC-1014: vendedor con la regla de ``facturas/``; el cliente es el de la
             # factura porque ``CxC.cliente`` se puede editar.
-            qs = anotar_vendedor_del_cliente(
-                qs.select_related('factura__pedido__cotizacion__vendedor'), prefijo='factura__',
-            )
+            qs = anotar_vendedor(qs, prefijo='factura__')
         # Sin ``distinct()``: alcance y filtros solo siguen FK directas (no duplican filas)
         # y con las columnas del vendedor duplicaba el tiempo del listado (EC-1014).
         qs = qs.filter(CuentaPorCobrar.q_de_la_empresa(empresa))
@@ -652,9 +650,7 @@ class FacturaViewSet(FinanzasBaseViewSet):
                     output_field=decimal,
                 )
 
-            qs = anotar_vendedor_del_cliente(
-                qs.select_related('pedido__cotizacion__vendedor')
-            ).annotate(
+            qs = anotar_vendedor(qs).annotate(
                 cantidad_piezas=_por_factura(Sum('cantidad')),
                 precio_minimo=_por_factura(Min('precio_unitario')),
                 precio_maximo=_por_factura(Max('precio_unitario')),

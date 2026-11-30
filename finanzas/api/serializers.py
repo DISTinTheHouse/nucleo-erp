@@ -46,7 +46,7 @@ from finanzas.scope import por_sucursal
 from finanzas.api.permisos import permisos_de_la_peticion
 from finanzas.services.factura_proveedor_responsable import responsable_de_factura_proveedor
 from finanzas.services.factura_service import FacturaService
-from finanzas.services.factura_vendedor import vendedor_de_la_factura
+from finanzas.services.factura_vendedor import vendedor_anotado
 from finanzas.services.poliza_origen_service import folios_de_origen
 from finanzas.services.poliza_service import PolizaService
 from finanzas.services.cuenta_por_pagar_service import (
@@ -381,10 +381,10 @@ class CuentaPorCobrarListSerializer(CuentaPorCobrarSerializer):
         ]
 
     def get_vendedor(self, obj) -> int | None:
-        return vendedor_de_la_factura(obj.factura, obj)[0]
+        return vendedor_anotado(obj)[0]
 
     def get_vendedor_nombre(self, obj) -> str | None:
-        return vendedor_de_la_factura(obj.factura, obj)[1]
+        return vendedor_anotado(obj)[1]
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
@@ -618,10 +618,10 @@ class FacturaListSerializer(serializers.ModelSerializer):
     precio_unitario = serializers.SerializerMethodField()
 
     def get_vendedor(self, obj) -> int | None:
-        return vendedor_de_la_factura(obj, obj)[0]
+        return vendedor_anotado(obj)[0]
 
     def get_vendedor_nombre(self, obj) -> str | None:
-        return vendedor_de_la_factura(obj, obj)[1]
+        return vendedor_anotado(obj)[1]
 
     def get_cantidad(self, obj) -> int:
         """Total de piezas facturadas."""
