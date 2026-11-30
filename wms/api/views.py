@@ -416,13 +416,29 @@ def _exigir_codigo(request, codigo):
         raise PermissionDenied(f"No tienes permiso para esta acción ({codigo}).")
 
 
+class _SinCodigoFueraDeAccionesMixin:
+    """``LecturaPorCodigo`` niega lo que no es una acción declarada. Sin acción (método
+    que la ruta no tiene) DRF responde 405 sin ejecutar nada, y ``metadata`` (``OPTIONS``
+    sin preflight) describe campos, no datos: ahí sólo se pide la sesión. Las acciones,
+    declaradas o no, siguen pasando por ``LecturaPorCodigo``."""
+
+    def get_permissions(self):
+        permisos = super().get_permissions()
+        if getattr(self, "action", None) in (None, "metadata"):
+            return [p for p in permisos if not isinstance(p, LecturaPorCodigo)]
+        return permisos
+
+
 def _vista_lista(view):
     """``?vista=lista`` (filas ligeras, EC-986), sólo en el listado."""
     return view.action == "list" and view.request.query_params.get("vista") == "lista"
 
 
 @extend_schema_view(list=extend_schema(parameters=[*packings_listado.PARAMETROS_OPENAPI]))
-class PackingViewSet(ExportacionArchivoMixin, _ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet):
+class PackingViewSet(
+    _SinCodigoFueraDeAccionesMixin, ExportacionArchivoMixin, _ReleerAltaMixin, mixins.ListModelMixin,
+    mixins.RetrieveModelMixin, GenericViewSet,
+):
     """EC-986: ``?limit=&offset=`` pagina (sin ``limit``, la lista completa como antes) y
     ``?vista=lista`` regresa filas ligeras; no dependen uno del otro. ``?search=`` y
     ``?ordering=`` en servidor y ``kpis/`` (``wms/api/packings_listado.py``). Las
@@ -563,7 +579,10 @@ class PackingViewSet(ExportacionArchivoMixin, _ReleerAltaMixin, mixins.ListModel
 
 
 @extend_schema_view(list=extend_schema(parameters=[*despachos_listado.PARAMETROS_OPENAPI]))
-class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet):
+class DespachoViewSet(
+    _SinCodigoFueraDeAccionesMixin, _ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin,
+    GenericViewSet,
+):
     """EC-986: ``?limit=&offset=`` pagina (sin ``limit``, la lista completa como antes) y
     ``?vista=lista`` regresa filas ligeras; no dependen uno del otro. Búsqueda, orden y
     filtros en servidor, y ``filtros/`` con sus opciones
