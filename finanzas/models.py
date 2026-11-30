@@ -127,6 +127,9 @@ class ConceptoContable(models.TextChoices):
     DESCUENTO_VENTAS = 'DescuentoSobreVentas', 'Descuentos sobre ventas'
     DEVOLUCIONES_VENTAS = 'DevolucionesSobreVentas', 'Devoluciones y rebajas sobre ventas'
     IVA_TRASLADADO = 'IvaTrasladado', 'IVA trasladado'
+    # Fluctuación cambiaria (EC-585): cobro en moneda extranjera a otro tipo de cambio que la factura.
+    UTILIDAD_CAMBIARIA = 'UtilidadCambiaria', 'Utilidad cambiaria'
+    PERDIDA_CAMBIARIA = 'PerdidaCambiaria', 'Pérdida cambiaria'
     # Compras y proveedores
     PROVEEDORES = 'Proveedores', 'Proveedores (cuentas por pagar)'
     COMPRAS_INVENTARIO = 'ComprasInventario', 'Compras / inventario'
