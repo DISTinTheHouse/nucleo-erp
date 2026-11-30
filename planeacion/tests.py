@@ -380,3 +380,106 @@ class ConsultasFijasTests(PlaneacionBaseTestCase):
                 with CaptureQueriesContext(connection) as ctx:
                     self.assertEqual(self._get(user, url, **params).status_code, 200)
                 self.assertEqual(sum(f'"{tabla}"' in q["sql"] for q in ctx.captured_queries), 1)
+
+
+class TableroRotacionTests(PlaneacionBaseTestCase):
+    """Importes por moneda, validaciones y alcance por sucursal del tablero (#1109, #1116)."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        from inventarios.models import Almacen, Existencia
+        from nucleo.models import UnidadMedida
+        from produccion.models import BomDetalle, ListaMaterialBom, OrdenProduccion, OrdenProduccionDetalle
+
+        a = cls.a
+        cls.usd = Moneda.objects.create(codigo_iso="USD", nombre="Dólar")
+        cls.suc2 = Sucursal.objects.create(empresa=a["empresa"], codigo="A2", nombre="plan-a dos")
+        hace = _local(timezone.localdate() - timedelta(days=3))
+        # v_mix: venta en MXN (sucursal 1) y en USD (sucursal 2). v_mxn: solo MXN. v_nada: sin venta.
+        cls.v_mix = cls._variante(a, "A-MIX")
+        cls.v_mxn = cls._variante(a, "A-MXN")
+        cls.v_nada = cls._variante(a, "A-NADA")
+        cls._venta(a, cls.v_mix, 2, hace)  # 2 x 10 MXN
+        p_usd = cls._venta(a, cls.v_mix, 3, hace)  # 3 x 10 USD en la sucursal 2
+        Pedido.objects.filter(pk=p_usd.pk).update(moneda=cls.usd, sucursal=cls.suc2)
+        cls._venta(a, cls.v_mxn, 5, hace)  # 5 x 10 MXN
+
+        # Existencia de PT, OP abierta y materia prima del BOM: una parte en cada sucursal.
+        unidad = UnidadMedida.objects.create(clave="PZA-1116", nombre="Pieza")
+        tipo_mp = TipoProducto.objects.get_or_create(codigo="MP", defaults={"nombre": "Materia prima"})[0]
+        cls.mp = Producto.objects.create(tipo=tipo_mp, empresa=a["empresa"], nombre="Tela 1116", unidad_medida=unidad)
+        bom = ListaMaterialBom.objects.create(empresa=a["empresa"], producto_variante=cls.v_mxn, activo=True)
+        BomDetalle.objects.create(bom=bom, componente=cls.mp, cantidad=1, unidad=unidad)
+        for suc, codigo, pt, mp, op in ((a["sucursal"], "ALM-1", 7, 4, 6), (cls.suc2, "ALM-2", 100, 50, 60)):
+            almacen = Almacen.objects.create(empresa=a["empresa"], sucursal=suc, codigo=codigo, nombre=codigo)
+            Existencia.objects.create(almacen=almacen, producto_variante=cls.v_mxn, cantidad=pt)
+            Existencia.objects.create(almacen=almacen, producto=cls.mp, cantidad=mp)
+            orden = OrdenProduccion.objects.create(empresa=a["empresa"], sucursal=suc, folio_op=f"OP-1116-{codigo}")
+            OrdenProduccionDetalle.objects.create(
+                op=orden, producto_variante=cls.v_mxn, cantidad=op, unidad=unidad, bom=bom,
+            )
+
+    def test_importes_por_moneda_sin_sumar_monedas(self):
+        data = self._get(self.a["admin"]).json()
+        mix, mxn, nada = (self._fila(data, v) for v in (self.v_mix, self.v_mxn, self.v_nada))
+        self.assertEqual({m: _n(v) for m, v in mix["importe_por_moneda"].items()}, {"MXN": 20, "USD": 30})
+        self.assertIsNone(mix["importe_vendido"])
+        self.assertEqual(_n(mxn["importe_vendido"]), 50)
+        self.assertEqual({m: _n(v) for m, v in mxn["importe_por_moneda"].items()}, {"MXN": 50})
+        self.assertEqual(_n(nada["importe_vendido"]), 0)
+        self.assertEqual(nada["importe_por_moneda"], {})
+        resumen = {m: _n(v) for m, v in data["resumen"]["importe_por_moneda"].items()}
+        self.assertEqual(resumen, {"MXN": 70, "USD": 30})
+
+    def test_sin_permiso_de_importes_llegan_null_y_no_ordena_por_importe(self):
+        user = self._usuario("sin-imp", ["R-PRODUCCION"])
+        user.sucursales.add(self.suc2)
+        data = self._get(user).json()
+        self.assertIsNone(data["resumen"]["importe_por_moneda"])
+        self.assertTrue(data["results"])
+        for fila in data["results"]:
+            self.assertIsNone(fila["importe_vendido"])
+            self.assertIsNone(fila["importe_por_moneda"])
+        for orden in ("importe_vendido", "-importe_vendido"):
+            with self.subTest(ordering=orden):
+                resp = self._get(user, ordering=orden)
+                self.assertEqual(resp.status_code, 400)
+                self.assertIn("ordering", resp.json())
+
+    def test_agrupar_producto_rechaza_filtros_de_capacidad(self):
+        casos = [({"fabricacion": f}, "fabricacion") for f in ("ALCANZA", "NO_ALCANZA")] + [
+            ({"ordering": o}, "ordering") for o in ("fabricable_con_existencia", "-fabricable_con_existencia")
+        ]
+        for params, campo in casos:
+            with self.subTest(**params):
+                resp = self._get(self.a["admin"], agrupar="producto", **params)
+                self.assertEqual(resp.status_code, 400)
+                self.assertEqual(list(resp.json()), [campo])
+        self.assertEqual(self._get(self.a["admin"], agrupar="producto", fabricacion="SIN_BOM").status_code, 200)
+
+    def test_sucursal_fuera_del_alcance_de_un_no_admin_responde_400(self):
+        user = self._usuario("fuera", ["R-PRODUCCION"])  # solo su sucursal_default
+        for url in URLS:
+            with self.subTest(url=url):
+                resp = self._get(user, url, sucursal=self.suc2.pk)
+                self.assertEqual(resp.status_code, 400)
+                self.assertEqual(resp.json(), {"sucursal": ["Sucursal no encontrada."]})
+        self.assertEqual(self._get(self.a["admin"], sucursal=self.suc2.pk).status_code, 200)
+
+    def test_alcance_por_sucursal_acota_existencia_en_proceso_y_capacidad(self):
+        no_admin = self._usuario("suc1", ["R-PRODUCCION"])  # solo la sucursal 1
+        casos = (
+            ("admin, toda la empresa", self.a["admin"], {}, 107, 66, 54, 10),
+            ("admin con ?sucursal=1", self.a["admin"], {"sucursal": self.a["sucursal"].pk}, 7, 6, 4, 2 + 5),
+            ("admin con ?sucursal=2", self.a["admin"], {"sucursal": self.suc2.pk}, 100, 60, 50, 3),
+            ("no admin, sus sucursales", no_admin, {}, 7, 6, 4, 2 + 5),
+        )
+        for nombre, user, params, existencia, en_proceso, fabricable, vendido in casos:
+            with self.subTest(nombre):
+                data = self._get(user, **params).json()
+                fila = self._fila(data, self.v_mxn)
+                self.assertEqual(_n(fila["existencia"]), existencia)
+                self.assertEqual(_n(fila["en_proceso"]), en_proceso)
+                self.assertEqual(fila["fabricable_con_existencia"], fabricable)
+                self.assertEqual(_n(data["resumen"]["vendido_periodo"]), vendido)
