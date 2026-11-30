@@ -158,9 +158,9 @@ def _bool_param(v, campo="valor"):
 
 
 def _fecha_param(qp, nombre, alias, defecto):
-    """Fecha ``AAAA-MM-DD`` de ``?nombre=`` (o ``?alias=``); vacía → ``defecto``;
-    mal formada → 400 con la clave ``nombre``."""
-    valor = (qp.get(nombre) or qp.get(alias) or "").strip()
+    """Fecha ``AAAA-MM-DD`` de ``?nombre=`` o, si va vacía, de ``?alias=``; las dos vacías
+    → ``defecto``; mal formada → 400 con la clave ``nombre``."""
+    valor = (qp.get(nombre) or "").strip() or (qp.get(alias) or "").strip()
     if not valor:
         return defecto
     try:
