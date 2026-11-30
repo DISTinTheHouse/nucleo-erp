@@ -12064,6 +12064,29 @@ class StockDigitalTests(TestCase):
         for clave in ("existencia_real", "comprometido", "en_produccion", "en_compra", "disponible_digital"):
             self.assertEqual(resp.data[clave], fila[clave], clave)
 
+    def test_en_transito_interno_pt_y_cuarentena_fuera_de_alm_00(self):
+        """EC-983 (#1425): lo recibido que aún no llega a ALM-00 se ve en
+        ``en_transito_interno`` (PT activos distintos de ALM-00 y cuarentena); no
+        cambia ``existencia_real`` ni los disponibles. MP e inactivos no cuentan."""
+        for codigo, tipo, estatus, cantidad in (
+            ("CUA-SD", TipoAlmacen.CUARENTENA, "ACTIVO", 7),
+            ("MP-SD", TipoAlmacen.MATERIA_PRIMA, "ACTIVO", 50),
+            ("PT-INA-SD", TipoAlmacen.PRODUCTO_TERMINADO, "INACTIVO", 30),
+        ):
+            almacen = Almacen.objects.create(
+                empresa=self.empresa, sucursal=self.sucursal, codigo=codigo, nombre=codigo,
+                tipo_almacen=tipo, estatus=estatus,
+            )
+            Existencia.objects.create(almacen=almacen, producto_variante=self.var_m, cantidad=cantidad)
+        m = self._filas(STOCK_DIGITAL_URL)[self.var_m.pk]
+        self.assertEqual(m["en_transito_interno"], 99 + 7)
+        self.assertEqual((m["existencia_real"], m["disponible_hoy"], m["disponible_digital"]), (10, 7, 16))
+        self.assertEqual(self._filas(STOCK_DIGITAL_URL)[self.var_l.pk]["en_transito_interno"], 0)
+        resp = self._get(f"{STOCK_DIGITAL_URL}{self.var_m.pk}/")
+        self.assertEqual(resp.data["totales"]["en_transito_interno"] if "totales" in resp.data
+                         else resp.data["en_transito_interno"], 106)
+        self.assertEqual(sorted(e["cantidad"] for e in resp.data["transito_interno"]), [7, 99])
+
     def test_surtir_o_cancelar_libera_el_compromiso(self):
         PickingDetalle.objects.filter(pk=self.linea_m.pk).update(cantidad_asignada=4, cantidad_surtida=4)
         resp = self._get(f"{STOCK_DIGITAL_URL}{self.var_m.pk}/")

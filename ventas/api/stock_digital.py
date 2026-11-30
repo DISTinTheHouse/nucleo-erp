@@ -139,7 +139,7 @@ class StockDigitalViewSet(GenericViewSet):
         ids = list(qs.order_by("sku", "pk").values_list("pk", flat=True))
         datos = {}
         if solo and ids:
-            # El filtro depende de los totales: se calculan para todo el filtro (mismas 4 consultas).
+            # El filtro depende de los totales: se calculan para todo el filtro (mismas 5 consultas).
             datos = servicio.totales(empresa_id, qs.values("pk"), sucursal_id)
             cumple = servicio.FILTROS_SOLO[solo]
             ids = [i for i in ids if cumple(datos.get(i, servicio.TOTALES_VACIOS))]
