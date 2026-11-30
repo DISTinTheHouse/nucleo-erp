@@ -4623,6 +4623,28 @@ class CancelacionesEC949Tests(TestCase):
         self.assertEqual(resp.status_code, 400, resp.content)
         self.assertIn("movimientos ajenos", resp.json()["transferencia"])
 
+    def test_tr_ajena_ya_revertida_no_bloquea(self):
+        """#1531: una TR ajena posterior ya revertida y su reversa suman cero en el
+        destino; no bloquean la reversa de una TR anterior."""
+        vieja = self._tr_manual(self.terminado, self.bordados)
+        ajena = self._tr_manual(self.terminado, self.bordados)
+        self.assertEqual(self._revertir(ajena).status_code, 201)
+        resp = self._revertir(vieja)
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(resp.json()["original"]["status"], "CANCELADA")
+
+    def test_reversa_de_tr_anterior_si_bloquea(self):
+        """#1531: la reversa de una TR anterior movió piezas del destino después; cuenta."""
+        from wms.models import Transferencia
+        anterior = self._tr_manual(self.terminado, self.bordados)
+        tr = self._tr_manual(self.terminado, self.bordados)
+        rev = self._tr_manual(self.bordados, self.terminado)
+        Transferencia.objects.filter(pk=rev.pk).update(reversa_de=anterior)
+        Transferencia.objects.filter(pk=anterior.pk).update(status=Transferencia.TransferenciaStatus.CANCELADA)
+        resp = self._revertir(tr)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("movimientos ajenos", resp.json()["transferencia"])
+
     def test_otra_empresa_recibe_404_en_los_cuatro(self):
         picking = self._picking_orm("PK-949-Z")
         packing = self._packing_orm("PACK-949-Z", picking)
