@@ -3802,12 +3802,10 @@ class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
                     user_agent=request.META.get("HTTP_USER_AGENT"),
                 )
 
-        detalles_out = inspeccion.detalles.select_related(
-            "recepcion_detalle__producto", "recepcion_detalle__variante_produccion"
-        ).order_by("id")
+        # Releída con sus precargas, como en ``revertir``: sin consultas por renglón.
         return Response(
             {
-                "calidad_inspeccion": CalidadInspeccionSerializer(inspeccion).data,
+                "calidad_inspeccion": CalidadInspeccionSerializer(self.get_queryset().get(pk=inspeccion.pk)).data,
                 "movimiento_id": ev.id_evento if ev else None,
                 "movimiento_inventario_id": movimiento_formal.pk if movimiento_formal else None,
             },

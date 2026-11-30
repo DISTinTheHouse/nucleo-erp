@@ -785,8 +785,8 @@ class CalidadInspeccionSerializer(serializers.ModelSerializer):
     pedido_folio = serializers.SerializerMethodField()
     pedidos = serializers.SerializerMethodField()
     # EC-973: algo rechazado/en cuarentena aún sin devolver al proveedor (la regla de
-    # ``devoluciones-proveedor/pendientes/``). El viewset lo anota; sin anotación
-    # (respuesta de ``onboarding/``) se calcula con 1 consulta.
+    # ``devoluciones-proveedor/pendientes/``). El viewset lo anota; sin anotación se
+    # calcula con 1 consulta.
     tiene_devolucion_pendiente = serializers.SerializerMethodField()
 
     def get_tiene_devolucion_pendiente(self, obj):
@@ -804,13 +804,14 @@ class CalidadInspeccionSerializer(serializers.ModelSerializer):
         return origen_folio(obj.recepcion)
 
     def get_pedidos(self, obj):
-        """Pedido(s) maestro(s) de la recepción; el listado los calcula en bloque."""
+        """Pedido(s) maestro(s) de la recepción; el listado los calcula en bloque. Sin
+        ese bloque se calculan una vez: ``pedido_id`` y ``pedido_folio`` los reutilizan."""
         from compras.services.recepcion_pedidos import pedidos_de_recepciones
 
-        mapa = self.context.get("pedidos_por_recepcion")
-        if mapa is None:
-            mapa = pedidos_de_recepciones([obj.recepcion])
-        return mapa.get(obj.recepcion_id, [])
+        mapa = self.context.setdefault("pedidos_por_recepcion", {})
+        if obj.recepcion_id not in mapa:
+            mapa.update(pedidos_de_recepciones([obj.recepcion]))
+        return mapa[obj.recepcion_id]
 
     def get_pedido_id(self, obj):
         lista = self.get_pedidos(obj)
