@@ -13,7 +13,7 @@ from django.utils import timezone
 from rest_framework import generics, serializers as drf_serializers, status, viewsets
 from rest_framework.filters import OrderingFilter
 from rest_framework.decorators import action
-from rest_framework.permissions import SAFE_METHODS
+from rest_framework.permissions import SAFE_METHODS, IsAuthenticated
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.response import Response
 from inventarios.services import costeo
@@ -51,7 +51,7 @@ from compras.services.kpi_criterios import (
     porcentaje,
     rechazos_oc,
 )
-from nucleo.permisos import permisos_de_la_peticion
+from nucleo.permisos import LecturaPorCodigo, permisos_de_la_peticion
 from nucleo.kpis import TOPE_DRILL_DOWN, entero_param, marcar_tope, rango_fechas, validar_parametros
 from nucleo.listados import (
     OrdenamientoEstableFilter,
@@ -121,6 +121,7 @@ from compras.services.cancelacion_recepcion import (
     validar_cancelacion_recepcion,
 )
 from terceros.models import Proveedor, Transportista
+from wms.api.views import _SinCodigoFueraDeAccionesMixin
 from wms.services.rfid_scan_service import etiquetas_por_epc, formas_equivalentes_epc, normalizar_epc
 
 logger = logging.getLogger(__name__)
@@ -3242,7 +3243,7 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
         }
 
 
-class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
+class CalidadInspeccionViewSet(_SinCodigoFueraDeAccionesMixin, viewsets.ReadOnlyModelViewSet):
     """Filtro de calidad entre Recepción y Existencia.
 
     Una ``Recepcion`` sale de ``onboarding()`` en ``EN_CALIDAD`` sin haber
@@ -3255,6 +3256,12 @@ class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
     está definido todavía (ver DOCS/arquitectura/flujo-recepcion-calidad-compras.md).
     """
 
+    # EC-990: el código de Recepciones, con el que también se leen las devoluciones a
+    # proveedor, que eligen aquí su inspección.
+    permission_classes = [IsAuthenticated, LecturaPorCodigo]
+    codigos_lectura = {"list": (PERMISO_LEER_RECEPCIONES,), "retrieve": (PERMISO_LEER_RECEPCIONES,)}
+    # ``onboarding/`` exige el suyo según el método: ``R-`` para leer, ``C-`` para registrar.
+    acciones_sin_codigo = ("onboarding",)
     queryset = CalidadInspeccion.objects.all().select_related(
         "recepcion__proveedor", "recepcion__almacen", "inspector", "anulada_por",
         # Pedido(s) de cada recepción y, con ellos, su ``origen_folio`` (OC, OP o SM).
@@ -3661,7 +3668,8 @@ class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
 
     @action(detail=False, methods=["get", "post"], url_path="onboarding")
     def onboarding(self, request):
-        if request.method.lower() == "get":
+        if request.method in SAFE_METHODS:
+            _exigir_permiso_oc(request, PERMISO_LEER_RECEPCIONES)
             return Response(self.handle_get_onboarding(request))
 
         user = request.user
