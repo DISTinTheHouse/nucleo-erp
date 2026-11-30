@@ -621,8 +621,8 @@ class DespachoViewSet(
     """EC-986: ``?limit=&offset=`` pagina (sin ``limit``, la lista completa como antes) y
     ``?vista=lista`` regresa filas ligeras; no dependen uno del otro. Búsqueda, orden y
     filtros en servidor, y ``filtros/`` con sus opciones
-    (``wms/api/despachos_listado.py``). El detalle, el alta, ``cancelar/`` y
-    ``entregar/`` no cambian."""
+    (``wms/api/despachos_listado.py``). Las respuestas del detalle, el alta,
+    ``cancelar/`` y ``entregar/`` no cambian; el alta exige ``C-WMS-ENVIO``."""
 
     # EC-986: ninguna otra pantalla abre el detalle de un despacho.
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
