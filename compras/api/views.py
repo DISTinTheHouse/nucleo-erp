@@ -3582,9 +3582,11 @@ class CalidadInspeccionViewSet(_SinCodigoFueraDeAccionesMixin, viewsets.ReadOnly
                               "movimiento_inventario_id": getattr(salida, "pk", None)},
                 ip=_ip_auditoria(request), user_agent=request.META.get("HTTP_USER_AGENT"),
             )
+            # Con la recepción aún bloqueada, como en el alta (EC-990).
+            calidad_inspeccion = CalidadInspeccionSerializer(self.get_queryset().get(pk=inspeccion.pk)).data
 
         return Response({
-            "calidad_inspeccion": CalidadInspeccionSerializer(self.get_queryset().get(pk=inspeccion.pk)).data,
+            "calidad_inspeccion": calidad_inspeccion,
             "recepcion_estatus": recepcion.estatus,
             "orden_compra_estatus": getattr(oc, "estatus", None),
             "movimiento_id": ev.id_evento if ev else None,

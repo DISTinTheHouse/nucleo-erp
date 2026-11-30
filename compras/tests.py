@@ -6805,8 +6805,8 @@ class CalidadDatosRecepcionTests(TestCase):
 
 class CalidadRecepcionDesactivadaConcurrenciaTests(TransactionTestCase):
     """EC-990, con dos conexiones a Postgres: la recepción se desactiva durante el
-    alta de una devolución o de una inspección. Las dos altas la bloquean antes de
-    escribir, así que otra transacción solo puede desactivarla antes (y el alta la ve
+    alta de una devolución o de una inspección, o su reversa. Las tres la bloquean antes
+    de escribir, así que otra transacción solo puede desactivarla antes (y se ve
     inactiva) o después del COMMIT. Usa la fixture de ``DevolucionProveedorContratoTests``."""
 
     URL = DevolucionProveedorContratoTests.URL
@@ -6937,3 +6937,40 @@ class CalidadRecepcionDesactivadaConcurrenciaTests(TransactionTestCase):
         self.assertEqual(data["recepcion_estatus"], Recepcion.EstatusRecepcion.CERRADA.value)
         self.assertEqual(Existencia.objects.get(almacen=t["almacen"]).cantidad, Decimal("2"))
         self.assertTrue(self._intentar_desactivar(recepcion.pk))
+
+    def test_revertir_responde_lo_guardado(self):
+        """Como el alta: la reversa arma su respuesta con la recepción aún bloqueada
+        (antes, 500 con la reversa ya guardada)."""
+        inspeccion = self._inspeccion()
+        Recepcion.objects.filter(pk=inspeccion.recepcion_id).update(estatus=Recepcion.EstatusRecepcion.CERRADA)
+        admin = Usuario.objects.create(
+            username="rev@990.test", email="rev@990.test", empresa=self.a["empresa"], is_admin_empresa=True)
+        get_queryset, intentos = CalidadInspeccionViewSet.get_queryset, []
+
+        def get_queryset_con_intento(view):
+            # La primera llamada es ``get_object``, antes de la transacción; la segunda, la relectura.
+            intentos.append(None if not intentos else self._intentar_desactivar(inspeccion.recepcion_id))
+            return get_queryset(view)
+
+        with mock.patch.object(CalidadInspeccionViewSet, "get_queryset", get_queryset_con_intento):
+            client = self._client(admin)
+            client.raise_request_exception = False
+            resp = client.post(
+                f"{self.CALIDAD_URL}{inspeccion.pk}/revertir/", {"motivo": "Liberada por error"}, format="json")
+        inspeccion.refresh_from_db()
+        self.assertEqual(inspeccion.estado, CalidadInspeccion.ESTADO_ANULADA)
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        self.assertEqual(intentos, [None, False])
+        data = resp.json()
+        self.assertEqual(set(data), {
+            "calidad_inspeccion", "recepcion_estatus", "orden_compra_estatus", "movimiento_id",
+            "movimiento_inventario_id",
+        })
+        en_calidad = Recepcion.EstatusRecepcion.EN_CALIDAD.value
+        self.assertEqual(
+            (data["recepcion_estatus"], data["calidad_inspeccion"]["recepcion_estatus"],
+             data["calidad_inspeccion"]["estado"], data["calidad_inspeccion"]["motivo_anulacion"]),
+            (en_calidad, en_calidad, "anulada", "Liberada por error"),
+        )
+        self.assertEqual(Recepcion.objects.get(pk=inspeccion.recepcion_id).estatus, en_calidad)
+        self.assertTrue(self._intentar_desactivar(inspeccion.recepcion_id))
