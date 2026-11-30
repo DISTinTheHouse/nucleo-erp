@@ -26,15 +26,16 @@ def clave_orden(texto):
 
 def mes_param(request, nombre, permitir=()):
     """``(año, mes)`` de un ``AAAA-MM`` del query string; vacío → ``None``; un valor
-    de ``permitir`` se devuelve tal cual; otro formato o mes fuera de 1–12 → 400
-    ``Formato AAAA-MM.`` (más los valores permitidos, si hay)."""
+    de ``permitir`` se devuelve tal cual; otro formato, año 0000 (fuera de ``datetime``:
+    ``__year=0`` daba 500) o mes fuera de 1–12 → 400 ``Formato AAAA-MM.`` (más los
+    valores permitidos, si hay)."""
     valor = (request.query_params.get(nombre) or "").strip()
     if not valor:
         return None
     if valor in permitir:
         return valor
     coincide = MES_RE.match(valor)
-    if not coincide or not 1 <= int(coincide.group(2)) <= 12:
+    if not coincide or int(coincide.group(1)) < 1 or not 1 <= int(coincide.group(2)) <= 12:
         extra = f" o {', '.join(permitir)}" if permitir else ""
         raise ValidationError({nombre: f"Formato AAAA-MM{extra}."})
     return int(coincide.group(1)), int(coincide.group(2))

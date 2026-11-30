@@ -10629,6 +10629,7 @@ class PedidoListadoFiltrosColumnaTests(_PedidosModoServidorBase, TestCase):
         for params in (
             {"moneda": "x"}, {"clasificacion": "Z"}, {"clasificacion": ","}, {"confirmado": "quizas"},
             {"mes": "2026-13"}, {"mes": "octubre"}, {"mes_confirmacion": "nunca"}, {"piezas_min": "abc"},
+            {"mes": "0000-01"}, {"mes_confirmacion": "0000-01"},  # año 0: antes 500 (#1504)
             {"piezas_max": "NaN"}, {"subtotal_min": "1e"}, {"muestras": "todas"},
         ):
             with self.subTest(params=params):
