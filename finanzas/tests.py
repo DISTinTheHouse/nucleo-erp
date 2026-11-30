@@ -10840,6 +10840,36 @@ class CobrosResumenTests(LecturaJerarquicaBase):
             self.assertEqual(mismo_dia.status_code, 200)
             self.assertEqual(client.get(f"{self.DASHBOARD_URL}?moneda_id={self.moneda.pk}").status_code, 200)
 
+    def test_periodo_del_dashboard_y_del_resumen_tras_ec1016(self):
+        """Comparten ``_fecha_param`` con los listados: el período por omisión y los dos
+        nombres siguen igual, y el formato exacto también aplica aquí."""
+        root = Usuario.objects.create(
+            username="ec1016-periodo@x.test", email="ec1016-periodo@x.test", is_superuser=True,
+            empresa=self.a["empresa"],
+        )
+        client = self._client(root)
+        anterior = (self.hoy.replace(day=1) - timedelta(days=1)).replace(day=1)
+        casos = {
+            # Por omisión: del día 1 del mes a hoy (sin el cobro de 700 del mes anterior).
+            "": "50.01",
+            "?fecha_inicio=&fecha_fin=": "50.01",
+            "?fecha_inicio=%20&fecha_fin=%20": "50.01",
+            f"?fecha_inicio={anterior}&fecha_fin={self.hoy}": "750.01",
+            f"?fecha_desde={anterior}&fecha_hasta={self.hoy}": "750.01",
+            f"?fecha_inicio=%20&fecha_desde={anterior}": "750.01",
+        }
+        for query, total in casos.items():
+            with self.subTest(query=query):
+                resumen = client.get(f"{self.URL}{query}").json()
+                self.assertEqual(resumen["por_moneda"][0]["monto_total"], total)
+                dashboard = client.get(f"{self.DASHBOARD_URL}{query}").json()
+                self.assertEqual(dashboard["cobros_periodo"]["monto_total"], total)
+        for url in (self.URL, self.DASHBOARD_URL):
+            with self.subTest(url=url):
+                resp = client.get(f"{url}?fecha_inicio=20260101")
+                self.assertEqual(resp.status_code, 400)
+                self.assertEqual(resp.json(), {"fecha_inicio": "Usa el formato AAAA-MM-DD."})
+
     def _superusuario_y_admin_de_a(self, sufijo):
         root = Usuario.objects.create(
             username=f"ec849-{sufijo}-root@x.test", email=f"ec849-{sufijo}-root@x.test",
@@ -13507,6 +13537,12 @@ class FiltrosInvalidosEC1016Tests(VendedorEnListadosBase):
             ({"fecha_desde": "2026-01-01T00:00:00"}, "fecha_inicio", self.FORMATO),
             ({"fecha_fin": "31/12/2026"}, "fecha_fin", self.FORMATO),
             ({"fecha_hasta": "2026-02-30"}, "fecha_fin", self.FORMATO),
+            # ISO válidas, pero no ``AAAA-MM-DD``.
+            ({"fecha_inicio": "20260101"}, "fecha_inicio", self.FORMATO),
+            ({"fecha_desde": "2026-W01-1"}, "fecha_inicio", self.FORMATO),
+            ({"fecha_hasta": "2026-1-5"}, "fecha_fin", self.FORMATO),
+            # Si el nombre principal va vacío, el alias también se valida.
+            ({"fecha_inicio": " ", "fecha_desde": "abc"}, "fecha_inicio", self.FORMATO),
             ({"fecha_inicio": "2026-02-01", "fecha_fin": "2026-01-31"}, "fecha_fin", self.RANGO),
             ({"fecha_desde": "2026-02-01", "fecha_hasta": "2026-01-31"}, "fecha_fin", self.RANGO),
             ({"fecha_inicio": "2026-02-01", "fecha_hasta": "2026-01-31"}, "fecha_fin", self.RANGO),
@@ -13521,6 +13557,49 @@ class FiltrosInvalidosEC1016Tests(VendedorEnListadosBase):
                                {"fecha_desde": "2026-01-01", "fecha_hasta": "2026-01-01"}):
                     with self.subTest(usuario=usuario, url=url, validos=params):
                         self.assertEqual(client.get(url, params).status_code, 200)
+
+    def test_el_nombre_principal_gana_y_vacio_cede_a_su_alias(self):
+        vieja, nueva = (self._cxc(fecha_emision=d) for d in (date(2026, 1, 1), date(2026, 3, 1)))
+        for cxc in (vieja, nueva):
+            CuentaPorCobrar.objects.filter(pk=cxc.pk).update(fecha_emision=cxc.factura.fecha_emision)
+            nota = NotaCredito.objects.create(factura=cxc.factura, cliente=cxc.cliente)
+            NotaCredito.objects.filter(pk=nota.pk).update(fecha_emision=cxc.factura.fecha_emision)
+            cxc.ids = {FACTURAS_URL: cxc.factura_id, CXC_URL: cxc.pk, NOTAS_CREDITO_URL: nota.pk}
+        casos = [
+            ({"fecha_inicio": " ", "fecha_desde": "2026-02-01"}, nueva),
+            ({"fecha_fin": " ", "fecha_hasta": "2026-02-01"}, vieja),
+            ({"fecha_inicio": "2026-02-01", "fecha_desde": "2026-01-01"}, nueva),
+            ({"fecha_fin": "2026-02-01", "fecha_hasta": "2026-03-01"}, vieja),
+            # Con el principal válido, el alias no se lee: ni siquiera se valida.
+            ({"fecha_inicio": " 2026-02-01 ", "fecha_desde": "abc"}, nueva),
+            ({"fecha_fin": "2026-02-01", "fecha_hasta": "abc"}, vieja),
+            ({"cliente": " ", "cliente_id": nueva.cliente_id}, nueva),
+            ({"cliente": vieja.cliente_id, "cliente_id": nueva.cliente_id}, vieja),
+            ({"cliente": vieja.cliente_id, "cliente_id": "abc"}, vieja),
+        ]
+        for url in self.CON_VENDEDOR:
+            for params, esperada in casos:
+                with self.subTest(url=url, params=params):
+                    resp = self.client_a.get(url, params)
+                    self.assertEqual(resp.status_code, 200, resp.data)
+                    self.assertEqual([f["id"] for f in self._filas(resp.data)], [esperada.ids[url]])
+
+    def test_sin_fechas_no_se_limita_al_mes_en_curso(self):
+        hoy = timezone.localdate()
+        dias = (hoy - timedelta(days=800), hoy, hoy + timedelta(days=60))
+        ids = {FACTURAS_URL: [], CXC_URL: [], NOTAS_CREDITO_URL: []}
+        for dia in dias:
+            cxc = self._cxc(fecha_emision=dia)
+            CuentaPorCobrar.objects.filter(pk=cxc.pk).update(fecha_emision=dia)
+            nota = NotaCredito.objects.create(factura=cxc.factura, cliente=cxc.cliente)
+            NotaCredito.objects.filter(pk=nota.pk).update(fecha_emision=dia)
+            for url, pk in ((FACTURAS_URL, cxc.factura_id), (CXC_URL, cxc.pk), (NOTAS_CREDITO_URL, nota.pk)):
+                ids[url].append(pk)
+        for url, esperado in ids.items():
+            for params in ({}, {"fecha_inicio": "", "fecha_hasta": " "}):
+                with self.subTest(url=url, params=params):
+                    filas = self._filas(self.client_a.get(url, params).data)
+                    self.assertCountEqual([f["id"] for f in filas], esperado)
 
     def test_el_rango_valido_incluye_los_extremos(self):
         _, _, centro_costo = self._crear_cuentas_contables(self.empresa)
