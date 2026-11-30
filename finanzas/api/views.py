@@ -167,7 +167,8 @@ def _fecha_param(qp, nombre, alias, defecto):
         fecha = parse_date(valor)
     except ValueError:
         fecha = None
-    if fecha is None:
+    # ``parse_date`` también acepta ``20260101``, ``2026-W01-1`` y ``2026-1-5``.
+    if fecha is None or fecha.isoformat() != valor:
         raise ValidationError({nombre: "Usa el formato AAAA-MM-DD."})
     return fecha
 
