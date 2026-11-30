@@ -5840,6 +5840,43 @@ class PdfFusionFacturaProveedorTests(FinanzasBase):
         # OC (1 página) + Recepción (1 página) + factura adjunta (1 página).
         self.assertEqual(len(lector.pages), 3)
 
+    def test_fusion_no_consulta_por_renglon_de_sm(self):
+        """EC-990: el nombre de un renglón de SM sin producto sale de la SM, que viene
+        en la misma consulta de los renglones."""
+        from produccion.models import OrdenProduccion, SalidaMaquila, SalidaMaquilaDetalle
+
+        factura = self._factura()
+        client = self._client(self.a["usuario"])
+        subida = client.post(
+            f"{FACTURAS_PROVEEDOR_URL}{factura.pk}/adjuntar-pdf/", {"archivo": self._pdf_falso()}, format="multipart",
+        )
+        self.assertEqual(subida.status_code, 200, subida.data)
+        base = {"empresa": self.a["empresa"], "sucursal": self.a["sucursal"]}
+        sm = SalidaMaquila.objects.create(
+            **base, op=OrdenProduccion.objects.create(**base, folio_op="OP-PDF-990"),
+            centro_confeccion=factura.recepcion.proveedor or factura.oc.proveedor, folio="SM-PDF-990",
+            fecha_envio=timezone.localdate(), total_piezas=6, total=6,
+        )
+
+        def agregar(cuantos):
+            for _ in range(cuantos):
+                RecepcionDetalle.objects.create(
+                    recepcion=factura.recepcion, cantidad_recibida=1,
+                    salida_maquila_detalle=SalidaMaquilaDetalle.objects.create(
+                        salida=sm, descripcion="Bata muestra", cantidad=1, precio_unitario=1, importe=1),
+                )
+
+        def consultas():
+            with CaptureQueriesContext(connection) as ctx:
+                resp = client.get(f"{FACTURAS_PROVEEDOR_URL}{factura.pk}/pdf-fusionado/")
+            self.assertEqual(resp.status_code, 200)
+            return len(ctx)
+
+        agregar(1)
+        con_uno = consultas()
+        agregar(5)
+        self.assertEqual(consultas(), con_uno)
+
     def test_listado_trae_oc_recepcion_y_no_hace_n_mas_1(self):
         factura = self._factura()
         client = self._client(self.a["usuario"])
