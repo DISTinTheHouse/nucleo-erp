@@ -5221,6 +5221,183 @@ def pedido_trazabilidad_url(pedido_id):
     return f"/api/v1/ventas/pedidos/{pedido_id}/trazabilidad/"
 
 
+class PedidoCancelarCascada1407Tests(TestCase):
+    """#1407: la cascada de ``POST pedidos/{id}/cancelar/`` (#1357, #1403-#1405) que
+    ``PedidoReglasEstatusTests`` no cubre: las OC autorizadas o en recepción quedan
+    marcadas (``pedido_cancelado``, historial y bitácora), salvo las que cubren otro
+    pedido vivo, y las pre-órdenes del pedido se cancelan liberando sus necesidades.
+    Usa el fixture de ``PedidoReglasEstatusTests``."""
+
+    setUp = PedidoReglasEstatusTests.setUp
+    _client = PedidoReglasEstatusTests._client
+    _cancelar = PedidoReglasEstatusTests._cancelar
+
+    @classmethod
+    def setUpTestData(cls):
+        PedidoReglasEstatusTests.setUpTestData.__func__(cls)
+
+    def _otro_pedido(self, estatus=3, **extra):
+        return Pedido.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, cliente=self.cliente, moneda=self.moneda,
+            persona_pagos="Pagos", correo_facturas="p@acme.test", telefono_pagos="8100000000",
+            forma_pago="03", metodo_pago="PUE", uso_cfdi="G03", estatus=estatus, **extra,
+        )
+
+    def _oc(self, estatus, folio, pedido=None, pedidos=(), **extra):
+        from compras.models import OrdenCompra
+
+        oc = OrdenCompra.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, moneda=self.moneda, usuario=self.mesa,
+            fecha_oc=timezone.localdate(), estatus=estatus, folio=folio, pedido=pedido, **extra,
+        )
+        if pedidos:
+            oc.pedidos.set(pedidos)
+        return oc
+
+    def test_oc_autorizadas_y_en_recepcion_quedan_marcadas_con_historial_y_bitacora(self):
+        from auditoria.models import BitacoraDocumento
+        from compras.models import OrdenCompra
+
+        E = OrdenCompra.EstatusOrdenCompra
+        autorizada = self._oc(E.AUTORIZADA, "OC-1407-A", pedido=self.pedido)
+        parcial = self._oc(E.PARCIALMENTE_RECIBIDA, "OC-1407-P", pedidos=[self.pedido])  # por la M2M
+        intactas = [
+            self._oc(E.RECIBIDA, "OC-1407-R", pedido=self.pedido),
+            self._oc(E.CANCELADA, "OC-1407-C", pedido=self.pedido),
+            self._oc(E.AUTORIZADA, "OC-1407-B", pedido=self.pedido, activo=False),  # dada de baja
+            self._oc(E.AUTORIZADA, "OC-1407-O", pedido=self._otro_pedido()),  # de otro pedido
+        ]
+
+        resp = self._cancelar(self.mesa)
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json()["ordenes_compra_marcadas"], [
+            {"id": autorizada.pk, "folio": "OC-1407-A"}, {"id": parcial.pk, "folio": "OC-1407-P"},
+        ])
+        self.pedido.refresh_from_db()
+        razon = f"Pedido {self.pedido.folio or self.pedido.pk} cancelado"
+        for oc, estatus in ((autorizada, E.AUTORIZADA), (parcial, E.PARCIALMENTE_RECIBIDA)):
+            with self.subTest(oc=oc.folio):
+                oc.refresh_from_db()
+                # El estatus no cambia: compras decide qué hacer con ella.
+                self.assertEqual(
+                    (oc.pedido_cancelado, oc.pedido_cancelado_origen_id, oc.estatus), (True, self.pedido.pk, estatus)
+                )
+                self.assertIsNotNone(oc.fecha_pedido_cancelado)
+                # #1404: con renglón de historial (el ``update()`` no lo dejaba).
+                historia = oc.history.order_by("-history_id").first()
+                self.assertEqual(
+                    (historia.history_type, historia.history_user_id, historia.history_change_reason,
+                     historia.pedido_cancelado),
+                    ("~", self.mesa.pk, razon, True),
+                )
+                renglon = BitacoraDocumento.objects.get(
+                    tipo_documento="orden_compra", documento_id=str(oc.pk), estatus_codigo="PEDIDO_CANCELADO",
+                )
+                self.assertEqual(
+                    (renglon.estatus_nuevo, renglon.origen_tipo, renglon.origen_id, renglon.usuario_id),
+                    ("Pedido cancelado", "pedido", self.pedido.pk, self.mesa.pk),
+                )
+        for oc in intactas:
+            with self.subTest(oc=oc.folio):
+                oc.refresh_from_db()
+                self.assertEqual(
+                    (oc.pedido_cancelado, oc.fecha_pedido_cancelado, oc.pedido_cancelado_origen_id), (False, None, None)
+                )
+                self.assertFalse(BitacoraDocumento.objects.filter(
+                    tipo_documento="orden_compra", documento_id=str(oc.pk), estatus_codigo="PEDIDO_CANCELADO",
+                ).exists())
+
+    def test_oc_que_cubre_otro_pedido_vivo_no_se_marca(self):
+        """#1403: compras la sigue necesitando para el otro pedido (por la FK o por la
+        M2M). Si el otro ya está cancelado, sí se marca."""
+        from compras.models import OrdenCompra
+
+        E = OrdenCompra.EstatusOrdenCompra
+        vivo = self._otro_pedido()
+        cancelado = self._otro_pedido(estatus=Pedido.ESTATUS_CANCELADO, activo=False)
+        self._oc(E.AUTORIZADA, "OC-1403-1", pedido=vivo, pedidos=[self.pedido])
+        self._oc(E.AUTORIZADA, "OC-1403-2", pedido=self.pedido, pedidos=[vivo])
+        marcada = self._oc(E.AUTORIZADA, "OC-1403-3", pedido=self.pedido, pedidos=[cancelado])
+
+        resp = self._cancelar(self.mesa)
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json()["ordenes_compra_marcadas"], [{"id": marcada.pk, "folio": "OC-1403-3"}])
+        self.assertEqual(
+            dict(OrdenCompra.objects.filter(folio__startswith="OC-1403").values_list("folio", "pedido_cancelado")),
+            {"OC-1403-1": False, "OC-1403-2": False, "OC-1403-3": True},
+        )
+
+    def test_pre_ordenes_del_pedido_se_cancelan_y_liberan_sus_necesidades(self):
+        from compras.models import NecesidadCompra
+        from produccion.models import PreOrdenEvento, PreOrdenProduccion
+
+        P, N = PreOrdenProduccion.Estatus, NecesidadCompra.Estatus
+        producto = Producto.objects.create(tipo=_tipo_producto(), empresa=self.empresa, nombre="Tela 1407")
+        del_pedido = dict(empresa=self.empresa, sucursal=self.sucursal, pedido=self.pedido)
+        abierta = PreOrdenProduccion.objects.create(estatus=P.EN_COMPRA, **del_pedido)
+        # #1405: convertida cuya OP ya no existe, y convertida con la OP cancelada.
+        sin_op = PreOrdenProduccion.objects.create(estatus=P.CONVERTIDA, **del_pedido)
+        op_cancelada = OrdenProduccion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, folio_op="OP-1407", pedido=self.pedido,
+            estatus_op=OrdenProduccion.EstatusOrdenProduccion.CANCELADO,
+        )
+        con_op_cancelada = PreOrdenProduccion.objects.create(estatus=P.CONVERTIDA, op=op_cancelada, **del_pedido)
+        ya_cancelada = PreOrdenProduccion.objects.create(estatus=P.CANCELADA, **del_pedido)
+        ajena = PreOrdenProduccion.objects.create(
+            estatus=P.EN_COMPRA, empresa=self.empresa, sucursal=self.sucursal, pedido=self._otro_pedido(),
+        )
+
+        def necesidad(pre, estatus):
+            return NecesidadCompra.objects.create(
+                empresa=self.empresa, sucursal=self.sucursal, producto=producto, cantidad=Decimal("5"),
+                pre_orden=pre, pedido=pre.pedido, estatus=estatus,
+            )
+
+        necesidades = {
+            necesidad(abierta, N.PENDIENTE).pk: N.CANCELADA,
+            necesidad(abierta, N.PENDIENTE).pk: N.CANCELADA,
+            necesidad(abierta, N.EN_OC).pk: N.HUERFANA,  # ya en una OC: compras decide
+            necesidad(abierta, N.RECIBIDA).pk: N.RECIBIDA,
+            necesidad(ajena, N.PENDIENTE).pk: N.PENDIENTE,
+        }
+
+        resp = self._cancelar(self.mesa, motivo="Cliente canceló")
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(sorted(resp.json()["pre_ordenes_canceladas"], key=lambda p: p["id"]), [
+            {"id": abierta.pk, "necesidades_liberadas": 2, "necesidades_huerfanas": 1},
+            {"id": sin_op.pk, "necesidades_liberadas": 0, "necesidades_huerfanas": 0},
+            {"id": con_op_cancelada.pk, "necesidades_liberadas": 0, "necesidades_huerfanas": 0},
+        ])
+        self.assertEqual(
+            dict(PreOrdenProduccion.objects.filter(
+                pk__in=[abierta.pk, sin_op.pk, con_op_cancelada.pk, ya_cancelada.pk, ajena.pk],
+            ).values_list("pk", "estatus")),
+            {abierta.pk: P.CANCELADA, sin_op.pk: P.CANCELADA, con_op_cancelada.pk: P.CANCELADA,
+             ya_cancelada.pk: P.CANCELADA, ajena.pk: P.EN_COMPRA},
+        )
+        self.assertEqual(
+            dict(NecesidadCompra.objects.filter(pk__in=necesidades).values_list("pk", "estatus")), necesidades
+        )
+        evento = PreOrdenEvento.objects.get(pre_orden=abierta, evento=PreOrdenEvento.Evento.CANCELADA)
+        self.assertEqual(
+            (evento.usuario_id, evento.descripcion),
+            (self.mesa.pk, "2 necesidad(es) liberada(s), 1 huérfana(s) en OC. Motivo: pedido cancelado: Cliente canceló"),
+        )
+        # La que ya estaba cancelada no se toca.
+        self.assertFalse(PreOrdenEvento.objects.filter(pre_orden=ya_cancelada).exists())
+        evento = AuditoriaEvento.objects.get(
+            modulo="ventas", accion="CANCELAR", tabla="pedidos", id_registro=str(self.pedido.pk),
+        )
+        self.assertEqual(
+            {p["id"] for p in evento.despues_json["pre_ordenes_canceladas"]},
+            {abierta.pk, sin_op.pk, con_op_cancelada.pk},
+        )
+
+
+
 class PedidoTrazabilidadTests(TestCase):
     """``GET /pedidos/{id}/trazabilidad/``: paso actual, avance y semáforo.
 
