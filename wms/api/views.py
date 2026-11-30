@@ -52,10 +52,13 @@ from wms.models import (
 from nucleo.kpis import entero_param
 from nucleo.listados import PaginacionOpcionalLimitOffset
 from nucleo.permisos import (
+    CODIGO_WMS_ENVIO_ALTA,
+    CODIGO_WMS_PACKING_ALTA,
     CODIGOS_PEDIDO_NEUTRO,
     CODIGOS_WMS_ENVIO,
     CODIGOS_WMS_PACKING,
     LecturaPorCodigo,
+    permisos_de_la_peticion,
 )
 from nucleo.scope import empresa_ids_lectura, sucursales_permitidas_q
 from wms.api.lectores_rfid import lectores_visibles
@@ -406,6 +409,13 @@ class PickingViewSet(_ReleerAltaMixin, mixins.RetrieveModelMixin, mixins.ListMod
         return Response(response_data, status=status.HTTP_201_CREATED)
 
 
+def _exigir_codigo(request, codigo):
+    """403 sin ``codigo``, como el onboarding de recepciones (#1295). Superusuario y
+    admin de empresa pasan sin consultar. Va antes de leer el body."""
+    if codigo not in permisos_de_la_peticion(request):
+        raise PermissionDenied(f"No tienes permiso para esta acción ({codigo}).")
+
+
 def _vista_lista(view):
     """``?vista=lista`` (filas ligeras, EC-986), sólo en el listado."""
     return view.action == "list" and view.request.query_params.get("vista") == "lista"
@@ -415,19 +425,20 @@ def _vista_lista(view):
 class PackingViewSet(ExportacionArchivoMixin, _ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet):
     """EC-986: ``?limit=&offset=`` pagina (sin ``limit``, la lista completa como antes) y
     ``?vista=lista`` regresa filas ligeras; no dependen uno del otro. ``?search=`` y
-    ``?ordering=`` en servidor y ``kpis/`` (``wms/api/packings_listado.py``). El
-    detalle, el alta, ``cancelar/`` y el PDF no cambian."""
+    ``?ordering=`` en servidor y ``kpis/`` (``wms/api/packings_listado.py``). Las
+    respuestas del detalle, el alta, ``cancelar/`` y el PDF no cambian."""
 
     # EC-986: el detalle también se abre desde los documentos de ``/orders/[id]``, como
-    # los de clientes y cotizaciones (#1020).
+    # los de clientes y cotizaciones (#1020). El PDF trae lo mismo: misma regla.
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
     codigos_lectura = {
         "list": CODIGOS_WMS_PACKING,
         packings_listado.ACCION_KPIS: CODIGOS_WMS_PACKING,
         "retrieve": CODIGOS_WMS_PACKING + CODIGOS_PEDIDO_NEUTRO,
+        "pdf": CODIGOS_WMS_PACKING + CODIGOS_PEDIDO_NEUTRO,
     }
-    # GET sin código, como antes (``LecturaPorCodigo`` niega los no declarados).
-    acciones_sin_codigo = ("onboarding", "pdf")
+    # Sin código de lectura: la acción exige el del alta (``_exigir_codigo``).
+    acciones_sin_codigo = ("onboarding",)
     queryset = Packing.objects.all()
     serializer_class = PackingSerializer
     pagination_class = PaginacionOpcionalLimitOffset
@@ -505,6 +516,7 @@ class PackingViewSet(ExportacionArchivoMixin, _ReleerAltaMixin, mixins.ListModel
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
         if request.method == "GET":
+            _exigir_codigo(request, CODIGO_WMS_PACKING_ALTA)
             picking_id = request.query_params.get("picking") or request.query_params.get(
                 "picking_id"
             )
@@ -564,7 +576,7 @@ class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveMo
         despachos_listado.ACCION_FILTROS: CODIGOS_WMS_ENVIO,
         "retrieve": CODIGOS_WMS_ENVIO,
     }
-    # GET sin código, como antes (``LecturaPorCodigo`` niega los no declarados).
+    # Sin código de lectura: la acción exige el del alta (``_exigir_codigo``).
     acciones_sin_codigo = ("onboarding",)
     queryset = Despacho.objects.all()
     serializer_class = DespachoSerializer
@@ -671,6 +683,7 @@ class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveMo
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
         if request.method == "GET":
+            _exigir_codigo(request, CODIGO_WMS_ENVIO_ALTA)
             packing_id = request.query_params.get("packing") or request.query_params.get(
                 "packing_id"
             )

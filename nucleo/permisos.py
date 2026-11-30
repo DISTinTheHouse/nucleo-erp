@@ -286,3 +286,6 @@ CODIGOS_PRODUCCION_CM = ("R-PRODUCCION-CM",)
 # el módulo.
 CODIGOS_WMS_PACKING = ("R-WMS-PACKING",)
 CODIGOS_WMS_ENVIO = ("R-WMS-ENVIO",)
+# Alta y su onboarding: los códigos de "Nuevo embarque" y "Nuevo envío" en el front.
+CODIGO_WMS_PACKING_ALTA = "C-WMS-PACKING"
+CODIGO_WMS_ENVIO_ALTA = "C-WMS-ENVIO"
