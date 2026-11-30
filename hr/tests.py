@@ -1489,8 +1489,14 @@ class AsistenciaRevisionTests(AsistenciaBase):
 
     def test_entrada_en_o_despues_de_la_salida_guardada_responde_400(self):
         # Una fila así solo se crea por el ORM o datos previos: el serializer ya
-        # rechaza una salida sin entrada.
+        # rechaza una salida sin entrada. Sin entrada su estado derivado es
+        # ``falta``, y esa guarda va antes (#1333): ninguna checada la reemplaza.
         asistencia = self._asistencia(hora_salida=_mx(DIA, 13, 0))
+        resp = self._entrada(hora="2026-09-28 08:00:00")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"detail": MENSAJE_FALTA_REGISTRADA})
+        # Justificada, la checada sí entra y la guarda de la salida es la que decide.
+        Asistencia.objects.filter(pk=asistencia.pk).update(estado="justificada")
 
         for hora in ("2026-09-28 13:00:00", "2026-09-28 14:00:00"):
             with self.subTest(hora=hora):

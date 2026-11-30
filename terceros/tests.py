@@ -1534,12 +1534,15 @@ class VerificarRfcTests(TestCase):
         self.assertEqual(api.get(VERIFICAR_RFC_URL, {"rfc": "QAZ010101AB8", "cliente": "x"}).status_code, 400)
 
     def test_con_cliente_aplica_la_regla_de_su_empresa_como_la_edicion(self):
-        """Un superusuario sin empresa: sin ``cliente`` no aplica el dígito; con el
-        cliente de la empresa con Facturama, el mismo resultado que editarlo."""
+        """Un superusuario sin empresa: sin ``cliente`` no aplica el dígito. Con el
+        cliente de su empresa activa (EC-798: también el superusuario queda en ella),
+        la que tiene Facturama, el mismo resultado que editarlo."""
         superusuario = Usuario.objects.create(username="su@x.test", email="su@x.test", is_superuser=True)
         cliente = Cliente.objects.create(empresa=self.con_facturama, nombre="Cli", rfc="QAZ010101AB8")
+        self.assertTrue(self._api(superusuario).get(VERIFICAR_RFC_URL, {"rfc": "QAZ010101AB1"}).data["valido"])
+        superusuario.empresa = self.con_facturama
+        superusuario.save(update_fields=["empresa"])
         api = self._api(superusuario)
-        self.assertTrue(api.get(VERIFICAR_RFC_URL, {"rfc": "QAZ010101AB1"}).data["valido"])
         for rfc in ("QAZ010101AB1", "URE180429TM6"):
             with self.subTest(rfc=rfc):
                 verificado = api.get(VERIFICAR_RFC_URL, {"rfc": rfc, "cliente": cliente.pk})
@@ -1619,9 +1622,10 @@ class DireccionClienteTests(TestCase):
         resp = self._alta(self.admin, self.cliente, empresa=self.otra.pk)
         self.assertEqual(resp.status_code, 201, resp.data)
         self.assertEqual(resp.data["empresa"], self.empresa.pk)
+        # EC-798: el superusuario también queda en su empresa activa; el cliente de otra es 400.
         resp = self._alta(self.superusuario, self.ajeno)
-        self.assertEqual(resp.status_code, 201, resp.data)
-        self.assertEqual(resp.data["empresa"], self.otra.pk)
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertIn("cliente", resp.data)
 
     def test_edicion_no_mueve_la_direccion_a_un_cliente_ajeno(self):
         url = f"{DIRECCIONES_URL}{self.direccion.pk}/"
@@ -1695,7 +1699,9 @@ class DireccionClienteTests(TestCase):
         for datos in ({"destinatario": "Nuevo"}, {"cliente": sin_empresa.pk, "destinatario": "Otro"}):
             with self.subTest(datos=datos):
                 resp = self._api(self.superusuario).patch(url, datos, format="json")
-                self.assertEqual(resp.status_code, 200, resp.data)
+                # EC-798: el alcance exige la empresa del cliente, también al superusuario;
+                # la dirección de un cliente heredado sin empresa no la ve nadie y no cambia.
+                self.assertEqual(resp.status_code, 404, resp.data)
                 direccion.refresh_from_db()
                 self.assertEqual(direccion.empresa_id, self.otra.pk)
         # Para crear una nueva o mover otra a ese cliente sí hace falta empresa.
@@ -2015,19 +2021,30 @@ class ResumenComercialImportesPorPerfilTests(ImportesPedidoFixture, TestCase):
         super().setUpTestData()
         # Sin ser Mesa de Control/Contabilidad, un usuario sólo ve sus clientes asignados.
         cls.cliente.vendedores.add(*(usuario for usuario, _ in cls.perfiles))
+        for usuario, _ in cls.perfiles:
+            _lectura_clientes(usuario)  # el detalle pide un código R-* (#1020); aquí se prueban importes
 
     def _resumen(self, usuario, cliente):
         return self._api(usuario).get(f"{CLIENTES_URL}{cliente.pk}/")
 
     def test_detalle_consulta_las_claves_una_vez(self):
         """El alcance (``clientes_visibles``) y la regla de importes comparten las
-        claves de departamento: una sola consulta de roles por petición."""
+        claves de departamento; ``LecturaPorCodigo`` (#1020) y la cartera, los permisos
+        efectivos de la petición: una sola consulta de cada una por petición."""
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
         for usuario in (self.compras, self.sin_permiso):
             with self.subTest(usuario=usuario.username):
                 api = self._api(usuario)
-                self.assertEqual(
-                    self._consultas_de_roles(lambda: api.get(f"{CLIENTES_URL}{self.cliente.pk}/")), 1
-                )
+                with CaptureQueriesContext(connection) as consultas:
+                    resp = api.get(f"{CLIENTES_URL}{self.cliente.pk}/")
+                self.assertEqual(resp.status_code, 200, resp.content)
+                de_roles = [q["sql"] for q in consultas.captured_queries if '"usuarios_roles"' in q["sql"]]
+                # Los permisos efectivos leen roles y overrides en un solo ``UNION``.
+                de_permisos = [sql for sql in de_roles if '"usuarios_permisos"' in sql]
+                self.assertEqual(len(de_permisos), 1, de_permisos)
+                self.assertEqual(len(de_roles) - len(de_permisos), 1, de_roles)
 
     def test_resumen_por_perfil(self):
         for usuario, ve in self.perfiles:
@@ -2072,6 +2089,7 @@ class ClienteListadoOrderingTests(TestCase):
             username="admin@acme.test", email="admin@acme.test", empresa=cls.empresa, is_admin_empresa=True,
         )
         cls.vendedor = Usuario.objects.create(username="v@acme.test", email="v@acme.test", empresa=cls.empresa)
+        _lectura_clientes(cls.vendedor)  # el listado pide R-CRM-CLIENTES (#1020)
 
         base = timezone.now() - timedelta(days=30)
         # (nombre, clave, días desde ``base`` o ``None`` = alta desconocida)
