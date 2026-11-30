@@ -10529,3 +10529,175 @@ class DetalleProductoNombreExternoTests(SimpleTestCase):
                 catalogo = modelo(cantidad=1, pedido_detalle=PedidoDetalle())
                 self.assertEqual(serializer(muestra).data["producto_nombre_externo"], "Muestra")
                 self.assertIsNone(serializer(catalogo).data["producto_nombre_externo"])
+
+
+class OnboardingReglasTests(TestCase):
+    """Reglas de #1449 en el onboarding de OB, OR y OCM (#1466): alcance del GET por
+    sucursal (#1446), ids repetidos 5 y "5" (#1447), tope con la fila bloqueada
+    (#1445) y paridad entre el ``disponible`` del GET y el tope del POST (#1444)."""
+
+    BASE = "/api/v1/produccion/"
+    #: (url, flag de la talla, módulo del service, código de lectura)
+    ORDENES = (
+        ("orden-bordado/onboarding/", "lleva_bordado", "orden_bordado_service", "R-PRODUCCION-OB"),
+        ("orden-reflejante/onboarding/", "lleva_reflejante", "orden_reflejante_service", "R-PRODUCCION-OR"),
+        ("orden-corte-manga/onboarding/", "lleva_corte_manga", "orden_corte_manga_service", "R-PRODUCCION-CM"),
+    )
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="onb-a", razon_social="Onb A SA")
+        cls.otra = Empresa.objects.create(codigo="onb-b", razon_social="Onb B SA")
+        cls.mty = Sucursal.objects.create(empresa=cls.empresa, codigo="MTY", nombre="Monterrey")
+        cls.slt = Sucursal.objects.create(empresa=cls.empresa, codigo="SLT", nombre="Saltillo")
+        cls.suc_b = Sucursal.objects.create(empresa=cls.otra, codigo="GDL", nombre="Guadalajara")
+        for suc in (cls.mty, cls.slt, cls.suc_b):
+            for tipo_documento, serie in SERIES:
+                SerieFolio.objects.create(empresa=suc.empresa, sucursal=suc, tipo_documento=tipo_documento, serie=serie)
+        cls.admin = Usuario.objects.create(
+            username="onb-admin", email="onb-admin@x.test", empresa=cls.empresa, sucursal_default=cls.mty,
+            is_admin_empresa=True,
+        )
+        cls.root = Usuario.objects.create(
+            username="onb-root", email="onb-root@x.test", empresa=cls.empresa, sucursal_default=cls.mty, is_superuser=True,
+        )
+        cls.root_b = Usuario.objects.create(
+            username="onb-root-b", email="onb-root-b@x.test", empresa=cls.otra, sucursal_default=cls.suc_b,
+            is_superuser=True,
+        )
+        cls.normal = Usuario.objects.create(
+            username="onb-normal", email="onb-normal@x.test", empresa=cls.empresa, sucursal_default=cls.mty,
+        )
+        _conceder_permisos(cls.normal, cls.empresa, [c for *_, c in cls.ORDENES])
+        cls.moneda = Moneda.objects.create(codigo_iso="MXN", nombre="Peso")
+        cls.talla_ch = Talla.objects.create(nombre="CH-1466")
+        cls.talla_g = Talla.objects.create(nombre="G-1466")
+        cls.color = Color.objects.create(nombre="Negro 1466", codigo="N66", codigo_hex="#000000")
+        cls.producto = Producto.objects.create(tipo=_tipo_producto(), empresa=cls.empresa, nombre="Playera 1466")
+        cls.variante = ProductoVariante.objects.create(
+            producto=cls.producto, empresa=cls.empresa, color=cls.color, talla=cls.talla_ch, sku="ONB-1466-CH",
+            precio_base="1",
+        )
+        # Existencia PT de la variante: 3 en MTY y 40 en SLT.
+        for suc, cantidad in ((cls.mty, 3), (cls.slt, 40)):
+            almacen = Almacen.objects.create(
+                empresa=cls.empresa, sucursal=suc, codigo=f"PT-{suc.codigo}", nombre="PT", tipo_almacen="PT",
+            )
+            Existencia.objects.create(almacen=almacen, producto_variante=cls.variante, cantidad=cantidad)
+
+    def _pedido(self, sucursal, tallas, programado=None):
+        """Pedido con sus tallas marcadas para los tres destinos y programado a los
+        tres (por omisión, todo lo del pedido). ``tallas``: ``[(talla, cantidad)]``."""
+        pedido = Pedido.objects.create(
+            empresa=sucursal.empresa, sucursal=sucursal,
+            cliente=Cliente.objects.create(empresa=sucursal.empresa, nombre=f"Cliente {sucursal.codigo}"),
+            moneda=self.moneda, persona_pagos="Pagos", correo_facturas="pagos@x.test", telefono_pagos="8100000000",
+            forma_pago="03", metodo_pago="PUE", uso_cfdi="G03",
+        )
+        detalle = PedidoDetalle.objects.create(pedido=pedido, producto=self.producto)
+        pdts = [
+            PedidoDetalleTalla.objects.create(
+                pedido_detalle=detalle, talla=talla, cantidad=cantidad,
+                variante=self.variante if talla == self.talla_ch else None,
+                lleva_bordado=True, lleva_reflejante=True, lleva_corte_manga=True,
+            )
+            for talla, cantidad in tallas
+        ]
+        _programar(pedido)
+        if programado is not None:
+            pedido.programacion_conf = {"programaciones": [{"destino": d, "cantidad": programado} for d in DESTINOS]}
+            pedido.save(update_fields=["programacion_conf"])
+        return pedido, pdts
+
+    def _cli(self, user):
+        c = APIClient()
+        c.force_authenticate(user=user)
+        return c
+
+    def _get(self, user, url):
+        resp = self._cli(user).get(self.BASE + url)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return {p["id"]: p for p in resp.json()["pedidos"]}
+
+    def _post(self, url, pedido, override=None):
+        body = {"pedido": pedido.pk}
+        if override is not None:
+            body["detalles_override"] = override
+        return self._cli(self.admin).post(self.BASE + url, body, format="json")
+
+    def test_get_admin_y_superusuario_ven_todas_las_sucursales_de_su_empresa(self):
+        en_mty, _ = self._pedido(self.mty, [(self.talla_ch, 5)])
+        en_slt, _ = self._pedido(self.slt, [(self.talla_ch, 5)])
+        en_b, _ = self._pedido(self.suc_b, [(self.talla_ch, 5)])
+        todos = {en_mty.pk, en_slt.pk, en_b.pk}
+        for url, *_ in self.ORDENES:
+            for user, esperados in (
+                (self.admin, {en_mty.pk, en_slt.pk}),
+                (self.root, {en_mty.pk, en_slt.pk}),
+                (self.normal, {en_mty.pk}),
+                (self.root_b, {en_b.pk}),  # otra empresa activa: no ve los de A
+            ):
+                with self.subTest(url=url, user=user.username):
+                    self.assertEqual(set(self._get(user, url)) & todos, esperados)
+
+    def test_get_existencias_pt_con_el_mismo_alcance(self):
+        """Solo OB publica ``existencias`` (OR y OCM no las calculan)."""
+        pedido, _ = self._pedido(self.mty, [(self.talla_ch, 5)])
+        url = self.ORDENES[0][0]
+        for user, existencias in ((self.admin, 43), (self.root, 43), (self.normal, 3)):
+            with self.subTest(user=user.username):
+                linea = self._get(user, url)[pedido.pk]["detalles"][0]
+                self.assertEqual(linea["existencias"], existencias)
+
+    def test_id_repetido_como_numero_y_texto_responde_400_sin_crear_orden(self):
+        pedido, (pdt,) = self._pedido(self.mty, [(self.talla_ch, 5)])
+        modelos = (OrdenesBordado, OrdenesReflejante, OrdenesCorteManga)
+        for url, *_ in self.ORDENES:
+            with self.subTest(url=url):
+                antes = [m.objects.count() for m in modelos]
+                resp = self._post(url, pedido, [
+                    {"pedido_detalle_talla_id": pdt.pk, "cantidad": 1},
+                    {"pedido_detalle_talla_id": str(pdt.pk), "cantidad": 1},
+                ])
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIn("repetido", str(resp.json()["detalles_override"]))
+                self.assertEqual([m.objects.count() for m in modelos], antes)
+
+    def test_tope_con_la_programacion_de_la_fila_bloqueada(self):
+        """Si ``programacion_conf`` cambia entre el serializer y el candado, topa con
+        el valor de la fila bloqueada (antes: con el que había leído el serializer)."""
+        from ventas.services.retencion_service import bloquear_pedido_vivo
+
+        def bloquear_tras_reprogramar(pedido_id):
+            Pedido.objects.filter(pk=pedido_id).update(programacion_conf={
+                "programaciones": [{"destino": d, "cantidad": 2} for d in DESTINOS],
+            })
+            return bloquear_pedido_vivo(pedido_id)
+
+        for url, _flag, servicio, _ in self.ORDENES:
+            with self.subTest(url=url):
+                pedido, _ = self._pedido(self.mty, [(self.talla_ch, 5)])
+                with mock.patch(f"produccion.services.{servicio}.bloquear_pedido_vivo", bloquear_tras_reprogramar):
+                    resp = self._post(url, pedido)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIn("excede lo programado", str(resp.json()))
+                self.assertIn("(2 piezas", str(resp.json()))
+
+    def test_paridad_disponible_del_get_con_el_tope_del_post(self):
+        """Una orden activa con piezas en una talla a la que luego se le quitó
+        ``lleva_*``: el GET las sigue contando como asignadas, igual que el POST."""
+        for url, flag, _servicio, _ in self.ORDENES:
+            with self.subTest(url=url):
+                pedido, (ch, g) = self._pedido(self.mty, [(self.talla_ch, 5), (self.talla_g, 20)], programado=10)
+                resp = self._post(url, pedido, [{"pedido_detalle_talla_id": ch.pk, "cantidad": 5}])
+                self.assertEqual(resp.status_code, 201, resp.content)
+                PedidoDetalleTalla.objects.filter(pk=ch.pk).update(**{flag: False})
+
+                programado = self._get(self.admin, url)[pedido.pk]["programado"]
+                self.assertEqual((programado["asignado"], programado["disponible"]), (5.0, 5.0))
+                disponible = int(programado["disponible"])
+                resp = self._post(url, pedido, [{"pedido_detalle_talla_id": g.pk, "cantidad": disponible + 1}])
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIn("excede lo programado", str(resp.json()))
+                resp = self._post(url, pedido, [{"pedido_detalle_talla_id": g.pk, "cantidad": disponible}])
+                self.assertEqual(resp.status_code, 201, resp.content)
