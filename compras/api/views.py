@@ -4421,14 +4421,17 @@ class RecepcionRFIDEncuadreViewSet(viewsets.ModelViewSet):
     @extend_schema(
         methods=["GET"],
         parameters=[
-            OpenApiParameter("limit", OpenApiTypes.INT, description="Tamaño de página (tope 500)."),
+            OpenApiParameter(
+                "limit", OpenApiTypes.INT,
+                description="Tamaño de página. Más de 500 se recorta a 500: sigue `next` hasta `null`.",
+            ),
             OpenApiParameter("offset", OpenApiTypes.INT, description="Desde qué lectura."),
         ],
         responses={200: RecepcionRFIDLecturaSerializer(many=True)},
         description=(
             "Lecturas del encuadre en orden de captura (`id`), las mismas de `lecturas[]` del "
             "detalle (EC-998). Sin `?limit=` la lista completa; con él, "
-            "`{count, next, previous, results}`."
+            "`{count, next, previous, results}`. Sin `ordering` ni `search` (#1501)."
         ),
     )
     @extend_schema(
@@ -4472,7 +4475,9 @@ class RecepcionRFIDEncuadreViewSet(viewsets.ModelViewSet):
             "además `epc`/`codigo_tag` o encuadre no pendiente → `400` y no se guarda nada."
         ),
     )
-    @action(detail=True, methods=["get", "post"])
+    # Sin los filtros del listado (#1501): las lecturas no se ordenan ni se buscan,
+    # y así ``ordering``/``search`` tampoco se publican en el OpenAPI.
+    @action(detail=True, methods=["get", "post"], filter_backends=[])
     def lecturas(self, request, pk=None):
         # Sin el prefetch de lecturas (solo el retrieve lo hace): solo se
         # responde la lectura nueva.

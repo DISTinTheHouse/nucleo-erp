@@ -4432,6 +4432,20 @@ class RecepcionRFIDEncuadreResumenYLecturasTests(_EncuadresRFIDFixture, TestCase
         self.assertEqual(api.get(self._url(self.e_oc_vacio, "lecturas/"), {"limit": 5}).json()["results"], [])
         self.assertEqual(api.get(self._url(self.e_oc_varias, "lecturas/"), {"limit": "x"}).status_code, 400)
 
+    def test_lecturas_sin_ordering_ni_search(self):
+        """#1501: siempre por ``id`` ascendente y el OpenAPI ya no publica ``ordering``/``search``."""
+        from drf_spectacular.generators import SchemaGenerator
+
+        api = self._api()
+        detalle = api.get(self._url(self.e_oc_varias, "lecturas/")).json()
+        filtrado = api.get(self._url(self.e_oc_varias, "lecturas/"), {"ordering": "-id", "search": "zzz"})
+        self.assertEqual(filtrado.status_code, 200, filtrado.content)
+        self.assertEqual(filtrado.json(), detalle)
+        operacion = SchemaGenerator().get_schema(request=None, public=True)["paths"][
+            "/api/v1/compras/recepcion-rfid-encuadres/{id}/lecturas/"
+        ]["get"]
+        self.assertEqual({p["name"] for p in operacion["parameters"]}, {"id", "limit", "offset"})
+
     def test_lecturas_paginadas_no_crecen_con_las_lecturas(self):
         api = self._api()
         with CaptureQueriesContext(connection) as pocas:
