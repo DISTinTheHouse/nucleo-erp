@@ -9,7 +9,8 @@ sobre un despacho visible. ``estado`` y ``entregado`` siguen en la vista.
 
 from django.contrib.postgres.aggregates import ArrayAgg
 from django.db.models import (
-    Case, CharField, Count, DateField, DecimalField, F, Func, IntegerField, OuterRef, Q, Subquery, Sum, Value, When,
+    BooleanField, Case, CharField, Count, DateField, DecimalField, ExpressionWrapper, F, Func, IntegerField,
+    OuterRef, Q, Subquery, Sum, Value, When,
 )
 from django.db.models.functions import Coalesce, Concat, JSONObject, NullIf, Trunc
 from drf_spectacular.types import OpenApiTypes
@@ -108,6 +109,7 @@ CAJAS = _por_despacho(Count("packing_detalle__caja__numero", distinct=True), Int
 CAMPO_TRANSPORTE_ETIQUETA = "sql_transporte_etiqueta"
 CAMPO_CHOFER_NOMBRE = "sql_chofer_nombre"
 CAMPO_ORDEN_CLIENTE = "orden_cliente"
+CAMPO_ORDEN_SIN_FOLIO = "orden_sin_folio"
 CAMPO_ORDEN_TRANSPORTE = "orden_transporte"
 
 CAMPOS_BUSQUEDA = (
@@ -162,7 +164,7 @@ PARAMETROS_OPENAPI = (
     OpenApiParameter("piezas_max", OpenApiTypes.DECIMAL, description="Piezas hasta, sin incluirlo."),
     OpenApiParameter("ordering", OpenApiTypes.STR, description=(
         "Campo de orden, `-` para descendente; varios separados por coma: " + ", ".join(CAMPOS_ORDEN) + ". "
-        "`cliente` ordena por folio del pedido y cliente; `transporte`, por transporte y chofer; "
+        "`cliente` ordena por folio del pedido y cliente (sin folio, al final); `transporte`, por transporte y chofer; "
         "`contenido`, por piezas. Los nulos al final y desempate por `id`. Sin él (o con un campo fuera "
         "de la lista), el packing más reciente primero."
     )),
@@ -182,6 +184,9 @@ class OrdenamientoDespachosFilter(OrdenamientoPorColumnas):
     rutas = CAMPOS_ORDEN
     # ``cliente`` y ``transporte`` ordenan por el texto compuesto de su columna.
     anotaciones = {
+        CAMPO_ORDEN_SIN_FOLIO: ExpressionWrapper(
+            Q(packing__pedido__folio__isnull=True), output_field=BooleanField(),
+        ),
         CAMPO_ORDEN_CLIENTE: Concat(
             Coalesce(F("packing__pedido__folio"), Value("")), Value(" "),
             Coalesce(F("packing__pedido__cliente__nombre"), Value("")),
@@ -192,6 +197,16 @@ class OrdenamientoDespachosFilter(OrdenamientoPorColumnas):
         ),
         "piezas": PIEZAS,
     }
+
+    def get_ordering(self, request, queryset, view):
+        """``cliente`` deja los pedidos sin folio al final en ambas direcciones: el texto
+        compuesto nunca es NULL, así que va antes ``orden_sin_folio``, siempre ascendente
+        (el desempate por ``id`` ya siguió la dirección pedida)."""
+        ordering = super().get_ordering(request, queryset, view)
+        for i, campo in enumerate(ordering or ()):
+            if campo.lstrip("-") == CAMPO_ORDEN_CLIENTE:
+                return [*ordering[:i], CAMPO_ORDEN_SIN_FOLIO, *ordering[i:]]
+        return ordering
 
 
 # --- Listado ---------------------------------------------------------------------
