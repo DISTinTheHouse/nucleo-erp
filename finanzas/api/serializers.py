@@ -1694,6 +1694,10 @@ class FacturaProveedorLigeraSerializer(FacturaProveedorLecturaSerializer):
     def get_num_partidas(self, obj) -> int:
         return obj.num_partidas
 
+    def get_tiene_pdf_adjunto(self, obj) -> bool:
+        # Mismo valor que el heredado: solo le da su tipo en el OpenAPI.
+        return super().get_tiene_pdf_adjunto(obj)
+
 
 class CobroDetalleLecturaSerializer(CobroDetalleSerializer):
     # Factura de la CxC, con los nombres de ``CuentaPorCobrarSerializer``. Sin saldo.

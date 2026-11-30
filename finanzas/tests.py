@@ -11534,9 +11534,10 @@ class FacturaProveedorLigeroEC1015Tests(DatosPdfBase):
         from produccion.models import OrdenProduccion, SalidaMaquila
 
         base = {"empresa": self.empresa, "sucursal": self.sucursal}
+        n = SalidaMaquila.objects.count() + 1
         return SalidaMaquila.objects.create(
-            **base, op=OrdenProduccion.objects.create(**base, folio_op="OP-EC1015"),
-            centro_confeccion=self.proveedor, folio="SM-EC1015", fecha_envio=timezone.localdate(),
+            **base, op=OrdenProduccion.objects.create(**base, folio_op=f"OP-EC1015-{n}"),
+            centro_confeccion=self.proveedor, folio=f"SM-EC1015-{n}", fecha_envio=timezone.localdate(),
         )
 
     def _superusuario(self, empresa):
@@ -11711,16 +11712,16 @@ class FacturaProveedorLigeroEC1015Tests(DatosPdfBase):
                 self.assertEqual(self._listas(self._client(usuario))[0], esperado)
 
     def test_sin_empresa_no_ve_facturas(self):
+        from seguridad.models import UsuarioPermiso
+
         admin = Usuario.objects.create(username="ec1015@x.test", email="ec1015@x.test", is_admin_empresa=True)
-        self.assertEqual(self._listas(self._client(admin)), ([], []))
-        # Un usuario normal que se queda sin empresa: lo mismo que en el listado completo.
-        Usuario.objects.filter(pk=self.a["usuario"].pk).update(empresa=None)
-        normal, ligero = (
-            self._client(Usuario.objects.get(pk=self.a["usuario"].pk)).get(FACTURAS_PROVEEDOR_URL, params)
-            for params in ({}, {"ligero": "1"})
-        )
-        self.assertEqual((ligero.status_code, ligero.content), (normal.status_code, normal.content))
-        self.assertNotIn(b"AA-", ligero.content)
+        normal = self.a["usuario"]
+        Usuario.objects.filter(pk=normal.pk).update(empresa=None)
+        # Con el permiso global: uno por empresa deja de contar al quitarle la empresa (403).
+        UsuarioPermiso.objects.filter(usuario=normal, permiso__clave="R-CONTABILIDAD").update(empresa=None)
+        for nombre, usuario in (("admin", admin), ("normal", Usuario.objects.get(pk=normal.pk))):
+            with self.subTest(nombre=nombre):
+                self.assertEqual(self._listas(self._client(usuario)), ([], []))
 
     def test_consultas(self):
         """Una consulta menos que el listado completo, sin leer partidas ni productos,
@@ -11733,9 +11734,19 @@ class FacturaProveedorLigeroEC1015Tests(DatosPdfBase):
         self.assertEqual(pocas, completo - 1)
         for n in range(4):
             self._factura(n)
+            # Con quién canceló y SM propios: en ``null``, perder esos JOIN no se notaría.
+            correo = f"ec1015-cancela-{n}@acme.test"
+            self._factura(
+                n, salida_maquila=self._sm(), estatus=FacturaProveedor.FacturaProveedorStatus.CANCELADA,
+                cancelado_por=Usuario.objects.create(username=correo, email=correo, empresa=self.empresa),
+            )
+        _, completo_muchas = self._consultas(self.client_a, FACTURAS_PROVEEDOR_URL)
+        self.assertEqual(completo_muchas, completo)
         with CaptureQueriesContext(connection) as ctx:
             resp = self.client_a.get(url)
-        self.assertEqual((len(resp.json()), len(ctx)), (7, pocas))
+        self.assertEqual((len(resp.json()), len(ctx)), (11, pocas))
+        self.assertEqual(len({f["cancelado_por_nombre"] for f in resp.json()} - {None}), 4)
+        self.assertEqual(len({f["salida_maquila_folio"] for f in resp.json()} - {None}), 4)
         sqls = [q["sql"] for q in ctx]
         # Las partidas solo se cuentan, dentro de la consulta de facturas.
         con_partidas = [s for s in sqls if '"factura_proveedor_detalle"' in s]
@@ -11747,16 +11758,29 @@ class FacturaProveedorLigeroEC1015Tests(DatosPdfBase):
         self.assertTrue(next(f for f in resp.json() if f["id"] == self.con_una.pk)["tiene_pdf_adjunto"])
 
     def test_openapi_documenta_ligero_solo_en_el_listado(self):
-        rutas = SchemaGenerator().get_schema(request=None, public=True)["paths"]
+        esquema = SchemaGenerator().get_schema(request=None, public=True)
+        rutas, componentes = esquema["paths"], esquema["components"]["schemas"]
 
         def parametros(ruta, metodo):
             return {p["name"]: p for p in rutas[ruta][metodo].get("parameters", [])}
+
+        def componente(ref):
+            return componentes[ref["$ref"].rsplit("/", 1)[-1]]
 
         ligero = parametros(FACTURAS_PROVEEDOR_URL, "get")["ligero"]
         self.assertEqual((ligero["in"], ligero["schema"]["type"]), ("query", "boolean"))
         self.assertFalse(ligero.get("required", False))
         self.assertNotIn("ligero", parametros(FACTURAS_PROVEEDOR_URL, "post"))
         self.assertNotIn("ligero", parametros(f"{FACTURAS_PROVEEDOR_URL}{{id}}/", "get"))
+
+        # La respuesta es un arreglo de filas completas o uno de filas ligeras.
+        respuesta = rutas[FACTURAS_PROVEEDOR_URL]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+        formas = componente(respuesta)["oneOf"]
+        self.assertEqual([f["type"] for f in formas], ["array", "array"])
+        completa, ligera = (componente(f["items"])["properties"] for f in formas)
+        self.assertEqual(set(completa) - set(ligera), {self.LINEAS})
+        self.assertEqual(set(ligera) - set(completa), {"num_partidas"})
+        self.assertEqual(ligera["num_partidas"]["type"], "integer")
 
 
 class CobroDatosPdfTests(DatosPdfBase):

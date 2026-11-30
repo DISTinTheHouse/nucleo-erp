@@ -23,7 +23,9 @@ from finanzas.services.facturama.service import FacturamaService
 from finanzas.services.facturama.exceptions import FacturamaAPIException
 from finanzas.services.pdf_fusion_service import fusionar_pdf_factura_proveedor
 from finanzas.services.factura_proveedor_montos import completar_linea, recalcular_encabezado
-from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
+from drf_spectacular.utils import (
+    OpenApiParameter, PolymorphicProxySerializer, extend_schema, extend_schema_view,
+)
 from finanzas.services.syncfy.client import SyncfyClient
 from finanzas.services.syncfy.exceptions import SyncfyAPIException
 from finanzas.exceptions import (
@@ -1547,11 +1549,20 @@ def _vacio_como_nulo(value):
     return None if value == "" else value
 
 
-@extend_schema_view(list=extend_schema(parameters=[OpenApiParameter(
-    "ligero", bool, OpenApiParameter.QUERY, required=False,
-    description="EC-1015: con `true`, cada factura trae `num_partidas` (entero) en lugar de "
-                "`factura_proveedor_detalles`. Por omisión, `false`.",
-)]))
+@extend_schema_view(list=extend_schema(
+    parameters=[OpenApiParameter(
+        "ligero", bool, OpenApiParameter.QUERY, required=False,
+        description="EC-1015: con `true`, cada factura trae `num_partidas` (entero) en lugar de "
+                    "`factura_proveedor_detalles`. Por omisión, `false`.",
+    )],
+    # Todas las filas completas o todas ligeras, como los listados de WMS.
+    responses=PolymorphicProxySerializer(
+        component_name="FacturasProveedorListado",
+        serializers=[FacturaProveedorLecturaSerializer(many=True), FacturaProveedorLigeraSerializer(many=True)],
+        resource_type_field_name=None,
+        many=False,
+    ),
+))
 class FacturaProveedorViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
     queryset = FacturaProveedor.objects.all()
     serializer_class = FacturaProveedorSerializer
