@@ -772,6 +772,20 @@ class PackingSerializer(_CanceladoPorNombreMixin, serializers.ModelSerializer):
         return _cajas_de_packing(obj)
 
 
+class PackingListSerializer(PackingSerializer):
+    """Fila de ``?vista=lista`` (EC-986): lo que pintan y exportan las columnas del
+    front, con los nombres y valores del detalle. ``piezas`` la anota
+    ``packings_listado.ligero``."""
+
+    piezas = serializers.DecimalField(max_digits=18, decimal_places=4, read_only=True, coerce_to_string=False)
+
+    class Meta(PackingSerializer.Meta):
+        fields = [
+            "id", "folio", "picking_folio", "pedido", "pedido_folio", "pedido_vinculado", "estado",
+            "numero_cajas", "peso_total", "piezas", "operador_nombre", "created_at",
+        ]
+
+
 class PackingCreateSerializer(serializers.ModelSerializer):
     """Alta de packing guiada por picking.
 
@@ -942,6 +956,23 @@ class DespachoSerializer(_CanceladoPorNombreMixin, serializers.ModelSerializer):
     class Meta:
         model = Despacho
         fields = "__all__"
+
+
+class DespachoListSerializer(DespachoSerializer):
+    """Fila de ``?vista=lista`` (EC-986): lo que pintan y exportan las columnas del
+    front, con los nombres y valores del detalle. ``piezas``, ``lineas`` y ``cajas``
+    las anota ``despachos_listado.ligero``."""
+
+    piezas = serializers.DecimalField(max_digits=18, decimal_places=4, read_only=True, coerce_to_string=False)
+    lineas = serializers.IntegerField(read_only=True)
+    cajas = serializers.IntegerField(read_only=True)
+
+    class Meta(DespachoSerializer.Meta):
+        fields = [
+            "id", "estado", "packing_folio", "fecha_entrega", "fecha_creacion", "usuario_nombre",
+            "pedido", "pedido_folio", "cliente_nombre", "tipo_envio", "paqueteria_display", "guia",
+            "chofer_nombre", "piezas", "lineas", "cajas",
+        ]
 
 
 class DespachoCreateSerializer(serializers.ModelSerializer):

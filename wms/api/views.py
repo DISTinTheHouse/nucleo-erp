@@ -5,22 +5,30 @@ from django.db.models import Prefetch
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from drf_spectacular.types import OpenApiTypes
-from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
-from rest_framework import mixins, status
+from drf_spectacular.utils import (
+    OpenApiParameter,
+    PolymorphicProxySerializer,
+    extend_schema,
+    extend_schema_view,
+    inline_serializer,
+)
+from rest_framework import mixins, serializers, status
 from rest_framework.decorators import action
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.filters import OrderingFilter, SearchFilter
-from rest_framework.permissions import AllowAny
+from rest_framework.permissions import SAFE_METHODS, AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.viewsets import GenericViewSet
 from wms.api.serializers import (
     DespachoCreateSerializer,
+    DespachoListSerializer,
     DespachoSerializer,
     EtiquetaRFIDCantidadQuerySerializer,
     EtiquetaRFIDCreateSerializer,
     EtiquetaRFIDListSerializer,
     EtiquetaRFIDSerializer,
     PackingCreateSerializer,
+    PackingListSerializer,
     TransferenciaListSerializer,
     TransferenciaRetrieveSerializer,
     TransferenciaSerializer,
@@ -49,9 +57,18 @@ from wms.models import (
 )
 from nucleo.kpis import entero_param
 from nucleo.listados import PaginacionOpcionalLimitOffset
+from nucleo.permisos import (
+    CODIGO_WMS_ENVIO_ALTA,
+    CODIGO_WMS_PACKING_ALTA,
+    CODIGOS_PEDIDO_NEUTRO,
+    CODIGOS_WMS_ENVIO,
+    CODIGOS_WMS_PACKING,
+    LecturaPorCodigo,
+    permisos_de_la_peticion,
+)
 from nucleo.scope import empresa_ids_lectura, sucursales_permitidas_q
 from wms.api.lectores_rfid import lectores_visibles
-from wms.api import etiquetas_rfid_listado, pickings_listado
+from wms.api import despachos_listado, etiquetas_rfid_listado, packings_listado, pickings_listado
 from wms.scope import documentos_wms_visibles
 from wms.services import cancelacion_service
 from wms.services.despacho_service import DespachoService
@@ -341,7 +358,7 @@ class PickingViewSet(_ReleerAltaMixin, mixins.RetrieveModelMixin, mixins.ListMod
 
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
-        if request.method == "GET":
+        if request.method in SAFE_METHODS:  # HEAD también llega aquí: es lectura
             pedido_id = request.query_params.get("pedido") or request.query_params.get("pedido_id")
             almacen_origen_id = request.query_params.get("almacen_origen") or request.query_params.get("almacen_origen_id")
             almacen_destino_id = request.query_params.get("almacen_destino") or request.query_params.get("almacen_destino_id")
@@ -397,9 +414,91 @@ class PickingViewSet(_ReleerAltaMixin, mixins.RetrieveModelMixin, mixins.ListMod
         response_data["ordenes_trabajo_generadas"] = ordenes_trabajo
         return Response(response_data, status=status.HTTP_201_CREATED)
 
-class PackingViewSet(ExportacionArchivoMixin, _ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet):
+
+def _exigir_codigo(request, codigo):
+    """403 sin ``codigo``, como el onboarding de recepciones (#1295). Superusuario y
+    admin de empresa pasan sin consultar. Va antes de leer el body."""
+    if codigo not in permisos_de_la_peticion(request):
+        raise PermissionDenied(f"No tienes permiso para esta acción ({codigo}).")
+
+
+class _SinCodigoFueraDeAccionesMixin:
+    """``LecturaPorCodigo`` niega lo que no es una acción declarada. Sin acción (método
+    que la ruta no tiene) DRF responde 405 sin ejecutar nada, y ``metadata`` (``OPTIONS``
+    sin preflight) describe campos, no datos: ahí sólo se pide la sesión. Las acciones,
+    declaradas o no, siguen pasando por ``LecturaPorCodigo``."""
+
+    def get_permissions(self):
+        permisos = super().get_permissions()
+        if getattr(self, "action", None) in (None, "metadata"):
+            return [p for p in permisos if not isinstance(p, LecturaPorCodigo)]
+        return permisos
+
+
+def _respuesta_listado(nombre, completa, ligera):
+    """Respuesta del listado para OpenAPI: filas completas o ligeras (``vista=lista``),
+    cada una como arreglo (sin ``limit``) o como página (con ``limit``)."""
+
+    def pagina(sufijo, fila):
+        return inline_serializer(f"{nombre}Pagina{sufijo}", {
+            "count": serializers.IntegerField(),
+            "next": serializers.URLField(allow_null=True),
+            "previous": serializers.URLField(allow_null=True),
+            "results": fila(many=True),
+        })
+
+    # ``many=False`` y sin discriminador: cada forma ya dice si es arreglo o página.
+    return PolymorphicProxySerializer(
+        component_name=f"{nombre}Listado",
+        serializers=[
+            completa(many=True), ligera(many=True), pagina("Completa", completa), pagina("Ligera", ligera),
+        ],
+        resource_type_field_name=None,
+        many=False,
+    )
+
+
+def _vista_lista(view):
+    """``?vista=lista`` (filas ligeras, EC-986), sólo en el listado."""
+    return view.action == "list" and view.request.query_params.get("vista") == "lista"
+
+
+@extend_schema_view(list=extend_schema(
+    parameters=[*packings_listado.PARAMETROS_OPENAPI],
+    responses=_respuesta_listado("Packings", PackingSerializer, PackingListSerializer),
+))
+class PackingViewSet(
+    _SinCodigoFueraDeAccionesMixin, ExportacionArchivoMixin, _ReleerAltaMixin, mixins.ListModelMixin,
+    mixins.RetrieveModelMixin, GenericViewSet,
+):
+    """EC-986: ``?limit=&offset=`` pagina (sin ``limit``, la lista completa como antes) y
+    ``?vista=lista`` regresa filas ligeras; no dependen uno del otro. ``?search=`` y
+    ``?ordering=`` en servidor y ``kpis/`` (``wms/api/packings_listado.py``). Las
+    respuestas del detalle, el alta, ``cancelar/`` y el PDF no cambian."""
+
+    # EC-986: el detalle también se abre desde los documentos de ``/orders/[id]``, como
+    # los de clientes y cotizaciones (#1020). El PDF trae lo mismo: misma regla.
+    permission_classes = [IsAuthenticated, LecturaPorCodigo]
+    codigos_lectura = {
+        "list": CODIGOS_WMS_PACKING,
+        packings_listado.ACCION_KPIS: CODIGOS_WMS_PACKING,
+        "retrieve": CODIGOS_WMS_PACKING + CODIGOS_PEDIDO_NEUTRO,
+        "pdf": CODIGOS_WMS_PACKING + CODIGOS_PEDIDO_NEUTRO,
+    }
+    # Sin código de lectura: la acción exige el del alta (``_exigir_codigo``).
+    acciones_sin_codigo = ("onboarding",)
     queryset = Packing.objects.all()
     serializer_class = PackingSerializer
+    pagination_class = PaginacionOpcionalLimitOffset
+    # Sin el ``OrderingFilter`` de DRF: sin lista blanca aceptaba relaciones inversas
+    # (``packing_detalle``) y repetía filas.
+    filter_backends = [
+        *[b for b in GenericViewSet.filter_backends if not issubclass(b, (OrderingFilter, SearchFilter))],
+        packings_listado.BusquedaPackingsFilter,
+        packings_listado.OrdenamientoPackingsFilter,
+    ]
+    search_fields = list(packings_listado.CAMPOS_BUSQUEDA)
+    ordering_fields = list(packings_listado.CAMPOS_ORDEN)
 
     def get_queryset(self):
         user = self.request.user
@@ -433,17 +532,39 @@ class PackingViewSet(ExportacionArchivoMixin, _ReleerAltaMixin, mixins.ListModel
             .order_by("-created_at", "-id")
         )
 
+        if _vista_lista(self):
+            qs = packings_listado.ligero(qs)
+
         # Mismo alcance que picking y transferencias (``wms/scope.py``, EC-882).
         return documentos_wms_visibles(qs, user)
 
     def get_serializer_class(self):
         if self.action in {"create", "onboarding"} and self.request.method == "POST":
             return PackingCreateSerializer
+        if _vista_lista(self):
+            return PackingListSerializer
         return PackingSerializer
+
+    @extend_schema(
+        summary="KPIs de Embarque",
+        description=(
+            "Sobre todo lo visible, sin parámetros (`search`, `limit`, `offset`, `ordering` y `vista` se "
+            "ignoran) y sin los packings cancelados: `generado_en`, `total_lineas_empacadas` (renglones con "
+            "`cantidad_empacada > 0`), `total_cajas` (Σ `numero_cajas`) y `peso_total` (Σ `peso_total`, "
+            "decimal como texto)."
+        ),
+        responses=OpenApiTypes.OBJECT,
+    )
+    @action(detail=False, methods=["get"], url_path=packings_listado.ACCION_KPIS)
+    def kpis(self, request):
+        """Tarjetas de ``PackingView`` en una consulta, con el alcance del listado.
+        Globales: sin ``filter_queryset``, no siguen la búsqueda."""
+        return Response({"generado_en": timezone.now(), **packings_listado.kpis(self.get_queryset())})
 
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
-        if request.method == "GET":
+        _exigir_codigo(request, CODIGO_WMS_PACKING_ALTA)
+        if request.method in SAFE_METHODS:  # HEAD también llega aquí: es lectura
             picking_id = request.query_params.get("picking") or request.query_params.get(
                 "picking_id"
             )
@@ -459,6 +580,7 @@ class PackingViewSet(ExportacionArchivoMixin, _ReleerAltaMixin, mixins.ListModel
         return Response(PackingSerializer(self._releer(packing_instance)).data, status=status.HTTP_201_CREATED)
 
     def create(self, request):
+        _exigir_codigo(request, CODIGO_WMS_PACKING_ALTA)
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         packing_instance = PackingService.handle_store(serializer.validated_data, request.user)
@@ -488,9 +610,41 @@ class PackingViewSet(ExportacionArchivoMixin, _ReleerAltaMixin, mixins.ListModel
         return Response(PackingSerializer(self.get_queryset().get(pk=packing.pk)).data)
 
 
-class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet):
+@extend_schema_view(list=extend_schema(
+    parameters=[*despachos_listado.PARAMETROS_OPENAPI],
+    responses=_respuesta_listado("Despachos", DespachoSerializer, DespachoListSerializer),
+))
+class DespachoViewSet(
+    _SinCodigoFueraDeAccionesMixin, _ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin,
+    GenericViewSet,
+):
+    """EC-986: ``?limit=&offset=`` pagina (sin ``limit``, la lista completa como antes) y
+    ``?vista=lista`` regresa filas ligeras; no dependen uno del otro. Búsqueda, orden y
+    filtros en servidor, y ``filtros/`` con sus opciones
+    (``wms/api/despachos_listado.py``). Las respuestas del detalle, el alta,
+    ``cancelar/`` y ``entregar/`` no cambian; el alta exige ``C-WMS-ENVIO``."""
+
+    # EC-986: ninguna otra pantalla abre el detalle de un despacho.
+    permission_classes = [IsAuthenticated, LecturaPorCodigo]
+    codigos_lectura = {
+        "list": CODIGOS_WMS_ENVIO,
+        despachos_listado.ACCION_FILTROS: CODIGOS_WMS_ENVIO,
+        "retrieve": CODIGOS_WMS_ENVIO,
+    }
+    # Sin código de lectura: la acción exige el del alta (``_exigir_codigo``).
+    acciones_sin_codigo = ("onboarding",)
     queryset = Despacho.objects.all()
     serializer_class = DespachoSerializer
+    pagination_class = PaginacionOpcionalLimitOffset
+    # Sin el ``OrderingFilter`` de DRF: sin lista blanca aceptaba relaciones inversas
+    # (``despacho_detalle``) y repetía filas.
+    filter_backends = [
+        *[b for b in GenericViewSet.filter_backends if not issubclass(b, (OrderingFilter, SearchFilter))],
+        despachos_listado.BusquedaDespachosFilter,
+        despachos_listado.OrdenamientoDespachosFilter,
+    ]
+    search_fields = list(despachos_listado.CAMPOS_BUSQUEDA)
+    ordering_fields = list(despachos_listado.CAMPOS_ORDEN)
 
     def get_queryset(self):
         user = self.request.user
@@ -532,15 +686,19 @@ class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveMo
             # viene en el ``select_related``, así que no añade consultas).
             .order_by("-packing__created_at", "-id")
         )
+        if _vista_lista(self):
+            qs = despachos_listado.ligero(qs)
 
-        # Superusuario incluido: solo su empresa activa (EC-798, #1148).
-        empresa = getattr(user, "empresa", None)
-        if not empresa:
+        # Superusuario incluido: solo su empresa activa (EC-798, #1148). Por id, sin
+        # consultar la empresa.
+        empresa_ids = empresa_ids_lectura(user)
+        if not empresa_ids:
             return qs.none()
-        qs = qs.filter(packing__empresa=empresa)
+        qs = qs.filter(packing__empresa_id__in=empresa_ids)
         # ``?estado=ACTIVO|CANCELADO``; sin parámetro, todos (cada uno trae su ``estado``).
+        # También acota las opciones de ``filtros/``.
         estado = (self.request.query_params.get("estado") or "").upper()
-        if self.action == "list" and estado in Despacho.Estado.values:
+        if self.action in ("list", despachos_listado.ACCION_FILTROS) and estado in Despacho.Estado.values:
             qs = qs.filter(estado=estado)
         # ``?entregado=true|false``: con o sin ``fecha_entrega`` (#1436); otro valor -> 400.
         entregado = self.request.query_params.get("entregado")
@@ -549,18 +707,39 @@ class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveMo
             if entregado not in {"true", "false"}:
                 raise ValidationError({"entregado": "Usa true o false."})
             qs = qs.filter(fecha_entrega__isnull=entregado == "false")
-        if getattr(user, "is_superuser", False) or getattr(user, "is_admin_empresa", False):
-            return qs
-        return qs.filter(packing__sucursal_id__in=user.sucursales_permitidas())
+        if not (getattr(user, "is_superuser", False) or getattr(user, "is_admin_empresa", False)):
+            # ``sucursales_permitidas()`` como subconsulta, sin un viaje aparte a la BD.
+            qs = qs.filter(sucursales_permitidas_q(user, "packing__sucursal_id"))
+        # Después del alcance: el filtro de piezas sólo suma los despachos visibles.
+        if self.action == "list":
+            qs = despachos_listado.filtrar(self.request, qs)
+        return qs
 
     def get_serializer_class(self):
         if self.action in {"create", "onboarding"} and self.request.method == "POST":
             return DespachoCreateSerializer
+        if _vista_lista(self):
+            return DespachoListSerializer
         return DespachoSerializer
+
+    @extend_schema(
+        summary="Opciones de los filtros de Envíos",
+        description=(
+            "Sobre todo lo visible con ese `estado`, sin los demás filtros ni `search`: "
+            "`{mes: [{value, label}], clientes: [{id, nombre}], transportes: [{value, label}]}`. "
+            "`mes` en hora de México, el más reciente primero."
+        ),
+        parameters=[*despachos_listado.PARAMETROS_ESTADO_OPENAPI],
+        responses=OpenApiTypes.OBJECT,
+    )
+    @action(detail=False, methods=["get"], url_path=despachos_listado.ACCION_FILTROS)
+    def filtros(self, request):
+        return Response(despachos_listado.catalogos_filtros(self.get_queryset()))
 
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
-        if request.method == "GET":
+        _exigir_codigo(request, CODIGO_WMS_ENVIO_ALTA)
+        if request.method in SAFE_METHODS:  # HEAD también llega aquí: es lectura
             packing_id = request.query_params.get("packing") or request.query_params.get(
                 "packing_id"
             )
@@ -576,6 +755,7 @@ class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveMo
         return Response(DespachoSerializer(self._releer(despacho_instance)).data, status=status.HTTP_201_CREATED)
 
     def create(self, request):
+        _exigir_codigo(request, CODIGO_WMS_ENVIO_ALTA)
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         despacho_instance = DespachoService.handle_store(serializer.validated_data, request.user)

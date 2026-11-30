@@ -348,6 +348,9 @@ SPECTACULAR_SETTINGS = {
     # ``Producto.categoria_producto_linea`` (EC-905) lo comparten.
     'ENUM_NAME_OVERRIDES': {
         'LineaEnum': 'catalogo.models.CategoriaProducto.Linea',
+        # La fila completa y la ligera (``vista=lista``) comparten ``estado``: sin esto,
+        # el componente cambiaba de nombre (EC-986).
+        'DespachoEstadoEnum': 'wms.models.Despacho.Estado',
     },
 }
 
