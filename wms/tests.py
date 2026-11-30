@@ -4608,6 +4608,452 @@ class CancelacionesEC949Tests(TestCase):
         self.assertEqual(self._api(self.intruso).get(f"{self.URL_TR}{tr.pk}/").status_code, 404)
 
 
+class CancelacionesWMS1358Tests(TestCase):
+    """#1358: lo que EC-949 no cubre de ``cancelar/`` (picking, packing, despacho) y
+    ``revertir/`` (TR): motivo, permiso, doble cancelación, auditoría y bitácora, el
+    orden de atrás hacia adelante, la ENTRADA que regresa la salida del despacho,
+    líneas y reservas, y las reglas de la reversa. Usa el fixture de
+    ``CancelacionesEC949Tests``."""
+
+    URL_TR = CancelacionesEC949Tests.URL_TR
+    URL_PICKINGS = CancelacionesEC949Tests.URL_PICKINGS
+    URL_PACKINGS = CancelacionesEC949Tests.URL_PACKINGS
+    URL_DESPACHOS = CancelacionesEC949Tests.URL_DESPACHOS
+    TABLAS = {URL_DESPACHOS: "despachos", URL_PACKINGS: "packing", URL_PICKINGS: "picking", URL_TR: "transferencias"}
+    MOTIVO = "Prueba #1358"
+
+    _api = CancelacionesEC949Tests._api
+    _existencias = CancelacionesEC949Tests._existencias
+    _alta = CancelacionesEC949Tests._alta
+    _tr_manual = CancelacionesEC949Tests._tr_manual
+    _picking_orm = CancelacionesEC949Tests._picking_orm
+    _packing_orm = CancelacionesEC949Tests._packing_orm
+    _despacho_orm = CancelacionesEC949Tests._despacho_orm
+
+    @classmethod
+    def setUpTestData(cls):
+        from seguridad.models import Permiso, Rol, RolPermiso, UsuarioPermiso, UsuarioRol
+        from seguridad.role_identity import CLAVE_DEPARTAMENTO_MESA_CONTROL
+
+        CancelacionesEC949Tests.setUpTestData.__func__(cls)
+
+        def usuario(nombre, **extra):
+            return Usuario.objects.create(
+                username=f"1358-{nombre}", email=f"1358-{nombre}@example.com",
+                empresa=cls.empresa, sucursal_default=cls.sucursal, **extra,
+            )
+
+        def con_rol(user, codigo, **extra):
+            rol = Rol.objects.create(
+                empresa=cls.empresa, codigo=codigo, nombre=codigo, estatus=Rol.Estatus.ACTIVO, **extra,
+            )
+            UsuarioRol.objects.create(usuario=user, rol=rol, empresa=cls.empresa)
+            return rol
+
+        cls.sin_permiso = usuario("nada")
+        # Superusuario acotado a su empresa activa (EC-798).
+        cls.root = usuario("root", is_superuser=True)
+        cls.mesa = usuario("mesa")
+        con_rol(cls.mesa, "MC-1358", clave_departamento=CLAVE_DEPARTAMENTO_MESA_CONTROL)
+        permiso, _ = Permiso.objects.get_or_create(clave="WMS-CANCELAR", defaults={"nombre": "WMS-CANCELAR"})
+        cls.por_rol = usuario("rol")
+        RolPermiso.objects.create(rol=con_rol(cls.por_rol, "ALM-1358"), permiso=permiso)
+        cls.por_grant = usuario("grant")
+        UsuarioPermiso.objects.create(
+            usuario=cls.por_grant, permiso=permiso, tipo=UsuarioPermiso.TIPO_GRANT, empresa=cls.empresa,
+        )
+
+    def _accion(self, url, doc_id, user=None, datos=None):
+        """``cancelar/`` del documento, o ``revertir/`` si es una TR."""
+        accion = "revertir" if url == self.URL_TR else "cancelar"
+        return self._api(user).post(
+            f"{url}{doc_id}/{accion}/", {"motivo": self.MOTIVO} if datos is None else datos, format="json",
+        )
+
+    def _cuatro(self, sufijo):
+        """Un documento vivo de cada tipo, sin hijos vivos que impidan cancelarlo:
+        ``((url, documento), ...)``. Una sola TR por llamada: otra posterior al mismo
+        destino bloquearía su reversa (movimientos ajenos)."""
+        packing_del_despacho = self._packing_orm(f"PACK-1358-{sufijo}-D", self._picking_orm(f"PK-1358-{sufijo}-D"))
+        return (
+            (self.URL_DESPACHOS, self._despacho_orm(packing_del_despacho)),
+            (self.URL_PACKINGS, self._packing_orm(f"PACK-1358-{sufijo}", self._picking_orm(f"PK-1358-{sufijo}-P"))),
+            (self.URL_PICKINGS, self._picking_orm(f"PK-1358-{sufijo}")),
+            (self.URL_TR, self._tr_manual(self.terminado, self.apartados)),
+        )
+
+    def _sigue_vivo(self, doc):
+        doc.refresh_from_db()
+        # El picking guarda "Cancelado"; packing y despacho, "CANCELADO"; la TR, "CANCELADA".
+        self.assertNotIn((getattr(doc, "status", None) or doc.estado).upper(), ("CANCELADO", "CANCELADA"))
+        self.assertEqual((doc.fecha_cancelacion, doc.cancelado_por_id), (None, None))
+
+    def _linea(self, picking, cantidad="4"):
+        from wms.models import PickingDetalle
+
+        return PickingDetalle.objects.create(
+            picking=picking, pedido_detalle=self.talla_row.pedido_detalle, pedido_detalle_talla=self.talla_row,
+            producto=self.producto, cantidad_solicitada=Decimal(cantidad), cantidad_asignada=Decimal(cantidad),
+        )
+
+    def _evento(self, url, doc):
+        from auditoria.models import AuditoriaEvento
+
+        return AuditoriaEvento.objects.get(accion="CANCELAR", tabla=self.TABLAS[url], id_registro=str(doc.pk))
+
+    # --- comunes ------------------------------------------------------------------
+
+    def test_sin_motivo_400(self):
+        from auditoria.models import AuditoriaEvento
+
+        for url, doc in self._cuatro("M"):
+            for datos in ({}, {"motivo": "   "}, {"motivo": None}):
+                with self.subTest(url=url, datos=datos):
+                    resp = self._accion(url, doc.pk, datos=datos)
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(resp.json(), {"motivo": "Indica el motivo de la cancelación."})
+            self._sigue_vivo(doc)
+        self.assertFalse(AuditoriaEvento.objects.filter(accion="CANCELAR").exists())
+
+    def test_sin_permiso_403(self):
+        for url, doc in self._cuatro("S"):
+            with self.subTest(url=url):
+                resp = self._accion(url, doc.pk, self.sin_permiso)
+                self.assertEqual(resp.status_code, 403, resp.content)
+                self.assertEqual(resp.json(), {"detail": "No tienes permiso para cancelar documentos de almacén."})
+                self._sigue_vivo(doc)
+
+    def test_admin_superuser_mesa_de_control_y_wms_cancelar_si_cancelan(self):
+        for usuario in (self.admin, self.root, self.mesa, self.por_rol, self.por_grant):
+            for url, doc in self._cuatro(f"U{usuario.pk}"):
+                with self.subTest(usuario=usuario.username, url=url):
+                    resp = self._accion(url, doc.pk, usuario)
+                    self.assertEqual(resp.status_code, 201 if url == self.URL_TR else 200, resp.content)
+                    doc.refresh_from_db()
+                    self.assertEqual(doc.cancelado_por_id, usuario.pk)
+
+    def test_cancelar_dos_veces_400(self):
+        from auditoria.models import AuditoriaEvento
+
+        errores = {
+            self.URL_DESPACHOS: {"despacho": "El despacho ya está cancelado."},
+            self.URL_PACKINGS: {"packing": "El packing ya está cancelado."},
+            self.URL_PICKINGS: {"picking": "El picking ya está cancelado."},
+            # La original queda CANCELADA: ya no es una TR completada.
+            self.URL_TR: {"transferencia": "Sólo se revierte una TR completada (esta está CANCELADA)."},
+        }
+        for url, doc in self._cuatro("D"):
+            with self.subTest(url=url):
+                self.assertIn(self._accion(url, doc.pk).status_code, (200, 201))
+                resp = self._accion(url, doc.pk)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(resp.json(), errores[url])
+                self.assertEqual(
+                    AuditoriaEvento.objects.filter(
+                        accion="CANCELAR", tabla=self.TABLAS[url], id_registro=str(doc.pk)
+                    ).count(),
+                    1,
+                )
+
+    def test_auditoria_y_renglon_en_la_bitacora(self):
+        from auditoria.models import BitacoraDocumento
+        from wms.models import Despacho, Estado, Picking, Transferencia
+
+        bitacora = {
+            self.URL_DESPACHOS: ("despacho", Despacho.Estado.CANCELADO),
+            self.URL_PACKINGS: ("packing", Estado.CANCELADO),
+            self.URL_PICKINGS: ("picking", Picking.Estado.CANCELADO),
+            self.URL_TR: ("transferencia", Transferencia.TransferenciaStatus.CANCELADA),
+        }
+        for url, doc in self._cuatro("A"):
+            with self.subTest(url=url):
+                self.assertIn(self._accion(url, doc.pk).status_code, (200, 201))
+                evento = self._evento(url, doc)
+                self.assertEqual(
+                    (evento.empresa_id, evento.usuario_id, evento.modulo, evento.despues_json["motivo"]),
+                    (self.empresa.pk, self.admin.pk, "wms", self.MOTIVO),
+                )
+                tipo, estado = bitacora[url]
+                self.assertEqual(
+                    BitacoraDocumento.objects.filter(
+                        empresa_id=self.empresa.pk, tipo_documento=tipo, documento_id=str(doc.pk),
+                        accion="estatus", estatus_codigo=estado,
+                    ).count(),
+                    1,
+                )
+
+    # --- de atrás hacia adelante ---------------------------------------------------
+
+    def test_picking_con_packing_vivo_400(self):
+        picking = self._picking_orm("PK-1358-O1")
+        packing = self._packing_orm("PACK-1358-O1", picking)
+        resp = self._accion(self.URL_PICKINGS, picking.pk)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"picking": "Tiene packing vivo: PACK-1358-O1. Cancélalo primero."})
+        self._sigue_vivo(picking)
+        # Cancelado el packing, el picking ya se cancela.
+        self.assertEqual(self._accion(self.URL_PACKINGS, packing.pk).status_code, 200)
+        self.assertEqual(self._accion(self.URL_PICKINGS, picking.pk).status_code, 200)
+
+    def test_picking_con_ordenes_de_trabajo_vivas_400(self):
+        from produccion.models import OrdenesBordado, OrdenesCorteManga, OrdenesReflejante
+        from wms.models import PickingOrdenTrabajo
+
+        Tipo = PickingOrdenTrabajo.TipoOrden
+        casos = (
+            (OrdenesBordado, "folio_bordado", "orden_bordado", Tipo.BORDADO,
+             {"estatus_bordado": OrdenesBordado.EstatusBordado.CANCELADO_LEGACY}),
+            (OrdenesReflejante, "folio_reflejante", "orden_reflejante", Tipo.REFLEJANTE,
+             {"estatus_reflejante": OrdenesReflejante.EstatusReflejante.CANCELADO}),
+            # Dada de baja (``activo=False``) también deja de contar.
+            (OrdenesCorteManga, "folio_ocm", "orden_corte_manga", Tipo.CORTE_MANGA, {"activo": False}),
+        )
+        for modelo, campo_folio, fk, tipo, ya_no_viva in casos:
+            with self.subTest(tipo=tipo):
+                picking = self._picking_orm(f"PK-1358-{tipo}")
+                folio = f"{tipo}-1358"
+                orden = modelo.objects.create(
+                    empresa=self.empresa, sucursal=self.sucursal, pedido=self.pedido, **{campo_folio: folio},
+                )
+                PickingOrdenTrabajo.objects.create(picking=picking, tipo_orden=tipo, **{fk: orden})
+                resp = self._accion(self.URL_PICKINGS, picking.pk)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(
+                    resp.json(), {"picking": f"Tiene órdenes de trabajo vivas: {folio}. Cancélalas primero."}
+                )
+                self._sigue_vivo(picking)
+                modelo.objects.filter(pk=orden.pk).update(**ya_no_viva)
+                self.assertEqual(self._accion(self.URL_PICKINGS, picking.pk).status_code, 200)
+
+    def test_packing_con_despacho_activo_400(self):
+        packing = self._packing_orm("PACK-1358-O2", self._picking_orm("PK-1358-O2"))
+        despacho = self._despacho_orm(packing)
+        resp = self._accion(self.URL_PACKINGS, packing.pk)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"packing": f"Tiene despachos activos: {despacho.pk}. Cancélalos primero."})
+        self._sigue_vivo(packing)
+        self.assertEqual(self._accion(self.URL_DESPACHOS, despacho.pk).status_code, 200)
+        self.assertEqual(self._accion(self.URL_PACKINGS, packing.pk).status_code, 200)
+
+    # --- despacho -------------------------------------------------------------------
+
+    def test_despacho_regresa_su_salida_con_una_entrada_al_mismo_costo(self):
+        from django.db.models import F
+
+        from inventarios.models import Existencia, MovimientoInventario, MovimientoInventarioDetalle, TipoMovimiento
+
+        despacho = self._despacho_orm(self._packing_orm("PACK-1358-R", self._picking_orm("PK-1358-R")))
+        # La SALIDA que dejó el alta del despacho, ya descontada de la existencia.
+        salida = MovimientoInventario.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, pedido=self.pedido, despacho=despacho,
+            tipo_movimiento=TipoMovimiento.SALIDA, usuario=self.admin,
+        )
+        for almacen, cantidad, costo in ((self.terminado, "3", "12.50"), (self.bordados, "2", "15.00")):
+            MovimientoInventarioDetalle.objects.create(
+                movimiento_inventario=salida, producto=self.producto, almacen=almacen,
+                cantidad=Decimal(cantidad), costo_unitario=Decimal(costo),
+            )
+            Existencia.objects.filter(producto=self.producto, almacen=almacen).update(
+                cantidad=F("cantidad") - Decimal(cantidad)
+            )
+        self.assertEqual(self._existencias(), {
+            self.terminado.pk: Decimal("7"), self.bordados.pk: Decimal("8"), self.apartados.pk: Decimal("0"),
+        })
+
+        resp = self._accion(self.URL_DESPACHOS, despacho.pk)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json()["estado"], "CANCELADO")
+        entrada = MovimientoInventario.objects.get(despacho=despacho, tipo_movimiento=TipoMovimiento.ENTRADA)
+        self.assertEqual(
+            (entrada.empresa_id, entrada.sucursal_id, entrada.pedido_id, entrada.usuario_id),
+            (self.empresa.pk, self.sucursal.pk, self.pedido.pk, self.admin.pk),
+        )
+        # Renglón por renglón, al costo con el que salió.
+        self.assertEqual(
+            list(
+                MovimientoInventarioDetalle.objects.filter(movimiento_inventario=entrada).order_by("pk").values_list(
+                    "almacen_id", "producto_id", "cantidad", "costo_unitario", "cantidad_antes", "cantidad_despues",
+                )
+            ),
+            [
+                (self.terminado.pk, self.producto.pk, Decimal("3"), Decimal("12.50"), Decimal("7"), Decimal("10")),
+                (self.bordados.pk, self.producto.pk, Decimal("2"), Decimal("15.00"), Decimal("8"), Decimal("10")),
+            ],
+        )
+        self.assertEqual(self._existencias(), {
+            self.terminado.pk: Decimal("10"), self.bordados.pk: Decimal("10"), self.apartados.pk: Decimal("0"),
+        })
+        evento = self._evento(self.URL_DESPACHOS, despacho)
+        self.assertEqual(evento.despues_json["salida_revertida"], salida.pk)
+        self.assertEqual(
+            [Decimal(r["cantidad"]) for r in evento.despues_json["inventario_devuelto"]], [Decimal("3"), Decimal("2")]
+        )
+
+    def test_despacho_sin_salida_se_cancela_sin_movimiento(self):
+        from inventarios.models import MovimientoInventario
+
+        despacho = self._despacho_orm(self._packing_orm("PACK-1358-SS", self._picking_orm("PK-1358-SS")))
+        antes, movimientos = self._existencias(), MovimientoInventario.objects.count()
+        resp = self._accion(self.URL_DESPACHOS, despacho.pk)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual((self._existencias(), MovimientoInventario.objects.count()), (antes, movimientos))
+        evento = self._evento(self.URL_DESPACHOS, despacho)
+        self.assertEqual(
+            (evento.despues_json["salida_revertida"], evento.despues_json["inventario_devuelto"]), (None, [])
+        )
+
+    def test_lineas_del_despacho_cancelado_vuelven_al_onboarding(self):
+        from wms.models import DespachoDetalle, PackingDetalle
+
+        picking = self._picking_orm("PK-1358-ON")
+        packing = self._packing_orm("PACK-1358-ON", picking)
+        empacada = PackingDetalle.objects.create(
+            packing=packing, picking_detalle=self._linea(picking), cantidad_empacada=Decimal("4"),
+        )
+        despacho = self._despacho_orm(packing)
+        DespachoDetalle.objects.create(despacho=despacho, packing_detalle=empacada)
+        url = f"{self.URL_DESPACHOS}onboarding/"
+
+        def ofrecidos():
+            resp = self._api().get(url)
+            self.assertEqual(resp.status_code, 200, resp.content)
+            return {p["id"] for p in resp.json()["packings"]}
+
+        # Despachado por completo: ni se ofrece ni se puede abrir.
+        self.assertNotIn(packing.pk, ofrecidos())
+        self.assertEqual(self._api().get(f"{url}?packing={packing.pk}").status_code, 400)
+
+        self.assertEqual(self._accion(self.URL_DESPACHOS, despacho.pk).status_code, 200)
+        self.assertIn(packing.pk, ofrecidos())
+        resp = self._api().get(f"{url}?packing={packing.pk}")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(
+            [(d["packing_detalle"], d["disponible_para_despacho"]) for d in resp.json()["despacho_detalle"]],
+            [(empacada.pk, True)],
+        )
+
+    # --- packing y picking ------------------------------------------------------------
+
+    def test_packing_cancela_sus_lineas_sin_mover_inventario(self):
+        from inventarios.models import MovimientoInventario
+        from wms.models import PackingDetalle
+
+        picking = self._picking_orm("PK-1358-PL")
+        packing = self._packing_orm("PACK-1358-PL", picking)
+        for _ in range(2):
+            PackingDetalle.objects.create(
+                packing=packing, picking_detalle=self._linea(picking, "2"), cantidad_empacada=Decimal("2"),
+            )
+        antes, movimientos = self._existencias(), MovimientoInventario.objects.count()
+
+        self.assertEqual(self._accion(self.URL_PACKINGS, packing.pk).status_code, 200)
+        self.assertEqual(
+            set(PackingDetalle.objects.filter(packing=packing).values_list("estado", flat=True)), {"CANCELADO"}
+        )
+        self.assertEqual((self._existencias(), MovimientoInventario.objects.count()), (antes, movimientos))
+        self.assertEqual(self._evento(self.URL_PACKINGS, packing).despues_json["lineas_canceladas"], 2)
+
+    def test_picking_cancela_sus_lineas_y_libera_sus_reservas_activas(self):
+        from inventarios.models import MovimientoInventario, inventario_reservas
+        from wms.models import PickingDetalle
+
+        Estado = inventario_reservas.Estado
+        picking = self._picking_orm("PK-1358-RS")
+        lineas = [self._linea(picking, "2").pk for _ in range(2)]
+        comunes = dict(
+            empresa=self.empresa, sucursal=self.sucursal, pedido_detalle=self.talla_row.pedido_detalle,
+            pedido_detalle_talla=self.talla_row, almacen=self.terminado, cantidad=Decimal("2"), usuario=self.admin,
+        )
+        activa = inventario_reservas.objects.create(picking=picking, **comunes)
+        aplicada = inventario_reservas.objects.create(picking=picking, estado=Estado.APLICADA, **comunes)
+        ajena = inventario_reservas.objects.create(**comunes)  # de ningún picking: no se toca
+        antes, movimientos = self._existencias(), MovimientoInventario.objects.count()
+
+        self.assertEqual(self._accion(self.URL_PICKINGS, picking.pk).status_code, 200)
+        self.assertEqual(
+            set(PickingDetalle.objects.filter(pk__in=lineas).values_list("estado", flat=True)),
+            {PickingDetalle.EstadoLinea.CANCELADA},
+        )
+        for reserva in (activa, aplicada, ajena):
+            reserva.refresh_from_db()
+        self.assertEqual(
+            (activa.estado, aplicada.estado, ajena.estado), (Estado.LIBERADA, Estado.APLICADA, Estado.ACTIVA)
+        )
+        self.assertIsNotNone(activa.fecha_devolucion)
+        self.assertEqual((self._existencias(), MovimientoInventario.objects.count()), (antes, movimientos))
+        despues = self._evento(self.URL_PICKINGS, picking).despues_json
+        self.assertEqual((despues["lineas_canceladas"], despues["reservas_liberadas"]), (2, 1))
+
+    # --- reversa de TR ----------------------------------------------------------------
+
+    def test_solo_se_revierte_una_tr_completada(self):
+        from wms.models import Transferencia
+
+        tr = self._tr_manual(self.terminado, self.apartados)
+        for estatus in ("PENDIENTE", "EN_PROCESO", "FALLIDA"):
+            with self.subTest(estatus=estatus):
+                Transferencia.objects.filter(pk=tr.pk).update(status=estatus)
+                resp = self._accion(self.URL_TR, tr.pk)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(
+                    resp.json(), {"transferencia": f"Sólo se revierte una TR completada (esta está {estatus})."}
+                )
+        self.assertFalse(Transferencia.objects.filter(reversa_de=tr).exists())
+
+    def test_reversa_con_folio_propio_y_sin_segunda_reversa(self):
+        from wms.models import Transferencia
+
+        Status = Transferencia.TransferenciaStatus
+        inicial = self._existencias()
+        original = self._tr_manual(self.terminado, self.apartados, "2")
+        resp = self._accion(self.URL_TR, original.pk)
+        self.assertEqual(resp.status_code, 201, resp.content)
+        reversa = Transferencia.objects.get(reversa_de=original)
+        original.refresh_from_db()
+        self.assertEqual(
+            (original.status, original.motivo_cancelacion, original.cancelado_por_id),
+            (Status.CANCELADA, self.MOTIVO, self.admin.pk),
+        )
+        self.assertIsNotNone(original.fecha_cancelacion)
+        self.assertTrue(reversa.folio)
+        self.assertNotEqual(reversa.folio, original.folio)
+        self.assertEqual(
+            (reversa.almacen_origen_id, reversa.almacen_destino_id, reversa.status),
+            (self.apartados.pk, self.terminado.pk, Status.COMPLETADA),
+        )
+        self.assertEqual(self._existencias(), inicial)
+
+        resp = self._accion(self.URL_TR, reversa.pk)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"transferencia": "Esta TR ya es una reversa; no se revierte."})
+        resp = self._accion(self.URL_TR, original.pk)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"transferencia": "Sólo se revierte una TR completada (esta está CANCELADA)."})
+        # Aunque la original volviera a COMPLETADA (dato inconsistente), ya tiene su reversa.
+        Transferencia.objects.filter(pk=original.pk).update(status=Status.COMPLETADA)
+        resp = self._accion(self.URL_TR, original.pk)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"transferencia": "La TR ya fue revertida."})
+        self.assertEqual(Transferencia.objects.filter(reversa_de=original).count(), 1)
+
+    def test_tr_de_un_picking_vivo_no_se_revierte(self):
+        from wms.models import Transferencia
+
+        picking = self._alta()
+        antes = self._existencias()
+        resp = self._accion(self.URL_TR, picking.transferencia_id)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(
+            resp.json(), {"transferencia": "La TR es el surtido de un picking vivo. Cancela el picking primero."}
+        )
+        self.assertEqual(self._existencias(), antes)
+        self.assertEqual(
+            Transferencia.objects.get(pk=picking.transferencia_id).status,
+            Transferencia.TransferenciaStatus.COMPLETADA,
+        )
+        self.assertFalse(Transferencia.objects.filter(reversa_de_id=picking.transferencia_id).exists())
+
+
 class GenerarOrdenesMuestraTests(TestCase):
     """EC-964: las órdenes de trabajo que genera el picking (OB/OR/OCM) siguen la
     regla del onboarding: una muestra sin SKU no entra, y una con SKU toma talla y
@@ -4835,6 +5281,221 @@ class DespachoEntregadoPorNombreEC979Tests(TestCase):
         self.assertEqual(len(filas), 4)
         self.assertEqual({f["entregado_por_nombre"] for f in filas}, {"U0", "U1", "U2", "U3"})
         self.assertEqual(len(cuatro), len(uno))
+
+
+class EntregarDespacho1433Tests(TestCase):
+    """#1433: ``despachos/{id}/entregar/`` (#1361, #1434-#1436): validaciones, permiso
+    ``C-WMS-ENVIO``, zona horaria de ``fecha_entrega``, el filtro ``?entregado=`` y que
+    un despacho entregado ya no se cancela. Usa el fixture de
+    ``DespachoEntregadoPorNombreEC979Tests``."""
+
+    URL = DespachoEntregadoPorNombreEC979Tests.URL
+
+    _api = DespachoEntregadoPorNombreEC979Tests._api
+    _despacho = DespachoEntregadoPorNombreEC979Tests._despacho
+    _filas = DespachoEntregadoPorNombreEC979Tests._filas
+
+    @classmethod
+    def setUpTestData(cls):
+        from seguridad.models import Permiso, Rol, RolPermiso, UsuarioPermiso, UsuarioRol
+
+        DespachoEntregadoPorNombreEC979Tests.setUpTestData.__func__(cls)
+
+        def usuario(nombre, **extra):
+            return Usuario.objects.create(
+                username=f"1433-{nombre}", email=f"1433-{nombre}@example.com",
+                empresa=cls.empresa, sucursal_default=cls.sucursal, **extra,
+            )
+
+        permiso, _ = Permiso.objects.get_or_create(clave="C-WMS-ENVIO", defaults={"nombre": "C-WMS-ENVIO"})
+        cls.sin_codigo = usuario("nada")
+        cls.por_grant = usuario("grant")
+        UsuarioPermiso.objects.create(
+            usuario=cls.por_grant, permiso=permiso, tipo=UsuarioPermiso.TIPO_GRANT, empresa=cls.empresa,
+        )
+        cls.por_rol = usuario("rol")
+        rol = Rol.objects.create(empresa=cls.empresa, codigo="ENV-1433", nombre="ENV-1433", estatus=Rol.Estatus.ACTIVO)
+        RolPermiso.objects.create(rol=rol, permiso=permiso)
+        UsuarioRol.objects.create(usuario=cls.por_rol, rol=rol, empresa=cls.empresa)
+        # Superusuario acotado a su empresa activa (EC-798).
+        cls.root = usuario("root", is_superuser=True)
+
+    def _entregar(self, despacho, datos=None, user=None):
+        return self._api(user).post(
+            f"{self.URL}{despacho.pk}/entregar/", {"recibio": "Juan"} if datos is None else datos, format="json",
+        )
+
+    def _sin_entrega(self, despacho):
+        from auditoria.models import AuditoriaEvento
+
+        despacho.refresh_from_db()
+        self.assertEqual((despacho.fecha_entrega, despacho.entregado_por_id), (None, None))
+        self.assertFalse(AuditoriaEvento.objects.filter(accion="ENTREGAR", id_registro=str(despacho.pk)).exists())
+
+    def _con_alta(self, alta):
+        """Despacho dado de alta en ``alta`` (``created_at`` es ``auto_now_add``)."""
+        from wms.models import Despacho
+
+        despacho = self._despacho()
+        Despacho.objects.filter(pk=despacho.pk).update(created_at=alta)
+        return despacho
+
+    def test_despacho_cancelado_no_se_entrega(self):
+        from wms.models import Despacho
+
+        despacho = self._despacho()
+        Despacho.objects.filter(pk=despacho.pk).update(estado=Despacho.Estado.CANCELADO)
+        resp = self._entregar(despacho)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"despacho": "El despacho está cancelado."})
+        self._sin_entrega(despacho)
+
+    def test_se_entrega_una_sola_vez(self):
+        from auditoria.models import AuditoriaEvento
+
+        despacho = self._despacho()
+        self.assertEqual(self._entregar(despacho).status_code, 200)
+        despacho.refresh_from_db()
+        primera = (despacho.fecha_entrega, despacho.entregado_por_id, despacho.recibio)
+        self.assertEqual(primera[1:], (self.admin.pk, "Juan"))
+
+        resp = self._entregar(despacho, {"recibio": "Pedro"}, self.sin_nombre)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"despacho": "El despacho ya está marcado como entregado."})
+        despacho.refresh_from_db()
+        self.assertEqual((despacho.fecha_entrega, despacho.entregado_por_id, despacho.recibio), primera)
+        self.assertEqual(
+            AuditoriaEvento.objects.filter(accion="ENTREGAR", tabla="despachos", id_registro=str(despacho.pk)).count(),
+            1,
+        )
+
+    def test_fecha_futura_400(self):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        despacho = self._despacho()
+        resp = self._entregar(despacho, {"fecha_entrega": (timezone.now() + timedelta(hours=1)).isoformat()})
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"fecha_entrega": "La fecha de entrega no puede ser futura."})
+        self._sin_entrega(despacho)
+
+    def test_fecha_invalida_400(self):
+        despacho = self._despacho()
+        # Las dos últimas tienen forma ISO pero no existen (mes 13, 30 de febrero).
+        for crudo in ("ayer", "30/11/2026", "2026-13-01T10:00:00", "2026-02-30T10:00:00"):
+            with self.subTest(fecha=crudo):
+                resp = self._entregar(despacho, {"fecha_entrega": crudo})
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(resp.json(), {"fecha_entrega": "Fecha inválida (ISO 8601)."})
+        self._sin_entrega(despacho)
+
+    def test_fecha_sin_zona_se_toma_en_hora_de_la_ciudad_de_mexico(self):
+        from datetime import timedelta
+        from zoneinfo import ZoneInfo
+
+        from django.utils import timezone
+
+        despacho = self._con_alta(timezone.now() - timedelta(days=10))
+        local = timezone.localtime(timezone.now() - timedelta(days=2)).replace(tzinfo=None, microsecond=0)
+        resp = self._entregar(despacho, {"recibio": "Juan", "fecha_entrega": local.isoformat()})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        despacho.refresh_from_db()
+        self.assertEqual(despacho.fecha_entrega, local.replace(tzinfo=ZoneInfo("America/Mexico_City")))
+
+    def test_sin_fecha_se_toma_ahora(self):
+        from django.utils import timezone
+
+        despacho = self._despacho()
+        antes = timezone.now()
+        resp = self._entregar(despacho, {"recibio": "Juan"})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        despacho.refresh_from_db()
+        self.assertTrue(antes <= despacho.fecha_entrega <= timezone.now())
+
+    def test_entregar_exige_c_wms_envio(self):
+        despacho = self._despacho()
+        resp = self._entregar(despacho, user=self.sin_codigo)
+        self.assertEqual(resp.status_code, 403, resp.content)
+        self.assertEqual(resp.json(), {"detail": "No tienes permiso para esta acción (C-WMS-ENVIO)."})
+        self._sin_entrega(despacho)
+        for usuario in (self.por_grant, self.por_rol, self.admin, self.root):
+            with self.subTest(usuario=usuario.username):
+                resp = self._entregar(self._despacho(), user=usuario)
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertEqual(resp.json()["entregado_por"], usuario.pk)
+
+    def test_despacho_entregado_no_se_cancela(self):
+        from inventarios.models import MovimientoInventario
+        from wms.models import Despacho
+
+        despacho = self._despacho()
+        self.assertEqual(self._entregar(despacho).status_code, 200)
+        resp = self._api().post(f"{self.URL}{despacho.pk}/cancelar/", {"motivo": "Prueba #1433"}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"despacho": "El despacho ya se entregó; registra una devolución."})
+        despacho.refresh_from_db()
+        self.assertEqual((despacho.estado, despacho.fecha_cancelacion), (Despacho.Estado.ACTIVO, None))
+        self.assertFalse(MovimientoInventario.objects.filter(despacho=despacho).exists())
+
+    def test_filtro_entregado(self):
+        from wms.models import Despacho
+
+        entregado = self._despacho(entregado_por=self.admin)
+        pendiente = self._despacho()
+        cancelado = self._despacho()
+        Despacho.objects.filter(pk=cancelado.pk).update(estado=Despacho.Estado.CANCELADO)
+
+        def ids(consulta):
+            return {f["id"] for f in self._filas(self._api().get(f"{self.URL}{consulta}"))}
+
+        self.assertEqual(ids(""), {entregado.pk, pendiente.pk, cancelado.pk})
+        self.assertEqual(ids("?entregado=true"), {entregado.pk})
+        self.assertEqual(ids("?entregado=false"), {pendiente.pk, cancelado.pk})
+        self.assertEqual(ids("?entregado=%20TRUE%20"), {entregado.pk})
+        # Pendientes de entrega: activos y sin fecha.
+        self.assertEqual(ids("?estado=ACTIVO&entregado=false"), {pendiente.pk})
+        for valor in ("si", "1", ""):
+            with self.subTest(entregado=valor):
+                resp = self._api().get(f"{self.URL}?entregado={valor}")
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(resp.json(), {"entregado": "Usa true o false."})
+
+    def test_recibio_admite_hasta_150_caracteres(self):
+        despacho = self._despacho()
+        resp = self._entregar(despacho, {"recibio": "x" * 151})
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"recibio": "Admite hasta 150 caracteres (tiene 151)."})
+        self._sin_entrega(despacho)
+        resp = self._entregar(despacho, {"recibio": "x" * 150})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        despacho.refresh_from_db()
+        self.assertEqual(despacho.recibio, "x" * 150)
+
+    def test_fecha_anterior_al_alta_400(self):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from wms.models import Despacho, Packing
+
+        alta = timezone.now() - timedelta(days=1)
+        despacho = self._con_alta(alta)
+        error = {"fecha_entrega": (
+            "La fecha de entrega no puede ser anterior al alta del despacho "
+            f"({timezone.localtime(alta):%Y-%m-%d %H:%M})."
+        )}
+        antes_del_alta = {"fecha_entrega": (alta - timedelta(hours=1)).isoformat()}
+        resp = self._entregar(despacho, antes_del_alta)
+        self.assertEqual((resp.status_code, resp.json()), (400, error))
+        # Despacho antiguo sin ``created_at``: cuenta el alta de su packing.
+        Despacho.objects.filter(pk=despacho.pk).update(created_at=None)
+        Packing.objects.filter(pk=despacho.packing_id).update(created_at=alta)
+        resp = self._entregar(despacho, antes_del_alta)
+        self.assertEqual((resp.status_code, resp.json()), (400, error))
+        self._sin_entrega(despacho)
+        resp = self._entregar(despacho, {"fecha_entrega": (alta + timedelta(hours=1)).isoformat()})
+        self.assertEqual(resp.status_code, 200, resp.content)
 
 
 class LectoresRFIDApiTests(TestCase):

@@ -603,7 +603,10 @@ class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveMo
         fecha = None
         crudo = request.data.get("fecha_entrega") if hasattr(request.data, "get") else None
         if crudo:
-            fecha = parse_datetime(str(crudo))
+            try:
+                fecha = parse_datetime(str(crudo))
+            except ValueError:  # forma ISO pero fecha imposible (mes 13, 30 de febrero): 400, no 500
+                fecha = None
             if fecha is None:
                 raise ValidationError({"fecha_entrega": "Fecha inválida (ISO 8601)."})
             if timezone.is_naive(fecha):
