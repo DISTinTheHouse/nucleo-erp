@@ -5,8 +5,14 @@ from django.db.models import Prefetch
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from drf_spectacular.types import OpenApiTypes
-from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
-from rest_framework import mixins, status
+from drf_spectacular.utils import (
+    OpenApiParameter,
+    PolymorphicProxySerializer,
+    extend_schema,
+    extend_schema_view,
+    inline_serializer,
+)
+from rest_framework import mixins, serializers, status
 from rest_framework.decorators import action
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.filters import OrderingFilter, SearchFilter
@@ -429,12 +435,38 @@ class _SinCodigoFueraDeAccionesMixin:
         return permisos
 
 
+def _respuesta_listado(nombre, completa, ligera):
+    """Respuesta del listado para OpenAPI: filas completas o ligeras (``vista=lista``),
+    cada una como arreglo (sin ``limit``) o como página (con ``limit``)."""
+
+    def pagina(sufijo, fila):
+        return inline_serializer(f"{nombre}Pagina{sufijo}", {
+            "count": serializers.IntegerField(),
+            "next": serializers.URLField(allow_null=True),
+            "previous": serializers.URLField(allow_null=True),
+            "results": fila(many=True),
+        })
+
+    # ``many=False`` y sin discriminador: cada forma ya dice si es arreglo o página.
+    return PolymorphicProxySerializer(
+        component_name=f"{nombre}Listado",
+        serializers=[
+            completa(many=True), ligera(many=True), pagina("Completa", completa), pagina("Ligera", ligera),
+        ],
+        resource_type_field_name=None,
+        many=False,
+    )
+
+
 def _vista_lista(view):
     """``?vista=lista`` (filas ligeras, EC-986), sólo en el listado."""
     return view.action == "list" and view.request.query_params.get("vista") == "lista"
 
 
-@extend_schema_view(list=extend_schema(parameters=[*packings_listado.PARAMETROS_OPENAPI]))
+@extend_schema_view(list=extend_schema(
+    parameters=[*packings_listado.PARAMETROS_OPENAPI],
+    responses=_respuesta_listado("Packings", PackingSerializer, PackingListSerializer),
+))
 class PackingViewSet(
     _SinCodigoFueraDeAccionesMixin, ExportacionArchivoMixin, _ReleerAltaMixin, mixins.ListModelMixin,
     mixins.RetrieveModelMixin, GenericViewSet,
@@ -578,7 +610,10 @@ class PackingViewSet(
         return Response(PackingSerializer(self.get_queryset().get(pk=packing.pk)).data)
 
 
-@extend_schema_view(list=extend_schema(parameters=[*despachos_listado.PARAMETROS_OPENAPI]))
+@extend_schema_view(list=extend_schema(
+    parameters=[*despachos_listado.PARAMETROS_OPENAPI],
+    responses=_respuesta_listado("Despachos", DespachoSerializer, DespachoListSerializer),
+))
 class DespachoViewSet(
     _SinCodigoFueraDeAccionesMixin, _ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin,
     GenericViewSet,
