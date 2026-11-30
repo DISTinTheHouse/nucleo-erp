@@ -14362,3 +14362,48 @@ class BanxicoTipoCambioTests(SimpleTestCase):
         self.assertEqual(self._llamar(error=requests.HTTPError("500"))[0], None)
         self.assertEqual(self._llamar([{"dato": "N/E"}])[0], None)
 
+
+class DiferenciaCambiariaCobroTests(SimpleTestCase):
+    """EC-585: el cobro en USD abona Clientes al tipo de cambio de cada factura y la
+    diferencia contra el del cobro va a Utilidad o Pérdida cambiaria (sin BD)."""
+
+    def _cobro(self, iso, total, tc, lineas):
+        from types import SimpleNamespace as NS
+        detalles = [
+            NS(importe_aplicado=Decimal(imp), cxc=NS(factura=NS(tipo_cambio_mxn=lambda t=tc_f: Decimal(t))))
+            for imp, tc_f in lineas
+        ]
+        return NS(
+            pk=1, empresa_id=1, sucursal_id=1, folio="C-1", referencia_operacion="", fecha_cobro=None,
+            moneda=NS(codigo_iso=iso), total_cobrado=Decimal(total), tipo_cambio=Decimal(tc),
+            cliente=NS(nombre="Cliente"), cuenta_bancaria=None,
+            cobro_detalles=NS(select_related=lambda *a: detalles),
+        )
+
+    def _lineas(self, cobro):
+        from unittest import mock
+
+        from finanzas.services import cobro_poliza_service as mod
+        with mock.patch.object(mod.PlanContableService, "contabilizacion_activa", return_value=True),                 mock.patch.object(mod.PlanContableService, "cuenta_de_banco", return_value="BANCO"),                 mock.patch.object(mod.PolizaMotorService, "sucursal_id", return_value=1),                 mock.patch.object(mod.PolizaMotorService, "generar", side_effect=lambda **kw: kw["lineas"]):
+            return {(l.get("concepto") or l["cuenta"]): (l.get("cargo", 0), l.get("abono", 0))
+                    for l in mod.CobroPolizaService.generar(cobro)}
+
+    def test_dolar_sube_utilidad_cambiaria(self):
+        lineas = self._lineas(self._cobro("USD", "100", "18", [("100", "17")]))
+        self.assertEqual(lineas["BANCO"], (Decimal("1800.00"), 0))
+        self.assertEqual(lineas[ConceptoContable.CLIENTES], (0, Decimal("1700.00")))
+        self.assertEqual(lineas[ConceptoContable.UTILIDAD_CAMBIARIA], (0, Decimal("100.00")))
+        self.assertNotIn(ConceptoContable.PERDIDA_CAMBIARIA, lineas)
+
+    def test_dolar_baja_perdida_cambiaria_y_lo_no_aplicado_al_tc_del_cobro(self):
+        lineas = self._lineas(self._cobro("USD", "150", "16", [("60", "17"), ("40", "18")]))
+        # Clientes: 60*17 + 40*18 + 50*16 = 2540; banco 150*16 = 2400.
+        self.assertEqual(lineas[ConceptoContable.CLIENTES], (0, Decimal("2540.00")))
+        self.assertEqual(lineas[ConceptoContable.PERDIDA_CAMBIARIA], (Decimal("140.00"), 0))
+        self.assertNotIn(ConceptoContable.UTILIDAD_CAMBIARIA, lineas)
+
+    def test_mismo_tipo_de_cambio_o_mxn_sin_linea_cambiaria(self):
+        for cobro in (self._cobro("USD", "100", "17", [("100", "17")]), self._cobro("MXN", "500", "1", [])):
+            with self.subTest(moneda=cobro.moneda.codigo_iso):
+                lineas = self._lineas(cobro)
+                self.assertEqual(set(lineas), {"BANCO", ConceptoContable.CLIENTES})

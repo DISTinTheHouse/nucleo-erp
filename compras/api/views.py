@@ -11,7 +11,7 @@ from django.db.models import (
 from django.db.models.functions import Coalesce, RowNumber
 from django.utils import timezone
 from rest_framework import generics, serializers as drf_serializers, status, viewsets
-from rest_framework.filters import OrderingFilter
+from rest_framework.filters import OrderingFilter, SearchFilter
 from rest_framework.decorators import action
 from rest_framework.permissions import SAFE_METHODS, IsAuthenticated
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
@@ -60,6 +60,7 @@ from nucleo.listados import (
     booleano_param,
     filtrar_listado_compras,
 )
+from compras.api import recepciones_listado
 from compras.api.serializers import (
     direccion_sucursal,
     CalidadInspeccionInputSerializer,
@@ -1790,7 +1791,9 @@ def _anotar_listado_recepciones(qs):
     )
 
 
-@extend_schema_view(list=extend_schema(parameters=PARAMETROS_LISTADO_RECEPCIONES))
+@extend_schema_view(list=extend_schema(
+    parameters=[*PARAMETROS_LISTADO_RECEPCIONES, *recepciones_listado.PARAMETROS_OPENAPI],
+))
 class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = Recepcion.objects.all().select_related(
         "orden_compra",
@@ -1810,10 +1813,18 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = RecepcionSerializer
     http_method_names = ["get", "post"]
     # ``?search=`` se publicaba en el schema y se ignoraba sin esto (#839).
-    search_fields = ["folio", "orden_compra__folio", "op__folio_op", "proveedor__nombre", "salida_maquila__folio"]
+    # ``BusquedaRecepcionesFilter`` agrega el folio de los pedidos ligados (EC-1017).
+    search_fields = [
+        "folio", "orden_compra__folio", "op__folio_op", "proveedor__nombre", "salida_maquila__folio",
+        "remision", "factura_referencia",
+    ]
     pagination_class = PaginacionOpcionalLimitOffset  # sin ?limit= regresa la lista completa
     filter_backends = [
-        *[b for b in viewsets.ReadOnlyModelViewSet.filter_backends if b is not OrderingFilter],
+        *[
+            b for b in viewsets.ReadOnlyModelViewSet.filter_backends
+            if not issubclass(b, (OrderingFilter, SearchFilter))
+        ],
+        recepciones_listado.BusquedaRecepcionesFilter,
         OrdenamientoEstableFilter,
     ]
     # Lista blanca de ``?ordering=`` (#863).
@@ -1829,9 +1840,15 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
         OrdenCompra.EstatusOrdenCompra.PARCIALMENTE_RECIBIDA,
     }
 
+    def _visibles(self, qs):
+        """Activas de la empresa del usuario, superusuario incluido (#834): el alcance
+        del listado, ``filtros/`` y ``resumen/``. Sin empresa, ninguna."""
+        empresa = getattr(self.request.user, "empresa", None)
+        return qs.filter(activo=True, empresa=empresa) if empresa else qs.none()
+
     def get_queryset(self):
         user = self.request.user
-        qs = self.queryset.filter(activo=True).order_by("-fecha_recepcion", "-id")
+        qs = self._visibles(self.queryset).order_by("-fecha_recepcion", "-id")
 
         # Solo el retrieve individual anida ``detalles``: se traen los renglones
         # con sus FK en un único prefetch (producto/producto_variante y su
@@ -1881,16 +1898,12 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
             else:
                 qs = qs.filter(tipo_origen=tipo_origen)
 
-        # Siempre la empresa del usuario, superusuario incluido: mismo alcance
-        # que el listado de OC, para que la pantalla de Compras cuadre (#834).
-        empresa = getattr(user, "empresa", None)
-        if not empresa:
-            return qs.none()
-        qs = qs.filter(empresa=empresa)
+        # Sin empresa ya no hay filas: los filtros de abajo no se leen ni dan 400 (#511).
+        if not getattr(user, "empresa", None):
+            return qs
 
         # Filtro opcional por tipo de la OC de origen: MP (serie OC) / PT (serie O).
-        # Es del listado: no altera el retrieve, y va después del alcance por
-        # empresa para que un usuario sin empresa no vea un 400 (#511).
+        # Es del listado: no altera el retrieve.
         if self.action == "list":
             tipo_compra = _tipo_compra_param(self.request)
             if tipo_compra:
@@ -1905,6 +1918,7 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                 self.request, qs, Recepcion.EstatusRecepcion.values, "fecha_recepcion__date",
             )
             qs = _anotar_listado_recepciones(qs).select_related(*RELACIONES_PEDIDO)
+            qs = recepciones_listado.filtrar(self.request, qs)  # usa sus anotaciones
         return qs
 
     def list(self, request, *args, **kwargs):
@@ -1928,6 +1942,31 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
         if self.action == "list":
             return RecepcionListSerializer
         return RecepcionSerializer
+
+    @extend_schema(
+        summary="Opciones de los filtros del listado de recepciones",
+        description=(
+            "Pedidos ligados (no solo el principal) y proveedores con al menos una recepción activa de la "
+            "empresa: `{pedidos: [{id, folio}], proveedores: [{id, nombre}]}`. Ignora los filtros del listado."
+        ),
+        responses=OpenApiTypes.OBJECT,
+    )
+    @action(detail=False, methods=["get"], url_path=recepciones_listado.ACCION_FILTROS)
+    def filtros(self, request):
+        return Response(recepciones_listado.catalogos_filtros(self._visibles(Recepcion.objects.all())))
+
+    @extend_schema(
+        summary="Conteos por pestaña del listado de recepciones",
+        description=(
+            "Recepciones activas de la empresa: `generado_en`, `pendientes` (estatus 1, 3 y 4), "
+            "`completas` (2 y 5) y `canceladas` (6). Ignora los filtros del listado."
+        ),
+        responses=OpenApiTypes.OBJECT,
+    )
+    @action(detail=False, methods=["get"], url_path=recepciones_listado.ACCION_RESUMEN)
+    def resumen(self, request):
+        conteos = recepciones_listado.resumen_pestanas(self._visibles(Recepcion.objects.all()))
+        return Response({"generado_en": timezone.now(), **conteos})
 
     @extend_schema(summary="Cancelar una recepción antes de calidad", responses=RecepcionSerializer)
     @action(detail=True, methods=["post"], url_path="cancelar")

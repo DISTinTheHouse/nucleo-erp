@@ -324,7 +324,8 @@ def _movimientos_ajenos_posteriores(tr, picking_id):
     No cuentan las TR de la cadena del mismo picking ni sus reversas, ni la salida y
     el reintegro de un despacho **cancelado** de ese picking: se compensan, y sin
     esto la reversa se bloqueaba tras cancelar despacho, packing y picking. Un
-    despacho activo sí cuenta (sus piezas ya no están). 2 consultas."""
+    despacho activo sí cuenta (sus piezas ya no están). Tampoco una TR ajena posterior
+    ya revertida ni su reversa (#1531). 2 consultas."""
     from wms.models import TransferenciaDetalle
 
     claves = set(tr.transferencia_detalle.values_list("producto_id", "producto_variante_id", "variante_produccion_id"))
@@ -341,6 +342,11 @@ def _movimientos_ajenos_posteriores(tr, picking_id):
         Transferencia.objects.filter(empresa_id=tr.empresa_id, pk__gt=tr.pk)
         .filter(Q(almacen_origen_id=destino) | Q(almacen_destino_id=destino))
         .exclude(propias)
+        # #1531: un par ya deshecho después de ``tr`` (original revertida y su reversa,
+        # ambas posteriores) suma cero en el destino. La reversa de una TR anterior a
+        # ``tr`` sí cuenta: sacó o metió piezas después.
+        .exclude(status=Transferencia.TransferenciaStatus.CANCELADA, reversa__isnull=False)
+        .exclude(reversa_de_id__gt=tr.pk)
         .filter(pk__in=TransferenciaDetalle.objects.filter(q_sku).values("transferencia_id"))
         .order_by("pk").values_list("folio", flat=True).first()
     )
