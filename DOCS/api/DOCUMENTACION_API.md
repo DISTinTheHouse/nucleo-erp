@@ -3371,7 +3371,7 @@ Respuesta `200`:
 ```
 - `?sin_lecturas=1` (EC-998): el detalle **sin `lecturas[]`**; el `resumen` es el mismo, calculado con una consulta agrupada por renglón (no trae las lecturas). Sin el parámetro, el detalle no cambia.
 - `GET .../{id}/resumen/` (EC-998): solo el `resumen`, con la misma forma, 5 consultas fijas sin importar cuántas lecturas tenga. Para refrescar el avance durante la captura.
-- `GET .../{id}/lecturas/` (EC-998): las lecturas del detalle (misma forma que `lecturas[]`), en orden de captura (`id`). Paginación opcional como el listado: sin `?limit=` el arreglo completo; con `?limit=&offset=` → `{count, next, previous, results}` (`limit` tope 500; inválido → `400`).
+- `GET .../{id}/lecturas/` (EC-998): las lecturas del detalle (misma forma que `lecturas[]`), en orden de captura (`id`). Paginación opcional como el listado: sin `?limit=` el arreglo completo; con `?limit=&offset=` → `{count, next, previous, results}` (`limit` inválido → `400`). `limit` mayor a 500 se recorta a 500 sin error: no des la lista por terminada cuando lleguen menos filas que `limit`; sigue `next` hasta `null` (o usa `count`). No acepta `ordering` ni `search` (#1501): el orden es siempre por `id` ascendente.
 
 `esperado` = ordenado − ya recibido (no el total bruto de la OC/OP). `completo` = hay algo esperado y **cada renglón** llegó a su `esperado` con su propio `leido` (#1464): lo leído sin asignar (`total_sin_asignar`) o de más en otro renglón no tapa lo que falta. `total_leido` sigue siendo todo lo que pasó por la antena; lo asignado a renglones es `total_leido − total_sin_asignar`. Mismo valor en listado y detalle. `completo` es solo informativo; el backend no bloquea aceptar un encuadre incompleto.
 
