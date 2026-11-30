@@ -12941,3 +12941,555 @@ class CxPTienePagosEC974Tests(FinanzasBase):
         self.assertEqual(cliente.get(f"{self.URL}{ajena.pk}/").status_code, 404)
         self.assertEqual(cliente.delete(f"{self.URL}{ajena.pk}/?motivo=x").status_code, 404)
         self.assertTrue(CuentaPorPagar.objects.filter(pk=ajena.pk).exists())
+
+
+class RelacionesEnListadosBase(DatosPdfBase):
+    """EC-1014: campos de relaciones en los listados de Finanzas."""
+
+    FACTURAS_URL = "/api/v1/finanzas/facturas/"
+    CXP_URL = "/api/v1/finanzas/cuentas-por-pagar/"
+
+    def setUp(self):
+        self.empresa, self.sucursal = self.a["empresa"], self.a["sucursal"]
+        self.client_a = self._client(self.a["usuario"])
+        self._serie = 0
+
+    def _n(self):
+        self._serie += 1
+        return self._serie
+
+    def _usuario(self, nombre="", apellido="", empresa=None):
+        correo = f"ec1014-{self._n()}@acme.test"
+        return Usuario.objects.create(
+            username=correo, email=correo, first_name=nombre, last_name=apellido, empresa=empresa or self.empresa,
+        )
+
+    def _fila(self, url, pk, client=None):
+        resp = (client or self.client_a).get(url)
+        self.assertEqual(resp.status_code, 200, resp.data)
+        return next(f for f in self._filas(resp.data) if f["id"] == pk)
+
+    def _superusuario(self, empresa=None):
+        usuario = self._usuario(empresa=empresa)
+        Usuario.objects.filter(pk=usuario.pk).update(is_superuser=True)
+        return Usuario.objects.get(pk=usuario.pk)
+
+    def _assert_consultas_constantes(self, url, crear, n=4):
+        """Mismas consultas con 1 fila que con ``n`` más, cada una con relaciones propias."""
+        crear()
+        self.client_a.get(url)  # calienta lo que se guarda en el usuario autenticado
+        resp, pocas = self._consultas(self.client_a, url)
+        filas = len(self._filas(resp.data))
+        for _ in range(n):
+            crear()
+        resp, muchas = self._consultas(self.client_a, url)
+        self.assertEqual(len(self._filas(resp.data)), filas + n)
+        self.assertEqual(muchas, pocas)
+        return pocas
+
+
+class VendedorFacturasYCxcEC1014Tests(RelacionesEnListadosBase):
+    """Una sola regla de vendedor para ``facturas/`` y ``cuentas-por-cobrar/``, y los
+    importes y el UUID de la factura en el listado de CxC."""
+
+    NUEVOS = {"subtotal", "impuestos", "factura_cfdi_uuid", "vendedor", "vendedor_nombre"}
+
+    def _cliente(self, *vendedores, empresa=None):
+        cliente = Cliente.objects.create(empresa=empresa or self.empresa, nombre=f"Cliente {self._n()}")
+        cliente.vendedores.add(*vendedores)
+        return cliente
+
+    def _cxc(self, *, cotizacion_de=None, cliente=None, empresa_cotizacion=None, empresa_pedido=None, **factura):
+        cliente = cliente or self._cliente()
+        pedido = None
+        if cotizacion_de is not None or empresa_pedido is not None:
+            cotizacion = Cotizacion.objects.create(
+                empresa=empresa_cotizacion or self.empresa, sucursal=self.sucursal, cliente=cliente,
+                moneda=self.moneda, vendedor=cotizacion_de,
+            )
+            pedido = Pedido.objects.create(
+                empresa=self.empresa, sucursal=self.sucursal, cliente=cliente,
+                moneda=self.moneda, folio=f"PED-EC1014-{self._n()}", cotizacion=cotizacion,
+            )
+            if empresa_pedido is not None:
+                # ``save()`` rechaza el cruce: por ``update()``, como un dato viejo.
+                Pedido.objects.filter(pk=pedido.pk).update(empresa=empresa_pedido)
+        datos = {"subtotal": Decimal("100.00"), "impuestos": Decimal("16.00"), "total": Decimal("116.00"), **factura}
+        f = Factura.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, cliente=cliente, moneda=self.moneda,
+            folio=f"F-EC1014-{self._n()}", pedido=pedido, **datos,
+        )
+        return CuentaPorCobrar.objects.create(
+            empresa=self.empresa, cliente=cliente, factura=f, total=f.total, saldo=f.total,
+        )
+
+    def _assert_vendedor(self, cxc, vendedor, nombre):
+        """El mismo vendedor en los dos listados."""
+        esperado = (vendedor.pk if vendedor else None, nombre)
+        for url, pk in ((CXC_URL, cxc.pk), (self.FACTURAS_URL, cxc.factura_id)):
+            with self.subTest(url=url):
+                fila = self._fila(url, pk)
+                self.assertEqual((fila["vendedor"], fila["vendedor_nombre"]), esperado)
+
+    # -- regla de vendedor -------------------------------------------------
+
+    def test_el_de_la_cotizacion_antes_que_el_del_cliente(self):
+        ana = self._usuario("Ana", "Ruiz")
+        cxc = self._cxc(cotizacion_de=ana, cliente=self._cliente(self._usuario("Luis", "Paz")))
+        self._assert_vendedor(cxc, ana, "Ana Ruiz")
+
+    def test_sin_cotizacion_el_de_menor_id_del_cliente(self):
+        primero, segundo = self._usuario("Eva", "Sol"), self._usuario("Ivo", "Mar")
+        self._assert_vendedor(self._cxc(cliente=self._cliente(segundo, primero)), primero, "Eva Sol")
+
+    def test_cotizacion_sin_vendedor_usa_el_del_cliente(self):
+        luis = self._usuario("Luis", "Paz")
+        cxc = self._cxc(empresa_pedido=self.empresa, cliente=self._cliente(luis))
+        self._assert_vendedor(cxc, luis, "Luis Paz")
+
+    def test_sin_nombre_va_el_correo(self):
+        de_cotizacion, de_cliente = self._usuario(), self._usuario()
+        self._assert_vendedor(self._cxc(cotizacion_de=de_cotizacion), de_cotizacion, de_cotizacion.email)
+        self._assert_vendedor(self._cxc(cliente=self._cliente(de_cliente)), de_cliente, de_cliente.email)
+
+    def test_sin_vendedor_es_null(self):
+        self._assert_vendedor(self._cxc(), None, None)
+
+    def test_usa_el_cliente_de_la_factura_y_no_el_de_la_cxc(self):
+        correcto, otro = self._usuario("Eva", "Sol"), self._usuario("Ivo", "Mar")
+        cxc = self._cxc(cliente=self._cliente(correcto))
+        CuentaPorCobrar.objects.filter(pk=cxc.pk).update(cliente=self._cliente(otro))
+        self._assert_vendedor(cxc, correcto, "Eva Sol")
+
+    def test_pedido_o_cotizacion_de_otra_empresa_cae_al_cliente_o_null(self):
+        ajeno, luis = self._usuario("Otro", "Vendedor"), self._usuario("Luis", "Paz")
+        casos = {"pedido": {"empresa_pedido": self.b["empresa"]}, "cotizacion": {"empresa_cotizacion": self.b["empresa"]}}
+        for nombre, cruce in casos.items():
+            with self.subTest(cruce=nombre):
+                con_respaldo = self._cxc(cotizacion_de=ajeno, cliente=self._cliente(luis), **cruce)
+                self._assert_vendedor(con_respaldo, luis, "Luis Paz")
+                self._assert_vendedor(self._cxc(cotizacion_de=ajeno, **cruce), None, None)
+
+    def test_cliente_de_otra_empresa_no_da_vendedor(self):
+        ajeno = self._cliente(self._usuario("Otro", "Vendedor"), empresa=self.b["empresa"])
+        self._assert_vendedor(self._cxc(cliente=ajeno), None, None)
+
+    def test_vendedor_que_cambio_de_empresa_activa_se_conserva(self):
+        ana, luis = self._usuario("Ana", "Ruiz"), self._usuario("Luis", "Paz")
+        por_cotizacion = self._cxc(cotizacion_de=ana)
+        por_cliente = self._cxc(cliente=self._cliente(luis))
+        Usuario.objects.filter(pk__in=[ana.pk, luis.pk]).update(empresa=self.b["empresa"])
+        self._assert_vendedor(por_cotizacion, ana, "Ana Ruiz")
+        self._assert_vendedor(por_cliente, luis, "Luis Paz")
+
+    # -- importes, UUID y empresa ------------------------------------------
+
+    def test_importes_guardados_y_uuid(self):
+        uuid = "11111111-2222-3333-4444-555555555555"
+        # Con descuento, ``subtotal`` va como está guardado: no se recalcula.
+        con_uuid = self._cxc(cfdi_uuid=uuid, descuento=Decimal("10.00"), total=Decimal("106.00"))
+        fila = self._fila(CXC_URL, con_uuid.pk)
+        self.assertEqual((fila["subtotal"], fila["impuestos"], fila["total"]), ("100.00", "16.00", "106.00"))
+        self.assertEqual(fila["factura_cfdi_uuid"], uuid)
+        self.assertIsNone(self._fila(CXC_URL, self._cxc().pk)["factura_cfdi_uuid"])
+
+    def test_cxc_sin_empresa_propia_usa_la_de_su_factura(self):
+        ana = self._usuario("Ana", "Ruiz")
+        cxc = self._cxc(cotizacion_de=ana)
+        CuentaPorCobrar.objects.filter(pk=cxc.pk).update(empresa=None)
+        fila = self._fila(CXC_URL, cxc.pk)
+        self.assertEqual((fila["subtotal"], fila["impuestos"], fila["vendedor"]), ("100.00", "16.00", ana.pk))
+
+    def test_factura_de_otra_empresa_deja_null_los_cinco_campos(self):
+        cxc = self._cxc(cotizacion_de=self._usuario("Ana", "Ruiz"), cfdi_uuid="uuid-ajeno",
+                        cliente=self._cliente(self._usuario("Luis", "Paz")))
+        Factura.objects.filter(pk=cxc.factura_id).update(empresa=self.b["empresa"])
+        # Sin alcance por sucursal (superusuario) y con él, la fila sale sin datos ajenos.
+        for client in (self.client_a, self._client(self._superusuario())):
+            fila = self._fila(CXC_URL, cxc.pk, client)
+            self.assertEqual({k: fila[k] for k in self.NUEVOS}, dict.fromkeys(self.NUEVOS))
+
+    def test_superusuario_solo_ve_su_empresa_activa(self):
+        cxc = self._cxc(cotizacion_de=self._usuario("Ana", "Ruiz"))
+        self.assertEqual(self._fila(CXC_URL, cxc.pk, self._client(self._superusuario()))["vendedor_nombre"], "Ana Ruiz")
+        ajeno = self._client(self._superusuario(self.b["empresa"])).get(CXC_URL)
+        self.assertNotIn(cxc.pk, [f["id"] for f in self._filas(ajeno.data)])
+
+    # -- contrato y consultas ----------------------------------------------
+
+    def test_contrato_listado_detalle_y_escritura(self):
+        from finanzas.api.serializers import CuentaPorCobrarDetalleSerializer, CuentaPorCobrarSerializer
+
+        base = set(CuentaPorCobrarSerializer().fields)
+        self.assertFalse(base & self.NUEVOS)
+        cxc = self._cxc(cotizacion_de=self._usuario("Ana", "Ruiz"))
+        url = f"{CXC_URL}{cxc.pk}/"
+        self.assertEqual(set(self._fila(CXC_URL, cxc.pk)), base | self.NUEVOS)
+        self.assertEqual(set(self.client_a.get(url).data), set(CuentaPorCobrarDetalleSerializer().fields))
+        resp = self.client_a.patch(
+            url, {"observaciones": "ok", "subtotal": "1.00", "impuestos": "1.00", "factura_cfdi_uuid": "x",
+                  "vendedor": self.a["usuario"].pk, "vendedor_nombre": "x"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(set(resp.data), base)
+        cxc.factura.refresh_from_db()
+        self.assertEqual((cxc.factura.subtotal, cxc.factura.cfdi_uuid), (Decimal("100.00"), None))
+
+    def test_filtros_no_duplican_filas(self):
+        cliente = self._cliente(*[self._usuario() for _ in range(3)])
+        cxc = self._cxc(cliente=cliente)
+        for params in ({}, {"cobrable": "true"}, {"saldo_pendiente": "true"}, {"folio": cxc.factura.folio},
+                       {"moneda": self.moneda.pk}, {"cliente": cliente.pk}):
+            with self.subTest(params=params):
+                filas = self._filas(self.client_a.get(CXC_URL, params).data)
+                self.assertEqual([f["id"] for f in filas].count(cxc.pk), 1)
+
+    def test_consultas_constantes(self):
+        def crear():
+            # Una con cotización y otra con el vendedor del cliente: ambas rutas.
+            self._cxc(cotizacion_de=self._usuario("Ana", "Ruiz"), cliente=self._cliente(self._usuario()))
+
+        for url in (CXC_URL, self.FACTURAS_URL):
+            with self.subTest(url=url):
+                self._assert_consultas_constantes(url, crear)
+
+    def test_consultas_constantes_con_el_vendedor_del_cliente(self):
+        for url in (CXC_URL, self.FACTURAS_URL):
+            with self.subTest(url=url):
+                self._assert_consultas_constantes(
+                    url, lambda: self._cxc(cliente=self._cliente(self._usuario(), self._usuario())))
+
+
+class ResponsableProveedorEC1014Tests(RelacionesEnListadosBase):
+    """``responsable`` en CxP y facturas de proveedor, e importes de la factura en CxP."""
+
+    NUEVOS_FP = {"responsable", "responsable_nombre"}
+    NUEVOS_CXP = NUEVOS_FP | {"subtotal", "impuestos"}
+
+    def setUp(self):
+        super().setUp()
+        self.proveedor, _, _, _, self.recepcion, _, _ = self._crear_oc_recepcion_y_factura_proveedor(
+            self.empresa, self.sucursal, self.a["usuario"],
+        )
+
+    def _oc(self, usuario, empresa=None):
+        return OrdenCompra.objects.create(
+            empresa=empresa or self.empresa, sucursal=self.sucursal, proveedor=self.proveedor,
+            moneda=self.moneda, usuario=usuario, fecha_oc=date.today(),
+        )
+
+    def _sm(self):
+        from produccion.models import OrdenProduccion, SalidaMaquila
+
+        base = {"empresa": self.empresa, "sucursal": self.sucursal}
+        n = self._n()
+        return SalidaMaquila.objects.create(
+            **base, op=OrdenProduccion.objects.create(**base, folio_op=f"OP-EC1014-{n}"),
+            centro_confeccion=self.proveedor, folio=f"SM-EC1014-{n}", fecha_envio=timezone.localdate(),
+        )
+
+    def _cxp(self, **factura):
+        fp = FacturaProveedor.objects.create(**{
+            "empresa": self.empresa, "sucursal": self.sucursal, "proveedor": self.proveedor,
+            "recepcion": self.recepcion, "moneda": self.moneda, "subtotal": Decimal("100.00"),
+            "impuestos": Decimal("16.00"), "total": Decimal("116.00"), **factura,
+        })
+        return CuentaPorPagar.objects.create(
+            empresa=self.empresa, proveedor=self.proveedor, factura_proveedor=fp, total=fp.total, saldo=fp.total,
+        )
+
+    def _assert_responsable(self, cxp, usuario, nombre, client=None):
+        """El mismo en el listado y el detalle de los dos endpoints."""
+        client = client or self.client_a
+        esperado = (usuario.pk if usuario else None, nombre)
+        for url, pk in ((self.CXP_URL, cxp.pk), (FACTURAS_PROVEEDOR_URL, cxp.factura_proveedor_id)):
+            for vista, data in (
+                ("listado", self._fila(url, pk, client)), ("detalle", client.get(f"{url}{pk}/").data),
+            ):
+                with self.subTest(url=url, vista=vista):
+                    self.assertEqual((data["responsable"], data["responsable_nombre"]), esperado)
+
+    def test_oc_normal_con_nombre_o_correo(self):
+        ana, sin_nombre = self._usuario("Ana", "Ruiz"), self._usuario()
+        self._assert_responsable(self._cxp(oc=self._oc(ana)), ana, "Ana Ruiz")
+        self._assert_responsable(self._cxp(oc=self._oc(sin_nombre)), sin_nombre, sin_nombre.email)
+
+    def test_maquila_sin_responsable_aunque_tenga_oc(self):
+        self._assert_responsable(self._cxp(salida_maquila=self._sm()), None, None)
+        con_oc = self._cxp(salida_maquila=self._sm(), oc=self._oc(self._usuario("Ana", "Ruiz")))
+        self._assert_responsable(con_oc, None, None)
+
+    def test_sin_oc_ni_sm_es_null(self):
+        self._assert_responsable(self._cxp(), None, None)
+
+    def test_oc_de_otra_empresa_es_null(self):
+        oc = self._oc(self._usuario("Ana", "Ruiz"), empresa=self.b["empresa"])
+        self._assert_responsable(self._cxp(oc=oc), None, None)
+
+    def test_responsable_que_cambio_de_empresa_activa_se_conserva(self):
+        ana = self._usuario("Ana", "Ruiz")
+        cxp = self._cxp(oc=self._oc(ana))
+        Usuario.objects.filter(pk=ana.pk).update(empresa=self.b["empresa"])
+        self._assert_responsable(cxp, ana, "Ana Ruiz")
+
+    def test_superusuario_solo_ve_su_empresa_activa(self):
+        ana = self._usuario("Ana", "Ruiz")
+        cxp = self._cxp(oc=self._oc(ana))
+        self._assert_responsable(cxp, ana, "Ana Ruiz", self._client(self._superusuario()))
+        ajeno = self._client(self._superusuario(self.b["empresa"]))
+        self.assertEqual(ajeno.get(f"{self.CXP_URL}{cxp.pk}/").status_code, 404)
+        self.assertEqual(ajeno.get(f"{FACTURAS_PROVEEDOR_URL}{cxp.factura_proveedor_id}/").status_code, 404)
+
+    def test_cxp_trae_los_importes_guardados(self):
+        # Con descuento, ``subtotal`` va como está guardado: no se recalcula.
+        cxp = self._cxp(descuento=Decimal("10.00"), total=Decimal("106.00"))
+        for data in (self._fila(self.CXP_URL, cxp.pk), self.client_a.get(f"{self.CXP_URL}{cxp.pk}/").data):
+            self.assertEqual((data["subtotal"], data["impuestos"], data["total"]), ("100.00", "16.00", "106.00"))
+
+    def test_cxp_con_factura_de_otra_empresa_deja_null_los_campos(self):
+        # Factura y OC de la misma empresa ajena: la OC sola no basta para mostrarlos.
+        cxp = self._cxp(oc=self._oc(self._usuario("Ana", "Ruiz"), empresa=self.b["empresa"]))
+        FacturaProveedor.objects.filter(pk=cxp.factura_proveedor_id).update(empresa=self.b["empresa"])
+        for data in (self._fila(self.CXP_URL, cxp.pk), self.client_a.get(f"{self.CXP_URL}{cxp.pk}/").data):
+            self.assertEqual({k: data[k] for k in self.NUEVOS_CXP}, dict.fromkeys(self.NUEVOS_CXP))
+
+    def test_contrato_cxp(self):
+        base = set(CuentaPorPagarSerializer().fields)
+        self.assertFalse(base & self.NUEVOS_CXP)
+        ana = self._usuario("Ana", "Ruiz")
+        cxp = self._cxp(oc=self._oc(ana))
+        url = f"{self.CXP_URL}{cxp.pk}/"
+        self.assertEqual(set(self._fila(self.CXP_URL, cxp.pk)), base | self.NUEVOS_CXP)
+        self.assertEqual(set(self.client_a.get(url).data), base | self.NUEVOS_CXP)
+        resp = self.client_a.patch(
+            url, {"observaciones": "ok", "subtotal": "1.00", "impuestos": "1.00",
+                  "responsable": self.a["usuario"].pk, "responsable_nombre": "x"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(set(resp.data), base)
+        self._assert_responsable(cxp, ana, "Ana Ruiz")
+        self.assertEqual(self.client_a.get(url).data["subtotal"], "100.00")
+
+    def test_contrato_factura_de_proveedor(self):
+        from finanzas.api.serializers import FacturaProveedorSerializer
+
+        base = set(FacturaProveedorSerializer().fields)
+        self.assertFalse(base & self.NUEVOS_FP)
+        ana = self._usuario("Ana", "Ruiz")
+        cxp = self._cxp(oc=self._oc(ana))
+        pk = cxp.factura_proveedor_id
+        url = f"{FACTURAS_PROVEEDOR_URL}{pk}/"
+        self.assertEqual(set(self._fila(FACTURAS_PROVEEDOR_URL, pk)), base | self.NUEVOS_FP)
+        self.assertEqual(set(self.client_a.get(url).data), base | self.NUEVOS_FP)
+        resp = self.client_a.patch(
+            url, {"observaciones": "ok", "responsable": self.a["usuario"].pk, "responsable_nombre": "x"},
+            format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        # En un PATCH, DRF omite los campos con ``default=None`` sin relación (ya era así).
+        self.assertEqual(set(resp.data), base - {"salida_maquila_folio"})
+        self._assert_responsable(cxp, ana, "Ana Ruiz")
+
+    def test_cancelar_y_ajustar_maquila_responden_el_responsable(self):
+        """Las dos acciones ya respondían con el serializer de lectura."""
+        ana = self._usuario("Ana", "Ruiz")
+        fp = self._cxp(oc=self._oc(ana)).factura_proveedor
+        resp = self.client_a.post(f"{FACTURAS_PROVEEDOR_URL}{fp.pk}/cancelar/", {"motivo": MOTIVO_PRUEBA}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual((resp.data["responsable"], resp.data["responsable_nombre"]), (ana.pk, "Ana Ruiz"))
+
+        maquila = self._cxp(salida_maquila=self._sm(), oc=self._oc(ana)).factura_proveedor
+        linea = FacturaProveedorDetalle.objects.create(
+            factura_proveedor=maquila, cantidad=1, precio_unitario=Decimal("10.00"),
+            subtotal=Decimal("10.00"), total=Decimal("10.00"),
+        )
+        resp = self.client_a.post(
+            f"{FACTURAS_PROVEEDOR_URL}{maquila.pk}/ajustar-maquila/",
+            {"lineas": [{"id": linea.pk, "precio_unitario": "12.00"}]}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual((resp.data["responsable"], resp.data["responsable_nombre"]), (None, None))
+
+    def test_consultas_constantes(self):
+        for url in (self.CXP_URL, FACTURAS_PROVEEDOR_URL):
+            with self.subTest(url=url):
+                self._assert_consultas_constantes(
+                    url, lambda: self._cxp(oc=self._oc(self._usuario("Ana", "Ruiz"))))
+
+    def test_el_pdf_no_viaja_en_los_listados(self):
+        self._cxp(oc=self._oc(self._usuario()), pdf_adjunto=b"%PDF-1.4")
+        for url in (self.CXP_URL, FACTURAS_PROVEEDOR_URL):
+            with self.subTest(url=url), CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(self.client_a.get(url).status_code, 200)
+            self.assertFalse([q["sql"] for q in ctx if '"pdf_adjunto",' in q["sql"]])
+
+
+class PolizaOrigenEC1014Tests(RelacionesEnListadosBase):
+    """``origen_folio`` y ``usuario_creacion_nombre`` en pólizas."""
+
+    NUEVOS = {"usuario_creacion_nombre", "origen_folio"}
+    TABLAS = {
+        "Factura": "facturas", "FacturaProveedor": "facturas_proveedor", "NotaCredito": "notas_creditos",
+        "Cobro": "cobros", "Pago": "pagos", "MovimientoBancario": "movimientos_bancarios",
+    }
+
+    def setUp(self):
+        super().setUp()
+        self.contextos = {}
+
+    def _contexto(self, t):
+        """Proveedor, OC, recepción y cuenta bancaria de la empresa de ``t``."""
+        if t["empresa"].pk not in self.contextos:
+            proveedor, _, oc, _, recepcion, _, _ = self._crear_oc_recepcion_y_factura_proveedor(
+                t["empresa"], t["sucursal"], t["usuario"],
+            )
+            self.contextos[t["empresa"].pk] = (
+                proveedor, oc, recepcion, self._crear_cuenta_bancaria(t["empresa"]),
+            )
+        return self.contextos[t["empresa"].pk]
+
+    def _documento(self, tipo, valor, t=None):
+        t = t or self.a
+        proveedor, oc, recepcion, cuenta = self._contexto(t)
+        base = {"empresa": t["empresa"], "sucursal": t["sucursal"]}
+        if tipo == "FacturaProveedor":
+            return FacturaProveedor.objects.create(
+                **base, proveedor=proveedor, oc=oc, recepcion=recepcion, moneda=self.moneda, folio=valor)
+        if tipo == "Cobro":
+            return Cobro.objects.create(**base, cliente=t["cliente"], cuenta_bancaria=cuenta, folio=valor)
+        if tipo == "Pago":
+            # ``referencia`` no cuenta: se muestra la referencia de operación.
+            return Pago.objects.create(
+                **base, proveedor=proveedor, cuenta_bancaria=cuenta, referencia_operacion=valor, referencia="NO-USAR")
+        if tipo == "MovimientoBancario":
+            return MovimientoBancario.objects.create(cuenta_bancaria=cuenta, referencia=valor, importe=1)
+        factura = Factura.objects.create(
+            **base, cliente=t["cliente"], moneda=self.moneda, folio=valor if tipo == "Factura" else "F-DE-NOTA")
+        if tipo == "Factura":
+            return factura
+        return NotaCredito.objects.create(factura=factura, cliente=t["cliente"], folio=valor)
+
+    def _poliza(self, tipo=None, origen_id=None, **extra):
+        return Poliza.objects.create(**{
+            "empresa": self.empresa, "sucursal": self.sucursal, "folio": f"POL-EC1014-{self._n()}",
+            "origen_tipo": tipo, "origen_id": origen_id, **extra,
+        })
+
+    def _assert_origen(self, poliza, esperado, client=None):
+        client = client or self.client_a
+        self.assertEqual(self._fila(POLIZAS_URL, poliza.pk, client)["origen_folio"], esperado)
+        self.assertEqual(client.get(f"{POLIZAS_URL}{poliza.pk}/").data["origen_folio"], esperado)
+
+    def test_cubre_todos_los_tipos_que_genera_el_motor(self):
+        from finanzas.services.poliza_origen_service import ORIGENES
+
+        self.assertEqual(set(ORIGENES), set(self.TABLAS))
+
+    def test_cada_tipo_muestra_su_folio_o_referencia(self):
+        for tipo in self.TABLAS:
+            with self.subTest(tipo=tipo):
+                doc = self._documento(tipo, f"VALOR-{tipo}")
+                self._assert_origen(self._poliza(tipo, doc.pk), f"VALOR-{tipo}")
+
+    def test_valor_nulo_o_vacio_es_null_y_nunca_el_id(self):
+        for tipo in self.TABLAS:
+            for valor in (None, ""):
+                with self.subTest(tipo=tipo, valor=valor):
+                    self._assert_origen(self._poliza(tipo, self._documento(tipo, valor).pk), None)
+
+    def test_documento_de_otra_empresa_es_null(self):
+        for tipo in self.TABLAS:
+            with self.subTest(tipo=tipo):
+                doc = self._documento(tipo, "AJENO", self.b)
+                poliza = self._poliza(tipo, doc.pk)
+                self._assert_origen(poliza, None)
+                self._assert_origen(poliza, None, self._client(self._superusuario()))
+
+    def test_manual_tipo_desconocido_y_documento_borrado_son_null(self):
+        factura = self._documento("Factura", "F-BORRADA")
+        borrada = self._poliza("Factura", factura.pk)
+        factura.delete()
+        for nombre, poliza in {
+            "manual": self._poliza(), "desconocido": self._poliza("Otro", 1),
+            "sin id": self._poliza("Factura", None), "borrado": borrada,
+        }.items():
+            with self.subTest(caso=nombre):
+                self._assert_origen(poliza, None)
+
+    def test_contrapoliza_automatica_hereda_el_origen_y_la_manual_no(self):
+        contabilizada = {"estatus": Poliza.PolizaStatus.CONTABILIZADA}
+        doc = self._documento("Factura", "F-100")
+        automatica = self._poliza("Factura", doc.pk, **contabilizada)
+        manual = self._poliza(**contabilizada)
+        self._assert_origen(PolizaService.cancelar(automatica, self.a["usuario"]), "F-100")
+        self._assert_origen(automatica, "F-100")
+        self._assert_origen(PolizaService.cancelar(manual, self.a["usuario"]), None)
+
+    def test_usuario_creacion_nombre(self):
+        sin_nombre, mudado = self._usuario(), self._usuario("Eva", "Sol")
+        casos = (
+            (self._usuario("Ana", "Ruiz"), "Ana Ruiz"), (sin_nombre, sin_nombre.email),
+            (mudado, "Eva Sol"), (None, None),
+        )
+        Usuario.objects.filter(pk=mudado.pk).update(empresa=self.b["empresa"])
+        for usuario, nombre in casos:
+            with self.subTest(nombre=nombre):
+                poliza = self._poliza(usuario_creacion=usuario)
+                self.assertEqual(self._fila(POLIZAS_URL, poliza.pk)["usuario_creacion_nombre"], nombre)
+                detalle = self.client_a.get(f"{POLIZAS_URL}{poliza.pk}/").data
+                self.assertEqual(detalle["usuario_creacion_nombre"], nombre)
+
+    def test_superusuario_solo_ve_su_empresa_activa(self):
+        poliza = self._poliza("Factura", self._documento("Factura", "F-200").pk)
+        self._assert_origen(poliza, "F-200", self._client(self._superusuario()))
+        ajeno = self._client(self._superusuario(self.b["empresa"]))
+        self.assertEqual(ajeno.get(f"{POLIZAS_URL}{poliza.pk}/").status_code, 404)
+
+    def test_el_mapa_no_mezcla_empresas(self):
+        """El servicio con pólizas de varias empresas: cada documento, solo en la suya."""
+        from finanzas.services.poliza_origen_service import folios_de_origen
+
+        propio, ajeno = self._documento("Factura", "F-A"), self._documento("Factura", "F-B", self.b)
+        polizas = [
+            self._poliza("Factura", propio.pk),
+            self._poliza("Factura", ajeno.pk, empresa=self.b["empresa"], sucursal=self.b["sucursal"]),
+        ]
+        cruzada = Poliza(empresa=self.empresa, origen_tipo="Factura", origen_id=ajeno.pk)
+        with self.assertNumQueries(1):
+            folios = folios_de_origen([*polizas, cruzada])
+        self.assertEqual([folios.get((p.empresa_id, p.origen_tipo, p.origen_id)) for p in [*polizas, cruzada]],
+                         ["F-A", "F-B", None])
+
+    def test_contrato_listado_detalle_y_escritura(self):
+        from finanzas.api.serializers import PolizaSerializer
+
+        base = set(PolizaSerializer().fields)
+        self.assertFalse(base & self.NUEVOS)
+        poliza = self._poliza("Factura", self._documento("Factura", "F-300").pk)
+        url = f"{POLIZAS_URL}{poliza.pk}/"
+        self.assertEqual(set(self._fila(POLIZAS_URL, poliza.pk)), base | self.NUEVOS)
+        self.assertEqual(set(self.client_a.get(url).data), base | self.NUEVOS)
+        resp = self.client_a.patch(
+            url, {"concepto": "ok", "origen_folio": "x", "usuario_creacion_nombre": "x"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(set(resp.data), base)
+        self._assert_origen(poliza, "F-300")
+
+    def test_una_consulta_por_tipo_y_solo_de_los_presentes(self):
+        self._poliza(usuario_creacion=self._usuario("Ana", "Ruiz"))
+        self.client_a.get(POLIZAS_URL)
+        _, sin_origen = self._consultas(self.client_a, POLIZAS_URL)
+        for presentes, tipo in enumerate(self.TABLAS, start=1):
+            with self.subTest(tipo=tipo):
+                def crear():
+                    self._poliza(tipo, self._documento(tipo, f"V-{self._n()}").pk,
+                                 usuario_creacion=self._usuario("Ana", "Ruiz"))
+
+                crear()
+                _, una = self._consultas(self.client_a, POLIZAS_URL)
+                for _ in range(3):
+                    crear()
+                with CaptureQueriesContext(connection) as ctx:
+                    self.assertEqual(self.client_a.get(POLIZAS_URL).status_code, 200)
+                self.assertEqual(len(ctx), una)
+                self.assertEqual(una, sin_origen + presentes)
+                consultadas = {
+                    t for t, tabla in self.TABLAS.items() if any(f'FROM "{tabla}"' in q["sql"] for q in ctx)
+                }
+                self.assertEqual(consultadas, set(list(self.TABLAS)[:presentes]))
