@@ -12113,8 +12113,8 @@ class StockDigitalTests(TestCase):
         self.assertEqual(self._get(f"{STOCK_DIGITAL_URL}{self.var_b.pk}/").status_code, 404)  # otra empresa
         client = APIClient()
         client.force_authenticate(self.admin)
-        # ``LecturaPorCodigo`` niega antes de resolver el método (``action`` es None): 403.
-        self.assertIn(client.post(STOCK_DIGITAL_URL, {}).status_code, (403, 405))
+        # Método que la ruta no tiene: 405, no el 403 de ``LecturaPorCodigo`` (#1505).
+        self.assertEqual(client.post(STOCK_DIGITAL_URL, {}).status_code, 405)
         for page_size in ("abc", "0", "201"):
             self.assertEqual(self._get(f"{STOCK_DIGITAL_URL}?page_size={page_size}").status_code, 400, page_size)
 

@@ -7049,14 +7049,14 @@ class OrdenProduccionDetalleTenantTests(_BomTenantBase, TestCase):
 
     def test_alta_manual_y_onboarding_post_estan_deshabilitados(self):
         # 4212036d: toda OP nace de ``pre-ordenes/{id}/crear-op/``. El POST directo
-        # responde 405 y el de ``onboarding/`` (solo GET) no crea nada: lo rechaza
-        # ``LecturaPorCodigo``, que DRF evalúa antes del 405. Las reglas de alta se
-        # prueban arriba por ``_crear_op_desde_request``.
+        # responde 405 y el de ``onboarding/`` (solo GET) tampoco crea nada: 405, ya no
+        # el 403 de ``LecturaPorCodigo`` (#1505). Las reglas de alta se prueban arriba
+        # por ``_crear_op_desde_request``.
         resp = self._client().post(self.URL, self._body(self.pedido, pedido_detalle=self.linea.pk), format="json")
         self.assertEqual(resp.status_code, 405, resp.data)
         self.assertIn("pre-ordenes/{id}/crear-op/", str(resp.data["detail"]))
         resp = self._client().post(f"{self.URL}onboarding/", self._body(self.pedido), format="json")
-        self.assertEqual(resp.status_code, 403, resp.data)
+        self.assertEqual(resp.status_code, 405, resp.data)
         self._sin_efectos()
 
     def test_superusuario_tampoco_referencia_fks_de_otra_empresa(self):

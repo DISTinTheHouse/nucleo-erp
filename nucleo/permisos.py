@@ -194,9 +194,12 @@ class LecturaPorCodigo(BasePermission):
     """Exige uno de los códigos ``R-*`` que el ViewSet declara por acción.
 
     El ViewSet declara ``codigos_lectura = {"list": (...), "retrieve": (...), ...}``.
-    Falla cerrado (#1108): sin ``view.action`` (``APIView``) se niega, y una lectura
-    (GET/HEAD/OPTIONS) no declarada también, salvo que esté en
-    ``acciones_sin_codigo``. Las escrituras no declaradas siguen con su propia regla. Superusuario y admin de empresa pasan siempre
+    Falla cerrado (#1108): una ``APIView`` (sin ``action`` ni ``action_map``) se niega,
+    y una lectura (GET/HEAD) no declarada también, salvo que esté en
+    ``acciones_sin_codigo``. Las escrituras no declaradas siguen con su propia regla.
+    Un ViewSet sin acción para el método pasa, para que DRF responda 405 sin ejecutar
+    nada, y ``metadata`` (``OPTIONS`` sin preflight) también: describe campos, no
+    datos (#1505). La sesión la sigue pidiendo ``IsAuthenticated``. Superusuario y admin de empresa pasan siempre
     (``permisos_efectivos``). Mismos códigos que la ruta del frontend: el backend
     deja de depender de ella como único control (#1020).
     """
@@ -206,7 +209,9 @@ class LecturaPorCodigo(BasePermission):
     def has_permission(self, request, view):
         accion = getattr(view, "action", None)
         if accion is None:
-            return False
+            return hasattr(view, "action_map")
+        if accion == "metadata":
+            return True
         codigos = getattr(view, "codigos_lectura", {}).get(accion)
         if not codigos:
             return request.method not in SAFE_METHODS or accion in getattr(view, "acciones_sin_codigo", ())

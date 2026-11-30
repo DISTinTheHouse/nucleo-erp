@@ -6565,8 +6565,8 @@ class LecturaPackingsDespachosEC986Tests(TestCase):
         self.assertEqual((resp.status_code, resp["Content-Type"]), (200, "application/pdf"))
 
     def test_preflight_cors_no_da_403(self):
-        """``LecturaPorCodigo`` niega ``OPTIONS``, pero el preflight del navegador (sin
-        sesión) lo contesta ``CorsMiddleware`` antes de llegar a la vista."""
+        """El preflight del navegador (sin sesión) lo contesta ``CorsMiddleware`` antes de
+        llegar a la vista y a ``LecturaPorCodigo``."""
         from django.conf import settings
         from django.test import Client
 

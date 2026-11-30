@@ -6744,7 +6744,7 @@ class CalidadDatosRecepcionTests(TestCase):
         self.assertEqual(resp.status_code, 200, resp.content[:300])
 
     def test_metodo_no_declarado_sigue_en_405(self):
-        # ``LecturaPorCodigo`` sola respondería 403, también al superusuario (#1505).
+        # Antes de #1505, ``LecturaPorCodigo`` respondía 403, también al superusuario.
         detalle = f"{self.CALIDAD_URL}{self._inspeccion().pk}/"
         for usuario in (self._usuario("405-sin"), self._usuario("405-super", is_superuser=True)):
             for metodo, url in (("get", f"{detalle}revertir/"), ("delete", detalle), ("options", self.CALIDAD_URL)):
