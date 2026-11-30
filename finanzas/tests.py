@@ -13074,6 +13074,37 @@ class VendedorFacturasYCxcEC1014Tests(RelacionesEnListadosBase):
         ajeno = self._cliente(self._usuario("Otro", "Vendedor"), empresa=self.b["empresa"])
         self._assert_vendedor(self._cxc(cliente=ajeno), None, None)
 
+    def test_cliente_de_otra_empresa_no_da_vendedor_aunque_tenga_otros_validos(self):
+        """La empresa se revisa en el cliente de la factura, no en otro del mismo vendedor."""
+        vendedor = self._usuario("Otro", "Vendedor")
+        self._cliente(vendedor)
+        Cliente.objects.filter(pk=self._cliente(vendedor).pk).update(empresa=None)
+        ajeno = self._cliente(vendedor, empresa=self.b["empresa"])
+        self._assert_vendedor(self._cxc(cliente=ajeno), None, None)
+
+    def test_cotizacion_o_cliente_sin_empresa_no_es_cruce(self):
+        ana, luis = self._usuario("Ana", "Ruiz"), self._usuario("Luis", "Paz")
+        por_cotizacion = self._cxc(cotizacion_de=ana)
+        Cotizacion.objects.filter(pk=por_cotizacion.factura.pedido.cotizacion_id).update(empresa=None)
+        por_cliente = self._cxc(cliente=self._cliente(luis))
+        Cliente.objects.filter(pk=por_cliente.factura.cliente_id).update(empresa=None)
+        self._assert_vendedor(por_cotizacion, ana, "Ana Ruiz")
+        self._assert_vendedor(por_cliente, luis, "Luis Paz")
+
+    def test_los_listados_no_traen_los_json_del_vendedor(self):
+        self._cxc(cotizacion_de=self._usuario("Ana", "Ruiz"))
+        pesados = {
+            CXC_URL: ('"programacion_conf"', '"aprobado_snapshot"', '"preferencias_json"'),
+            # ``facturas/`` ya leía su pedido (``pedido_folio``); cotización y usuario, no hacen falta.
+            self.FACTURAS_URL: ('"aprobado_snapshot"', '"preferencias_json"'),
+        }
+        for url, columnas in pesados.items():
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(self.client_a.get(url).status_code, 200)
+            for columna in columnas:
+                with self.subTest(url=url, columna=columna):
+                    self.assertFalse([q["sql"] for q in ctx if columna in q["sql"]])
+
     def test_vendedor_que_cambio_de_empresa_activa_se_conserva(self):
         ana, luis = self._usuario("Ana", "Ruiz"), self._usuario("Luis", "Paz")
         por_cotizacion = self._cxc(cotizacion_de=ana)
@@ -13131,8 +13162,14 @@ class VendedorFacturasYCxcEC1014Tests(RelacionesEnListadosBase):
                   "vendedor": self.a["usuario"].pk, "vendedor_nombre": "x"}, format="json")
         self.assertEqual(resp.status_code, 200, resp.data)
         self.assertEqual(set(resp.data), base)
+        resp = self.client_a.put(
+            url, {"cliente": cxc.cliente_id, "total": "116.00", "subtotal": "1.00", "impuestos": "1.00",
+                  "factura_cfdi_uuid": "x", "vendedor": self.a["usuario"].pk, "vendedor_nombre": "x"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(set(resp.data), base)
         cxc.factura.refresh_from_db()
         self.assertEqual((cxc.factura.subtotal, cxc.factura.cfdi_uuid), (Decimal("100.00"), None))
+        self.assertEqual(self._fila(CXC_URL, cxc.pk)["vendedor_nombre"], "Ana Ruiz")
 
     def test_filtros_no_duplican_filas(self):
         cliente = self._cliente(*[self._usuario() for _ in range(3)])
@@ -13267,6 +13304,62 @@ class ResponsableProveedorEC1014Tests(RelacionesEnListadosBase):
         self.assertEqual(set(resp.data), base)
         self._assert_responsable(cxp, ana, "Ana Ruiz")
         self.assertEqual(self.client_a.get(url).data["subtotal"], "100.00")
+
+    def test_contrato_cxp_post_y_put(self):
+        from finanzas.api.serializers import CuentaPorPagarCreateSerializer
+
+        ana = self._usuario("Ana", "Ruiz")
+        fp = FacturaProveedor.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, proveedor=self.proveedor, oc=self._oc(ana),
+            recepcion=self.recepcion, moneda=self.moneda, subtotal=Decimal("100.00"),
+            impuestos=Decimal("16.00"), total=Decimal("116.00"),
+            estatus=FacturaProveedor.FacturaProveedorStatus.REGISTRADA,
+        )
+        datos = {
+            "proveedor": self.proveedor.pk, "factura_proveedor": fp.pk, "total": "116.00", "subtotal": "1.00",
+            "impuestos": "1.00", "responsable": self.a["usuario"].pk, "responsable_nombre": "x",
+        }
+        # El alta usa su propio serializer: sus claves son las del base.
+        base = set(CuentaPorPagarSerializer().fields)
+        self.assertEqual(set(CuentaPorPagarCreateSerializer().fields), base)
+        self.assertFalse(base & self.NUEVOS_CXP)
+        alta = self.client_a.post(self.CXP_URL, datos, format="json")
+        self.assertEqual(alta.status_code, 201, alta.data)
+        resp = self.client_a.put(f"{self.CXP_URL}{alta.data['id']}/", datos, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        for data in (alta.data, resp.data):
+            self.assertEqual(set(data), base)
+        fp.refresh_from_db()
+        self.assertEqual((fp.subtotal, fp.impuestos), (Decimal("100.00"), Decimal("16.00")))
+        self._assert_responsable(CuentaPorPagar.objects.get(pk=alta.data["id"]), ana, "Ana Ruiz")
+
+    def test_contrato_factura_de_proveedor_post_y_put(self):
+        from finanzas.api.serializers import FacturaProveedorSerializer
+
+        base = set(FacturaProveedorSerializer().fields)
+        self.assertFalse(base & self.NUEVOS_FP)
+        ana = self._usuario("Ana", "Ruiz")
+        proveedor, producto, oc, oc_detalle, recepcion, recepcion_detalle, _ = (
+            self._crear_oc_recepcion_y_factura_proveedor(self.empresa, self.sucursal, ana)
+        )
+        datos = {
+            "sucursal": self.sucursal.pk, "proveedor": proveedor.pk, "oc": oc.pk, "recepcion": recepcion.pk,
+            "moneda": self.moneda.pk, "responsable": self.a["usuario"].pk, "responsable_nombre": "x",
+        }
+        linea = {
+            "oc_detalle": oc_detalle.pk, "recepcion_detalle": recepcion_detalle.pk, "producto": producto.pk,
+            "cantidad": "1.00", "precio_unitario": "10.00",
+        }
+        alta = self.client_a.post(
+            FACTURAS_PROVEEDOR_URL, {**datos, "factura_proveedor_detalles": [linea]}, format="json")
+        self.assertEqual(alta.status_code, 201, alta.data)
+        url = f"{FACTURAS_PROVEEDOR_URL}{alta.data['id']}/"
+        resp = self.client_a.put(url, datos, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        for data in (alta.data, resp.data):
+            self.assertEqual(set(data), base)
+        detalle = self.client_a.get(url).data
+        self.assertEqual((detalle["responsable"], detalle["responsable_nombre"]), (ana.pk, "Ana Ruiz"))
 
     def test_contrato_factura_de_proveedor(self):
         from finanzas.api.serializers import FacturaProveedorSerializer
@@ -13470,6 +13563,22 @@ class PolizaOrigenEC1014Tests(RelacionesEnListadosBase):
         self.assertEqual(resp.status_code, 200, resp.data)
         self.assertEqual(set(resp.data), base)
         self._assert_origen(poliza, "F-300")
+
+    def test_contrato_post_y_put(self):
+        from finanzas.api.serializers import PolizaSerializer
+
+        base = set(PolizaSerializer().fields)
+        self.assertFalse(base & self.NUEVOS)
+        datos = {"sucursal": self.sucursal.pk, "concepto": "Manual", "origen_folio": "x", "usuario_creacion_nombre": "x"}
+        alta = self.client_a.post(POLIZAS_URL, datos, format="json")
+        self.assertEqual(alta.status_code, 201, alta.data)
+        url = f"{POLIZAS_URL}{alta.data['id']}/"
+        resp = self.client_a.put(url, datos, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        for data in (alta.data, resp.data):
+            self.assertEqual(set(data), base)
+        detalle = self.client_a.get(url).data
+        self.assertEqual((detalle["origen_folio"], detalle["usuario_creacion_nombre"]), (None, "a@acme.test"))
 
     def test_una_consulta_por_tipo_y_solo_de_los_presentes(self):
         self._poliza(usuario_creacion=self._usuario("Ana", "Ruiz"))
