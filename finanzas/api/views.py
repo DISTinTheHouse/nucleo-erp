@@ -78,6 +78,7 @@ from finanzas.api.serializers import (
     CuentaPorCobrarListSerializer,
     CuentaPorCobrarSerializer,
     CuentaPorPagarCreateSerializer,
+    CuentaPorPagarLecturaSerializer,
     CuentaPorPagarSerializer,
     ConfiguracionContableSerializer,
     ParametrosContabilidadSerializer,
@@ -1553,7 +1554,8 @@ class FacturaProveedorViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         if self._es_lectura():
             # EC-971: ``cancelado_por`` para ``cancelado_por_nombre``, sin consulta por
             # fila. Sólo al leer, como en ``CobroViewSet``: las escrituras no lo usan.
-            qs = qs.select_related("cancelado_por")
+            # EC-1014: ``oc__usuario`` para ``responsable``.
+            qs = qs.select_related("cancelado_por", "oc__usuario")
         empresa = getattr(user, "empresa", None)
         if not empresa:
             return qs.none()
@@ -1930,9 +1932,10 @@ class CuentaPorPagarViewSet(FinanzasBaseViewSet):
             qs = CuentaPorPagarService.annotate_has_linked_payments(qs)
             # Proveedor, factura y moneda del serializer en la misma consulta (antes
             # eran tres por fila); el PDF binario de la factura no viaja.
-            qs = qs.select_related("proveedor", "factura_proveedor__moneda", "cancelado_por").defer(
-                "factura_proveedor__pdf_adjunto"
-            )
+            # EC-1014: ``oc__usuario`` de la factura para ``responsable``.
+            qs = qs.select_related(
+                "proveedor", "factura_proveedor__moneda", "factura_proveedor__oc__usuario", "cancelado_por",
+            ).defer("factura_proveedor__pdf_adjunto")
         qp = self.request.query_params
         proveedor = qp.get("proveedor") or qp.get("proveedor_id")
         estatus = (qp.get("estatus") or "").strip()
@@ -1968,6 +1971,8 @@ class CuentaPorPagarViewSet(FinanzasBaseViewSet):
         # CuentaPorPagarCreateSerializer.
         if self.action == "create":
             return CuentaPorPagarCreateSerializer
+        if self.action in ("list", "retrieve"):
+            return CuentaPorPagarLecturaSerializer
         return super().get_serializer_class()
 
     @staticmethod

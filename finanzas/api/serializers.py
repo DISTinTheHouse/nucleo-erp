@@ -6,6 +6,7 @@ from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema_field
 from rest_framework.exceptions import ValidationError
 
+from nucleo.listados import nombre_para_mostrar_usuario
 from nucleo.models import Sucursal
 from terceros.models import Cliente, Proveedor
 from finanzas.models import (
@@ -43,6 +44,7 @@ from finanzas.services.factura_proveedor_montos import (
 )
 from finanzas.scope import por_sucursal
 from finanzas.api.permisos import permisos_de_la_peticion
+from finanzas.services.factura_proveedor_responsable import responsable_de_factura_proveedor
 from finanzas.services.factura_service import FacturaService
 from finanzas.services.factura_vendedor import vendedor_de_la_factura
 from finanzas.services.poliza_service import PolizaService
@@ -101,6 +103,26 @@ class CanceladoPorNombreMixin(serializers.Serializer):
     @extend_schema_field({"type": "string", "nullable": True})
     def get_cancelado_por_nombre(self, obj):
         return nombre_cancelado_por(obj)
+
+
+class ResponsableFacturaProveedorMixin(serializers.Serializer):
+    """``responsable`` y ``responsable_nombre`` (EC-1014), de solo lectura, para lecturas
+    de una factura de proveedor o de un documento que cuelga de ella. El viewset une
+    ``oc__usuario`` de la factura: sin consulta extra por fila."""
+
+    responsable = serializers.SerializerMethodField()
+    responsable_nombre = serializers.SerializerMethodField()
+
+    def factura_del_responsable(self, obj):
+        """La factura de proveedor de ``obj``; ``None`` si no se debe leer."""
+        return obj
+
+    def get_responsable(self, obj) -> int | None:
+        usuario = responsable_de_factura_proveedor(self.factura_del_responsable(obj))
+        return usuario.pk if usuario else None
+
+    def get_responsable_nombre(self, obj) -> str | None:
+        return nombre_para_mostrar_usuario(responsable_de_factura_proveedor(self.factura_del_responsable(obj)))
 
 
 # Bodies de las cancelaciones (#1399). Solo documentan el esquema OpenAPI: la vista
@@ -1300,6 +1322,27 @@ class CuentaPorPagarCreateSerializer(CuentaPorPagarSerializer):
         read_only_fields = ("saldo", "estatus")
 
 
+class CuentaPorPagarLecturaSerializer(ResponsableFacturaProveedorMixin, CuentaPorPagarSerializer):
+    """``list`` y ``retrieve`` de CxP (EC-1014): suma importes y responsable de su
+    factura de proveedor. Las escrituras siguen con ``CuentaPorPagarSerializer``."""
+
+    subtotal = serializers.DecimalField(
+        source="factura_proveedor.subtotal", max_digits=18, decimal_places=2, read_only=True, allow_null=True)
+    impuestos = serializers.DecimalField(
+        source="factura_proveedor.impuestos", max_digits=18, decimal_places=2, read_only=True, allow_null=True)
+
+    def factura_del_responsable(self, obj):
+        factura = obj.factura_proveedor
+        return factura if factura.empresa_id == obj.empresa_id else None
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if self.factura_del_responsable(instance) is None:
+            # Factura de otra empresa: tampoco se muestran sus importes.
+            data.update(subtotal=None, impuestos=None)
+        return data
+
+
 class CobroDetalleSerializer(serializers.ModelSerializer):
     class Meta:
         model = CobroDetalle
@@ -1610,7 +1653,7 @@ class AjusteMaquilaSerializer(serializers.Serializer):
     lineas = AjusteLineaMaquilaSerializer(many=True, allow_empty=False)
 
 
-class FacturaProveedorLecturaSerializer(FacturaProveedorSerializer):
+class FacturaProveedorLecturaSerializer(ResponsableFacturaProveedorMixin, FacturaProveedorSerializer):
     factura_proveedor_detalles = FacturaProveedorDetalleLecturaSerializer(many=True, read_only=True)
 
 
