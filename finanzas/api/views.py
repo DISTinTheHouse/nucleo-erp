@@ -3,8 +3,9 @@ from django.utils.dateparse import parse_date
 from decimal import Decimal
 from django.db import OperationalError, transaction
 from django.db.models.deletion import ProtectedError, RestrictedError
+from django.core.exceptions import FieldDoesNotExist
 from django.db.models import (
-    BooleanField, Case, Count, DecimalField, Max, Min, OuterRef, Prefetch, Q, Subquery, Sum, Value, When,
+    BooleanField, Case, Count, DecimalField, Exists, Max, Min, OuterRef, Prefetch, Q, Subquery, Sum, Value, When,
 )
 from django.db.models.functions import Coalesce
 from django.http import HttpResponse
@@ -103,6 +104,7 @@ from finanzas.api.serializers import (
     PagoLecturaSerializer,
     PagoSerializer,
     PolizaLecturaSerializer,
+    PolizaLigeraSerializer,
     PolizaSerializer,
     FacturamaProductSerializer,
     FacturamaCfdiCreateSerializer,
@@ -506,14 +508,45 @@ class DetalleSinFiltrosDeListadoMixin:
             django_request.GET = originales
 
 
+def _es_relacion_multiple(model, ruta):
+    """``True`` si algún tramo de ``ruta`` (``a__b``) es una relación a muchos."""
+    for tramo in ruta.split("__"):
+        try:
+            campo = model._meta.get_field(tramo)
+        except FieldDoesNotExist:
+            return False
+        if campo.one_to_many or campo.many_to_many:
+            return True
+        if not campo.is_relation:
+            return False
+        model = campo.related_model
+    return False
+
+
+class OrdenSinRelacionesMultiplesMixin:
+    """``?ordering=`` acepta los campos que DRF deriva del serializer, menos las
+    relaciones a muchos (las líneas anidadas): ordenar por ellas une las líneas y
+    repite el documento una vez por línea (#1528, #1565). Un ``ordering_fields``
+    propio del viewset sigue mandando."""
+
+    @property
+    def ordering_fields(self):
+        model = getattr(getattr(self.get_serializer_class(), "Meta", None), "model", None)
+        if model is None:
+            return None  # sin modelo: lo que DRF haga por omisión
+        campos = OrderingFilter().get_default_valid_fields(
+            model._default_manager.none(), self, {"request": getattr(self, "request", None)})
+        return [c for c, _ in campos if not _es_relacion_multiple(model, c)]
+
+
 class FinanzasBaseViewSet(
-    DetalleSinFiltrosDeListadoMixin, FiltrosIdComo400Mixin, BorradoProtegidoComo409Mixin, ConcurrencyConflictsAs409Mixin, ErroresDeNegocioComo400Mixin, viewsets.ModelViewSet
+    OrdenSinRelacionesMultiplesMixin, DetalleSinFiltrosDeListadoMixin, FiltrosIdComo400Mixin, BorradoProtegidoComo409Mixin, ConcurrencyConflictsAs409Mixin, ErroresDeNegocioComo400Mixin, viewsets.ModelViewSet
 ):
     permission_classes = [IsAuthenticated, PermisoFinanzas]
 
 
 class FinanzasBaseReadOnlyViewSet(
-    DetalleSinFiltrosDeListadoMixin, FiltrosIdComo400Mixin, BorradoProtegidoComo409Mixin, ConcurrencyConflictsAs409Mixin, ErroresDeNegocioComo400Mixin, viewsets.ReadOnlyModelViewSet
+    OrdenSinRelacionesMultiplesMixin, DetalleSinFiltrosDeListadoMixin, FiltrosIdComo400Mixin, BorradoProtegidoComo409Mixin, ConcurrencyConflictsAs409Mixin, ErroresDeNegocioComo400Mixin, viewsets.ReadOnlyModelViewSet
 ):
     permission_classes = [IsAuthenticated, PermisoFinanzas]
 
@@ -1454,10 +1487,32 @@ class LecturaConDatosPdfMixin:
         return super().get_serializer_class()
 
 
+@extend_schema_view(list=extend_schema(
+    parameters=[OpenApiParameter(
+        "ligero", bool, OpenApiParameter.QUERY, required=False,
+        description="#1566: con `true`, cada póliza trae `tiene_documentos_ligados` (booleano) en lugar "
+                    "de `poliza_detalles`; los totales y el cuadre no cambian. Por omisión, `false`.",
+    )],
+    responses=PolymorphicProxySerializer(
+        component_name="PolizasListado",
+        serializers=[PolizaLecturaSerializer(many=True), PolizaLigeraSerializer(many=True)],
+        resource_type_field_name=None,
+        many=False,
+    ),
+))
 class PolizaViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
     queryset = Poliza.objects.all()
     serializer_class = PolizaSerializer
     serializer_lectura = PolizaLecturaSerializer
+
+    def _es_listado_ligero(self):
+        """``?ligero=1`` (#1566), solo en el listado; un valor inválido responde 400."""
+        return self.action == "list" and _bool_param(self.request.query_params.get("ligero"), "ligero")
+
+    def get_serializer_class(self):
+        if self._es_listado_ligero():
+            return PolizaLigeraSerializer
+        return super().get_serializer_class()
 
     # Crear, editar, borrar, contabilizar y cancelar (que genera contrapóliza) son
     # asientos (#826). ``validar-cuadre`` es un POST que solo lee.
@@ -1468,10 +1523,25 @@ class PolizaViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         user = self.request.user
         # Las líneas se leen una vez para todo el listado (el serializer las suma); al
         # leer, con su cuenta contable en la misma consulta (EC-904).
-        lineas = "poliza_detalles"
-        if self._es_lectura():
-            lineas = Prefetch(lineas, queryset=PolizaDetalle.objects.select_related("cuenta_contable"))
-        qs = super().get_queryset().prefetch_related(lineas)
+        qs = super().get_queryset()
+        if self._es_listado_ligero():
+            # #1566: sin las líneas. Totales y documentos ligados por subconsulta sobre
+            # ``poliza_detalle.poliza_id`` (índice del FK): ni ``GROUP BY`` ni filas repetidas.
+            lineas = PolizaDetalle.objects.filter(poliza=OuterRef("pk")).order_by().values("poliza")
+            cero = Value(Decimal("0.00"), output_field=DecimalField(max_digits=18, decimal_places=2))
+            qs = qs.annotate(
+                suma_cargos=Coalesce(Subquery(lineas.annotate(t=Sum("cargo")).values("t")), cero),
+                suma_abonos=Coalesce(Subquery(lineas.annotate(t=Sum("abono")).values("t")), cero),
+                tiene_documentos_ligados=Exists(lineas.filter(
+                    Q(factura__isnull=False) | Q(factura_proveedor__isnull=False) | Q(pago__isnull=False)
+                    | Q(cobro__isnull=False) | Q(movimiento_bancario__isnull=False)
+                )),
+            )
+        else:
+            lineas = "poliza_detalles"
+            if self._es_lectura():
+                lineas = Prefetch(lineas, queryset=PolizaDetalle.objects.select_related("cuenta_contable"))
+            qs = qs.prefetch_related(lineas)
         if self._es_lectura():
             # EC-971: ``cancelado_por_nombre``; EC-1014: ``usuario_creacion_nombre``.
             qs = qs.select_related("cancelado_por", "usuario_creacion")
@@ -1617,10 +1687,8 @@ class FacturaProveedorViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
     serializer_lectura = FacturaProveedorLecturaSerializer
     @property
     def ordering_fields(self):
-        """Los mismos campos que DRF deriva del serializer, menos las partidas anidadas:
-        ordenar por ellas unía las partidas y repetía facturas (#1528)."""
-        campos = OrderingFilter().get_default_valid_fields(self.queryset, self, {"request": self.request})
-        return [c for c, _ in campos if not c.startswith("factura_proveedor_detalles") and c != "num_partidas"]
+        """Los de la base, sin las partidas anidadas (#1528), y sin ``num_partidas``."""
+        return [c for c in super().ordering_fields if c != "num_partidas"]
 
     def _es_listado_ligero(self):
         """``?ligero=1`` (EC-1015), solo en el listado; un valor inválido responde 400."""
