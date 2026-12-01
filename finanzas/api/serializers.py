@@ -1372,6 +1372,18 @@ class CuentaPorPagarLecturaSerializer(ResponsableFacturaProveedorMixin, CuentaPo
         return data
 
 
+def _exigir_lineas_sin_repetir(lineas, campo, documento, etiqueta):
+    """#1556: la misma CxC/CxP en dos líneas del documento → 400 al validar, antes de
+    escribir nada (un PATCH conserva las líneas anteriores). El servicio lo vuelve a
+    revisar al aplicar, para los borradores que ya existan (#586, #1546)."""
+    ids = [getattr(l.get(campo), "pk", None) for l in lineas or ()]
+    repetidos = sorted({i for i in ids if i is not None and ids.count(i) > 1})
+    if repetidos:
+        lista = ", ".join(str(i) for i in repetidos)
+        raise ValidationError(f"La {etiqueta} {lista} aparece más de una vez en el {documento}.")
+    return lineas
+
+
 class CobroDetalleSerializer(serializers.ModelSerializer):
     class Meta:
         model = CobroDetalle
@@ -1438,6 +1450,9 @@ class CobroSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin, Crea
         user = getattr(self.context.get("request"), "user", None)
         fields["cobro_detalles"].child.fields["cxc"].queryset = por_sucursal(cxcs, user, "factura__sucursal") if user else cxcs
         return fields
+
+    def validate_cobro_detalles(self, value):
+        return _exigir_lineas_sin_repetir(value, "cxc", "cobro", "CxC")
 
     def validate(self, attrs):
         # EC-874: con líneas nuevas (Borrador) la vista recalcula la sucursal y compara
@@ -1534,6 +1549,9 @@ class PagoSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin, Creat
         if detalles is not None and not detalles.read_only:
             detalles.child.fields["cxp"].queryset = CuentaPorPagar.objects.filter(empresa_id=empresa_id)
         return fields
+
+    def validate_pago_detalles(self, value):
+        return _exigir_lineas_sin_repetir(value, "cxp", "pago", "CxP")
 
     def validate(self, attrs):
         if self.instance is not None:
@@ -1751,19 +1769,42 @@ class FacturaProveedorLigeraSerializer(FacturaProveedorLecturaSerializer):
         return super().get_tiene_pdf_adjunto(obj)
 
 
-class CobroDetalleLecturaSerializer(CobroDetalleSerializer):
+class _FacturaDeLaEmpresaDelDocumentoMixin:
+    """#1553 (como #1518 en CxC): los datos de la factura de la línea salen en ``null``
+    si la factura es de otra empresa que el cobro o pago. Sin consultas: la factura
+    viene con la línea y el documento es el padre del prefetch."""
+
+    documento = None  # "cobro" o "pago"
+    factura = None  # ruta a la factura desde la línea: "cxc.factura"
+    campos_factura = ()
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        cuenta, _, atributo = self.factura.partition(".")
+        factura = getattr(getattr(instance, cuenta, None), atributo, None)
+        if factura is not None and factura.empresa_id != getattr(instance, self.documento).empresa_id:
+            for campo in self.campos_factura:
+                data[campo] = None
+        return data
+
+
+class CobroDetalleLecturaSerializer(_FacturaDeLaEmpresaDelDocumentoMixin, CobroDetalleSerializer):
     # Factura de la CxC, con los nombres de ``CuentaPorCobrarSerializer``. Sin saldo.
     factura_id = serializers.IntegerField(source="cxc.factura_id", read_only=True)
     factura_folio = serializers.CharField(source="cxc.factura.folio", read_only=True, default=None)
+
+    documento, factura, campos_factura = "cobro", "cxc.factura", ("factura_id", "factura_folio")
 
 
 class CobroLecturaSerializer(CobroSerializer):
     cobro_detalles = CobroDetalleLecturaSerializer(many=True, read_only=True)
 
 
-class PagoDetalleLecturaSerializer(PagoDetalleSerializer):
+class PagoDetalleLecturaSerializer(_FacturaDeLaEmpresaDelDocumentoMixin, PagoDetalleSerializer):
     # Nombre de ``CuentaPorPagarSerializer``.
     factura_proveedor_folio = serializers.CharField(source="cxp.factura_proveedor.folio", read_only=True, default=None)
+
+    documento, factura, campos_factura = "pago", "cxp.factura_proveedor", ("factura_proveedor_folio",)
 
 
 class PagoLecturaSerializer(PagoSerializer):
