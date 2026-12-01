@@ -8145,6 +8145,128 @@ class F1MotorDePolizasTests(MotorPolizasBase):
         self.assertEqual(poliza.estatus, antes)
 
 
+class PolizaListadoEC1006Tests(FinanzasBase):
+    """``?ordering=`` sin filas repetidas (#1565) y el listado ligero de pólizas (#1566)."""
+
+    def setUp(self):
+        self.cargo, self.abono, self.centro = self._crear_cuentas_contables(self.a["empresa"])
+        self.client_a = self._client(self.a["usuario"])
+
+    def _poliza(self, lineas, **extra_linea):
+        poliza = Poliza.objects.create(empresa=self.a["empresa"], sucursal=self.a["sucursal"], centro_costo=self.centro)
+        for i in range(lineas):
+            cuenta, campo = (self.cargo, "cargo") if i % 2 == 0 else (self.abono, "abono")
+            PolizaDetalle.objects.create(
+                poliza=poliza, cuenta_contable=cuenta, orden=i, **{campo: Decimal("50.00")},
+                **(extra_linea if i == 0 else {}),
+            )
+        return poliza
+
+    def _ids(self, resp):
+        self.assertEqual(resp.status_code, 200, resp.data)
+        return [p["id"] for p in resp.data]
+
+    # -- #1565 ----------------------------------------------------------------
+
+    def test_ordering_por_las_lineas_no_repite_polizas(self):
+        for lineas in (0, 2, 3):
+            self._poliza(lineas)
+        for orden in ("poliza_detalles", "-poliza_detalles", "poliza_detalles__cargo"):
+            with self.subTest(orden):
+                ids = self._ids(self.client_a.get(POLIZAS_URL, {"ordering": orden}))
+                self.assertEqual(len(ids), 3)
+                self.assertEqual(len(set(ids)), 3)
+
+    def test_los_demas_campos_de_ordering_siguen_funcionando(self):
+        a = self._poliza(2)
+        b = self._poliza(2)
+        Poliza.objects.filter(pk=a.pk).update(concepto="B")
+        Poliza.objects.filter(pk=b.pk).update(concepto="A")
+        self.assertEqual(self._ids(self.client_a.get(POLIZAS_URL, {"ordering": "concepto"})), [b.pk, a.pk])
+        self.assertEqual(self._ids(self.client_a.get(POLIZAS_URL, {"ordering": "-concepto"})), [a.pk, b.pk])
+
+    def test_ningun_listado_de_finanzas_ordena_por_sus_lineas(self):
+        """La regla vive en la base: cobros, pagos y notas de crédito tampoco aceptan sus líneas."""
+        from finanzas.api.views import (
+            CobroViewSet, FacturaProveedorViewSet, NotaCreditoViewSet, PagoViewSet, PolizaViewSet,
+        )
+        for viewset, campo in ((CobroViewSet, "cobro_detalles"), (PagoViewSet, "pago_detalles"),
+                               (NotaCreditoViewSet, "nota_credito_detalles"), (PolizaViewSet, "poliza_detalles"),
+                               (FacturaProveedorViewSet, "factura_proveedor_detalles")):
+            with self.subTest(viewset.__name__):
+                from rest_framework.request import Request
+                from rest_framework.test import APIRequestFactory, force_authenticate
+
+                peticion = APIRequestFactory().get("/")
+                force_authenticate(peticion, user=self.a["usuario"])
+                vista = viewset()
+                vista.action, vista.format_kwarg = "list", None
+                vista.request = Request(peticion)
+                vista.request.user = self.a["usuario"]
+                campos = vista.ordering_fields
+                self.assertTrue(campos)
+                self.assertFalse([c for c in campos if c.split("__")[0] == campo], campos)
+
+    # -- #1566 ----------------------------------------------------------------
+
+    def test_ligero_conserva_totales_y_quita_las_lineas(self):
+        cuadrada = self._poliza(2)
+        descuadrada = self._poliza(3)
+        vacia = self._poliza(0)
+        completo = {p["id"]: p for p in self.client_a.get(POLIZAS_URL).data}
+
+        resp = self.client_a.get(POLIZAS_URL, {"ligero": "1"})
+
+        self.assertEqual(resp.status_code, 200, resp.data)
+        ligero = {p["id"]: p for p in resp.data}
+        self.assertEqual(set(ligero), {cuadrada.pk, descuadrada.pk, vacia.pk})
+        for pk, fila in ligero.items():
+            self.assertNotIn("poliza_detalles", fila)
+            esperado = {k: v for k, v in completo[pk].items() if k != "poliza_detalles"}
+            self.assertEqual({k: v for k, v in fila.items() if k != "tiene_documentos_ligados"}, esperado)
+        self.assertEqual((ligero[descuadrada.pk]["total_cargos"], ligero[descuadrada.pk]["total_abonos"]),
+                         ("100.00", "50.00"))
+        self.assertFalse(ligero[descuadrada.pk]["cuadre_correcto"])
+        self.assertEqual(ligero[vacia.pk]["total_cargos"], "0.00")
+
+    def test_ligero_indica_documentos_ligados(self):
+        factura = Factura.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], cliente=self.a["cliente"], moneda=self.moneda)
+        con = self._poliza(2, factura=factura)
+        sin = self._poliza(2)
+
+        filas = {p["id"]: p for p in self.client_a.get(POLIZAS_URL, {"ligero": "true"}).data}
+
+        self.assertIs(filas[con.pk]["tiene_documentos_ligados"], True)
+        self.assertIs(filas[sin.pk]["tiene_documentos_ligados"], False)
+
+    def test_ligero_invalido_responde_400_y_sin_ligero_no_cambia(self):
+        poliza = self._poliza(2)
+        self.assertEqual(self.client_a.get(POLIZAS_URL, {"ligero": "talvez"}).status_code, 400)
+        fila = self.client_a.get(POLIZAS_URL).data[0]
+        self.assertEqual(len(fila["poliza_detalles"]), 2)
+        self.assertNotIn("tiene_documentos_ligados", fila)
+        detalle = self.client_a.get(f"{POLIZAS_URL}{poliza.pk}/", {"ligero": "1"}).data
+        self.assertEqual(len(detalle["poliza_detalles"]), 2)
+
+    def test_ligero_con_consultas_fijas_y_sin_leer_lineas(self):
+        self.client_a.get(POLIZAS_URL, {"ligero": "1"})  # calienta sesión y permisos
+
+        def consultas():
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(self.client_a.get(POLIZAS_URL, {"ligero": "1"}).status_code, 200)
+            return ctx
+
+        for _ in range(2):
+            self._poliza(2)
+        pocas = consultas()
+        for _ in range(8):
+            self._poliza(4)
+        muchas = consultas()
+        self.assertEqual(len(pocas), len(muchas))
+        self.assertFalse([q for q in muchas.captured_queries if q["sql"].lstrip().startswith('SELECT "poliza_detalle"')])
+
+
 class F2PolizaDeFacturaTests(MotorPolizasBase):
     """La factura de venta contabiliza con el motor: Clientes / Ventas / IVA."""
 

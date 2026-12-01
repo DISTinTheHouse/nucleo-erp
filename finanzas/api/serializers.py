@@ -1727,6 +1727,25 @@ class PolizaLecturaSerializer(PolizaSerializer):
         return folios.get((obj.empresa_id, obj.origen_tipo, obj.origen_id))
 
 
+class PolizaLigeraSerializer(PolizaLecturaSerializer):
+    """``GET /polizas/?ligero=1`` (#1566): la lectura sin ``poliza_detalles``. Los totales
+    salen de ``suma_cargos``/``suma_abonos`` y ``tiene_documentos_ligados`` (si alguna línea
+    tiene factura, factura de proveedor, pago, cobro o movimiento bancario), que anota
+    ``PolizaViewSet``."""
+
+    poliza_detalles = None  # quita el campo heredado
+    tiene_documentos_ligados = serializers.SerializerMethodField()
+
+    def _sumas(self, obj):
+        return (
+            Decimal(obj.suma_cargos).quantize(Decimal("0.01")),
+            Decimal(obj.suma_abonos).quantize(Decimal("0.01")),
+        )
+
+    def get_tiene_documentos_ligados(self, obj) -> bool:
+        return obj.tiene_documentos_ligados
+
+
 class FacturaProveedorDetalleLecturaSerializer(FacturaProveedorDetalleSerializer):
     # Convención de los renglones de compras.
     # Línea de maquila sin producto (SM de OB/OR): ``null`` y el texto en ``descripcion``.
