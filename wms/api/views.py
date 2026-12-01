@@ -61,6 +61,7 @@ from nucleo.listados import PaginacionOpcionalLimitOffset
 from nucleo.permisos import (
     CODIGO_WMS_ENVIO_ALTA,
     CODIGO_WMS_PACKING_ALTA,
+    CODIGO_WMS_PICKING_ALTA,
     CODIGOS_PEDIDO_NEUTRO,
     CODIGOS_WMS_ENVIO,
     CODIGOS_WMS_PACKING,
@@ -204,7 +205,11 @@ class PickingViewSet(_ReleerAltaMixin, mixins.RetrieveModelMixin, mixins.ListMod
 
     EC-921 (modo servidor del listado): ``?estado=``, ``?prioridad=``, ``?search=`` y
     ``?ordering=`` (``wms/api/pickings_listado.py``), y ``kpis/`` con los mismos
-    filtros. Sin parámetros, la misma respuesta de siempre."""
+    filtros. Sin parámetros, la misma respuesta de siempre.
+
+    EC-987: el alta y su ``onboarding/`` (GET y POST) piden ``C-WMS-PICKING``, como
+    ``trasladar/``; ``selector/``, ``C-WMS-PACKING``. El resto de las lecturas no pide
+    código."""
 
     queryset = Picking.objects.all()
     serializer_class = PickingSerializer
@@ -387,6 +392,7 @@ class PickingViewSet(_ReleerAltaMixin, mixins.RetrieveModelMixin, mixins.ListMod
     @extend_schema(methods=["GET"], parameters=[_parametro_vista_detalle("pedido", "los catálogos del paso 1")])
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
+        _exigir_codigo(request, CODIGO_WMS_PICKING_ALTA)
         if request.method in SAFE_METHODS:  # HEAD también llega aquí: es lectura
             pedido_id = request.query_params.get("pedido") or request.query_params.get("pedido_id")
             almacen_origen_id = request.query_params.get("almacen_origen") or request.query_params.get("almacen_origen_id")
@@ -437,6 +443,7 @@ class PickingViewSet(_ReleerAltaMixin, mixins.RetrieveModelMixin, mixins.ListMod
         return Response(PickingSerializer(self.get_queryset().get(pk=picking.pk)).data)
 
     def create(self, request):
+        _exigir_codigo(request, CODIGO_WMS_PICKING_ALTA)
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         picking, ordenes_trabajo = PickingService.handle_store(serializer.validated_data, request.user)

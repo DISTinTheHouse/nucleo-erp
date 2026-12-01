@@ -1926,6 +1926,7 @@ class OnboardingAlmacenSugeridoTests(TestCase):
             username="norte645@example.com", email="norte645@example.com",
             empresa=self.empresa, sucursal_default=self.norte,
         )
+        _conceder_codigos(operador, "C-WMS-PICKING")  # EC-987
         self.api.force_authenticate(operador)
         (pedido,) = self._get()["pedidos"]
         self.assertEqual(pedido["id"], self.pedido_norte.pk)
@@ -6727,17 +6728,18 @@ class AltaPackingsDespachosEC986Tests(_SurtidoPorEmpacarTestCase):
 
     def test_head_en_onboarding_es_lectura(self):
         """DRF manda ``HEAD`` al handler del GET: nunca entra a la rama del alta, ni con
-        un body válido. En packing y despacho pide el mismo código que el GET."""
+        un body válido. Pide el mismo código que el GET (picking desde EC-987)."""
         casos = [(url, codigo, body) for url, codigo, body in self._casos() if url.endswith("onboarding/")]
-        con_codigos = _api_de(self._usuario("head-alta", "C-WMS-PACKING", "C-WMS-ENVIO"))
+        con_codigos = _api_de(self._usuario("head-alta", "C-WMS-PACKING", "C-WMS-ENVIO", "C-WMS-PICKING"))
         sin_codigos = _api_de(self._usuario("head-sin", "R-WMS-PACKING", "R-WMS-ENVIO"))
         antes = self._escrito()
-        for url, codigo, body in [*casos, (f"{self.BASE}/pickings/onboarding/", None, {})]:
+        for url, codigo, body in [*casos, (f"{self.BASE}/pickings/onboarding/", "C-WMS-PICKING", {})]:
             with self.subTest(url=url):
                 self.assertEqual(con_codigos.head(url).status_code, 200)
                 resp = con_codigos.generic("HEAD", url, json.dumps(body), content_type="application/json")
                 self.assertEqual(resp.status_code, 200)
-                self.assertEqual(sin_codigos.head(url).status_code, 403 if codigo else 200)
+                self._assert_403(sin_codigos.get(url), codigo)
+                self.assertEqual(sin_codigos.head(url).status_code, 403)
         self.assertEqual(self._escrito(), antes)
 
     def test_admin_y_superusuario_dan_de_alta_sin_codigo(self):
@@ -8436,3 +8438,113 @@ class SelectoresEC987Tests(_OnboardingsEC987Fixture):
             picking, (a,) = self._crear_picking(f"EXTRA-{n}", 2)
             self._crear_packing(f"EMB-EXTRA-{n}", picking, (a, 1))
         medir()
+
+
+class AltaPickingPermisoEC987Tests(_OnboardingsEC987Fixture):
+    """El alta de picking mueve inventario: su ``onboarding/`` (GET, HEAD y POST) y el
+    POST del listado piden ``C-WMS-PICKING``. El código no amplía el alcance."""
+
+    def setUp(self):
+        super().setUp()
+        self.url = f"{self.PICKINGS}onboarding/"
+        self.altas = (self.PICKINGS, self.url)
+        self.por_surtir = self._pedido_por_surtir("P-PERM")
+
+    def _usuario(self, nombre, *claves, **extra):
+        return _usuario_wms(self.empresa, self.sucursal, f"pick-{nombre}", *claves, **extra)
+
+    def _body(self):
+        from ventas.models import PedidoDetalleTalla
+
+        talla = PedidoDetalleTalla.objects.get(pedido_detalle__pedido=self.por_surtir)
+        return {
+            "pedido": self.por_surtir.pk, "almacen": self.origen.pk, "almacen_destino": self.destino.pk,
+            "operador": self.usuario.pk,
+            "picking_detalle": [{"pedido_detalle_talla": talla.pk, "cantidad_asignada": "1"}],
+        }
+
+    @staticmethod
+    def _escrito():
+        """Lo que escribe el alta, inventario incluido."""
+        from inventarios.models import Existencia, MovimientoInventario
+        from wms.models import Picking, PickingDetalle, Transferencia
+
+        modelos = (Picking, PickingDetalle, Transferencia, MovimientoInventario)
+        return [m.objects.count() for m in modelos], sorted(Existencia.objects.values_list("pk", "cantidad"))
+
+    def _assert_403(self, resp):
+        self.assertEqual(resp.status_code, 403, resp.content)
+        self.assertEqual(resp.json(), {"detail": "No tienes permiso para esta acción (C-WMS-PICKING)."})
+
+    def test_con_el_codigo_lee_y_da_de_alta(self):
+        api = _api_de(self._usuario("con", "C-WMS-PICKING"))
+        self.assertEqual(api.get(self.url).status_code, 200)
+        self.assertEqual(api.head(self.url).status_code, 200)
+        for url in self.altas:
+            with self.subTest(url=url):
+                resp = api.post(url, self._body(), format="json")
+                self.assertEqual(resp.status_code, 201, resp.content)
+
+    def test_admin_y_superusuario_no_necesitan_el_codigo(self):
+        for extra in ({"is_admin_empresa": True}, {"is_superuser": True}):
+            api = _api_de(self._usuario(next(iter(extra)), **extra))
+            with self.subTest(**extra):
+                self.assertEqual(api.get(self.url).status_code, 200)
+                for url in self.altas:
+                    resp = api.post(url, self._body(), format="json")
+                    self.assertEqual(resp.status_code, 201, resp.content)
+
+    def test_sin_el_codigo_es_403_y_no_escribe_nada(self):
+        """Con un body válido o vacío: el permiso se revisa antes de leerlo."""
+        otros = ("R-WMS", "R-WMS-PICKING", "C-WMS-PACKING", "C-WMS-ENVIO", "WMS-CANCELAR")
+        antes = self._escrito()
+        for api in (_api_de(self._usuario("sin")), _api_de(self._usuario("otros", *otros))):
+            self._assert_403(api.get(self.url))
+            self._assert_403(api.get(self.url, {"pedido": "abc"}))
+            self.assertEqual(api.head(self.url).status_code, 403)
+            for url in self.altas:
+                for body in (self._body(), {}):
+                    with self.subTest(url=url, body=bool(body)):
+                        self._assert_403(api.post(url, body, format="json"))
+        self.assertEqual(self._escrito(), antes)
+
+    def test_deny_gana_y_el_codigo_de_otra_empresa_no_cuenta(self):
+        from seguridad.models import Permiso, UsuarioPermiso
+
+        # ``_conceder_codigos`` da un GRANT; el DENY del mismo permiso va en otra fila.
+        negado = self._usuario("deny", "C-WMS-PICKING")
+        UsuarioPermiso.objects.create(
+            usuario=negado, permiso=Permiso.objects.get(clave="C-WMS-PICKING"),
+            tipo=UsuarioPermiso.TIPO_DENY, empresa=self.empresa,
+        )
+        ajeno = self._usuario("ajeno", "C-WMS-PICKING")
+        ajeno.overrides_permisos.update(empresa=Empresa.objects.create(codigo="ec987-p", razon_social="Otra SA"))
+        for user in (negado, ajeno):
+            api = _api_de(user)
+            with self.subTest(user=user.username):
+                self._assert_403(api.get(self.url))
+                for url in self.altas:
+                    self._assert_403(api.post(url, self._body(), format="json"))
+
+    def test_el_codigo_no_abre_otra_empresa_ni_otra_sucursal(self):
+        otra = Empresa.objects.create(codigo="ec987-q", razon_social="Otra SA")
+        matriz_b = Sucursal.objects.create(empresa=otra, codigo="MTB", nombre="Matriz B")
+        norte = Sucursal.objects.create(empresa=self.empresa, codigo="NTE", nombre="Norte")
+        antes = self._escrito()
+        for user in (
+            _usuario_wms(otra, matriz_b, "pick-b", "C-WMS-PICKING"),
+            _usuario_wms(self.empresa, norte, "pick-n", "C-WMS-PICKING"),
+        ):
+            api = _api_de(user)
+            with self.subTest(user=user.username):
+                self.assertEqual(api.get(self.url).json()["pedidos"], [])
+                self.assertEqual(api.get(self.url, {"pedido": self.por_surtir.pk}).status_code, 400)
+                for url in self.altas:
+                    self.assertEqual(api.post(url, self._body(), format="json").status_code, 400)
+        self.assertEqual(self._escrito(), antes)
+
+    def test_las_demas_lecturas_siguen_sin_codigo(self):
+        api = _api_de(self._usuario("lecturas"))
+        for url in (self.PICKINGS, f"{self.PICKINGS}{self.picking.pk}/", f"{self.PICKINGS}kpis/"):
+            with self.subTest(url=url):
+                self.assertEqual(api.get(url).status_code, 200)
