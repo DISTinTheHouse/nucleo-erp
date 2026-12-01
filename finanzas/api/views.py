@@ -142,7 +142,7 @@ from finanzas.scope import (
     sucursales_visibles,
 )
 from finanzas.utils.folios import generate_factura_folio
-from nucleo.kpis import entero_estricto
+from nucleo.kpis import entero_estricto, vacio
 from nucleo.models import Moneda, Sucursal
 
 PERMISO_CANCELAR_FACTURA = 'E-FIN-FACTURAS'
@@ -191,8 +191,7 @@ def _exigir_rango(fecha_inicio, fecha_fin):
 def _cliente_param(qp):
     """Id de ``?cliente=`` o, si va vacío, de ``?cliente_id=``; los dos vacíos → ``None``;
     inválido → 400 con la clave ``cliente`` (EC-1016)."""
-    cliente_id = entero_estricto(qp.get("cliente"), "cliente")
-    return entero_estricto(qp.get("cliente_id"), "cliente") if cliente_id is None else cliente_id
+    return _id_param(qp, FILTROS_ID["cliente"])
 
 
 def _periodo_param(qp):
@@ -468,27 +467,41 @@ _DESTROY_CON_MOTIVO = extend_schema(parameters=[OpenApiParameter(
 )])
 
 
-#: Filtros por id del módulo: un valor no numérico respondía 500 (``ValueError`` de
-#: Django al filtrar). Cada grupo es ``(principal, *alias)``: como ``_cliente_param``
-#: (EC-1016), vale el primero que no venga vacío y el 400 sale con la clave principal
-#: (#1517).
-FILTROS_ID = (
+#: Filtros por id del módulo: ``principal -> (principal, *alias)``. Como ``_cliente_param``
+#: (EC-1016), vale el primero que no venga vacío (los espacios cuentan como vacío) y el 400
+#: sale con la clave principal (#1517). Un no numérico respondía 500 (``ValueError`` de Django).
+FILTROS_ID = {grupo[0]: grupo for grupo in (
     ("cliente", "cliente_id"), ("proveedor", "proveedor_id"), ("moneda", "moneda_id"),
     ("factura", "factura_id"), ("pedido", "pedido_id"), ("oc", "orden_compra", "orden_compra_id"),
     ("recepcion", "recepcion_id"), ("salida_maquila",), ("origen_id",), ("sucursal", "sucursal_id"),
     ("centro_costo", "centro_costo_id"), ("cuenta_bancaria", "cuenta_bancaria_id"), ("cobro", "cobro_id"),
     ("pago", "pago_id"), ("cuenta_por_cobrar", "cxc"), ("cuenta_por_pagar", "cxp"),
-    ("factura_proveedor", "factura_proveedor_id"),
-)
+    ("factura_proveedor", "factura_proveedor_id"), ("banco", "banco_id"),
+)}
+
+
+def _id_param(qp, grupo, clave=None):
+    """Id del primer parámetro de ``grupo`` que no venga vacío ni con solo espacios;
+    todos vacíos → ``None``; inválido → 400 con la clave ``clave`` (por omisión, ``grupo[0]``)."""
+    valor = next((qp.get(n) for n in grupo if not vacio(qp.get(n))), None)
+    return entero_estricto(valor, clave or grupo[0])
 
 
 class FiltrosIdComo400Mixin:
+    """Cada viewset declara en ``filtros_id`` los filtros por id que aplica (claves de
+    ``FILTROS_ID``): solo esos se validan (#1555: validar uno que no filtra hacía creer
+    que funcionaba) y ``id_filtro`` regresa el mismo valor que se validó (#1554: con
+    ``qp.get(a) or qp.get(b)``, ``" "`` llegaba al filtro y respondía 500)."""
+
+    filtros_id = ()
+
     def initial(self, request, *args, **kwargs):
         super().initial(request, *args, **kwargs)
-        qp = request.query_params
-        for grupo in FILTROS_ID:
-            valor = next((qp.get(n) for n in grupo if (qp.get(n) or "").strip()), None)
-            entero_estricto(valor, grupo[0])
+        for nombre in self.filtros_id:
+            self.id_filtro(nombre)
+
+    def id_filtro(self, nombre):
+        return _id_param(self.request.query_params, FILTROS_ID[nombre])
 
 
 class DetalleSinFiltrosDeListadoMixin:
@@ -607,6 +620,7 @@ ClienteViewSet = ClienteViewSetContabilidad
 
 
 class CuentaPorCobrarViewSet(FinanzasBaseViewSet):
+    filtros_id = ("cliente", "moneda", "factura")
     codigo_lectura_seccion = "R-CONTABILIDAD-CXC"  # EC-746
     serializer_class = CuentaPorCobrarSerializer
     # Sin POST: una CxC nace de la factura (``uq_cxc_factura``). El alta manual daba
@@ -661,8 +675,8 @@ class CuentaPorCobrarViewSet(FinanzasBaseViewSet):
         saldo_pendiente = qp.get('saldo_pendiente')
         vencidas = qp.get('vencidas')
         folio = (qp.get('folio') or "").strip()
-        moneda = qp.get('moneda') or qp.get('moneda_id')
-        factura_id = qp.get('factura') or qp.get('factura_id')
+        moneda = self.id_filtro("moneda")
+        factura_id = self.id_filtro("factura")
 
         if cliente_id is not None:
             qs = qs.filter(cliente_id=cliente_id)
@@ -689,6 +703,7 @@ class CuentaPorCobrarViewSet(FinanzasBaseViewSet):
 
 
 class FacturaViewSet(FinanzasBaseViewSet):
+    filtros_id = ("cliente", "moneda", "pedido")
     # EC-746. Incluye ``desglose``, que trae la cobranza (CxC) y las notas de crédito
     # de la factura: son su seguimiento, no la sección de CxC.
     codigo_lectura_seccion = "R-CONTABILIDAD-FACTURACION"
@@ -768,8 +783,8 @@ class FacturaViewSet(FinanzasBaseViewSet):
         cliente_id = _cliente_param(qp)
         estatus = (qp.get('estatus') or '').strip()
         folio = (qp.get('folio') or '').strip()
-        moneda = qp.get('moneda') or qp.get('moneda_id')
-        pedido = qp.get('pedido') or qp.get('pedido_id')
+        moneda = self.id_filtro("moneda")
+        pedido = self.id_filtro("pedido")
         saldo_pendiente = qp.get('saldo_pendiente')
         if cliente_id is not None:
             qs = qs.filter(cliente_id=cliente_id)
@@ -1501,6 +1516,7 @@ class LecturaConDatosPdfMixin:
     ),
 ))
 class PolizaViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
+    filtros_id = ("sucursal", "centro_costo", "origen_id")
     queryset = Poliza.objects.all()
     serializer_class = PolizaSerializer
     serializer_lectura = PolizaLecturaSerializer
@@ -1554,8 +1570,8 @@ class PolizaViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         tipo = (qp.get("tipo") or "").strip()
         estatus = (qp.get("estatus") or "").strip()
         folio = (qp.get("folio") or "").strip()
-        sucursal = qp.get("sucursal") or qp.get("sucursal_id")
-        centro_costo = qp.get("centro_costo") or qp.get("centro_costo_id")
+        sucursal = self.id_filtro("sucursal")
+        centro_costo = self.id_filtro("centro_costo")
         if tipo:
             qs = qs.filter(tipo=tipo)
         if estatus:
@@ -1568,7 +1584,7 @@ class PolizaViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
             qs = qs.filter(centro_costo_id=centro_costo)
         # Rastro de un documento: sus pólizas, con la contrapóliza si se canceló.
         origen_tipo = (qp.get("origen_tipo") or "").strip()
-        origen_id = qp.get("origen_id")
+        origen_id = self.id_filtro("origen_id")
         if origen_tipo:
             qs = qs.filter(origen_tipo=origen_tipo)
         if origen_id:
@@ -1691,6 +1707,7 @@ def _vacio_como_nulo(value):
     ),
 ))
 class FacturaProveedorViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
+    filtros_id = ("proveedor", "moneda", "oc", "recepcion", "salida_maquila")
     queryset = FacturaProveedor.objects.all()
     serializer_class = FacturaProveedorSerializer
     serializer_lectura = FacturaProveedorLecturaSerializer
@@ -1755,17 +1772,15 @@ class FacturaProveedorViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         if not empresa:
             return qs.none()
         qs = qs.filter(empresa=empresa)
-        proveedor = qp.get("proveedor") or qp.get("proveedor_id")
+        proveedor = self.id_filtro("proveedor")
         estatus = (qp.get("estatus") or "").strip()
         folio = (qp.get("folio") or "").strip()
-        moneda = qp.get("moneda") or qp.get("moneda_id")
-        oc = qp.get("oc") or qp.get("orden_compra") or qp.get("orden_compra_id")
-        recepcion = qp.get("recepcion") or qp.get("recepcion_id")
-        salida_maquila = qp.get("salida_maquila")
+        moneda = self.id_filtro("moneda")
+        oc = self.id_filtro("oc")
+        recepcion = self.id_filtro("recepcion")
+        salida_maquila = self.id_filtro("salida_maquila")
         if salida_maquila:
-            if not str(salida_maquila).isdecimal():
-                raise ValidationError({"salida_maquila": ["Debe ser un número entero."]})
-            qs = qs.filter(salida_maquila_id=int(salida_maquila))
+            qs = qs.filter(salida_maquila_id=salida_maquila)
         if proveedor:
             qs = qs.filter(proveedor_id=proveedor)
         if estatus:
@@ -2055,6 +2070,7 @@ class BancoViewSet(FinanzasBaseViewSet):
 
 
 class CuentaBancariaViewSet(FinanzasBaseViewSet):
+    filtros_id = ("banco", "moneda")
     queryset = CuentaBancaria.objects.all()
     serializer_class = CuentaBancariaSerializer
 
@@ -2066,8 +2082,8 @@ class CuentaBancariaViewSet(FinanzasBaseViewSet):
             return qs.none()
         qs = qs.filter(empresa=empresa)
         qp = self.request.query_params
-        banco = qp.get("banco") or qp.get("banco_id")
-        moneda = qp.get("moneda") or qp.get("moneda_id")
+        banco = self.id_filtro("banco")
+        moneda = self.id_filtro("moneda")
         alias = (qp.get("alias") or "").strip()
         numero = (qp.get("numero_cuenta") or qp.get("numero") or "").strip()
         activo = qp.get("activo")
@@ -2111,6 +2127,7 @@ class CuentaBancariaViewSet(FinanzasBaseViewSet):
 
 @extend_schema_view(destroy=_DESTROY_CON_MOTIVO)  # #1399
 class CuentaPorPagarViewSet(FinanzasBaseViewSet):
+    filtros_id = ("proveedor", "moneda", "factura_proveedor")
     queryset = CuentaPorPagar.objects.all()
     serializer_class = CuentaPorPagarSerializer
 
@@ -2131,13 +2148,13 @@ class CuentaPorPagarViewSet(FinanzasBaseViewSet):
             qs = qs.select_related(
                 "proveedor", "factura_proveedor__moneda", "factura_proveedor__oc__usuario", "cancelado_por",
             ).defer("factura_proveedor__pdf_adjunto")
-        proveedor = qp.get("proveedor") or qp.get("proveedor_id")
+        proveedor = self.id_filtro("proveedor")
         estatus = (qp.get("estatus") or "").strip()
         saldo_pendiente = qp.get("saldo_pendiente")
         vencidas = qp.get("vencidas")
         folio = (qp.get("folio") or "").strip()
-        moneda = qp.get("moneda") or qp.get("moneda_id")
-        factura_proveedor = qp.get("factura_proveedor") or qp.get("factura_proveedor_id")
+        moneda = self.id_filtro("moneda")
+        factura_proveedor = self.id_filtro("factura_proveedor")
         if proveedor:
             qs = qs.filter(proveedor_id=proveedor)
         if estatus:
@@ -2320,6 +2337,7 @@ def _validar_transicion_estatus_cobro_pago(Estatus, anterior, nuevo, documento):
 
 @extend_schema_view(destroy=_DESTROY_CON_MOTIVO)  # #1399
 class CobroViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
+    filtros_id = ("cliente", "cuenta_bancaria", "sucursal", "moneda", "factura", "cuenta_por_cobrar")
     codigo_lectura_seccion = "R-CONTABILIDAD-CXC"  # EC-746: CxC y Cobros son una sección
     queryset = Cobro.objects.all()
     serializer_class = CobroSerializer
@@ -2348,10 +2366,10 @@ class CobroViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
                 Prefetch("cobro_detalles", queryset=CobroDetalle.objects.select_related("cxc__factura"))
             )
         qp = self.request.query_params
-        cliente = qp.get("cliente") or qp.get("cliente_id")
+        cliente = self.id_filtro("cliente")
         metodo_pago = (qp.get("metodo_pago") or "").strip()
         estatus = (qp.get("estatus") or "").strip()
-        cuenta_bancaria = qp.get("cuenta_bancaria") or qp.get("cuenta_bancaria_id")
+        cuenta_bancaria = self.id_filtro("cuenta_bancaria")
         referencia = (qp.get("referencia_operacion") or qp.get("referencia") or "").strip()
         if cliente:
             qs = qs.filter(cliente_id=cliente)
@@ -2361,6 +2379,21 @@ class CobroViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
             qs = qs.filter(estatus=estatus)
         if cuenta_bancaria:
             qs = qs.filter(cuenta_bancaria_id=cuenta_bancaria)
+        # #1555: se validaban pero no filtraban. Sucursal del cobro (dentro del alcance
+        # de ``_cobros_visibles``); moneda guardada del cobro o, sin ella, la de su cuenta
+        # (#1552); factura y CxC por ``EXISTS`` sobre las líneas: sin repetir cobros.
+        sucursal = self.id_filtro("sucursal")
+        moneda = self.id_filtro("moneda")
+        factura = self.id_filtro("factura")
+        cxc = self.id_filtro("cuenta_por_cobrar")
+        if sucursal:
+            qs = qs.filter(sucursal_id=sucursal)
+        if moneda:
+            qs = qs.filter(Q(moneda_id=moneda) | Q(moneda__isnull=True, cuenta_bancaria__moneda_id=moneda))
+        if factura:
+            qs = qs.filter(Exists(CobroDetalle.objects.filter(cobro=OuterRef("pk"), cxc__factura_id=factura)))
+        if cxc:
+            qs = qs.filter(Exists(CobroDetalle.objects.filter(cobro=OuterRef("pk"), cxc_id=cxc)))
         if referencia:
             qs = qs.filter(
                 Q(referencia_operacion__icontains=referencia) | Q(referencia__icontains=referencia)
@@ -2599,6 +2632,7 @@ class CobroViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
 
 @extend_schema_view(destroy=_DESTROY_CON_MOTIVO)  # #1399
 class PagoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
+    filtros_id = ("proveedor", "cuenta_bancaria")
     queryset = Pago.objects.all()
     serializer_class = PagoSerializer
     serializer_lectura = PagoLecturaSerializer
@@ -2620,10 +2654,10 @@ class PagoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
             qs = qs.select_related("proveedor", "cuenta_bancaria__moneda", "sucursal", "cancelado_por").prefetch_related(
                 Prefetch("pago_detalles", queryset=PagoDetalle.objects.select_related("cxp__factura_proveedor"))
             )
-        proveedor = qp.get("proveedor") or qp.get("proveedor_id")
+        proveedor = self.id_filtro("proveedor")
         metodo_pago = (qp.get("metodo_pago") or "").strip()
         estatus = (qp.get("estatus") or "").strip()
-        cuenta_bancaria = qp.get("cuenta_bancaria") or qp.get("cuenta_bancaria_id")
+        cuenta_bancaria = self.id_filtro("cuenta_bancaria")
         referencia = (qp.get("referencia_operacion") or qp.get("referencia") or "").strip()
         if proveedor:
             qs = qs.filter(proveedor_id=proveedor)
@@ -2722,6 +2756,7 @@ class PagoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
 
 @extend_schema_view(destroy=_DESTROY_CON_MOTIVO)  # #1399
 class MovimientoBancarioViewSet(FinanzasBaseViewSet):
+    filtros_id = ("cuenta_bancaria", "cobro", "pago")
     queryset = MovimientoBancario.objects.all()
     serializer_class = MovimientoBancarioSerializer
 
@@ -2734,14 +2769,14 @@ class MovimientoBancarioViewSet(FinanzasBaseViewSet):
             return MovimientoBancario.objects.none()
         # EC-971: ``cancelado_por`` para ``cancelado_por_nombre``, sin consulta por fila.
         qs = qs.filter(cuenta_bancaria__empresa=empresa).select_related("cuenta_bancaria", "cancelado_por")
-        cuenta_bancaria = qp.get("cuenta_bancaria") or qp.get("cuenta_bancaria_id")
+        cuenta_bancaria = self.id_filtro("cuenta_bancaria")
         tipo_movimiento = (qp.get("tipo_movimiento") or "").strip()
         estatus = (qp.get("estatus") or "").strip()
         origen = (qp.get("origen") or "").strip()
         concepto = (qp.get("concepto") or "").strip()
         referencia = (qp.get("referencia") or "").strip()
-        cobro = qp.get("cobro") or qp.get("cobro_id")
-        pago = qp.get("pago") or qp.get("pago_id")
+        cobro = self.id_filtro("cobro")
+        pago = self.id_filtro("pago")
         if cuenta_bancaria:
             qs = qs.filter(cuenta_bancaria_id=cuenta_bancaria)
         if tipo_movimiento:
@@ -2814,6 +2849,7 @@ class MovimientoBancarioViewSet(FinanzasBaseViewSet):
 
 
 class ConciliacionBancariaViewSet(FinanzasBaseViewSet):
+    filtros_id = ("cuenta_bancaria",)
     queryset = ConciliacionBancaria.objects.all()
     serializer_class = ConciliacionBancariaSerializer
 
@@ -2831,7 +2867,7 @@ class ConciliacionBancariaViewSet(FinanzasBaseViewSet):
             "cuenta_bancaria", "cancelado_por"
         )
         qp = self.request.query_params
-        cuenta_bancaria = qp.get("cuenta_bancaria") or qp.get("cuenta_bancaria_id")
+        cuenta_bancaria = self.id_filtro("cuenta_bancaria")
         estatus = (qp.get("estatus") or "").strip()
         if cuenta_bancaria:
             qs = qs.filter(cuenta_bancaria_id=cuenta_bancaria)
@@ -2974,6 +3010,7 @@ class TimbradoNotaCreditoFallido(ValidationError):
 
 
 class NotaCreditoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
+    filtros_id = ("cliente", "factura")
     queryset = NotaCredito.objects.all()
     serializer_class = NotaCreditoSerializer
     serializer_lectura = NotaCreditoLecturaSerializer
@@ -3018,7 +3055,7 @@ class NotaCreditoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
             )
         estatus = (qp.get("estatus") or "").strip()
         folio = (qp.get("folio") or "").strip()
-        factura = qp.get("factura") or qp.get("factura_id")
+        factura = self.id_filtro("factura")
         motivo = (qp.get("motivo") or "").strip()
         if cliente_id is not None:
             qs = qs.filter(cliente_id=cliente_id)
@@ -3231,6 +3268,7 @@ class NotaCreditoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
 
 
 class AlertaMoraViewSet(FinanzasBaseReadOnlyViewSet):
+    filtros_id = ("cuenta_por_cobrar", "cuenta_por_pagar")
     queryset = AlertaMora.objects.all()
     serializer_class = AlertaMoraSerializer
 
@@ -3247,8 +3285,8 @@ class AlertaMoraViewSet(FinanzasBaseReadOnlyViewSet):
         qp = self.request.query_params
         tipo_cuenta = (qp.get("tipo_cuenta") or "").strip()
         nivel = (qp.get("nivel") or "").strip()
-        cxc = qp.get("cuenta_por_cobrar") or qp.get("cxc")
-        cxp = qp.get("cuenta_por_pagar") or qp.get("cxp")
+        cxc = self.id_filtro("cuenta_por_cobrar")
+        cxp = self.id_filtro("cuenta_por_pagar")
         notificado = qp.get("notificado")
         if tipo_cuenta:
             qs = qs.filter(tipo_cuenta=tipo_cuenta)
@@ -3282,7 +3320,7 @@ class DashboardFinancieroViewSet(FinanzasBaseSimpleViewSet):
         # Los parámetros se validan como en el resumen de cobros, antes de mirar la
         # empresa: mal formados o rango invertido → 400 también sin empresa (EC-849).
         fecha_inicio, fecha_fin = _periodo_param(qp)
-        moneda = entero_estricto(qp.get("moneda") or qp.get("moneda_id"), "moneda_id")
+        moneda = _id_param(qp, FILTROS_ID["moneda"], "moneda_id")
         # La empresa activa, superusuario incluido (EC-798); ``?empresa_id=`` no se lee.
         # Sin empresa, 200 con la forma de siempre en cero (EC-849), igual que el resumen
         # de cobros: el servicio no consulta nada para ``None``.

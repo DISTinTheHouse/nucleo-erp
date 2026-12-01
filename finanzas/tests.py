@@ -14850,6 +14850,111 @@ class DiferenciaCambiariaCobroTests(SimpleTestCase):
                 self.assertEqual(set(lineas), {"BANCO", ConceptoContable.CLIENTES})
 
 
+class FiltrosIdEC1005Tests(FinanzasBase):
+    """#1554: un id con solo espacios cuenta como vacío (alias incluido) y ``?banco=`` se
+    valida; #1555: cobros filtra de verdad por sucursal, moneda, factura y CxC."""
+
+    def setUp(self):
+        self.client_a = self._client(self.a["usuario"])
+        self.cuenta = self._crear_cuenta_bancaria(self.a["empresa"])
+
+    def _ids(self, url, params):
+        resp = self.client_a.get(url, params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        data = resp.data["results"] if isinstance(resp.data, dict) and "results" in resp.data else resp.data
+        return sorted(f["id"] for f in data)
+
+    def _cxc(self, folio):
+        factura = Factura.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], cliente=self.a["cliente"],
+            moneda=self.moneda, folio=folio, total=Decimal("100.00"),
+        )
+        return CuentaPorCobrar.objects.create(
+            empresa=self.a["empresa"], cliente=self.a["cliente"], factura=factura,
+            total=Decimal("100.00"), saldo=Decimal("100.00"),
+        )
+
+    def _cobro(self, cxcs, cuenta=None, **extra):
+        extra.setdefault("sucursal", self.a["sucursal"])
+        cobro = Cobro.objects.create(
+            empresa=self.a["empresa"], cliente=self.a["cliente"], cuenta_bancaria=cuenta or self.cuenta,
+            total_cobrado=Decimal("10.00") * len(cxcs), **extra,
+        )
+        for cxc in cxcs:
+            CobroDetalle.objects.create(cobro=cobro, cxc=cxc, importe_aplicado=Decimal("10.00"))
+        return cobro
+
+    # -- #1554 ----------------------------------------------------------------
+
+    def test_un_id_con_solo_espacios_cuenta_como_vacio_y_usa_el_alias(self):
+        uno = self._cobro([self._cxc("F-1")])
+        otra_cuenta = self._crear_cuenta_bancaria(self.a["empresa"])
+        dos = self._cobro([self._cxc("F-2")], cuenta=otra_cuenta)
+        todos = sorted([uno.pk, dos.pk])
+
+        self.assertEqual(self._ids(COBROS_URL, {"cliente": " "}), todos)
+        self.assertEqual(self._ids(COBROS_URL, {"cuenta_bancaria": " "}), todos)
+        self.assertEqual(self._ids(COBROS_URL, {"cuenta_bancaria": " ", "cuenta_bancaria_id": otra_cuenta.pk}), [dos.pk])
+
+    def test_listados_con_espacios_no_responden_500(self):
+        casos = (
+            (PAGOS_URL, "proveedor"), (PAGOS_URL, "cuenta_bancaria"),
+            (CUENTAS_BANCARIAS_URL, "moneda"), (CUENTAS_BANCARIAS_URL, "banco"),
+            (CXC_URL, "moneda"), (CXC_URL, "factura"), (FACTURAS_URL, "moneda"), (FACTURAS_URL, "pedido"),
+            (CUENTAS_POR_PAGAR_URL, "proveedor"), (CUENTAS_POR_PAGAR_URL, "factura_proveedor"),
+            (FACTURAS_PROVEEDOR_URL, "recepcion"), (FACTURAS_PROVEEDOR_URL, "salida_maquila"),
+            (POLIZAS_URL, "sucursal"), (POLIZAS_URL, "origen_id"),
+            (MOVIMIENTOS_URL, "cobro"), (NOTAS_CREDITO_URL, "factura"),
+            ("/api/v1/finanzas/conciliaciones-bancarias/", "cuenta_bancaria"),
+            ("/api/v1/finanzas/alertas-mora/", "cuenta_por_cobrar"),
+        )
+        for url, param in casos:
+            with self.subTest(url=url, param=param):
+                self.assertEqual(self.client_a.get(url, {param: " "}).status_code, 200)
+
+    def test_banco_no_numerico_responde_400(self):
+        resp = self.client_a.get(CUENTAS_BANCARIAS_URL, {"banco": "abc"})
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"banco": "Debe ser un entero válido."})  # mensaje de #1517
+        self.assertEqual(self._ids(CUENTAS_BANCARIAS_URL, {"banco": self.cuenta.banco_id}), [self.cuenta.pk])
+
+    def test_dashboard_usa_el_alias_si_moneda_va_con_espacios(self):
+        usd = Moneda.objects.create(codigo_iso="USD", nombre="Dolar")
+        url = "/api/v1/finanzas/dashboard/"
+        con_alias = self.client_a.get(url, {"moneda": " ", "moneda_id": usd.pk})
+        directo = self.client_a.get(url, {"moneda": usd.pk})
+        self.assertEqual(con_alias.status_code, 200, con_alias.content)
+        self.assertEqual(con_alias.json(), directo.json())
+
+    # -- #1555 ----------------------------------------------------------------
+
+    def test_cobros_filtra_por_sucursal_moneda_factura_y_cxc(self):
+        from nucleo.models import Sucursal
+
+        otra_sucursal = Sucursal.objects.create(
+            empresa=self.a["empresa"], codigo="S2", nombre="Sucursal 2")
+        self.a["usuario"].sucursales.add(self.a["sucursal"], otra_sucursal)
+        usd = Moneda.objects.create(codigo_iso="USD", nombre="Dolar")
+        cxc_1, cxc_2 = self._cxc("F-1"), self._cxc("F-2")
+        en_sucursal = self._cobro([cxc_1, cxc_2], sucursal=self.a["sucursal"])
+        en_otra = self._cobro([cxc_2], sucursal=otra_sucursal, moneda=usd)
+        sin_moneda = self._cobro([self._cxc("F-3")])  # moneda null: usa la de su cuenta (MXN)
+
+        self.assertEqual(self._ids(COBROS_URL, {"sucursal": otra_sucursal.pk}), [en_otra.pk])
+        self.assertEqual(self._ids(COBROS_URL, {"sucursal_id": self.a["sucursal"].pk}), sorted([en_sucursal.pk, sin_moneda.pk]))
+        self.assertEqual(self._ids(COBROS_URL, {"moneda": usd.pk}), [en_otra.pk])
+        self.assertEqual(self._ids(COBROS_URL, {"moneda_id": self.moneda.pk}), sorted([en_sucursal.pk, sin_moneda.pk]))
+        # Dos líneas del mismo cobro no lo repiten.
+        self.assertEqual(self._ids(COBROS_URL, {"factura": cxc_2.factura_id}), sorted([en_sucursal.pk, en_otra.pk]))
+        self.assertEqual(self._ids(COBROS_URL, {"cxc": cxc_1.pk}), [en_sucursal.pk])
+        self.assertEqual(self._ids(COBROS_URL, {"cuenta_por_cobrar": cxc_2.pk}), sorted([en_sucursal.pk, en_otra.pk]))
+
+    def test_un_filtro_que_el_listado_no_aplica_no_se_valida(self):
+        """Antes ``?sucursal=abc`` en pagos respondía 400 aunque ``?sucursal=5`` no filtraba."""
+        self.assertEqual(self.client_a.get(PAGOS_URL, {"sucursal": "abc"}).status_code, 200)
+        self.assertEqual(self.client_a.get(COBROS_URL, {"sucursal": "abc"}).status_code, 400)
+
+
 class FinanzasIssues1517a1529Tests(FinanzasBase):
     """#1517 ids no numéricos → 400; #1518 datos de otra empresa en null; #1519 OC en
     factura de maquila; #1520 origen de póliza por empresa; #1521 CxP cancelada no es
