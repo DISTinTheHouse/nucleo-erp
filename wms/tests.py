@@ -1926,6 +1926,7 @@ class OnboardingAlmacenSugeridoTests(TestCase):
             username="norte645@example.com", email="norte645@example.com",
             empresa=self.empresa, sucursal_default=self.norte,
         )
+        _conceder_codigos(operador, "C-WMS-PICKING")  # EC-987
         self.api.force_authenticate(operador)
         (pedido,) = self._get()["pedidos"]
         self.assertEqual(pedido["id"], self.pedido_norte.pk)
@@ -6727,17 +6728,18 @@ class AltaPackingsDespachosEC986Tests(_SurtidoPorEmpacarTestCase):
 
     def test_head_en_onboarding_es_lectura(self):
         """DRF manda ``HEAD`` al handler del GET: nunca entra a la rama del alta, ni con
-        un body válido. En packing y despacho pide el mismo código que el GET."""
+        un body válido. Pide el mismo código que el GET (picking desde EC-987)."""
         casos = [(url, codigo, body) for url, codigo, body in self._casos() if url.endswith("onboarding/")]
-        con_codigos = _api_de(self._usuario("head-alta", "C-WMS-PACKING", "C-WMS-ENVIO"))
+        con_codigos = _api_de(self._usuario("head-alta", "C-WMS-PACKING", "C-WMS-ENVIO", "C-WMS-PICKING"))
         sin_codigos = _api_de(self._usuario("head-sin", "R-WMS-PACKING", "R-WMS-ENVIO"))
         antes = self._escrito()
-        for url, codigo, body in [*casos, (f"{self.BASE}/pickings/onboarding/", None, {})]:
+        for url, codigo, body in [*casos, (f"{self.BASE}/pickings/onboarding/", "C-WMS-PICKING", {})]:
             with self.subTest(url=url):
                 self.assertEqual(con_codigos.head(url).status_code, 200)
                 resp = con_codigos.generic("HEAD", url, json.dumps(body), content_type="application/json")
                 self.assertEqual(resp.status_code, 200)
-                self.assertEqual(sin_codigos.head(url).status_code, 403 if codigo else 200)
+                self._assert_403(sin_codigos.get(url), codigo)
+                self.assertEqual(sin_codigos.head(url).status_code, 403)
         self.assertEqual(self._escrito(), antes)
 
     def test_admin_y_superusuario_dan_de_alta_sin_codigo(self):
@@ -7686,3 +7688,925 @@ class DespachosListadoEC986Tests(_ListadoWmsEC986Mixin, TestCase):
         with CaptureQueriesContext(connection) as ctx:
             self.assertEqual(api.get(f"{self.URL}filtros/").status_code, 200)
         self.assertEqual(len(ctx), 1)
+
+
+class _OnboardingsEC987Fixture(_SurtidoPorEmpacarTestCase):
+    """Documentos armados a mano para los candidatos de packing y despacho (EC-987).
+    ``self.picking`` (4 + 2 piezas surtidas, en APARTADOS) siempre es candidato."""
+
+    PICKINGS = "/api/v1/wms/pickings/"
+    PACKINGS = "/api/v1/wms/packings/"
+    DESPACHOS = "/api/v1/wms/despachos/"
+
+    def _crear_picking(self, folio, *surtidas, **campos):
+        """``surtidas``: ``cantidad`` o ``(cantidad, estado del renglón)``. Regresa
+        ``(picking, [renglones])``."""
+        from wms.models import Picking, PickingDetalle
+
+        campos = {"almacen": self.destino, "pedido": self.pedido, **campos}
+        picking = Picking.objects.create(
+            folio=folio, empresa=self.empresa, sucursal=self.sucursal, operador=self.usuario,
+            usuario=self.usuario, **campos,
+        )
+        renglones = []
+        for fila in surtidas:
+            cantidad, estado = fila if isinstance(fila, tuple) else (fila, "SURTIDA")
+            renglones.append(PickingDetalle.objects.create(
+                picking=picking, pedido_detalle=self.linea_m.pedido_detalle, pedido_detalle_talla=self.talla_m,
+                producto=self.linea_m.producto, cantidad_solicitada=cantidad, cantidad_asignada=cantidad,
+                cantidad_surtida=cantidad, estado=estado,
+            ))
+        return picking, renglones
+
+    def _crear_packing(self, folio, picking, *renglones, estado="PENDIENTE", **campos):
+        """``renglones``: ``(renglón de picking, cantidad[, estado])``."""
+        from wms.models import Packing, PackingDetalle
+
+        packing = Packing.objects.create(
+            folio=folio, empresa=self.empresa, sucursal=self.sucursal, pedido=picking.pedido, picking=picking,
+            operador=self.usuario, usuario=self.usuario, estado=estado, **campos,
+        )
+        detalles = [
+            PackingDetalle.objects.create(
+                packing=packing, picking_detalle=linea, cantidad_empacada=cantidad,
+                estado=extra[0] if extra else "PENDIENTE",
+            )
+            for linea, cantidad, *extra in renglones
+        ]
+        return packing, detalles
+
+    def _crear_despacho(self, packing, *detalles, estado="ACTIVO"):
+        from wms.models import Despacho, DespachoDetalle
+
+        despacho = Despacho.objects.create(packing=packing, usuario=self.usuario, estado=estado)
+        for detalle in detalles:
+            DespachoDetalle.objects.create(despacho=despacho, packing_detalle=detalle)
+        return despacho
+
+    def _pedido_copia(self, folio, **campos):
+        """Otro pedido con los datos de ``self.pedido``; ``campos`` sin pasar por ``save()``."""
+        from ventas.models import Pedido
+
+        pedido = Pedido.objects.get(pk=self.pedido.pk)
+        pedido.pk, pedido.folio = None, folio
+        pedido._state.adding = True
+        pedido.save()
+        Pedido.objects.filter(pk=pedido.pk).update(**{"estatus": 3, "activo": True, **campos})
+        return Pedido.objects.get(pk=pedido.pk)
+
+    def _pedido_por_surtir(self, folio):
+        """Pedido programado a APARTADO con 5 piezas pendientes."""
+        from ventas.models import PedidoDetalle, PedidoDetalleTalla
+
+        pedido = self._pedido_copia(folio)
+        PedidoDetalleTalla.objects.create(
+            pedido_detalle=PedidoDetalle.objects.create(pedido=pedido, producto=self.linea_m.producto),
+            talla=self.talla_m.talla, cantidad=5,
+        )
+        return pedido
+
+    def _get_ok(self, url, user=None, **params):
+        resp = _api_de(user or self.usuario).get(url, params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    def _consultas(self, url, user=None, **params):
+        """Consultas de un GET con un usuario recién leído (sin relaciones en caché)."""
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        api = _api_de(Usuario.objects.get(pk=(user or self.usuario).pk))
+        with CaptureQueriesContext(connection) as ctx:
+            resp = api.get(url, params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return len(ctx)
+
+
+class ExclusionesOnboardingEC987Tests(_OnboardingsEC987Fixture):
+    """Qué pickings ofrece el onboarding de packing y qué packings el de despacho, caso
+    por caso. Escritas antes de pasar las exclusiones a SQL: no cambian con el refactor.
+
+    Que se ofrezcan documentos sin renglones vivos o de pedidos cancelados (el alta los
+    rechaza) es la regla de hoy, no la deseada: aquí sólo se conserva."""
+
+    def _assert_candidatos(self, recurso, lista, casos):
+        """``casos``: ``{nombre: (documento, ¿se ofrece?)}``. La lista y el documento
+        pedido por id siguen la misma exclusión."""
+        url = f"/api/v1/wms/{recurso}/onboarding/"
+        param = {"pickings": "picking", "packings": "packing"}[lista]
+        mensaje = {"picking": "Picking no encontrado o sin acceso.",
+                   "packing": "Packing no encontrado o sin acceso."}[param]
+        ofrecidos = {fila["id"] for fila in self._get_ok(url)[lista]}
+        for nombre, (documento, se_ofrece) in casos.items():
+            with self.subTest(caso=nombre):
+                self.assertEqual(documento.pk in ofrecidos, se_ofrece)
+                resp = self.api.get(url, {param: documento.pk})
+                if se_ofrece:
+                    self.assertEqual(resp.status_code, 200, resp.content)
+                    self.assertEqual(resp.json()[param]["id"], documento.pk)
+                else:
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(resp.json(), {param: mensaje})
+
+    # ── packing ───────────────────────────────────────────────────────
+    def test_packing_totales_por_picking(self):
+        casos = {"sin empacar": (self.picking, True)}
+
+        picking, (a, b) = self._crear_picking("PARCIAL", 2, 2)
+        self._crear_packing("K1", picking, (a, 1), (a, 1), (b, 1))
+        casos["parcial, varios empaques del mismo renglón"] = (picking, True)
+
+        picking, (a, b) = self._crear_picking("COMPLETO", 2, 2)
+        self._crear_packing("K2", picking, (a, 1), (b, 1))
+        self._crear_packing("K3", picking, (a, 1), (b, 1))
+        casos["completo en dos packings"] = (picking, False)
+
+        picking, (a, _) = self._crear_picking("TOTAL", 2, 2)
+        self._crear_packing("K4", picking, (a, 4))
+        casos["el total cubre aunque un renglón no"] = (picking, False)
+
+        picking, (a,) = self._crear_picking("DE-MAS", 2)
+        self._crear_packing("K5", picking, (a, 3))
+        casos["empacado de más"] = (picking, False)
+
+        picking, (a,) = self._crear_picking("DECIMAL", Decimal("2.0001"))
+        self._crear_packing("K6", picking, (a, 2))
+        casos["falta una fracción"] = (picking, True)
+        self._assert_candidatos("packings", "pickings", casos)
+
+    def test_packing_lo_cancelado_no_cuenta(self):
+        casos = {}
+
+        picking, (a, _) = self._crear_picking("R-CANC", 2, (5, "CANCELADA"))
+        self._crear_packing("K1", picking, (a, 2))
+        casos["completo sin su renglón cancelado"] = (picking, False)
+
+        picking, (_, cancelada) = self._crear_picking("E-R-CANC", 2, (5, "CANCELADA"))
+        self._crear_packing("K2", picking, (cancelada, 5))
+        casos["lo empacado del renglón cancelado no cuenta"] = (picking, True)
+
+        picking, (a,) = self._crear_picking("PD-CANC", 2)
+        self._crear_packing("K3", picking, (a, 2, "CANCELADO"))
+        casos["renglón de packing cancelado"] = (picking, True)
+
+        picking, (a,) = self._crear_picking("K-CANC", 2)
+        self._crear_packing("K4", picking, (a, 2), estado="CANCELADO")
+        casos["packing cancelado"] = (picking, True)
+
+        picking, (a,) = self._crear_picking("K-CANC-Y-VIVO", 2)
+        self._crear_packing("K5", picking, (a, 2), estado="CANCELADO")
+        self._crear_packing("K6", picking, (a, 2))
+        casos["cancelado y vuelto a empacar"] = (picking, False)
+        self._assert_candidatos("packings", "pickings", casos)
+
+    def test_packing_sin_renglones_vivos_o_con_surtido_cero_se_ofrece(self):
+        casos = {"sin renglones": (self._crear_picking("VACIO")[0], True)}
+
+        picking, (cancelada,) = self._crear_picking("SOLO-CANC", (3, "CANCELADA"))
+        self._crear_packing("K1", picking, (cancelada, 3))
+        casos["sólo renglones cancelados"] = (picking, True)
+
+        casos["surtido 0"] = (self._crear_picking("CERO", 0)[0], True)
+
+        picking, (a,) = self._crear_picking("CERO-EMPACADO", 0)
+        self._crear_packing("K2", picking, (a, 1))
+        casos["surtido 0 con empaque"] = (picking, True)
+        self._assert_candidatos("packings", "pickings", casos)
+
+    def test_packing_estado_pedido_y_ubicacion(self):
+        from wms.models import Picking, Transferencia
+
+        def tr(folio, estado):
+            return Transferencia.objects.create(
+                empresa=self.empresa, sucursal=self.sucursal, almacen_origen=self.origen,
+                almacen_destino=self.destino, folio=folio, usuario=self.usuario, status=estado,
+            )
+
+        estados = Transferencia.TransferenciaStatus
+        pendiente = next(e for e in estados.values if e != estados.COMPLETADA)
+        hacia_apartados = {"almacen": self.origen, "almacen_destino": self.destino}
+        casos = {
+            "cancelado": (self._crear_picking("CANC", 1, estado=Picking.Estado.CANCELADO)[0], False),
+            "pedido retenido": (
+                self._crear_picking("RET", 1, pedido=self._pedido_copia("P-RET", retenido=True))[0], False),
+            "pedido cancelado": (
+                self._crear_picking("PCANC", 1, pedido=self._pedido_copia("P-CANC", estatus=self.pedido.ESTATUS_CANCELADO))[0],
+                True),
+            "pedido dado de baja": (
+                self._crear_picking("PBAJA", 1, pedido=self._pedido_copia("P-BAJA", activo=False))[0], True),
+            "fuera de APARTADOS": (self._crear_picking("FUERA", 1, almacen=self.otro)[0], False),
+            "TR completada": (
+                self._crear_picking("TR-OK", 1, transferencia=tr("TR-1", estados.COMPLETADA), **hacia_apartados)[0], True),
+            "TR sin completar": (
+                self._crear_picking("TR-PEND", 1, transferencia=tr("TR-2", pendiente), **hacia_apartados)[0], False),
+            "TR sin estatus": (
+                self._crear_picking("TR-NULL", 1, transferencia=tr("TR-3", None), **hacia_apartados)[0], False),
+            "destino sin TR": (self._crear_picking("SIN-TR", 1, **hacia_apartados)[0], False),
+        }
+        self._assert_candidatos("packings", "pickings", casos)
+
+    # ── despacho ──────────────────────────────────────────────────────
+    def test_despacho_todos_los_renglones_vivos(self):
+        _, (a, b) = self._crear_picking("BASE", 5, 5)
+        picking = a.picking
+        casos = {"sin despachar": (self._crear_packing("K0", picking, (a, 1))[0], True)}
+
+        packing, (x, _) = self._crear_packing("K1", picking, (a, 1), (b, 1))
+        self._crear_despacho(packing, x)
+        casos["falta un renglón"] = (packing, True)
+
+        packing, (x, y) = self._crear_packing("K2", picking, (a, 1), (b, 1))
+        self._crear_despacho(packing, x)
+        self._crear_despacho(packing, y)
+        casos["completo en dos despachos"] = (packing, False)
+
+        packing, (x, _) = self._crear_packing("K3", picking, (a, 1), (b, 1, "CANCELADO"))
+        self._crear_despacho(packing, x)
+        casos["completo sin su renglón cancelado"] = (packing, False)
+
+        packing, (_, cancelado) = self._crear_packing("K4", picking, (a, 1), (b, 1, "CANCELADO"))
+        self._crear_despacho(packing, cancelado)
+        casos["sólo se despachó el renglón cancelado"] = (packing, True)
+
+        packing, (x,) = self._crear_packing("K5", picking, (a, 0))
+        self._crear_despacho(packing, x)
+        casos["la cantidad no importa"] = (packing, False)
+        self._assert_candidatos("despachos", "packings", casos)
+
+    def test_despacho_cancelado_libera_sus_renglones(self):
+        _, (a, b) = self._crear_picking("BASE", 5, 5)
+        picking = a.picking
+        casos = {}
+
+        packing, (x,) = self._crear_packing("K1", picking, (a, 1))
+        self._crear_despacho(packing, x, estado="CANCELADO")
+        casos["despacho cancelado"] = (packing, True)
+
+        packing, (x,) = self._crear_packing("K2", picking, (a, 1))
+        self._crear_despacho(packing, x, estado="CANCELADO")
+        self._crear_despacho(packing, x)
+        casos["cancelado y vuelto a despachar"] = (packing, False)
+
+        packing, (x, y) = self._crear_packing("K3", picking, (a, 1), (b, 1))
+        self._crear_despacho(packing, x)
+        self._crear_despacho(packing, y, estado="CANCELADO")
+        casos["uno activo y otro cancelado"] = (packing, True)
+        self._assert_candidatos("despachos", "packings", casos)
+
+    def test_despacho_sin_renglones_vivos_estado_y_pedido(self):
+        from wms.models import Picking
+
+        picking, (a, linea_cancelada) = self._crear_picking("BASE", 5, (5, "CANCELADA"))
+        packing, (cancelado,) = self._crear_packing("K1", picking, (a, 1, "CANCELADO"))
+        self._crear_despacho(packing, cancelado)
+        casos = {
+            "sin renglones": (self._crear_packing("K0", picking)[0], True),
+            "sólo renglones cancelados": (packing, True),
+            "cancelado": (self._crear_packing("K2", picking, (a, 1), estado="CANCELADO")[0], False),
+            "renglón de picking cancelado": (self._crear_packing("K3", picking, (linea_cancelada, 1))[0], True),
+        }
+        for nombre, campos, se_ofrece in (
+            ("pedido retenido", {"retenido": True}, False),
+            ("pedido cancelado", {"estatus": self.pedido.ESTATUS_CANCELADO}, True),
+            ("pedido dado de baja", {"activo": False}, True),
+        ):
+            otro, (linea,) = self._crear_picking(nombre, 1, pedido=self._pedido_copia(nombre, **campos))
+            casos[nombre] = (self._crear_packing(f"K-{nombre}", otro, (linea, 1))[0], se_ofrece)
+        otro, (linea,) = self._crear_picking("PK-CANC", 1, estado=Picking.Estado.CANCELADO)
+        casos["picking cancelado"] = (self._crear_packing("K-PK-CANC", otro, (linea, 1))[0], True)
+        self._assert_candidatos("despachos", "packings", casos)
+
+    # ── consultas ─────────────────────────────────────────────────────
+    def test_las_consultas_no_crecen_con_el_historial(self):
+        pendiente, _ = self._crear_packing("K-PEND", self.picking, (self.linea_m, 1))
+        casos = (
+            # (url, parámetros, máximo: lo que costaba antes del refactor)
+            (f"{self.PICKINGS}onboarding/", {}, 8),
+            (f"{self.PICKINGS}onboarding/", {"almacen_origen": self.origen.pk}, 9),
+            (f"{self.PACKINGS}onboarding/", {}, 5),
+            (f"{self.PACKINGS}onboarding/", {"picking": self.picking.pk}, 10),
+            (f"{self.DESPACHOS}onboarding/", {}, 6),
+            (f"{self.DESPACHOS}onboarding/", {"packing": pendiente.pk}, 15),
+        )
+        antes = [self._consultas(url, **params) for url, params, _ in casos]
+        for n in range(5):
+            picking, (a,) = self._crear_picking(f"H-{n}", 1)
+            packing, (x,) = self._crear_packing(f"HK-{n}", picking, (a, 1))
+            self._crear_despacho(packing, x)
+            self._crear_picking(f"C-{n}", 1)
+            self._crear_packing(f"CK-{n}", self.picking, (self.linea_g, 0))
+        for (url, params, maximo), previas in zip(casos, antes):
+            with self.subTest(url=url, params=params):
+                self.assertEqual(self._consultas(url, **params), previas)
+                self.assertLessEqual(previas, maximo)
+
+
+class OnboardingIdInvalidoEC987Tests(_OnboardingsEC987Fixture):
+    """Un id inválido en los onboardings de packing y despacho es 400 con su clave, como
+    en el de picking (antes, 500)."""
+
+    def test_id_invalido_es_400_con_su_clave(self):
+        for url, params in (
+            (f"{self.PACKINGS}onboarding/", ("picking", "picking_id")),
+            (f"{self.DESPACHOS}onboarding/", ("packing", "packing_id")),
+        ):
+            for param in params:
+                for valor in ("abc", "1.5", "0", "-1"):
+                    with self.subTest(url=url, param=param, valor=valor):
+                        resp = self.api.get(url, {param: valor})
+                        self.assertEqual(resp.status_code, 400, resp.content)
+                        self.assertEqual(resp.json(), {params[0]: "Debe ser un id numérico mayor a 0."})
+            with self.subTest(url=url, caso="fuera de rango"):
+                self.assertEqual(self.api.get(url, {params[0]: "9" * 25}).status_code, 400)
+
+    def test_id_vacio_es_el_paso_1(self):
+        for url, param, lista in (
+            (f"{self.PACKINGS}onboarding/", "picking", "pickings"),
+            (f"{self.DESPACHOS}onboarding/", "packing", "packings"),
+        ):
+            with self.subTest(url=url):
+                datos = self._get_ok(url, **{param: ""})
+                self.assertIsNone(datos[param])
+                self.assertIn(lista, datos)
+
+
+class VistaDetalleOnboardingEC987Tests(_OnboardingsEC987Fixture):
+    """``?vista=detalle`` en el paso 2 de los onboardings: sin lo que ya trajo el paso 1.
+    Sin el parámetro, con otro valor o sin documento, la respuesta de siempre."""
+
+    CATALOGOS = {
+        "pedidos", "pedidos_truncado", "operadores", "almacenes", "almacenes_origen", "almacenes_destino",
+    }
+    BANDERAS = {
+        "operadores_truncado", "almacenes_truncado", "almacenes_origen_truncado", "almacenes_destino_truncado",
+    }
+    DETALLE_PICKING = {"almacen_origen", "almacen_destino", "header", "pedido", "picking_detalle"}
+
+    def setUp(self):
+        super().setUp()
+        self.por_surtir = self._pedido_por_surtir("P-987")
+
+    def _casos(self):
+        """``(url, parámetros del paso 2, claves que quita la vista)``."""
+        packing, _ = self._crear_packing("K-987", self.picking, (self.linea_m, 1))
+        return (
+            (f"{self.PICKINGS}onboarding/",
+             {"pedido": self.por_surtir.pk, "almacen_origen": self.origen.pk}, self.CATALOGOS),
+            (f"{self.PACKINGS}onboarding/", {"picking": self.picking.pk}, {"pickings"}),
+            (f"{self.DESPACHOS}onboarding/", {"packing": packing.pk}, {"packings"}),
+        )
+
+    def test_quita_solo_lo_del_paso_1(self):
+        for url, params, quita in self._casos():
+            with self.subTest(url=url):
+                completa = self._get_ok(url, **params)
+                ligera = self._get_ok(url, vista="detalle", **params)
+                self.assertTrue(quita <= set(completa))
+                self.assertEqual(set(completa) - set(ligera) - self.BANDERAS, quita)
+                for datos in (completa, ligera):
+                    datos.get("header", {}).pop("fecha_picking_sugerida", None)  # la hora de la petición
+                self.assertEqual(ligera, {k: v for k, v in completa.items() if k in ligera})
+
+    def test_claves_del_detalle(self):
+        picking, packing, despacho = [
+            set(self._get_ok(url, vista="detalle", **params)) for url, params, _ in self._casos()
+        ]
+        self.assertEqual(picking, self.DETALLE_PICKING)
+        self.assertEqual(packing, {"picking", "packing_detalle"})
+        self.assertEqual(despacho, {"envios", "packing", "despacho_detalle", "embarque", "choferes"})
+
+    def test_otro_valor_o_sin_documento_no_cambia_nada(self):
+        for url, params, quita in self._casos():
+            for vista in ("lista", "DETALLE", "x", ""):
+                with self.subTest(url=url, vista=vista):
+                    self.assertEqual(set(self._get_ok(url, vista=vista, **params)), set(self._get_ok(url, **params)))
+            with self.subTest(url=url, caso="paso 1"):
+                paso_1 = self._get_ok(url, vista="detalle")
+                self.assertEqual(set(paso_1), set(self._get_ok(url)))
+                self.assertTrue(quita <= set(paso_1))
+
+    def test_el_documento_que_ya_no_es_candidato_sigue_en_400(self):
+        picking, (a,) = self._crear_picking("COMPLETO", 1)
+        packing, (x,) = self._crear_packing("K-COMPLETO", picking, (a, 1))
+        self._crear_despacho(packing, x)
+        for url, params in (
+            (f"{self.PICKINGS}onboarding/", {"pedido": self.pedido.pk}),  # ya no tiene nada por surtir
+            (f"{self.PACKINGS}onboarding/", {"picking": picking.pk}),
+            (f"{self.DESPACHOS}onboarding/", {"packing": packing.pk}),
+        ):
+            with self.subTest(url=url):
+                resp = self.api.get(url, {"vista": "detalle", **params})
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(list(resp.json()), list(params))
+
+    def test_sin_empresa_tampoco_trae_el_paso_1(self):
+        sin_empresa = Usuario.objects.create(
+            username="ec987-sin", email="ec987-sin@example.com", is_superuser=True,
+        )
+        for url, params, quita in self._casos():
+            with self.subTest(url=url):
+                self.assertTrue(quita.isdisjoint(self._get_ok(url, sin_empresa, vista="detalle", **params)))
+                self.assertTrue(quita <= set(self._get_ok(url, sin_empresa, **params)))
+
+    def test_las_mismas_claves_con_y_sin_empresa(self):
+        sin_empresa = Usuario.objects.create(
+            username="ec987-claves", email="ec987-claves@example.com", is_superuser=True,
+        )
+        for url, params, _ in self._casos():
+            for consulta in ({}, params, {"vista": "detalle"}, {"vista": "detalle", **params}):
+                with self.subTest(url=url, consulta=consulta):
+                    con_empresa = self._get_ok(url, **consulta)
+                    self.assertEqual(set(self._get_ok(url, sin_empresa, **consulta)), set(con_empresa))
+        for vista in ({}, {"vista": "detalle"}):
+            datos = self._get_ok(f"{self.DESPACHOS}onboarding/", sin_empresa, packing=1, **vista)
+            self.assertEqual(datos["choferes"], [])
+
+    def test_origen_y_destino_pedidos_con_nombre(self):
+        datos = self._get_ok(
+            f"{self.PICKINGS}onboarding/", vista="detalle", pedido=self.por_surtir.pk,
+            almacen_origen=self.origen.pk, almacen_destino=self.otro.pk,
+        )
+        for clave, almacen in (("almacen_origen", self.origen), ("almacen_destino", self.otro)):
+            with self.subTest(clave=clave):
+                self.assertEqual(datos[clave], {
+                    "id": almacen.pk, "codigo": almacen.codigo, "nombre": almacen.nombre,
+                    "sucursal": self.sucursal.pk,
+                })
+        # Sin pedirlo, la sugerencia: el de la programación (APARTADOS).
+        datos = self._get_ok(f"{self.PICKINGS}onboarding/", vista="detalle", pedido=self.por_surtir.pk)
+        self.assertEqual(datos["almacen_destino"]["id"], self.destino.pk)
+
+    def test_destino_inaccesible_es_400_como_el_origen(self):
+        from inventarios.models import Almacen
+
+        otra = Empresa.objects.create(codigo="ec987-b", razon_social="Otra SA")
+        matriz_b = Sucursal.objects.create(empresa=otra, codigo="MTB", nombre="Matriz B")
+        norte = Sucursal.objects.create(empresa=self.empresa, codigo="NTE", nombre="Norte")
+        ajeno = Almacen.objects.create(codigo="X", nombre="Ajeno", empresa=otra, sucursal=matriz_b, permite_entrada=True)
+        del_norte = Almacen.objects.create(
+            codigo="N", nombre="Norte", empresa=self.empresa, sucursal=norte, permite_entrada=True,
+        )
+        normal = _usuario_wms(self.empresa, self.sucursal, "ec987-destino", "C-WMS-PICKING")
+        casos = (
+            (self.usuario, ajeno.pk, "Almacén no encontrado o sin acceso."),
+            (self.usuario, 999999, "Almacén no encontrado o sin acceso."),
+            (normal, del_norte.pk, "Almacén no encontrado o sin acceso."),
+            (self.usuario, "abc", "Debe ser un id numérico mayor a 0."),
+        )
+        for param in ("almacen_destino", "almacen_origen"):
+            for user, valor, mensaje in casos:
+                with self.subTest(param=param, user=user.username, valor=valor):
+                    resp = _api_de(user).get(
+                        f"{self.PICKINGS}onboarding/",
+                        {"vista": "detalle", "pedido": self.por_surtir.pk, param: valor},
+                    )
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(resp.json(), {param: mensaje})
+        self._get_ok(  # el admin sí alcanza el almacén de la otra sucursal
+            f"{self.PICKINGS}onboarding/", vista="detalle", pedido=self.por_surtir.pk, almacen_destino=del_norte.pk,
+        )
+
+    def test_consultas_que_ahorra(self):
+        for (url, params, _), (completa, ligera) in zip(self._casos(), ((16, 12), (7, 6), (12, 11))):
+            with self.subTest(url=url):
+                self.assertEqual(self._consultas(url, **params), completa)
+                self.assertEqual(self._consultas(url, vista="detalle", **params), ligera)
+
+
+class TopesOnboardingPickingEC987Tests(_OnboardingsEC987Fixture):
+    """Las banderas ``*_truncado``; origen y destino se filtran antes del tope y siempre
+    están en ``almacenes``. ``self.empresa`` tiene 3 almacenes y 1 usuario."""
+
+    LIMITE = "wms.services.picking_pipeline.catalogs.LIMITE_CATALOGO"
+
+    def _onboarding(self, limite=3, user=None, **params):
+        with patch(self.LIMITE, limite):
+            return self._get_ok(f"{self.PICKINGS}onboarding/", user, **params)
+
+    def _almacen(self, codigo, **flags):
+        from inventarios.models import Almacen
+
+        return Almacen.objects.create(
+            codigo=codigo, nombre=codigo, empresa=self.empresa, sucursal=self.sucursal, **flags,
+        )
+
+    def test_las_banderas_solo_si_quedaron_filas_fuera(self):
+        for n in range(2):
+            _usuario_wms(self.empresa, self.sucursal, f"ec987-op{n}")
+        exacto = self._onboarding()
+        self.assertEqual((len(exacto["operadores"]), len(exacto["almacenes"])), (3, 3))
+        self.assertEqual((exacto["operadores_truncado"], exacto["almacenes_truncado"]), (False, False))
+
+        _usuario_wms(self.empresa, self.sucursal, "ec987-op-extra")
+        operadores = self._onboarding()
+        self.assertEqual(len(operadores["operadores"]), 3)
+        self.assertEqual((operadores["operadores_truncado"], operadores["almacenes_truncado"]), (True, False))
+
+        self._almacen("ZZ")  # sin flags: no entra en origen ni en destino
+        almacenes = self._onboarding()
+        self.assertEqual(len(almacenes["almacenes"]), 3)
+        self.assertEqual((almacenes["operadores_truncado"], almacenes["almacenes_truncado"]), (True, True))
+
+    def test_origen_y_destino_se_filtran_antes_del_tope(self):
+        from inventarios.models import Almacen
+
+        Almacen.objects.filter(empresa=self.empresa).update(permite_salida=False, permite_entrada=False)
+        # Por código quedan después de los tres primeros: antes se perdían con el corte.
+        salida = self._almacen("ZZ-S", permite_salida=True)
+        entrada = self._almacen("ZZ-E", permite_entrada=True)
+        datos = self._onboarding()
+        ids = {clave: [a["id"] for a in datos[clave]] for clave in ("almacenes", "almacenes_origen", "almacenes_destino")}
+        self.assertEqual((ids["almacenes_origen"], ids["almacenes_destino"]), ([salida.pk], [entrada.pk]))
+        # Los 3 primeros por código y, al final, los dos que no cabían.
+        self.assertEqual(ids["almacenes"], [self.destino.pk, self.otro.pk, self.origen.pk, salida.pk, entrada.pk])
+        self.assertIs(datos["almacenes_truncado"], True)
+        self.assertEqual((datos["almacenes_origen_truncado"], datos["almacenes_destino_truncado"]), (False, False))
+        # La misma fila que en ``almacenes``.
+        self.assertEqual(set(datos["almacenes_origen"][0]), set(datos["almacenes"][0]))
+
+        # Cada bandera es de su lista: sólo se recorta origen.
+        for n in range(4):
+            self._almacen(f"ZZ-{n}", permite_salida=True)
+        datos = self._onboarding()
+        self.assertEqual((len(datos["almacenes_origen"]), len(datos["almacenes_destino"])), (3, 1))
+        self.assertEqual((datos["almacenes_origen_truncado"], datos["almacenes_destino_truncado"]), (True, False))
+
+    def test_mas_de_100_almacenes_con_el_tope_real(self):
+        """El paso 2 busca en ``almacenes`` el nombre del origen y del destino elegidos."""
+        from inventarios.models import Almacen
+
+        Almacen.objects.filter(empresa=self.empresa).update(permite_salida=False, permite_entrada=False)
+        comun = {"empresa": self.empresa, "sucursal": self.sucursal}
+        # ``n`` fija el orden por código: los de entrada y salida quedan al final.
+        Almacen.objects.bulk_create([
+            Almacen(codigo=f"M{n:03}", nombre=f"Almacén {n}", permite_salida=n >= 130, permite_entrada=n == 249, **comun)
+            for n in range(250)
+        ])
+        por_surtir = self._pedido_por_surtir("P-100")
+        for params in ({}, {"pedido": por_surtir.pk, "almacen_origen": self.origen.pk}):
+            with self.subTest(params=params):
+                datos = self._get_ok(f"{self.PICKINGS}onboarding/", **params)
+                ids = {c: [a["id"] for a in datos[c]] for c in ("almacenes", "almacenes_origen", "almacenes_destino")}
+                self.assertEqual((len(ids["almacenes_origen"]), len(ids["almacenes_destino"])), (100, 1))
+                self.assertEqual(
+                    [datos[f"{c}_truncado"] for c in ("almacenes", "almacenes_origen", "almacenes_destino")],
+                    [True, True, False],
+                )
+                # 100 primeros + 100 de origen + 1 de destino, sin repetir.
+                self.assertEqual(len(ids["almacenes"]), 201)
+                self.assertEqual(len(set(ids["almacenes"])), 201)
+                self.assertTrue({*ids["almacenes_origen"], *ids["almacenes_destino"]} <= set(ids["almacenes"]))
+        self.assertEqual(
+            set(self._get_ok(f"{self.PICKINGS}onboarding/", vista="detalle", **params)),
+            VistaDetalleOnboardingEC987Tests.DETALLE_PICKING,
+        )
+
+    def test_sin_flags_se_ofrece_el_catalogo_completo(self):
+        """El respaldo de siempre, con y sin recorte."""
+        from inventarios.models import Almacen
+
+        Almacen.objects.filter(empresa=self.empresa).update(permite_salida=False, permite_entrada=False)
+        for limite, truncado in ((3, False), (2, True)):
+            with self.subTest(limite=limite):
+                datos = self._onboarding(limite)
+                self.assertEqual(datos["almacenes_origen"], datos["almacenes"])
+                self.assertEqual(datos["almacenes_destino"], datos["almacenes"])
+                for clave in ("almacenes", "almacenes_origen", "almacenes_destino"):
+                    self.assertIs(datos[f"{clave}_truncado"], truncado)
+
+    def test_origen_y_destino_conservan_el_alcance_con_recorte(self):
+        from inventarios.models import Almacen
+
+        norte = Sucursal.objects.create(empresa=self.empresa, codigo="NTE", nombre="Norte")
+        otra = Empresa.objects.create(codigo="ec987-c", razon_social="Otra SA")
+        for empresa, sucursal in ((self.empresa, norte), (otra, self.sucursal)):
+            Almacen.objects.create(
+                codigo="AA", nombre="Fuera", empresa=empresa, sucursal=sucursal, permite_salida=True, permite_entrada=True,
+            )
+        normal = _usuario_wms(self.empresa, self.sucursal, "ec987-alcance", "C-WMS-PICKING")
+        datos = self._onboarding(2, normal)
+        self.assertTrue(datos["almacenes_truncado"])
+        for clave in ("almacenes", "almacenes_origen", "almacenes_destino"):
+            with self.subTest(clave=clave):
+                self.assertEqual([a["codigo"] for a in datos[clave]], ["APA", "BOR"])
+
+    def test_consultas(self):
+        """Con todo dentro del tope no hay consultas nuevas; con recorte, dos fijas."""
+        url = f"{self.PICKINGS}onboarding/"
+        self.assertEqual(self._consultas(url), 5)
+        with patch(self.LIMITE, 2):
+            self.assertEqual(self._consultas(url), 7)
+            for n in range(5):
+                self._almacen(f"ZZ-{n}", permite_salida=True, permite_entrada=True)
+            self.assertEqual(self._consultas(url), 7)
+
+    def test_sin_empresa_las_banderas_van_en_false(self):
+        sin_empresa = Usuario.objects.create(
+            username="ec987-vacio", email="ec987-vacio@example.com", is_superuser=True,
+        )
+        datos = self._onboarding(user=sin_empresa)
+        self.assertEqual(set(datos), set(self._onboarding()))
+        for clave in ("pedidos_truncado", *VistaDetalleOnboardingEC987Tests.BANDERAS):
+            self.assertIs(datos[clave], False)
+
+
+class SelectoresEC987Tests(_OnboardingsEC987Fixture):
+    """``pickings/selector/`` (empacar) y ``packings/selector/`` (despachar): contrato de
+    EC-886 sobre los mismos candidatos del onboarding."""
+
+    SEL_PICKINGS = "/api/v1/wms/pickings/selector/"
+    SEL_PACKINGS = "/api/v1/wms/packings/selector/"
+
+    def setUp(self):
+        super().setUp()
+        self.packing, _ = self._crear_packing("EMB-1", self.picking, (self.linea_m, 1))
+
+    def _ids(self, url, user=None, **params):
+        return [fila["id"] for fila in self._get_ok(url, user, **params)["results"]]
+
+    def _no_candidatos(self):
+        """``{url: documento que dejó de ser candidato}``."""
+        picking, (a,) = self._crear_picking("CERRADO", 1)
+        packing, (x,) = self._crear_packing("EMB-CERRADO", picking, (a, 1))
+        self._crear_despacho(packing, x)
+        return {self.SEL_PICKINGS: picking, self.SEL_PACKINGS: packing}
+
+    def test_mismos_documentos_orden_y_fila_que_el_onboarding(self):
+        from wms.models import Packing, Picking
+
+        self._no_candidatos()
+        for n in range(3):
+            picking, (a,) = self._crear_picking(f"MAS-{n}", 2)
+            self._crear_packing(f"EMB-MAS-{n}", picking, (a, 1))
+        # Misma fecha: desempata el id.
+        for modelo in (Picking, Packing):
+            modelo.objects.filter(folio__contains="MAS-").update(created_at=self.picking.created_at)
+        for url, onboarding, lista in (
+            (self.SEL_PICKINGS, f"{self.PACKINGS}onboarding/", "pickings"),
+            (self.SEL_PACKINGS, f"{self.DESPACHOS}onboarding/", "packings"),
+        ):
+            with self.subTest(url=url):
+                datos = self._get_ok(url)
+                self.assertEqual(set(datos), {"count", "next", "previous", "results"})
+                self.assertEqual(datos["results"], self._get_ok(onboarding)[lista])
+                self.assertEqual(datos["count"], 4)
+                nuevos = [f["id"] for f in datos["results"] if "MAS-" in f["folio"]]
+                self.assertEqual(nuevos, sorted(nuevos, reverse=True))
+
+    def test_los_campos_de_openapi_son_los_de_la_fila(self):
+        from wms.api.selectores import PackingCandidatoSerializer, PickingCandidatoSerializer
+
+        for url, serializer in (
+            (self.SEL_PICKINGS, PickingCandidatoSerializer), (self.SEL_PACKINGS, PackingCandidatoSerializer),
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(set(serializer().fields), set(self._get_ok(url)["results"][0]))
+
+    def test_pagina_y_llega_a_lo_que_el_onboarding_corta(self):
+        for n in range(51):
+            picking, (a,) = self._crear_picking(f"N-{n}", 2)
+            self._crear_packing(f"EMB-N-{n}", picking, (a, 1))
+        for url, documento in ((self.SEL_PICKINGS, self.picking), (self.SEL_PACKINGS, self.packing)):
+            with self.subTest(url=url):
+                primera = self._get_ok(url)  # 50 por omisión
+                self.assertEqual((primera["count"], len(primera["results"])), (52, 50))
+                self.assertIsNotNone(primera["next"])
+                self.assertNotIn(documento.pk, [f["id"] for f in primera["results"]])
+                ultima = self._get_ok(url, limit=10, offset=50)
+                self.assertEqual((len(ultima["results"]), ultima["next"]), (2, None))
+                self.assertEqual(ultima["results"][-1]["id"], documento.pk)
+                self.assertEqual(self._ids(url, q=documento.folio), [documento.pk])
+
+    def test_parametros_invalidos_son_400(self):
+        for url in (self.SEL_PICKINGS, self.SEL_PACKINGS):
+            for params in ({"limit": "0"}, {"limit": "x"}, {"offset": "-1"}, {"ids": "1,x"}, {"ids": "1,,2"}, {"ids": "0"}):
+                with self.subTest(url=url, params=params):
+                    resp = self.api.get(url, params)
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(list(resp.json()), list(params))
+
+    def test_byte_nulo_en_q_es_400(self):
+        for url, documento in ((self.SEL_PICKINGS, self.picking), (self.SEL_PACKINGS, self.packing)):
+            for valor in ("\x00", "PK\x00", " \x00 "):
+                with self.subTest(url=url, valor=valor):
+                    resp = self.api.get(url, {"q": valor})
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(resp.json(), {"q": "No se permiten caracteres nulos."})
+            with self.subTest(url=url, caso="con ids no se lee q"):
+                self.assertEqual(self._ids(url, ids=documento.pk, q="\x00"), [documento.pk])
+
+    def test_busca_en_lo_que_busca_el_front(self):
+        from inventarios.models import Almacen
+        from terceros.models import Cliente
+
+        pedido = self._pedido_copia("PED-ROJO", cliente=Cliente.objects.create(empresa=self.empresa, nombre="Hospital Sur"))
+        bodega = Almacen.objects.create(
+            codigo="BOD", nombre="Bodega Azul", empresa=self.empresa, sucursal=self.sucursal,
+        )
+        # Salió de la bodega y su TR ya lo dejó en APARTADOS.
+        picking, (a,) = self._crear_picking(
+            "SURT-VERDE", 2, pedido=pedido, almacen=bodega, almacen_destino=self.destino,
+            transferencia=self.picking.transferencia,
+        )
+        packing, _ = self._crear_packing("EMB-GRIS", picking, (a, 1))
+        comunes = ("ped-rojo", "hospital", "  bodega az  ")
+        for url, documento, terminos in (
+            (self.SEL_PICKINGS, picking, (*comunes, "surt-ver")),
+            (self.SEL_PACKINGS, packing, (*comunes, "emb-gr", "surt-ver")),
+        ):
+            for q in terminos:
+                with self.subTest(url=url, q=q):
+                    self.assertEqual(self._ids(url, q=q), [documento.pk])
+            with self.subTest(url=url, caso="sin coincidencias"):
+                self.assertEqual(self._get_ok(url, q="nada-de-esto")["count"], 0)
+            with self.subTest(url=url, caso="vacío"):
+                self.assertEqual(len(self._ids(url, q=" ")), 2)
+
+    def test_pickings_busca_por_almacen_actual(self):
+        # En APARTADOS por su TR (``self.picking``) o porque ahí está su ``almacen``.
+        fijo, _ = self._crear_picking("FIJO", 1)
+        self.assertEqual(self._ids(self.SEL_PICKINGS, q="apartad"), [fijo.pk, self.picking.pk])
+        # El destino de un picking que aún no se mueve no es su almacén actual.
+        sin_mover, _ = self._crear_picking("SIN-MOVER", 1, almacen_destino=self.otro)
+        self.assertEqual(self._ids(self.SEL_PICKINGS, q="bordados"), [])
+        self.assertIn(sin_mover.pk, self._ids(self.SEL_PICKINGS, q="apartad"))
+
+    def test_ids_no_salta_las_exclusiones_ni_aplica_q(self):
+        cerrados = self._no_candidatos()
+        for url, vigente in ((self.SEL_PICKINGS, self.picking), (self.SEL_PACKINGS, self.packing)):
+            with self.subTest(url=url):
+                cerrado = cerrados[url]
+                datos = self._get_ok(url, ids=f"{vigente.pk},{cerrado.pk},999999", q="nada-de-esto")
+                self.assertEqual((datos["count"], [f["id"] for f in datos["results"]]), (1, [vigente.pk]))
+                self.assertEqual(self._ids(url, ids=cerrado.pk), [])
+
+    def test_mas_de_50_ids_caben_en_una_pagina(self):
+        pks = [self._crear_picking(f"L-{n}", 1)[0].pk for n in range(55)]
+        datos = self._get_ok(self.SEL_PICKINGS, ids=",".join(map(str, pks)))
+        self.assertEqual((len(datos["results"]), datos["next"]), (55, None))
+
+    def test_permiso_el_del_alta(self):
+        otros = {
+            self.SEL_PICKINGS: ("C-WMS-PACKING", ("R-WMS-PACKING", "R-WMS-PICKING", "C-WMS-PICKING", "C-WMS-ENVIO")),
+            self.SEL_PACKINGS: ("C-WMS-ENVIO", ("R-WMS-PACKING", "R-WMS-ENVIO", "C-WMS-PACKING", "C-WMS-PICKING")),
+        }
+        for n, (url, (codigo, sin_acceso)) in enumerate(otros.items()):
+            con = _api_de(_usuario_wms(self.empresa, self.sucursal, f"ec987-con{n}", codigo))
+            sin = _api_de(_usuario_wms(self.empresa, self.sucursal, f"ec987-sin{n}", *sin_acceso))
+            with self.subTest(url=url):
+                for metodo in ("get", "head"):
+                    self.assertEqual(getattr(con, metodo)(url).status_code, 200)
+                    self.assertEqual(getattr(sin, metodo)(url).status_code, 403)
+                self.assertEqual(sin.get(url).json(), {"detail": f"No tienes permiso para esta acción ({codigo})."})
+                self.assertEqual(APIClient().get(url).status_code, 401)
+                self.assertEqual(con.post(url, {}, format="json").status_code, 405)
+
+    def test_empresa_y_sucursal(self):
+        otra = Empresa.objects.create(codigo="ec987-d", razon_social="Otra SA")
+        matriz_b = Sucursal.objects.create(empresa=otra, codigo="MTB", nombre="Matriz B")
+        norte = Sucursal.objects.create(empresa=self.empresa, codigo="NTE", nombre="Norte")
+        codigos = ("C-WMS-PACKING", "C-WMS-ENVIO")
+        sin_empresa = Usuario.objects.create(
+            username="ec987-nadie", email="ec987-nadie@example.com", is_superuser=True,
+        )
+        por_m2m = _usuario_wms(self.empresa, norte, "ec987-m2m", *codigos)
+        por_m2m.sucursales.add(self.sucursal)
+        for url, documento in ((self.SEL_PICKINGS, self.picking), (self.SEL_PACKINGS, self.packing)):
+            for user, visible in (
+                (_usuario_wms(otra, matriz_b, f"ec987-b{documento.pk}{url[14]}", *codigos), False),
+                (_usuario_wms(otra, matriz_b, f"ec987-sb{documento.pk}{url[14]}", is_superuser=True), False),
+                (_usuario_wms(self.empresa, norte, f"ec987-n{documento.pk}{url[14]}", *codigos), False),
+                (sin_empresa, False),
+                (por_m2m, True),
+                (_usuario_wms(self.empresa, norte, f"ec987-sa{documento.pk}{url[14]}", is_superuser=True), True),
+            ):
+                for params in ({}, {"ids": documento.pk}, {"q": documento.folio}):
+                    with self.subTest(url=url, user=user.username, params=params):
+                        self.assertEqual(self._ids(url, user, **params), [documento.pk] if visible else [])
+
+    def test_consultas_fijas(self):
+        normal = _usuario_wms(self.empresa, self.sucursal, "ec987-consultas", "C-WMS-PACKING", "C-WMS-ENVIO")
+
+        def medir():
+            for url in (self.SEL_PICKINGS, self.SEL_PACKINGS):
+                for params in ({}, {"q": "e"}, {"limit": 20}):
+                    with self.subTest(url=url, params=params):
+                        # El conteo y la página; el usuario normal suma la de sus permisos.
+                        self.assertEqual(self._consultas(url, **params), 2)
+                        self.assertEqual(self._consultas(url, normal, **params), 3)
+
+        medir()
+        for n in range(5):
+            picking, (a,) = self._crear_picking(f"EXTRA-{n}", 2)
+            self._crear_packing(f"EMB-EXTRA-{n}", picking, (a, 1))
+        medir()
+
+
+class AltaPickingPermisoEC987Tests(_OnboardingsEC987Fixture):
+    """El alta de picking mueve inventario: su ``onboarding/`` (GET, HEAD y POST) y el
+    POST del listado piden ``C-WMS-PICKING``. El código no amplía el alcance."""
+
+    def setUp(self):
+        super().setUp()
+        self.url = f"{self.PICKINGS}onboarding/"
+        self.altas = (self.PICKINGS, self.url)
+        self.por_surtir = self._pedido_por_surtir("P-PERM")
+
+    def _usuario(self, nombre, *claves, **extra):
+        return _usuario_wms(self.empresa, self.sucursal, f"pick-{nombre}", *claves, **extra)
+
+    def _body(self):
+        from ventas.models import PedidoDetalleTalla
+
+        talla = PedidoDetalleTalla.objects.get(pedido_detalle__pedido=self.por_surtir)
+        return {
+            "pedido": self.por_surtir.pk, "almacen": self.origen.pk, "almacen_destino": self.destino.pk,
+            "operador": self.usuario.pk,
+            "picking_detalle": [{"pedido_detalle_talla": talla.pk, "cantidad_asignada": "1"}],
+        }
+
+    @staticmethod
+    def _escrito():
+        """Lo que escribe el alta, inventario incluido."""
+        from inventarios.models import Existencia, MovimientoInventario
+        from wms.models import Picking, PickingDetalle, Transferencia
+
+        modelos = (Picking, PickingDetalle, Transferencia, MovimientoInventario)
+        return [m.objects.count() for m in modelos], sorted(Existencia.objects.values_list("pk", "cantidad"))
+
+    def _assert_403(self, resp):
+        self.assertEqual(resp.status_code, 403, resp.content)
+        self.assertEqual(resp.json(), {"detail": "No tienes permiso para esta acción (C-WMS-PICKING)."})
+
+    def test_con_el_codigo_lee_y_da_de_alta(self):
+        api = _api_de(self._usuario("con", "C-WMS-PICKING"))
+        self.assertEqual(api.get(self.url).status_code, 200)
+        self.assertEqual(api.head(self.url).status_code, 200)
+        for url in self.altas:
+            with self.subTest(url=url):
+                resp = api.post(url, self._body(), format="json")
+                self.assertEqual(resp.status_code, 201, resp.content)
+
+    def test_admin_y_superusuario_no_necesitan_el_codigo(self):
+        for extra in ({"is_admin_empresa": True}, {"is_superuser": True}):
+            api = _api_de(self._usuario(next(iter(extra)), **extra))
+            with self.subTest(**extra):
+                self.assertEqual(api.get(self.url).status_code, 200)
+                for url in self.altas:
+                    resp = api.post(url, self._body(), format="json")
+                    self.assertEqual(resp.status_code, 201, resp.content)
+
+    def test_sin_el_codigo_es_403_y_no_escribe_nada(self):
+        """Con un body válido o vacío: el permiso se revisa antes de leerlo."""
+        otros = ("R-WMS", "R-WMS-PICKING", "C-WMS-PACKING", "C-WMS-ENVIO", "WMS-CANCELAR")
+        antes = self._escrito()
+        for api in (_api_de(self._usuario("sin")), _api_de(self._usuario("otros", *otros))):
+            self._assert_403(api.get(self.url))
+            self._assert_403(api.get(self.url, {"pedido": "abc"}))
+            self.assertEqual(api.head(self.url).status_code, 403)
+            for url in self.altas:
+                for body in (self._body(), {}):
+                    with self.subTest(url=url, body=bool(body)):
+                        self._assert_403(api.post(url, body, format="json"))
+        self.assertEqual(self._escrito(), antes)
+
+    def test_deny_gana_y_el_codigo_de_otra_empresa_no_cuenta(self):
+        from seguridad.models import Permiso, UsuarioPermiso
+
+        # ``_conceder_codigos`` da un GRANT; el DENY del mismo permiso va en otra fila.
+        negado = self._usuario("deny", "C-WMS-PICKING")
+        UsuarioPermiso.objects.create(
+            usuario=negado, permiso=Permiso.objects.get(clave="C-WMS-PICKING"),
+            tipo=UsuarioPermiso.TIPO_DENY, empresa=self.empresa,
+        )
+        ajeno = self._usuario("ajeno", "C-WMS-PICKING")
+        ajeno.overrides_permisos.update(empresa=Empresa.objects.create(codigo="ec987-p", razon_social="Otra SA"))
+        for user in (negado, ajeno):
+            api = _api_de(user)
+            with self.subTest(user=user.username):
+                self._assert_403(api.get(self.url))
+                for url in self.altas:
+                    self._assert_403(api.post(url, self._body(), format="json"))
+
+    def test_el_codigo_no_abre_otra_empresa_ni_otra_sucursal(self):
+        otra = Empresa.objects.create(codigo="ec987-q", razon_social="Otra SA")
+        matriz_b = Sucursal.objects.create(empresa=otra, codigo="MTB", nombre="Matriz B")
+        norte = Sucursal.objects.create(empresa=self.empresa, codigo="NTE", nombre="Norte")
+        antes = self._escrito()
+        for user in (
+            _usuario_wms(otra, matriz_b, "pick-b", "C-WMS-PICKING"),
+            _usuario_wms(self.empresa, norte, "pick-n", "C-WMS-PICKING"),
+        ):
+            api = _api_de(user)
+            with self.subTest(user=user.username):
+                self.assertEqual(api.get(self.url).json()["pedidos"], [])
+                self.assertEqual(api.get(self.url, {"pedido": self.por_surtir.pk}).status_code, 400)
+                for url in self.altas:
+                    self.assertEqual(api.post(url, self._body(), format="json").status_code, 400)
+        self.assertEqual(self._escrito(), antes)
+
+    def test_las_demas_lecturas_siguen_sin_codigo(self):
+        api = _api_de(self._usuario("lecturas"))
+        for url in (self.PICKINGS, f"{self.PICKINGS}{self.picking.pk}/", f"{self.PICKINGS}kpis/"):
+            with self.subTest(url=url):
+                self.assertEqual(api.get(url).status_code, 200)

@@ -2,7 +2,7 @@ from collections import defaultdict
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import Sum
+from django.db.models import Exists, OuterRef, Sum
 from rest_framework.exceptions import ValidationError
 
 from logistica.models import Envio
@@ -12,9 +12,11 @@ from ventas.services.sku_produccion_service import TALLAS_DE_LINEA_NO_MUESTRA_Q,
 from wms.models import Despacho, DespachoDetalle, Packing, PackingDetalle, PickingDetalle
 from inventarios.models import Existencia, MovimientoInventario, MovimientoInventarioDetalle, TipoMovimiento
 from inventarios.services import costeo
+from wms.scope import documentos_wms_visibles
 from wms.services.existencia_service import SaldoExistenciaAlmacen
 from ventas.services.retencion_service import bloquear_pedido_vivo
 from wms.services.packing_service import _almacen_actual
+from wms.services.picking_pipeline.context import parse_pk_estricto
 
 # Línea de packing cuya línea de pedido no es muestra (mismo criterio que
 # ``TALLAS_DE_LINEA_NO_MUESTRA_Q``).
@@ -39,63 +41,29 @@ class DespachoService:
         return map_ids
 
     @classmethod
-    def _packings_totalmente_despachados(cls, base_qs):
-        """IDs de packings de ``base_qs`` donde ya no queda ningún renglón por despachar.
+    def packings_candidatos(cls, user):
+        """Packings que ``user`` puede despachar, el más reciente primero. Única definición
+        (EC-987): la lista y el ``?packing=`` del onboarding, y ``packings/selector/``.
 
-        Un ``packing_detalle`` activo cuenta como pendiente si NO tiene
-        ningún ``DespachoDetalle`` ligado; si todos los renglones activos de
-        un packing ya lo tienen, el packing queda fuera de candidatos.
+        Empresa activa y sus sucursales, no cancelados, con el pedido sin retener y con
+        algún renglón vivo fuera de todo despacho activo: cancelar un despacho libera los
+        suyos. Un packing sin renglones vivos se ofrece.
+
+        Queda fuera el que tiene un renglón vivo y ninguno pendiente. Los ``EXISTS`` van
+        anidados, sin ``OR``, para que Postgres los resuelva con anti-joins y no fila por fila.
         """
-        activos_por_packing = defaultdict(set)
-        for pd_id, packing_id in (
-            PackingDetalle.objects.filter(packing__in=base_qs)
-            .exclude(estado="CANCELADO")
-            .values_list("id", "packing_id")
-        ):
-            activos_por_packing[packing_id].add(pd_id)
-
-        despachados_ids = set(
-            DespachoDetalle.objects.filter(
-                packing_detalle__packing__in=base_qs, despacho__estado=Despacho.Estado.ACTIVO
-            ).values_list("packing_detalle_id", flat=True)
+        vivos = PackingDetalle.objects.exclude(estado="CANCELADO")
+        despachado = DespachoDetalle.objects.filter(
+            packing_detalle=OuterRef("pk"), despacho__estado=Despacho.Estado.ACTIVO
         )
-
-        return {
-            packing_id
-            for packing_id, pd_ids in activos_por_packing.items()
-            if pd_ids and pd_ids.issubset(despachados_ids)
-        }
-
-    @classmethod
-    def onboarding_payload(cls, user, packing_id=None):
-        empresa = getattr(user, "empresa", None)
-        if empresa is None:
-            return {
-                "packings": [],
-                "envios": [],
-                "packing": None,
-                "despacho_detalle": [],
-                "embarque": None,
-            }
-
-        es_staff = getattr(user, "is_superuser", False) or getattr(
-            user, "is_admin_empresa", False
-        )
-        sucursal_ids = user.sucursales_permitidas()
-
-        packings_qs = (
-            Packing.objects.filter(empresa=empresa)
+        pendientes = vivos.filter(~Exists(despachado), packing=OuterRef("packing"))
+        sin_pendientes = vivos.filter(~Exists(pendientes), packing=OuterRef("pk"))
+        return (
+            documentos_wms_visibles(Packing.objects.all(), user)
             .exclude(estado="CANCELADO")
             # Pedido retenido por mesa de control: no se ofrece (el alta lo rechazaría).
             .exclude(pedido__retenido=True)
-        )
-        if not es_staff:
-            packings_qs = packings_qs.filter(sucursal_id__in=sucursal_ids)
-
-        # Un packing ya despachado por completo no tiene nada más que ofrecer
-        # aquí: fuera de la lista de candidatos.
-        packings_qs = (
-            packings_qs.exclude(pk__in=cls._packings_totalmente_despachados(packings_qs))
+            .filter(~Exists(sin_pendientes))
             .select_related(
                 "pedido",
                 "pedido__cliente",
@@ -110,32 +78,48 @@ class DespachoService:
             .order_by("-created_at", "-id")
         )
 
+    @staticmethod
+    def fila_candidato(packing):
+        """Fila de ``packings`` del onboarding y de ``packings/selector/``."""
+        return {
+            "id": packing.id,
+            "folio": packing.folio,
+            "pedido": packing.pedido_id,
+            "pedido_folio": getattr(packing.pedido, "folio", None),
+            "cliente_nombre": getattr(packing.pedido.cliente, "nombre", None)
+            if getattr(packing, "pedido_id", None)
+            else None,
+            "sucursal": packing.sucursal_id,
+            "sucursal_nombre": getattr(packing.sucursal, "nombre", None),
+            "picking": packing.picking_id,
+            "picking_folio": getattr(packing.picking, "folio", None),
+            "almacen": getattr(packing.picking, "almacen_id", None),
+            "almacen_nombre": getattr(getattr(packing.picking, "almacen", None), "nombre", None),
+            **_almacen_actual(packing.picking),
+            "estado": packing.estado,
+        }
+
+    @classmethod
+    def onboarding_payload(cls, user, packing_id=None, vista_detalle=False):
+        """``vista_detalle`` (``?vista=detalle``, EC-987) con ``packing_id``: sin la lista
+        ``packings``. ``choferes`` se queda. Sin packing no cambia nada."""
+        packing_id = parse_pk_estricto(packing_id, "packing")
+        solo_detalle = vista_detalle and packing_id is not None
         payload = {
-            "packings": [
-                {
-                    "id": packing.id,
-                    "folio": packing.folio,
-                    "pedido": packing.pedido_id,
-                    "pedido_folio": getattr(packing.pedido, "folio", None),
-                    "cliente_nombre": getattr(packing.pedido.cliente, "nombre", None)
-                    if getattr(packing, "pedido_id", None)
-                    else None,
-                    "sucursal": packing.sucursal_id,
-                    "sucursal_nombre": getattr(packing.sucursal, "nombre", None),
-                    "picking": packing.picking_id,
-                    "picking_folio": getattr(packing.picking, "folio", None),
-                    "almacen": getattr(packing.picking, "almacen_id", None),
-                    "almacen_nombre": getattr(getattr(packing.picking, "almacen", None), "nombre", None),
-                    **_almacen_actual(packing.picking),
-                    "estado": packing.estado,
-                }
-                for packing in packings_qs[:50]
-            ],
+            **({} if solo_detalle else {"packings": []}),
             "envios": [],
             "packing": None,
             "despacho_detalle": [],
             "embarque": None,
+            "choferes": [],
         }
+        empresa = getattr(user, "empresa", None)
+        if empresa is None:
+            return payload
+
+        packings_qs = cls.packings_candidatos(user)
+        if not solo_detalle:
+            payload["packings"] = [cls.fila_candidato(packing) for packing in packings_qs[:50]]
         # Choferes locales (``Empleado.es_chofer``) para envíos ``LOCAL``.
         payload["choferes"] = [
             {"id": e.id, "nombre": " ".join(x for x in (e.nombre, e.apellido_paterno, e.apellido_materno) if x)}
@@ -143,7 +127,7 @@ class DespachoService:
             .only("id", "nombre", "apellido_paterno", "apellido_materno").order_by("nombre", "apellido_paterno")
         ]
 
-        if not packing_id:
+        if packing_id is None:
             return payload
 
         packing = (

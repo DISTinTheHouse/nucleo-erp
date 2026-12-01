@@ -15,9 +15,11 @@ from wms.services.transferencia_service import TransferenciaService
 from wms.services.picking_pipeline.catalogs import (
     ALMACEN_POR_DESTINO,
     almacenes_por_destino,
+    almacenes_visibles,
     armar_header_preview,
     armar_payload_vacio,
     cargar_catalogos,
+    pedidos_visibles,
     programaciones_de,
     surtido_por_destino,
     serializar_almacen,
@@ -93,8 +95,12 @@ class PickingService:
         almacen_origen_id=None,
         almacen_destino_id=None,
         limite_pedidos=None,
+        vista_detalle=False,
     ):
+        """``vista_detalle`` (``?vista=detalle``, EC-987) con ``pedido_id``: sólo el
+        paso 2, sin los catálogos del paso 1. Sin pedido no cambia nada."""
         pedido_id = parse_pk_estricto(pedido_id, "pedido")
+        solo_detalle = vista_detalle and pedido_id is not None
         limite_pedidos = min(
             parse_pk_estricto(limite_pedidos, "pedidos_limit") or LIMITE_PEDIDOS, LIMITE_PEDIDOS_MAX
         )
@@ -102,24 +108,21 @@ class PickingService:
         almacen_destino_id = parse_pk_estricto(almacen_destino_id, "almacen_destino")
         empresa = getattr(user, "empresa", None)
         if empresa is None:
-            return armar_payload_vacio()
+            return armar_payload_vacio(con_catalogos=not solo_detalle)
 
         es_staff = getattr(user, "is_superuser", False) or getattr(
             user, "is_admin_empresa", False
         )
         sucursal_ids = user.sucursales_permitidas()
 
-        (
-            pedido_qs,
-            pedidos_payload,
-            pedidos_truncado,
-            operadores_payload,
-            almacenes_qs,
-            almacenes_payload,
-            almacenes_origen_payload,
-            almacenes_destino_payload,
-            almacenes_por_sucursal,
-        ) = cargar_catalogos(user, empresa, es_staff, sucursal_ids, limite_pedidos)
+        pedido_qs = pedidos_visibles(empresa, es_staff, sucursal_ids)
+        almacenes_qs = almacenes_visibles(empresa, es_staff, sucursal_ids)
+        if solo_detalle:
+            catalogos, almacenes_por_sucursal = {}, {}
+        else:
+            catalogos, almacenes_por_sucursal = cargar_catalogos(
+                user, empresa, es_staff, sucursal_ids, pedido_qs, almacenes_qs, limite_pedidos
+            )
 
         almacen_origen = (
             almacenes_qs.filter(pk=almacen_origen_id).first() if almacen_origen_id else None
@@ -135,12 +138,7 @@ class PickingService:
             raise ValidationError({"almacen_destino": "Almacén no encontrado o sin acceso."})
 
         payload = {
-            "pedidos": pedidos_payload,
-            "pedidos_truncado": pedidos_truncado,
-            "operadores": operadores_payload,
-            "almacenes": almacenes_payload,
-            "almacenes_origen": almacenes_origen_payload,
-            "almacenes_destino": almacenes_destino_payload,
+            **catalogos,
             "almacen_origen": serializar_almacen(almacen_origen),
             "almacen_destino": serializar_almacen(almacen_destino),
             "header": {
@@ -175,7 +173,8 @@ class PickingService:
         # Almacenes por destino de la sucursal del pedido, con la misma regla
         # (ACTIVO + ``permite_entrada``) que el listado: alimentan la sugerencia
         # de destino y ``pedido.programaciones[].almacen_sugerido``. Se reusa lo
-        # que el listado ya resolvió; solo consulta si el pedido quedó fuera de los 50.
+        # que el listado ya resolvió; solo consulta sin listado (``vista=detalle``)
+        # o si el pedido quedó fuera de los 50.
         almacenes_destino = almacenes_por_sucursal.get(pedido.sucursal_id)
         if almacenes_destino is None:
             almacenes_destino = almacenes_por_destino(pedido)

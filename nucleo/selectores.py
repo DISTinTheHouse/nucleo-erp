@@ -1,0 +1,83 @@
+"""Contrato de los ``selector/`` (EC-886): ``q``, ``limit``, ``offset`` e ``ids``, siempre
+paginado con ``{count, next, previous, results}``. Lo comparten los de catálogo
+(productos y variantes) y los de WMS (pickings y packings, EC-987)."""
+
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import OpenApiParameter
+from rest_framework.exceptions import ValidationError
+
+from nucleo.kpis import MENSAJE_ENTERO, entero_estricto, vacio
+from nucleo.listados import PaginacionOpcionalLimitOffset
+
+PARAM_Q = OpenApiParameter(
+    "q", OpenApiTypes.STR, OpenApiParameter.QUERY,
+    description="Búsqueda por subcadena, sin distinguir mayúsculas.",
+)
+
+
+class PaginacionSelector(PaginacionOpcionalLimitOffset):
+    """``selector/`` (EC-886) siempre pagina: sin ``?limit=`` usa ``default_limit``.
+    Mismas reglas que la paginación opcional (400 con valores inválidos, tope 500).
+    50 es el tamaño por defecto de la otra paginación opcional del ERP
+    (``produccion.api.views.PaginacionOpcional``); el selector puede pedir más."""
+
+    default_limit = 50
+
+    def get_limit(self, request):
+        # Con ``?ids=`` y sin ``?limit=``, una sola página con todos los pedidos
+        # (``TOPE_IDS_SELECTOR`` como máximo): el selector resuelve la etiqueta de
+        # todo lo ya elegido aunque pase de 50. Un ``limit`` explícito manda.
+        if vacio(request.query_params.get(self.limit_query_param)):
+            ids = ids_param(request)
+            if ids is not None:
+                return len(ids)
+        return super().get_limit(request)
+
+
+# Tope de ``?ids=`` en ``selector/``: el mismo que ``limit``, una página llena.
+TOPE_IDS_SELECTOR = PaginacionSelector.max_limit
+
+
+def q_param(request):
+    """``?q=`` sin espacios alrededor; ausente o vacío → ``""``. Un byte NUL es 400:
+    PostgreSQL no lo acepta en un texto y la consulta terminaba en 500 (EC-987)."""
+    q = (request.query_params.get("q") or "").strip()
+    if "\x00" in q:
+        raise ValidationError({"q": "No se permiten caracteres nulos."})
+    return q
+
+
+def ids_param(request):
+    """``?ids=1,2,3`` de ``selector/`` (EC-886); ausente o vacío → ``None``.
+
+    Se parsea una vez por petición y se guarda en el ``request``: la acción, el
+    queryset y ``PaginacionSelector.get_limit`` leen el mismo resultado."""
+    if not hasattr(request, "_ids_selector"):
+        request._ids_selector = _parsear_ids(request)
+    return request._ids_selector
+
+
+def _parsear_ids(request):
+    """Cada id con el parser estricto de EC-829 (``entero_estricto``, positivo): un
+    token inválido o vacío (``1,,2``) es 400, y también más de ``TOPE_IDS_SELECTOR``."""
+    crudo = request.query_params.get("ids")
+    if vacio(crudo):
+        return None
+    return ids_de_tokens(crudo.split(","), "ids")
+
+
+def ids_de_tokens(tokens, nombre):
+    """Ids enteros positivos (``entero_estricto``) de ``tokens``, con 400 bajo la clave
+    ``nombre`` si alguno es inválido o vacío o si pasan de ``TOPE_IDS_SELECTOR``."""
+    if len(tokens) > TOPE_IDS_SELECTOR:
+        raise ValidationError({nombre: f"Máximo {TOPE_IDS_SELECTOR} ids."})
+    ids = [entero_estricto(token, nombre, positivo=True) for token in tokens]
+    if None in ids:
+        raise ValidationError({nombre: MENSAJE_ENTERO})
+    return ids
+
+
+def respuesta_selector(view, qs, serializer_class):
+    # ``view.paginator`` es ``PaginacionSelector`` (``pagination_class`` de la acción).
+    pagina = view.paginate_queryset(qs)
+    return view.get_paginated_response(serializer_class(pagina, many=True).data)

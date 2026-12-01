@@ -59,6 +59,7 @@ from nucleo.listados import (
     PaginacionOpcionalLimitOffset,
     booleano_param,
     filtrar_listado_compras,
+    recortar,
 )
 from compras.api import recepciones_listado
 from compras.api.serializers import (
@@ -110,7 +111,8 @@ from nucleo.models import Moneda, SerieFolio, Sucursal
 from ventas.models import Pedido
 from produccion.models import OrdenProduccion, OrdenProduccionDetalle, SalidaMaquila
 from compras.services.maquila import (
-    CENTAVO, ESTATUS_OP_RECIBIBLES, apartado_en_maquila, facturar_maquila, marcar_recibida, origen_sm,
+    CENTAVO, ESTATUS_OP_RECIBIBLES, apartado_en_maquila, facturar_maquila, marcar_recibida, op_por_recibir,
+    origen_sm,
     renglones_sm_servicio, pendiente_de_sm, pendiente_por_renglon_sm, recibido_sm_subquery,
 )
 from compras.services import devolucion_proveedor
@@ -123,6 +125,7 @@ from compras.services.cancelacion_recepcion import (
     validar_cancelacion_recepcion,
 )
 from terceros.models import Proveedor, Transportista
+from wms.services.picking_pipeline.context import parse_pk_estricto
 from wms.services.rfid_scan_service import etiquetas_por_epc, formas_equivalentes_epc, normalizar_epc
 
 logger = logging.getLogger(__name__)
@@ -141,6 +144,14 @@ PERMISO_CREAR_RECEPCIONES = "C-WMS-RECEPCIONES"
 
 _ip_auditoria = ip_auditoria
 
+
+
+# Topes del onboarding de recepciones y de encuadres RFID; con más filas, ``*_truncado``.
+TOPE_ORDENES_ONBOARDING = 50
+TOPE_SM_ONBOARDING = 200
+PARAM_VISTA_ONBOARDING = OpenApiParameter("vista", OpenApiTypes.STR, enum=["lista"], description=(
+    "`lista`: las mismas OC y OP sin `detalle`, y `salidas_maquila` vacía. Otro valor se ignora."
+))
 
 
 def _error_detalle(errores):
@@ -2407,14 +2418,17 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
             op.save(update_fields=["estatus_op"])
 
     def handle_get_onboarding(self, request):
+        """``?vista=lista`` (EC-987): las mismas órdenes sin ``detalle`` y sin buscar SM,
+        para elegir la orden (alta del encuadre RFID). Otro valor se ignora."""
         user = request.user
         empresa = getattr(user, "empresa", None)
+        solo_lista = request.query_params.get("vista") == "lista"
         # Superusuario incluido: mismo alcance que el listado de recepciones (#834, #862).
         if not empresa:
             raise _error_detalle({"empresa": "El usuario no tiene empresa asignada."})
 
         oc_q = (request.query_params.get("q") or "").strip()
-        almacen_id = request.query_params.get("almacen_id")
+        almacen_id = parse_pk_estricto(request.query_params.get("almacen_id"), "almacen_id")
 
         ordenes_qs = (
             OrdenCompra.objects.filter(
@@ -2445,9 +2459,9 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                 | Q(proveedor__razon_social__icontains=oc_q)
             )
 
-        ordenes_limitadas = list(ordenes_qs[:50])
+        ordenes_limitadas, ordenes_truncado = recortar(ordenes_qs, TOPE_ORDENES_ONBOARDING)
         # ── Bulk-fetch detalle for all OCs (avoid N+1) ──
-        oc_ids = [oc.pk for oc in ordenes_limitadas]
+        oc_ids = [] if solo_lista else [oc.pk for oc in ordenes_limitadas]
         oc_detalles_map = {}  # oc_id → [detalle_dict, …]
         if oc_ids:
             detalles_qs = (
@@ -2515,7 +2529,7 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                     "sucursal_id": oc.sucursal_id,
                     "almacen_id": oc.almacen_id,
                     "fecha_oc": oc.fecha_oc,
-                    "detalle": oc_detalles_map.get(oc.pk, []),
+                    **({} if solo_lista else {"detalle": oc_detalles_map.get(oc.pk, [])}),
                 }
             )
 
@@ -2526,23 +2540,30 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
             ordenes_produccion_visibles(
                 OrdenProduccion.objects.filter(activo=True, estatus_op__in=ESTATUS_OP_RECIBIBLES), user
             )
+            # Con algo por recibir, directo o con una SM. Antes del tope: si no, las OP
+            # recientes ya recibidas dejaban fuera a las pendientes (EC-987).
+            .filter(op_por_recibir())
             .select_related("pedido", "sucursal")
             .order_by("-fecha_inicio", "-op_id")
         )
         if oc_q:
+            # ``Exists`` y no un join a los renglones con ``distinct()``: el join repetía la
+            # OP por renglón y ``op_por_recibir()`` se evaluaba en cada copia (EC-987).
+            renglon_con_q = OrdenProduccionDetalle.objects.filter(
+                Q(producto_variante__sku__icontains=oc_q)
+                | Q(producto_variante__producto__nombre__icontains=oc_q)
+                | Q(variante_produccion__sku__icontains=oc_q)
+                | Q(variante_produccion__nombre__icontains=oc_q),
+                op=OuterRef("pk"),
+            )
             op_qs = op_qs.filter(
-                Q(folio_op__icontains=oc_q)
-                | Q(pedido__folio__icontains=oc_q)
-                | Q(orden_produccion_detalle__producto_variante__sku__icontains=oc_q)
-                | Q(orden_produccion_detalle__producto_variante__producto__nombre__icontains=oc_q)
-                | Q(orden_produccion_detalle__variante_produccion__sku__icontains=oc_q)
-                | Q(orden_produccion_detalle__variante_produccion__nombre__icontains=oc_q)
-            ).distinct()
+                Q(folio_op__icontains=oc_q) | Q(pedido__folio__icontains=oc_q) | Exists(renglon_con_q)
+            )
 
         ordenes_produccion = []
-        ops_limitadas = list(op_qs[:50])
+        ops_limitadas, ops_truncado = recortar(op_qs, TOPE_ORDENES_ONBOARDING)
         op_detalles_map = {}
-        op_ids = [op.pk for op in ops_limitadas]
+        op_ids = [] if solo_lista else [op.pk for op in ops_limitadas]
         if op_ids:
             op_detalles_qs = (
                 OrdenProduccionDetalle.objects
@@ -2607,13 +2628,13 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                 op_detalles_map.setdefault(op_detalle.op_id, []).append(item)
 
         for op in ops_limitadas:
-            detalle = []
-            for item in op_detalles_map.get(op.pk, []):
-                detalle.append(item)
-            # Sigue si hay algo por recibir, directo o con una SM.
-            if not any(Decimal(item["cantidad_pendiente"]) > 0 or item["salidas_maquila"] for item in detalle):
+            detalle = op_detalles_map.get(op.pk, [])
+            # ``op_por_recibir()`` ya filtró, pero las cantidades se leyeron después: si otra
+            # recepción la completó en medio, ya no hay nada por recibir (directo ni con SM).
+            if not solo_lista and not any(
+                Decimal(item["cantidad_pendiente"]) > 0 or item["salidas_maquila"] for item in detalle
+            ):
                 continue
-
             ordenes_produccion.append(
                 {
                     "id": op.pk,
@@ -2623,7 +2644,7 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                     "sucursal_id": op.sucursal_id,
                     "fecha_inicio": op.fecha_inicio,
                     "cerrar_orden": op.cerrar_orden,
-                    "detalle": detalle,
+                    **({} if solo_lista else {"detalle": detalle}),
                 }
             )
 
@@ -2670,6 +2691,8 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
             .values("id_serie_folio", "tipo_documento", "serie", "sucursal_id")
         )
 
+        salidas_maquila, salidas_truncado = ([], False) if solo_lista else _sm_pendientes(request)
+
         return {
             "user": {"id": getattr(user, "pk", None), "email": getattr(user, "email", None)},
             "empresa_id": getattr(empresa, "pk", None),
@@ -2680,11 +2703,15 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
             },
             "busqueda": {
                 "ordenes_compra": ordenes,
+                "ordenes_compra_truncado": ordenes_truncado,
                 "ordenes_produccion": ordenes_produccion,
-                "salidas_maquila": _sm_pendientes(request),
+                "ordenes_produccion_truncado": ops_truncado,
+                "salidas_maquila": salidas_maquila,
+                "salidas_maquila_truncado": salidas_truncado,
             },
         }
 
+    @extend_schema(methods=["GET"], parameters=[PARAM_VISTA_ONBOARDING])
     @action(detail=False, methods=["get", "post"], url_path="onboarding")
     def onboarding(self, request):
         user = request.user
@@ -4422,12 +4449,13 @@ class RecepcionRFIDEncuadreViewSet(viewsets.ModelViewSet):
         bloquea su lado NULL-able."""
         return generics.get_object_or_404(self.get_queryset().select_for_update(of=("self",)), pk=encuadre.pk)
 
+    @extend_schema(parameters=[PARAM_VISTA_ONBOARDING])
     @action(detail=False, methods=["get"])
     def onboarding(self, request):
-        # Mismos candidatos que recibir normalmente (OC/OP con pendiente) +
-        # almacenes: un encuadre solo tiene sentido sobre algo que todavía
-        # falta por recibir. Reusa RecepcionViewSet.handle_get_onboarding
-        # para no duplicar esa lógica (pendiente ya resta rechazos de Calidad).
+        # Mismos candidatos que recibir normalmente, más almacenes: reusa
+        # RecepcionViewSet.handle_get_onboarding para no duplicar esa lógica.
+        # Las OP son las que tienen algo por recibir (``op_por_recibir()``, que
+        # resta los rechazos de Calidad); las OC no se filtran por pendiente (#1540).
         return Response(RecepcionViewSet().handle_get_onboarding(request))
 
     def create(self, request, *args, **kwargs):
@@ -4848,7 +4876,8 @@ def _dec2(valor):
 
 
 def _sm_pendientes(request):
-    """SM Enviadas (por recibir) del alcance del usuario. Una consulta.
+    """``(filas, ¿quedaron más?)``: SM Enviadas (por recibir) del alcance del usuario,
+    hasta ``TOPE_SM_ONBOARDING``. Una consulta.
 
     - Las de OP solo si la OP sigue en estatus recibible (#1236).
     - ``piezas_pendientes``: piezas de la SM menos lo ya recibido con ella (parciales, #1232).
@@ -4858,13 +4887,14 @@ def _sm_pendientes(request):
     from produccion.api.serializers import PERMISO_COSTOS_PRODUCCION
     from produccion.scope import ordenes_produccion_visibles
 
-    sms = list(
+    sms, truncado = recortar(
         ordenes_produccion_visibles(SalidaMaquila.objects.filter(activo=True, estatus=SalidaMaquila.Estatus.ENVIADA),
                                     request.user)
         .filter(Q(op__isnull=True) | Q(op__estatus_op__in=ESTATUS_OP_RECIBIBLES, op__activo=True))
         .select_related("op", "ob", "orden_r", "centro_confeccion")
         .annotate(piezas_recibidas=recibido_sm_subquery(OuterRef("pk")))
-        .order_by("-id")[:200]
+        .order_by("-id"),
+        TOPE_SM_ONBOARDING,
     )
     # Sin SM no se consultan permisos (una consulta menos para quien no es admin).
     ve_costos = bool(sms) and PERMISO_COSTOS_PRODUCCION in permisos_de_la_peticion(request)
@@ -4885,4 +4915,4 @@ def _sm_pendientes(request):
         if ve_costos:
             fila["total"] = _dec2(sm.total)
         filas.append(fila)
-    return filas
+    return filas, truncado

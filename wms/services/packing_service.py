@@ -1,15 +1,20 @@
 from collections import defaultdict
 from decimal import Decimal
 
+from django.core.exceptions import EmptyResultSet
 from django.db import transaction
-from django.db.models import Sum
+from django.db.models import F, Q, Sum
+from django.db.models.expressions import RawSQL
 from rest_framework.exceptions import ValidationError
 
 from ventas.services.retencion_service import bloquear_pedido_vivo
 from ventas.models import Pedido
 from wms.utils.decimales import normalizar_decimal
 from wms.utils.folios import generate_folio
-from wms.models import Packing, PackingCaja, PackingDetalle, Picking, PickingDetalle
+from nucleo.scope import empresa_ids_lectura
+from wms.models import Packing, PackingCaja, PackingDetalle, Picking, PickingDetalle, Transferencia
+from wms.scope import documentos_wms_visibles
+from wms.services.picking_pipeline.context import parse_pk_estricto
 
 
 ALMACEN_APARTADOS = "APARTADOS"
@@ -23,12 +28,15 @@ def _almacen_actual(picking):
     return {"almacen_actual": getattr(actual, "pk", None), "almacen_actual_nombre": getattr(actual, "nombre", None)}
 
 
+def movido_a_destino_q():
+    """Pickings que ya están en su ``almacen_destino`` (misma regla que ``Picking.almacen_actual``)."""
+    return Q(transferencia__isnull=False, almacen_destino__isnull=False,
+             transferencia__status=Transferencia.TransferenciaStatus.COMPLETADA)
+
+
 def en_apartados_q():
     """Pickings cuyas prendas están hoy en APARTADOS (misma regla que ``Picking.almacen_actual``)."""
-    from django.db.models import Q
-    from wms.models import Transferencia
-    movido = Q(transferencia__isnull=False, almacen_destino__isnull=False,
-               transferencia__status=Transferencia.TransferenciaStatus.COMPLETADA)
+    movido = movido_a_destino_q()
     return (movido & Q(almacen_destino__nombre__iexact=ALMACEN_APARTADOS)) | (
         ~movido & Q(almacen__nombre__iexact=ALMACEN_APARTADOS))
 
@@ -57,70 +65,73 @@ class PackingService:
             )
         return packed_map
 
-    @classmethod
-    def _pickings_totalmente_empacados(cls, base_qs):
-        """IDs de pickings de ``base_qs`` donde ya no queda nada por empacar.
+    @staticmethod
+    def _ids_por_empacar(empresa_ids, ids=None):
+        """Subconsulta con los ids de los pickings de ``empresa_ids`` (de ``ids``, si se
+        mandan) que tienen algo por empacar: lo empacado no cubre lo surtido, que es el
+        tope que valida el alta. Se comparan los totales del picking, no cada renglón, sin
+        contar nada cancelado. Sin renglones vivos o con surtido 0 también sale.
 
-        Se compara contra ``cantidad_surtida``, el mismo tope que valida el
-        packing: lo surtido se fija al crear el picking y empacar no lo cambia.
+        Cada SUM se agrupa una sola vez y se unen los dos totales, nunca los renglones:
+        ese join repetiría cada renglón surtido por cada uno empacado e inflaría las
+        sumas. El ORM arma las dos sumas, pero no puede unirlas; por eso esa parte es SQL.
 
-        Dos agregaciones separadas (no un ``.annotate()`` con ambos ``Sum`` a
-        la vez): ``picking_detalle__cantidad_surtida`` es un JOIN de un nivel
-        y ``picking_detalle__packing_detalle__cantidad_empacada`` es de dos;
-        sumarlos en la misma consulta infla ambos totales por el fan-out del
-        JOIN (cada combinación asignada×empacada se cuenta de más).
+        Regresa los que sí entran y no los excluidos: un ``NOT IN`` deja de usar hash
+        cuando no cabe en ``work_mem`` y recorre la subconsulta por cada fila, y una SUM
+        correlacionada por picking activa JIT (EC-987: con 12,000 cerrados, de 2 s a 0.3 s).
         """
-        asignada_por_picking = dict(
-            PickingDetalle.objects.filter(picking__in=base_qs)
-            .exclude(estado=PickingDetalle.EstadoLinea.CANCELADA)
-            .values("picking_id")
-            .annotate(total=Sum("cantidad_surtida"))
-            .values_list("picking_id", "total")
+        surtido = PickingDetalle.objects.filter(picking__empresa_id__in=empresa_ids).exclude(
+            estado=PickingDetalle.EstadoLinea.CANCELADA
         )
-        empacado_por_picking = dict(
-            PackingDetalle.objects.filter(picking_detalle__picking__in=base_qs)
+        empacado = (
+            PackingDetalle.objects.filter(picking_detalle__picking__empresa_id__in=empresa_ids)
             .exclude(picking_detalle__estado=PickingDetalle.EstadoLinea.CANCELADA)
             .exclude(estado="CANCELADO")
             .exclude(packing__estado="CANCELADO")
-            .values("picking_detalle__picking_id")
-            .annotate(total=Sum("cantidad_empacada"))
-            .values_list("picking_detalle__picking_id", "total")
         )
-        return {
-            picking_id
-            for picking_id, asignada in asignada_por_picking.items()
-            if asignada and empacado_por_picking.get(picking_id, Decimal("0")) >= asignada
-        }
+        if ids is not None:
+            surtido = surtido.filter(picking_id__in=ids)
+            empacado = empacado.filter(picking_detalle__picking_id__in=ids)
+        sql_surtido, params_surtido = (
+            surtido.order_by().values(ref=F("picking_id")).annotate(total=Sum("cantidad_surtida"))
+            .query.sql_with_params()
+        )
+        sql_empacado, params_empacado = (
+            empacado.order_by().values(ref=F("picking_detalle__picking_id")).annotate(total=Sum("cantidad_empacada"))
+            .query.sql_with_params()
+        )
+        # Surtido 0 o sin renglones pasa a NULL, la comparación da NULL y el picking sale.
+        return RawSQL(
+            f'SELECT p.id FROM "{Picking._meta.db_table}" p '
+            f"LEFT JOIN ({sql_surtido}) s ON s.ref = p.id "
+            f"LEFT JOIN ({sql_empacado}) e ON e.ref = p.id "
+            "WHERE p.empresa_id = ANY(%s) "
+            "AND COALESCE(COALESCE(e.total, 0) < NULLIF(s.total, 0), TRUE)",
+            (*params_surtido, *params_empacado, list(empresa_ids)),
+        )
 
     @classmethod
-    def onboarding_payload(cls, user, picking_id=None):
-        empresa = getattr(user, "empresa", None)
-        if empresa is None:
-            return {
-                "pickings": [],
-                "picking": None,
-                "packing_detalle": [],
-            }
+    def pickings_candidatos(cls, user, ids=None):
+        """Pickings que ``user`` puede empacar, el más reciente primero. Única definición
+        (EC-987): la lista y el ``?picking=`` del onboarding, y ``pickings/selector/``.
 
-        es_staff = getattr(user, "is_superuser", False) or getattr(
-            user, "is_admin_empresa", False
-        )
-        sucursal_ids = user.sucursales_permitidas()
-
-        pickings_qs = (
-            Picking.objects.filter(empresa=empresa)
+        Empresa activa y sus sucursales, no cancelados, con el pedido sin retener, en
+        APARTADOS y con algo por empacar (``_ids_por_empacar``). ``ids`` acota a esos
+        pickings, sin saltar ninguna regla, y evita sumar el resto del historial.
+        """
+        try:
+            por_empacar = cls._ids_por_empacar(empresa_ids_lectura(user), ids)
+        except EmptyResultSet:  # sin empresa activa
+            return Picking.objects.none()
+        candidatos = documentos_wms_visibles(Picking.objects.all(), user)
+        if ids is not None:
+            candidatos = candidatos.filter(pk__in=ids)
+        return (
+            candidatos.filter(pk__in=por_empacar)
             .exclude(estado=Picking.Estado.CANCELADO)
             # Pedido retenido por mesa de control: no se ofrece (el alta lo rechazaría).
             .exclude(pedido__retenido=True)
-        )
-        if not es_staff:
-            pickings_qs = pickings_qs.filter(sucursal_id__in=sucursal_ids)
-
-        # Un picking ya totalmente empacado no tiene nada más que ofrecer en
-        # este onboarding: fuera de la lista de candidatos.
-        pickings_qs = (
-            pickings_qs.filter(en_apartados_q())
-            .exclude(pk__in=cls._pickings_totalmente_empacados(pickings_qs))
+            .filter(en_apartados_q())
             .select_related(
                 "pedido",
                 "pedido__cliente",
@@ -134,37 +145,50 @@ class PackingService:
             .order_by("-created_at", "-id")
         )
 
+    @staticmethod
+    def fila_candidato(picking):
+        """Fila de ``pickings`` del onboarding y de ``pickings/selector/``."""
+        return {
+            "id": picking.id,
+            "folio": picking.folio,
+            "pedido": picking.pedido_id,
+            "pedido_folio": getattr(picking.pedido, "folio", None),
+            "cliente_nombre": getattr(picking.pedido.cliente, "nombre", None)
+            if getattr(picking, "pedido_id", None)
+            else None,
+            "sucursal": picking.sucursal_id,
+            "sucursal_nombre": getattr(picking.sucursal, "nombre", None),
+            "operador": picking.operador_id,
+            "operador_nombre": picking.operador.get_full_name().strip()
+            or picking.operador.email,
+            "almacen": picking.almacen_id,
+            "almacen_nombre": getattr(picking.almacen, "nombre", None),
+            **_almacen_actual(picking),
+            "estado": picking.estado,
+        }
+
+    @classmethod
+    def onboarding_payload(cls, user, picking_id=None, vista_detalle=False):
+        """``vista_detalle`` (``?vista=detalle``, EC-987) con ``picking_id``: sin la lista
+        ``pickings``. Sin picking no cambia nada."""
+        picking_id = parse_pk_estricto(picking_id, "picking")
+        solo_detalle = vista_detalle and picking_id is not None
         payload = {
-            "pickings": [
-                {
-                    "id": picking.id,
-                    "folio": picking.folio,
-                    "pedido": picking.pedido_id,
-                    "pedido_folio": getattr(picking.pedido, "folio", None),
-                    "cliente_nombre": getattr(picking.pedido.cliente, "nombre", None)
-                    if getattr(picking, "pedido_id", None)
-                    else None,
-                    "sucursal": picking.sucursal_id,
-                    "sucursal_nombre": getattr(picking.sucursal, "nombre", None),
-                    "operador": picking.operador_id,
-                    "operador_nombre": picking.operador.get_full_name().strip()
-                    or picking.operador.email,
-                    "almacen": picking.almacen_id,
-                    "almacen_nombre": getattr(picking.almacen, "nombre", None),
-                    **_almacen_actual(picking),
-                    "estado": picking.estado,
-                }
-                for picking in pickings_qs[:50]
-            ],
+            **({} if solo_detalle else {"pickings": []}),
             "picking": None,
             "packing_detalle": [],
         }
+        if getattr(user, "empresa", None) is None:
+            return payload
 
-        if not picking_id:
+        if not solo_detalle:
+            payload["pickings"] = [cls.fila_candidato(picking) for picking in cls.pickings_candidatos(user)[:50]]
+
+        if picking_id is None:
             return payload
 
         picking = (
-            pickings_qs.filter(pk=picking_id)
+            cls.pickings_candidatos(user, ids=[picking_id])
             .prefetch_related(
                 "picking_detalle",
                 "picking_detalle__producto",

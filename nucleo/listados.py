@@ -39,6 +39,12 @@ def nombre_para_mostrar_usuario(usuario):
     return (usuario.get_full_name().strip() or usuario.email) if usuario else None
 
 
+def recortar(qs, tope):
+    """``(filas, ¿quedaron más?)``: pide una fila extra en lugar de contar (#818)."""
+    filas = list(qs[:tope + 1])
+    return filas[:tope], len(filas) > tope
+
+
 class BusquedaSoloListadoFilter(SearchFilter):
     """``SearchFilter`` que sólo busca en acciones sin ``{id}`` (``list``, ``kpis``,
     ``exportar``...). ``get_object()`` también pasa por los filter backends: con el
