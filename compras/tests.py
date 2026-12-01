@@ -7616,6 +7616,25 @@ class CalidadInspeccionListadoServidorTests(TestCase):
         # ``OP-1017`` está en la OP de ``op``, ``op_sin`` y también en la de ``op_con_sm``.
         self.assertEqual(self._claves(search="OP-1017"), {"op", "op_sin", "op_con_sm"})
 
+    def test_search_del_nombre_completo_entre_comillas(self):
+        # ``_claves`` también compara el total de ``resumen/``.
+        self.assertEqual(self._claves(search='"Ana Lopez"'), {"oc", "oc_m2m", "op_sin", "op_con_sm"})
+        self.assertEqual(self._claves(search='"ana lopez" PED-SEGUNDO'), {"oc"})
+        self.assertEqual(self._claves(search='"Lopez Ana"'), set())
+        self.assertEqual([i["id"] for i in self._opciones(search='"Ana Lopez"')["inspectores"]], [self.ana.pk])
+        # Se combina con el orden, que usa la misma expresión.
+        filas = self._filas(search='"Beto Ruiz"', ordering="inspector_nombre")
+        self.assertEqual([f["id"] for f in filas], [self.i[c].pk for c in ("oc_sin", "op", "sm_ob", "sm_or")])
+
+    def test_search_con_caracter_nulo(self):
+        client, sin_empresa = self._client(), self._client(self._sin_empresa())
+        for url in (self.URL, self.FILTROS_URL, self.RESUMEN_URL):
+            with self.subTest(url=url):
+                resp = client.get(url, {"search": "a\x00b"})
+                self.assertEqual((resp.status_code, list(resp.json())), (400, ["search"]))
+                self.assertIsInstance(resp.json()["search"], str)
+                self.assertEqual(sin_empresa.get(url, {"search": "a\x00b"}).status_code, 200)
+
     # --- filtros ---------------------------------------------------------------
 
     def test_fechas_inclusivas(self):
@@ -7702,11 +7721,42 @@ class CalidadInspeccionListadoServidorTests(TestCase):
         self.assertEqual(self._filas(pedido=self.pedido_ajeno.pk), [])
         self.assertEqual(self._filas(search="PED-AJENO"), [])
         self.assertNotIn("PED-AJENO", [p["folio"] for p in self._opciones()["pedidos"]])
+        # Tampoco cuenta como ligado, sea del M2M o el principal; con otro propio, sí.
+        sin_pedido = {"oc_sin", "op_sin"}
+        type(self.op_sin).objects.filter(pk=self.op_sin.pk).update(pedido=self.pedido_ajeno)
+        self.oc_m2m.pedidos.add(self.pedido_ajeno)
+        self.assertEqual(self._claves(con_pedido="false"), sin_pedido)
+        self.assertEqual(self._claves(con_pedido="true"), set(self.i) - sin_pedido)
+        # La fila no cambia: lo sigue mostrando.
+        fila = next(f for f in self._filas() if f["id"] == self.i["oc_sin"].pk)
+        self.assertEqual(fila["pedidos"], [{"id": self.pedido_ajeno.pk, "folio": "PED-AJENO"}])
+
+    def test_proveedor_con_historial_que_pasa_a_otra_empresa(self):
+        pk, filtro = self.otro_proveedor.pk, {"proveedor": self.otro_proveedor.pk}
+        proveedores = type(self.otro_proveedor).objects.filter(pk=pk)
+        # Sin empresa sigue contando; de otra empresa, no.
+        for empresa, filas in ((None, {"sm_ob"}), (self.b["empresa"], set())):
+            with self.subTest(empresa=empresa):
+                proveedores.update(empresa=empresa)
+                self.assertEqual(self._claves(**filtro), filas)
+                ids = {p["id"] for p in self._opciones()["proveedores"]}
+                self.assertEqual(ids, {self.a["proveedor"].pk} | ({pk} if filas else set()))
+        self.assertEqual(self._claves(), set(self.i))  # sin el filtro, la fila sigue
+
+    def test_inspector_con_historial_que_pasa_a_otra_empresa(self):
+        Empleado.objects.filter(pk=self.beto.pk).update(empresa=self.b["empresa"])
+        self.assertEqual(self._filas(inspector=self.beto.pk), [])
+        self.assertEqual([i["id"] for i in self._opciones()["inspectores"]], [self.ana.pk])
+        self.assertEqual(self._claves(), set(self.i))
+        # Tampoco lo trae la empresa nueva: sus inspecciones son de la otra.
+        self.assertEqual(self._filas(self.b["usuario"], inspector=self.beto.pk), [])
 
     def test_parametros_invalidos_son_400_con_texto(self):
         casos = [(n, v) for n in ("pedido", "proveedor", "inspector") for v in ("x", "0", "-1", "1.5", "1,2", "9" * 25)]
         casos += [(n, v) for n in ("con_pedido", "con_proveedor", "con_rechazos") for v in ("tal-vez", "2", "si")]
-        casos += [(n, v) for n in ("fecha_desde", "fecha_hasta") for v in ("ayer", "2026-13-01", "2026-02-30")]
+        casos += [(n, v) for n in ("fecha_desde", "fecha_hasta") for v in (
+            "ayer", "2026-13-01", "2026-02-30", "20260301", "2026-3-1", "2026-W10-1", "٢٠٢٦-٠٣-٠١",
+        )]
         casos += [("tipo_origen", v) for v in ("XX", "oc", "OC,OP")]
         casos += [("estado", v) for v in ("liberado", "Aprobada", "aprobada,anulada")]
         client, sin_empresa = self._client(), self._client(self._sin_empresa())
@@ -7962,6 +8012,24 @@ class CalidadInspeccionListadoServidorTests(TestCase):
         self.assertEqual(set(antes[3:10]), {antes[1]})
         self.assertLessEqual(antes[2], antes[1])
         self.assertEqual(antes[10:], [5, 5, 1, 1])
+
+    def test_filtros_con_busqueda_larga_busca_una_sola_vez(self):
+        client = self._client(self._usuario("larga", is_admin_empresa=True))
+        client.get(self.FILTROS_URL)  # deja ``user.empresa`` en caché
+        # Mismas filas con 3 palabras que con 4: las opciones y sus filtros no cambian.
+        for extra in ({}, {"tipo_origen": "OC", "inspector": self.ana.pk}, {"con_pedido": "false"},
+                      {"devolucion_pendiente": "false"}):
+            respuestas = []
+            for search, consultas in (("PED- RC- 1017", 5), ("PED- RC- 1017 C", 6)):
+                with self.subTest(search=search, extra=extra):
+                    with CaptureQueriesContext(connection) as ctx:
+                        respuestas.append(client.get(self.FILTROS_URL, {"search": search, **extra}).json())
+                    self.assertEqual(len(ctx), consultas)
+            self.assertEqual(respuestas[0], respuestas[1])
+        self.assertTrue(respuestas[0]["pedidos"])
+        self.assertEqual(self._opciones(search="a b c zzz"), {
+            "pedidos": [], "tipos_origen": [], "proveedores": [], "estados": [], "inspectores": [],
+        })
 
 
 class OnboardingRecepcionesEC987Tests(TestCase):
