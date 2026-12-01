@@ -14482,6 +14482,19 @@ class FinanzasIssues1517a1529Tests(FinanzasBase):
         datos = resp.json()
         ids = [r["id"] for r in (datos["results"] if isinstance(datos, dict) else datos)]
         self.assertEqual(len(ids), len(set(ids)))
+        # Los ordenamientos de siempre (campos del serializer) se conservan.
+        from finanzas.api.views import FacturaProveedorViewSet
+
+        from rest_framework.request import Request
+        from rest_framework.test import APIRequestFactory
+
+        peticion = Request(APIRequestFactory().get(FACTURAS_PROVEEDOR_URL))
+        peticion.user = self.a["usuario"]
+        vista = FacturaProveedorViewSet(request=peticion, format_kwarg=None, kwargs={}, action="list")
+        campos = vista.ordering_fields
+        for campo in ("folio", "fecha_emision", "total", "proveedor__nombre"):
+            self.assertIn(campo, campos)
+        self.assertFalse([c for c in campos if c.startswith("factura_proveedor_detalles")])
         partidas = c.get(f"{FACTURAS_PROVEEDOR_URL}{fp.pk}/").json()["factura_proveedor_detalles"]
         self.assertEqual([p["id"] for p in partidas], sorted(p["id"] for p in partidas))
 
