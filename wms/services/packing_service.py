@@ -1,16 +1,17 @@
 from collections import defaultdict
 from decimal import Decimal
 
+from django.core.exceptions import EmptyResultSet
 from django.db import transaction
-from django.db.models import BooleanField, DecimalField, OuterRef, Q, Subquery, Sum, Value
-from django.db.models.functions import Coalesce, NullIf
-from django.db.models.lookups import LessThan
+from django.db.models import F, Q, Sum
+from django.db.models.expressions import RawSQL
 from rest_framework.exceptions import ValidationError
 
 from ventas.services.retencion_service import bloquear_pedido_vivo
 from ventas.models import Pedido
 from wms.utils.decimales import normalizar_decimal
 from wms.utils.folios import generate_folio
+from nucleo.scope import empresa_ids_lectura
 from wms.models import Packing, PackingCaja, PackingDetalle, Picking, PickingDetalle, Transferencia
 from wms.scope import documentos_wms_visibles
 from wms.services.picking_pipeline.context import parse_pk_estricto
@@ -40,12 +41,6 @@ def en_apartados_q():
         ~movido & Q(almacen__nombre__iexact=ALMACEN_APARTADOS))
 
 
-def total_o_cero(subconsulta):
-    """Subconsulta de una suma de piezas, con 0 en lugar de NULL si no hay renglones."""
-    decimal = DecimalField(max_digits=18, decimal_places=4)
-    return Coalesce(Subquery(subconsulta, output_field=decimal), Value(Decimal("0")), output_field=decimal)
-
-
 class PackingService:
     _normalize_quantity = staticmethod(normalizar_decimal)
 
@@ -70,41 +65,73 @@ class PackingService:
             )
         return packed_map
 
+    @staticmethod
+    def _ids_por_empacar(empresa_ids, ids=None):
+        """Subconsulta con los ids de los pickings de ``empresa_ids`` (de ``ids``, si se
+        mandan) que tienen algo por empacar: lo empacado no cubre lo surtido, que es el
+        tope que valida el alta. Se comparan los totales del picking, no cada renglón, sin
+        contar nada cancelado. Sin renglones vivos o con surtido 0 también sale.
+
+        Cada SUM se agrupa una sola vez y se unen los dos totales, nunca los renglones:
+        ese join repetiría cada renglón surtido por cada uno empacado e inflaría las
+        sumas. El ORM arma las dos sumas, pero no puede unirlas; por eso esa parte es SQL.
+
+        Regresa los que sí entran y no los excluidos: un ``NOT IN`` deja de usar hash
+        cuando no cabe en ``work_mem`` y recorre la subconsulta por cada fila, y una SUM
+        correlacionada por picking activa JIT (EC-987: con 12,000 cerrados, de 2 s a 0.3 s).
+        """
+        surtido = PickingDetalle.objects.filter(picking__empresa_id__in=empresa_ids).exclude(
+            estado=PickingDetalle.EstadoLinea.CANCELADA
+        )
+        empacado = (
+            PackingDetalle.objects.filter(picking_detalle__picking__empresa_id__in=empresa_ids)
+            .exclude(picking_detalle__estado=PickingDetalle.EstadoLinea.CANCELADA)
+            .exclude(estado="CANCELADO")
+            .exclude(packing__estado="CANCELADO")
+        )
+        if ids is not None:
+            surtido = surtido.filter(picking_id__in=ids)
+            empacado = empacado.filter(picking_detalle__picking_id__in=ids)
+        sql_surtido, params_surtido = (
+            surtido.order_by().values(ref=F("picking_id")).annotate(total=Sum("cantidad_surtida"))
+            .query.sql_with_params()
+        )
+        sql_empacado, params_empacado = (
+            empacado.order_by().values(ref=F("picking_detalle__picking_id")).annotate(total=Sum("cantidad_empacada"))
+            .query.sql_with_params()
+        )
+        # Surtido 0 o sin renglones pasa a NULL, la comparación da NULL y el picking sale.
+        return RawSQL(
+            f'SELECT p.id FROM "{Picking._meta.db_table}" p '
+            f"LEFT JOIN ({sql_surtido}) s ON s.ref = p.id "
+            f"LEFT JOIN ({sql_empacado}) e ON e.ref = p.id "
+            "WHERE p.empresa_id = ANY(%s) "
+            "AND COALESCE(COALESCE(e.total, 0) < NULLIF(s.total, 0), TRUE)",
+            (*params_surtido, *params_empacado, list(empresa_ids)),
+        )
+
     @classmethod
-    def pickings_candidatos(cls, user):
+    def pickings_candidatos(cls, user, ids=None):
         """Pickings que ``user`` puede empacar, el más reciente primero. Única definición
         (EC-987): la lista y el ``?picking=`` del onboarding, y ``pickings/selector/``.
 
         Empresa activa y sus sucursales, no cancelados, con el pedido sin retener, en
-        APARTADOS y con algo por empacar: lo empacado no cubre lo surtido, que es el tope
-        que valida el alta. Se comparan los totales del picking, no cada renglón, sin
-        contar nada cancelado. Un picking sin renglones vivos o con surtido 0 se ofrece.
-
-        Los dos totales son subconsultas aparte: un join de ambas tablas repetiría cada
-        renglón surtido por cada uno empacado e inflaría las dos sumas. Cada una va una
-        sola vez en la consulta: corren por fila y repetirlas encarece el plan.
+        APARTADOS y con algo por empacar (``_ids_por_empacar``). ``ids`` acota a esos
+        pickings, sin saltar ninguna regla, y evita sumar el resto del historial.
         """
-        surtido = (
-            PickingDetalle.objects.filter(picking=OuterRef("pk"))
-            .exclude(estado=PickingDetalle.EstadoLinea.CANCELADA)
-            .order_by().values("picking").annotate(t=Sum("cantidad_surtida")).values("t")
-        )
-        empacado = (
-            PackingDetalle.objects.filter(picking_detalle__picking=OuterRef("pk"))
-            .exclude(picking_detalle__estado=PickingDetalle.EstadoLinea.CANCELADA)
-            .exclude(estado="CANCELADO")
-            .exclude(packing__estado="CANCELADO")
-            .order_by().values("picking_detalle__picking").annotate(t=Sum("cantidad_empacada")).values("t")
-        )
-        # Surtido 0 o sin renglones pasa a NULL, la comparación da NULL y el picking se ofrece.
-        por_empacar = LessThan(total_o_cero(empacado), NullIf(total_o_cero(surtido), Value(Decimal("0"))))
+        try:
+            por_empacar = cls._ids_por_empacar(empresa_ids_lectura(user), ids)
+        except EmptyResultSet:  # sin empresa activa
+            return Picking.objects.none()
+        candidatos = documentos_wms_visibles(Picking.objects.all(), user)
+        if ids is not None:
+            candidatos = candidatos.filter(pk__in=ids)
         return (
-            documentos_wms_visibles(Picking.objects.all(), user)
+            candidatos.filter(pk__in=por_empacar)
             .exclude(estado=Picking.Estado.CANCELADO)
             # Pedido retenido por mesa de control: no se ofrece (el alta lo rechazaría).
             .exclude(pedido__retenido=True)
             .filter(en_apartados_q())
-            .filter(Coalesce(por_empacar, Value(True), output_field=BooleanField()))
             .select_related(
                 "pedido",
                 "pedido__cliente",
@@ -154,15 +181,14 @@ class PackingService:
         if getattr(user, "empresa", None) is None:
             return payload
 
-        pickings_qs = cls.pickings_candidatos(user)
         if not solo_detalle:
-            payload["pickings"] = [cls.fila_candidato(picking) for picking in pickings_qs[:50]]
+            payload["pickings"] = [cls.fila_candidato(picking) for picking in cls.pickings_candidatos(user)[:50]]
 
         if picking_id is None:
             return payload
 
         picking = (
-            pickings_qs.filter(pk=picking_id)
+            cls.pickings_candidatos(user, ids=[picking_id])
             .prefetch_related(
                 "picking_detalle",
                 "picking_detalle__producto",

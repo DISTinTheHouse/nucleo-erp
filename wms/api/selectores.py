@@ -91,7 +91,8 @@ def _responder(view, candidatos, buscar, serializer_class):
 
 
 def pickings(view):
-    candidatos = PackingService.pickings_candidatos(view.request.user)
+    # Con ``ids`` sólo suma los renglones de esos pickings.
+    candidatos = PackingService.pickings_candidatos(view.request.user, ids=ids_param(view.request))
     return _responder(view, candidatos, _buscar_picking, PickingCandidatoSerializer)
 
 
