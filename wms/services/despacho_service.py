@@ -7,7 +7,7 @@ from rest_framework.exceptions import ValidationError
 
 from logistica.models import Envio
 from hr.models import Empleado
-from ventas.models import PedidoDetalleTalla
+from ventas.models import Pedido, PedidoDetalleTalla
 from ventas.services.sku_produccion_service import TALLAS_DE_LINEA_NO_MUESTRA_Q, linea_no_muestra_q
 from wms.models import Despacho, DespachoDetalle, Packing, PackingDetalle, PickingDetalle
 from inventarios.models import Existencia, MovimientoInventario, MovimientoInventarioDetalle, TipoMovimiento
@@ -47,23 +47,22 @@ class DespachoService:
 
         Empresa activa y sus sucursales, no cancelados, con el pedido sin retener y con
         algún renglón vivo fuera de todo despacho activo: cancelar un despacho libera los
-        suyos. Un packing sin renglones vivos se ofrece.
-
-        Queda fuera el que tiene un renglón vivo y ninguno pendiente. Los ``EXISTS`` van
-        anidados, sin ``OR``, para que Postgres los resuelva con anti-joins y no fila por fila.
+        suyos. Sin renglones vivos, o con el pedido cancelado o dado de baja, no se ofrece
+        (#1538): el alta lo rechazaría.
         """
         vivos = PackingDetalle.objects.exclude(estado="CANCELADO")
         despachado = DespachoDetalle.objects.filter(
             packing_detalle=OuterRef("pk"), despacho__estado=Despacho.Estado.ACTIVO
         )
-        pendientes = vivos.filter(~Exists(despachado), packing=OuterRef("packing"))
-        sin_pendientes = vivos.filter(~Exists(pendientes), packing=OuterRef("pk"))
+        pendientes = vivos.filter(~Exists(despachado), packing=OuterRef("pk"))
         return (
             documentos_wms_visibles(Packing.objects.all(), user)
             .exclude(estado="CANCELADO")
             # Pedido retenido por mesa de control: no se ofrece (el alta lo rechazaría).
             .exclude(pedido__retenido=True)
-            .filter(~Exists(sin_pendientes))
+            .exclude(pedido__estatus=Pedido.ESTATUS_CANCELADO)
+            .exclude(pedido__activo=False)
+            .filter(Exists(pendientes))
             .select_related(
                 "pedido",
                 "pedido__cliente",
@@ -142,6 +141,8 @@ class DespachoService:
                 "packing_detalle__picking_detalle__pedido_detalle_talla__variante",
                 "packing_detalle__picking_detalle__pedido_detalle_talla__variante__talla",
                 "packing_detalle__picking_detalle__pedido_detalle_talla__variante__color",
+                "packing_detalle__picking_detalle__variante_produccion__talla",
+                "packing_detalle__picking_detalle__variante_produccion__color",
                 "packing_detalle__picking_detalle__ubicacion",
                 "packing_detalle__picking_detalle__ubicacion__almacen",
             )
@@ -198,6 +199,15 @@ class DespachoService:
         # pedido no admite embarque parcial y aún falta por empacar.
         embarque = cls._resumen_embarque(packing.pedido)
         payload["embarque"] = embarque
+        def _vp(row):
+            return getattr(row.picking_detalle, "variante_produccion", None)
+
+        def _variante(row):
+            pdt = getattr(row.picking_detalle, "pedido_detalle_talla", None)
+            if pdt is not None and pdt.variante_id:
+                return pdt.variante
+            return _vp(row)
+
         payload["despacho_detalle"] = [
             {
                 "packing_detalle": row.id,
@@ -205,53 +215,25 @@ class DespachoService:
                 "pedido_detalle": getattr(row.picking_detalle, "pedido_detalle_id", None),
                 "pedido_detalle_talla": getattr(row.picking_detalle, "pedido_detalle_talla_id", None),
                 "producto": getattr(row.picking_detalle, "producto_id", None),
-                "producto_nombre": getattr(getattr(row.picking_detalle, "producto", None), "nombre", None),
+                # #1544: misma regla que el onboarding de packing; una muestra toma
+                # nombre, SKU, talla y color de su ``variante_produccion``.
+                "producto_nombre": getattr(getattr(row.picking_detalle, "producto", None), "nombre", None)
+                or getattr(_vp(row), "nombre", None),
                 "producto_variante": getattr(row.picking_detalle, "producto_variante_id", None),
                 "producto_variante_nombre": getattr(
                     getattr(row.picking_detalle, "producto_variante", None),
                     "nombre",
                     None,
                 ),
+                "sku_muestra": getattr(_vp(row), "sku", None),
                 # Mismos nombres que el onboarding de packing (#1275).
                 "producto_variante_sku": getattr(getattr(row.picking_detalle, "producto_variante", None), "sku", None),
                 "producto_codigo": getattr(getattr(row.picking_detalle, "producto", None), "codigo", None),
                 "producto_cod_proscai": getattr(getattr(row.picking_detalle, "producto", None), "cod_proscai", None),
-                "talla": getattr(
-                    getattr(getattr(row.picking_detalle, "pedido_detalle_talla", None), "variante", None),
-                    "talla_id",
-                    None,
-                ),
-                "talla_nombre": getattr(
-                    getattr(
-                        getattr(
-                            getattr(row.picking_detalle, "pedido_detalle_talla", None),
-                            "variante",
-                            None,
-                        ),
-                        "talla",
-                        None,
-                    ),
-                    "nombre",
-                    None,
-                ),
-                "color": getattr(
-                    getattr(getattr(row.picking_detalle, "pedido_detalle_talla", None), "variante", None),
-                    "color_id",
-                    None,
-                ),
-                "color_nombre": getattr(
-                    getattr(
-                        getattr(
-                            getattr(row.picking_detalle, "pedido_detalle_talla", None),
-                            "variante",
-                            None,
-                        ),
-                        "color",
-                        None,
-                    ),
-                    "nombre",
-                    None,
-                ),
+                "talla": getattr(_variante(row), "talla_id", None),
+                "talla_nombre": getattr(getattr(_variante(row), "talla", None), "nombre", None),
+                "color": getattr(_variante(row), "color_id", None),
+                "color_nombre": getattr(getattr(_variante(row), "color", None), "nombre", None),
                 "ubicacion": getattr(row.picking_detalle, "ubicacion_id", None),
                 "ubicacion_nombre": str(row.picking_detalle.ubicacion)
                 if getattr(row.picking_detalle, "ubicacion_id", None)

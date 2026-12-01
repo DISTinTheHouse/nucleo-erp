@@ -145,6 +145,39 @@ def op_por_recibir():
     )
 
 
+def oc_por_recibir():
+    """``Exists`` de ``OrdenCompra`` (#1540): algún renglón con lo ordenado mayor que lo
+    recibido menos lo que Calidad rechazó (#511), la misma cuenta que el ``detalle`` del
+    onboarding. Filtra en la consulta, antes del tope, igual que ``op_por_recibir``."""
+    from compras.models import OrdenCompraDetalle
+
+    decimal = DecimalField(max_digits=18, decimal_places=4)
+
+    def suma(renglones, campo, renglon):
+        sub = renglones.order_by().values(renglon).annotate(t=Sum(campo)).values("t")
+        return Coalesce(Subquery(sub, output_field=decimal), Value(CERO), output_field=decimal)
+
+    recibido = (
+        RecepcionDetalle.objects.filter(orden_compra_detalle=OuterRef("pk"), recepcion__activo=True)
+        .exclude(recepcion__estatus=Recepcion.EstatusRecepcion.CANCELADA)
+    )
+    rechazado = (
+        CalidadInspeccionDetalle.objects.filter(
+            recepcion_detalle__orden_compra_detalle=OuterRef("pk"), recepcion_detalle__recepcion__activo=True,
+        )
+        .exclude(recepcion_detalle__recepcion__estatus=Recepcion.EstatusRecepcion.CANCELADA)
+        .exclude(calidad_inspeccion__estado=CalidadInspeccion.ESTADO_ANULADA)
+    )
+    return Exists(
+        OrdenCompraDetalle.objects.filter(orden_compra=OuterRef("pk"))
+        .alias(
+            total_recibido=suma(recibido, "cantidad_recibida", "orden_compra_detalle"),
+            total_rechazado=suma(rechazado, "cantidad_rechazada", "recepcion_detalle__orden_compra_detalle"),
+        )
+        .filter(cantidad__gt=F("total_recibido") - F("total_rechazado"))
+    )
+
+
 def apartado_en_maquila(op_detalle_ids, excluir_sm_id=None):
     """Piezas en maquila (SM de OP Enviadas, aún no recibidas) por renglón de OP:
     ``{op_detalle_id: (piezas, [folios], [{id, folio, cantidad_pendiente}])}``; la

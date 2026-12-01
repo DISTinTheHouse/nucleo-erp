@@ -70,7 +70,7 @@ class PackingService:
         """Subconsulta con los ids de los pickings de ``empresa_ids`` (de ``ids``, si se
         mandan) que tienen algo por empacar: lo empacado no cubre lo surtido, que es el
         tope que valida el alta. Se comparan los totales del picking, no cada renglón, sin
-        contar nada cancelado. Sin renglones vivos o con surtido 0 también sale.
+        contar nada cancelado. Sin renglones vivos o con surtido 0 no sale (#1538).
 
         Cada SUM se agrupa una sola vez y se unen los dos totales, nunca los renglones:
         ese join repetiría cada renglón surtido por cada uno empacado e inflaría las
@@ -100,13 +100,13 @@ class PackingService:
             empacado.order_by().values(ref=F("picking_detalle__picking_id")).annotate(total=Sum("cantidad_empacada"))
             .query.sql_with_params()
         )
-        # Surtido 0 o sin renglones pasa a NULL, la comparación da NULL y el picking sale.
+        # #1538: sin renglones vivos o con surtido 0 no hay nada que empacar (el JOIN lo deja fuera).
         return RawSQL(
             f'SELECT p.id FROM "{Picking._meta.db_table}" p '
-            f"LEFT JOIN ({sql_surtido}) s ON s.ref = p.id "
+            f"JOIN ({sql_surtido}) s ON s.ref = p.id "
             f"LEFT JOIN ({sql_empacado}) e ON e.ref = p.id "
             "WHERE p.empresa_id = ANY(%s) "
-            "AND COALESCE(COALESCE(e.total, 0) < NULLIF(s.total, 0), TRUE)",
+            "AND COALESCE(e.total, 0) < s.total",
             (*params_surtido, *params_empacado, list(empresa_ids)),
         )
 
@@ -131,6 +131,9 @@ class PackingService:
             .exclude(estado=Picking.Estado.CANCELADO)
             # Pedido retenido por mesa de control: no se ofrece (el alta lo rechazaría).
             .exclude(pedido__retenido=True)
+            # #1538: cancelado o dado de baja, igual que ``bloquear_pedido_vivo``.
+            .exclude(pedido__estatus=Pedido.ESTATUS_CANCELADO)
+            .exclude(pedido__activo=False)
             .filter(en_apartados_q())
             .select_related(
                 "pedido",
