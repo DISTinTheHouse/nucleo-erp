@@ -2267,7 +2267,8 @@ class CobroViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
             # EC-904: cada línea con la factura de su CxC (folio) en la misma consulta.
             # EC-874: y la sucursal (``sucursal_nombre``/``sucursal_codigo``).
             # EC-971: ``cancelado_por`` para ``cancelado_por_nombre``.
-            qs = qs.select_related("cliente", "cuenta_bancaria__moneda", "sucursal", "cancelado_por").prefetch_related(
+            # #1552: ``moneda`` para ``moneda_codigo``.
+            qs = qs.select_related("cliente", "cuenta_bancaria__moneda", "moneda", "sucursal", "cancelado_por").prefetch_related(
                 Prefetch("cobro_detalles", queryset=CobroDetalle.objects.select_related("cxc__factura"))
             )
         qp = self.request.query_params
@@ -2296,7 +2297,8 @@ class CobroViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
 
     @action(detail=False, methods=["get"], url_path="resumen", url_name="resumen")
     def resumen(self, request):
-        """Cobros aplicados del periodo por moneda de la cuenta bancaria (EC-746).
+        """Cobros aplicados del periodo por moneda del cobro (EC-746): la guardada o, si es
+        ``null``, la de su cuenta bancaria (#1552).
 
         El ``cobros_periodo`` del dashboard por código de moneda y con el alcance del
         listado (sucursal incluida), para quien sólo tiene ``R-CONTABILIDAD-CXC``. Una
@@ -2329,14 +2331,15 @@ class CobroViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         totales = {}
         if monedas_por_codigo:
             totales = {
-                fila["cuenta_bancaria__moneda__codigo_iso"]: fila
+                fila["codigo"]: fila
                 for fila in cobros.filter(
                     estatus=Cobro.Estatus.APLICADO,
                     fecha_cobro__gte=fecha_inicio,
                     fecha_cobro__lte=fecha_fin,
-                    cuenta_bancaria__moneda_id__in=set().union(*monedas_por_codigo.values()),
                 )
-                .values("cuenta_bancaria__moneda__codigo_iso")
+                .annotate(moneda_efectiva=Cobro.id_moneda_efectiva(), codigo=Cobro.codigo_moneda_efectiva())
+                .filter(moneda_efectiva__in=set().union(*monedas_por_codigo.values()))
+                .values("codigo")
                 .annotate(cantidad=Count("id"), monto_total=Sum("total_cobrado"))
                 .order_by()
             }

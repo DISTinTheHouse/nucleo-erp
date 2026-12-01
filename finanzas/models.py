@@ -2,8 +2,9 @@ from decimal import Decimal
 
 from django.conf import settings
 from django.contrib.postgres.indexes import OpClass
+from django.core.exceptions import ValidationError
 from django.db import models
-from django.db.models.functions import Upper
+from django.db.models.functions import Coalesce, Upper
 from nucleo.indices import IndexSoloPostgres
 from django.utils import timezone
 from nucleo.models import StatusLifecycleModel
@@ -556,8 +557,31 @@ class CuentaBancaria(models.Model):
         verbose_name = "Cuenta Bancaria"
         verbose_name_plural = "Cuentas Bancarias"
 
+    MENSAJE_MONEDA_FIJA = (
+        "La cuenta ya tiene cobros, pagos o movimientos bancarios: su moneda no se puede "
+        "cambiar. Da de alta otra cuenta en la nueva moneda."
+    )
+
     def __str__(self):
         return str(self.id)
+
+    def tiene_operaciones(self):
+        """Cobros, pagos o movimientos bancarios en cualquier estatus. Tres ``EXISTS``."""
+        return self.cobros.exists() or self.pagos.exists() or self.movimientos_bancarios.exists()
+
+    def exigir_moneda_sin_cambio(self, moneda_id):
+        """#1552: con operaciones la moneda queda fija. Saldo, pagos y el resumen de cobros
+        se leen en la moneda de la cuenta: cambiarla los pasaba a otra moneda sin convertir."""
+        if self.pk and moneda_id != self.moneda_id and self.tiene_operaciones():
+            raise ValidationError({"moneda": self.MENSAJE_MONEDA_FIJA})
+
+    def clean(self):
+        # El admin (``full_clean``) aplica la misma regla que la API.
+        super().clean()
+        if self.pk:
+            guardada = type(self).objects.filter(pk=self.pk).values_list("moneda_id", flat=True).first()
+            if guardada is not None and guardada != self.moneda_id:
+                type(self)(pk=self.pk, moneda_id=guardada).exigir_moneda_sin_cambio(self.moneda_id)
 
 class CuentaPorCobrar(models.Model):
     class EstatusCxC(models.TextChoices):
@@ -751,6 +775,22 @@ class Cobro(CancelacionFinanzasMixin, models.Model):
 
     def __str__(self):
         return str(self.id)
+
+    # #1552: moneda del cobro = la guardada o, si es ``null`` (cobros viejos), la de su
+    # cuenta. El mismo criterio en el listado, ``cobros/resumen/``, el filtro y el dashboard.
+    @staticmethod
+    def q_moneda(moneda_id, prefijo=""):
+        return models.Q(**{f"{prefijo}moneda_id": moneda_id}) | models.Q(
+            **{f"{prefijo}moneda__isnull": True, f"{prefijo}cuenta_bancaria__moneda_id": moneda_id}
+        )
+
+    @staticmethod
+    def codigo_moneda_efectiva():
+        return Coalesce("moneda__codigo_iso", "cuenta_bancaria__moneda__codigo_iso")
+
+    @staticmethod
+    def id_moneda_efectiva():
+        return Coalesce("moneda_id", "cuenta_bancaria__moneda_id")
 
 class CobroDetalle(models.Model):
     cobro = models.ForeignKey(Cobro, on_delete=models.CASCADE, related_name="cobro_detalles")
