@@ -3580,12 +3580,14 @@ class EncuadreRFIDLecturasConcurrenciaTests(_EncuadreRFIDEPCFixture, Transaction
             proveedor=t["proveedor"], almacen=t["almacen"], usuario=t["usuario"], fecha_recepcion=timezone.now(),
         )
 
+    # ``perf_counter``: en Windows ``monotonic`` avanza cada ~15 ms y dos momentos
+    # seguidos (``liberado`` y el fin de la tanda) salían iguales.
     def _en_hilo(self, nombre, funcion, resultados):
         def correr():
             try:
-                resultados[f"{nombre}_inicio"] = time.monotonic()
+                resultados[f"{nombre}_inicio"] = time.perf_counter()
                 resultados[nombre] = funcion()
-                resultados[f"{nombre}_fin"] = time.monotonic()
+                resultados[f"{nombre}_fin"] = time.perf_counter()
             finally:
                 connection.close()
         hilo = threading.Thread(target=correr, name=nombre)
@@ -3610,11 +3612,11 @@ class EncuadreRFIDLecturasConcurrenciaTests(_EncuadreRFIDEPCFixture, Transaction
         def envuelto(*args, **kwargs):
             resultado = original(*args, **kwargs)
             hilo = threading.current_thread().name
-            momentos[(metodo, hilo)] = time.monotonic()
+            momentos[(metodo, hilo)] = time.perf_counter()
             if hilo == hilo_que_pausa:
                 tomado.set()
                 time.sleep(self.PAUSA)
-                momentos[("liberado", hilo)] = time.monotonic()
+                momentos[("liberado", hilo)] = time.perf_counter()
             return resultado
 
         return mock.patch.object(RecepcionRFIDEncuadreViewSet, metodo, staticmethod(envuelto)

@@ -15,6 +15,8 @@ creó ``test_postgres`` en Supabase (2026-08-03). SQLite tampoco: el proyecto us
 tipos propios de Postgres.
 """
 
+import os
+
 from django.core.exceptions import ImproperlyConfigured
 
 from .settings import *  # noqa: F401,F403
@@ -52,3 +54,8 @@ DATABASES = {
 
 # Hash rápido: crear usuarios en ``setUpTestData`` con PBKDF2 cuesta ~0.3 s cada uno.
 PASSWORD_HASHERS = ["django.contrib.auth.hashers.MD5PasswordHasher"]
+
+# Sin red: con ``BANXICO_TOKEN`` en el ``.env`` las pruebas consultaban Banxico en vivo y
+# las que esperan el 400 por falta de tipo de cambio recibían 201. ``decouple`` lee
+# ``os.environ`` antes que el ``.env``; las pruebas de Banxico simulan el token y la respuesta.
+os.environ["BANXICO_TOKEN"] = ""
