@@ -100,7 +100,7 @@ class DashboardFinancieroService:
         )
         cobros_periodo = _de_la_empresa(cobros_periodo, empresa)
         if moneda_id:
-            cobros_periodo = cobros_periodo.filter(cuenta_bancaria__moneda_id=moneda_id)
+            cobros_periodo = cobros_periodo.filter(Cobro.q_moneda(moneda_id))  # #1552, como cobros/resumen/
         t = _totales(cobros_periodo, s=("total_cobrado", None), n=(None, None))
         total_cobros, cantidad_cobros = _quantize(t["s"] or 0), t["n"]
 

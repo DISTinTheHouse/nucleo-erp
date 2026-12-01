@@ -15175,3 +15175,84 @@ class FinanzasIssues1517a1529Tests(FinanzasBase):
         partidas = c.get(f"{FACTURAS_PROVEEDOR_URL}{fp.pk}/").json()["factura_proveedor_detalles"]
         self.assertEqual([p["id"] for p in partidas], sorted(p["id"] for p in partidas))
 
+
+
+class MonedaCuentaBancariaEC1005Tests(FinanzasBase):
+    """#1552: la moneda de una cuenta con operaciones queda fija (API y admin), y los
+    cobros usan su moneda guardada o, si es ``null``, la de su cuenta."""
+
+    def setUp(self):
+        self.client_a = self._client(self.a["usuario"])
+        self.cuenta = self._crear_cuenta_bancaria(self.a["empresa"])
+        self.usd = Moneda.objects.create(codigo_iso="USD", nombre="Dolar")
+
+    def _cobro(self, **extra):
+        datos = dict(empresa=self.a["empresa"], cliente=self.a["cliente"], cuenta_bancaria=self.cuenta,
+                     sucursal=self.a["sucursal"], total_cobrado=Decimal("100.00"), estatus=Cobro.Estatus.APLICADO)
+        datos.update(extra)
+        return Cobro.objects.create(**datos)
+
+    def _patch_moneda(self):
+        return self.client_a.patch(f"{CUENTAS_BANCARIAS_URL}{self.cuenta.pk}/", {"moneda": self.usd.pk}, format="json")
+
+    def test_sin_operaciones_la_moneda_si_cambia(self):
+        resp = self._patch_moneda()
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.cuenta.refresh_from_db()
+        self.assertEqual(self.cuenta.moneda_id, self.usd.pk)
+
+    def test_con_cobros_pagos_o_movimientos_la_moneda_no_cambia(self):
+        proveedor = self._crear_oc_recepcion_y_factura_proveedor(
+            self.a["empresa"], self.a["sucursal"], self.a["usuario"])[0]
+        operaciones = {
+            "cobro": lambda: self._cobro(estatus=Cobro.Estatus.BORRADOR),
+            "pago": lambda: Pago.objects.create(
+                empresa=self.a["empresa"], proveedor=proveedor, cuenta_bancaria=self.cuenta,
+                total_pagado=Decimal("1.00")),
+            "movimiento": lambda: MovimientoBancario.objects.create(
+                cuenta_bancaria=self.cuenta, concepto="Depósito"),
+        }
+        for nombre, crear in operaciones.items():
+            with self.subTest(nombre):
+                with transaction.atomic():
+                    crear()
+                    resp = self._patch_moneda()
+                    self.assertEqual(resp.status_code, 400, resp.data)
+                    self.assertIn("moneda", resp.data)
+                    self.cuenta.refresh_from_db()
+                    self.assertEqual(self.cuenta.moneda_id, self.moneda.pk)
+                    transaction.set_rollback(True)
+
+    def test_con_operaciones_se_edita_lo_demas(self):
+        self._cobro()
+        resp = self.client_a.patch(f"{CUENTAS_BANCARIAS_URL}{self.cuenta.pk}/",
+                                   {"alias": "Nuevo", "moneda": self.moneda.pk}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+
+    def test_el_admin_aplica_la_misma_regla(self):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        self._cobro()
+        self.cuenta.moneda = self.usd
+        with self.assertRaises(DjangoValidationError) as ctx:
+            self.cuenta.full_clean()
+        self.assertIn("moneda", ctx.exception.message_dict)
+
+    def test_cobros_exponen_y_agrupan_por_su_moneda(self):
+        en_usd = self._cobro(moneda=self.usd, total_cobrado=Decimal("7.00"))
+        sin_moneda = self._cobro(moneda=None, total_cobrado=Decimal("5.00"))  # usa la de la cuenta (MXN)
+        cuenta_usd = CuentaBancaria.objects.create(
+            empresa=self.a["empresa"], banco=self.cuenta.banco, moneda=self.usd, alias="USD")
+
+        listado = self.client_a.get(COBROS_URL).data
+        filas = {c["id"]: c for c in (listado["results"] if isinstance(listado, dict) else listado)}
+        resumen = self.client_a.get(f"{COBROS_URL}resumen/").data["por_moneda"]
+        dashboard_usd = self.client_a.get("/api/v1/finanzas/dashboard/", {"moneda_id": self.usd.pk}).json()
+
+        self.assertEqual(filas[en_usd.pk]["moneda_codigo"], "USD")
+        self.assertEqual(filas[sin_moneda.pk]["moneda_codigo"], "MXN")
+        por_codigo = {f["moneda_codigo"]: f for f in resumen}
+        self.assertEqual((por_codigo["USD"]["cantidad"], por_codigo["USD"]["monto_total"]), (1, "7.00"))
+        self.assertEqual((por_codigo["MXN"]["cantidad"], por_codigo["MXN"]["monto_total"]), (1, "5.00"))
+        self.assertIsNotNone(cuenta_usd.pk)
+        self.assertEqual(dashboard_usd["cobros_periodo"]["cantidad"], 1)

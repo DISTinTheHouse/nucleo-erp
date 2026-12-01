@@ -1,6 +1,7 @@
 from collections import Counter
 from decimal import Decimal
 
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db.models import Manager, Q, Sum
 from rest_framework import serializers
 from drf_spectacular.types import OpenApiTypes
@@ -1244,6 +1245,11 @@ class CuentaBancariaSerializer(
         moneda = attrs.get("moneda")
         if moneda is not None and emp_id and moneda.empresa_id and moneda.empresa_id != emp_id:
             raise _no_existe("moneda", moneda)
+        if moneda is not None and self.instance is not None:
+            try:
+                self.instance.exigir_moneda_sin_cambio(moneda.pk)  # #1552
+            except DjangoValidationError as exc:
+                raise ValidationError(exc.message_dict)
         self._validar_cuenta(attrs.get("cuenta_contable"), emp_id, "cuenta_contable")
         return attrs
 
@@ -1425,6 +1431,8 @@ class CobroSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin, Crea
     cuenta_bancaria_moneda_codigo = _CodigoONulo(
         source="cuenta_bancaria.moneda.codigo_iso", read_only=True, allow_null=True
     )
+    # #1552: código ISO de ``moneda`` (la del cobro, o la de su cuenta si es ``null``).
+    moneda_codigo = serializers.SerializerMethodField()
     cuenta_bancaria_activo = serializers.BooleanField(source="cuenta_bancaria.activo", read_only=True)
     # EC-874: nombre y código de la sucursal junto al id (null sin líneas).
     sucursal_nombre = serializers.CharField(
@@ -1435,6 +1443,10 @@ class CobroSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin, Crea
         source="sucursal.codigo", read_only=True, allow_null=True, default=None,
         help_text="Código de la sucursal del cobro; null si aún no tiene líneas.",
     )
+
+    def get_moneda_codigo(self, obj) -> str | None:
+        moneda = obj.moneda if obj.moneda_id else getattr(obj.cuenta_bancaria, "moneda", None)
+        return (moneda.codigo_iso or None) if moneda is not None else None
 
     class Meta:
         model = Cobro
