@@ -7611,6 +7611,8 @@ class OnboardingRecepcionesEC987Tests(TestCase):
                     self.assertTrue(any(
                         Decimal(r["cantidad_pendiente"]) > 0 or r["salidas_maquila"] for r in fila["detalle"]
                     ))
+            # Las mismas OP en la vista ligera, que no trae renglones.
+            self.assertEqual(self._ids(self._get(url, vista="lista")), ofrecidas)
 
     def test_las_op_se_filtran_antes_del_tope(self):
         manana = timezone.now() + timedelta(days=1)
@@ -7618,7 +7620,7 @@ class OnboardingRecepcionesEC987Tests(TestCase):
             self._op_recibida(f"RECIBIDA-{n}", fecha_inicio=manana)
         with mock.patch("compras.api.views.TOPE_ORDENES_ONBOARDING", 2):
             for url in self.URLS:
-                for params in ({}, {"q": "894"}):
+                for params in ({}, {"vista": "lista"}, {"q": "894"}):
                     with self.subTest(url=url, params=params):
                         datos = self._get(url, **params)
                         self.assertEqual(self._ids(datos), [self.op.pk])
@@ -7649,3 +7651,58 @@ class OnboardingRecepcionesEC987Tests(TestCase):
             self.assertEqual(banderas(), ((1, True), (1, True), (1, True)))
             # ``q`` acota OC y OP antes del tope; las SM no tienen búsqueda.
             self.assertEqual(banderas(q="OTRA"), ((1, False), (1, False), (1, True)))
+            # En la vista ligera no hay SM que recortar.
+            self.assertEqual(banderas(vista="lista"), ((1, True), (1, True), (0, False)))
+
+    # ── vista=lista ───────────────────────────────────────────────────
+    def test_vista_lista_sin_detalle_ni_sm(self):
+        self._sm("SM-A", (self.op_detalle, 1))
+        for url in self.URLS:
+            with self.subTest(url=url):
+                completa, ligera = self._get(url), self._get(url, vista="lista")
+                self.assertEqual(set(ligera), set(completa))
+                self.assertEqual(ligera["catalogos"], completa["catalogos"])
+                self.assertEqual(set(ligera["busqueda"]), set(completa["busqueda"]))
+                self.assertEqual(len(completa["busqueda"]["salidas_maquila"]), 1)
+                self.assertEqual(ligera["busqueda"]["salidas_maquila"], [])
+                for lista in ("ordenes_compra", "ordenes_produccion"):
+                    filas = completa["busqueda"][lista]
+                    self.assertTrue(filas and all(fila.pop("detalle") for fila in filas))
+                    self.assertEqual(ligera["busqueda"][lista], filas)
+
+    def test_vista_desconocida_es_la_completa(self):
+        for url in self.URLS:
+            for vista in ("detalle", "LISTA", "x", ""):
+                with self.subTest(url=url, vista=vista):
+                    self.assertEqual(self._get(url, vista=vista), self._get(url))
+
+    def test_vista_lista_conserva_permiso_y_alcance(self):
+        sin_codigo = Usuario.objects.create(username="ec987-x", email="ec987-x@ec987.test", empresa=self.empresa)
+        otra = Empresa.objects.create(codigo="ec987-o", razon_social="Otra SA")
+        ajeno = Usuario.objects.create(
+            username="ec987-y", email="ec987-y@ec987.test", empresa=otra, is_superuser=True,
+        )
+        for url in self.URLS:
+            with self.subTest(url=url):
+                self.client.force_authenticate(user=sin_codigo)
+                self.assertEqual(self.client.get(url, {"vista": "lista"}).status_code, 403)
+                self.client.force_authenticate(user=ajeno)
+                datos = self._get(url, vista="lista")
+                self.assertEqual((self._ids(datos), self._ids(datos, "ordenes_compra")), ([], []))
+
+    def test_consultas_fijas_y_lo_que_ahorra_vista_lista(self):
+        def consultas(url, **params):
+            # Usuario recién leído: sin relaciones en caché.
+            self.client.force_authenticate(user=Usuario.objects.get(pk=self.usuario.pk))
+            with CaptureQueriesContext(connection) as ctx:
+                self._get(url, **params)
+            return len(ctx)
+
+        self._sm("SM-A", (self.op_detalle, 1))
+        for vuelta in range(2):
+            for url in self.URLS:
+                with self.subTest(url=url, vuelta=vuelta):
+                    self.assertEqual((consultas(url), consultas(url, vista="lista")), (14, 6))
+            for n in range(3):
+                self._op(f"MAS-{vuelta}-{n}", 2, 3)
+                self._op_recibida(f"REC-{vuelta}-{n}")

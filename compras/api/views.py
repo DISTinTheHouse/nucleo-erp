@@ -149,6 +149,9 @@ _ip_auditoria = ip_auditoria
 # Topes del onboarding de recepciones y de encuadres RFID; con más filas, ``*_truncado``.
 TOPE_ORDENES_ONBOARDING = 50
 TOPE_SM_ONBOARDING = 200
+PARAM_VISTA_ONBOARDING = OpenApiParameter("vista", OpenApiTypes.STR, enum=["lista"], description=(
+    "`lista`: las mismas OC y OP sin `detalle`, y `salidas_maquila` vacía. Otro valor se ignora."
+))
 
 
 def _error_detalle(errores):
@@ -2415,8 +2418,11 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
             op.save(update_fields=["estatus_op"])
 
     def handle_get_onboarding(self, request):
+        """``?vista=lista`` (EC-987): las mismas órdenes sin ``detalle`` y sin buscar SM,
+        para elegir la orden (alta del encuadre RFID). Otro valor se ignora."""
         user = request.user
         empresa = getattr(user, "empresa", None)
+        solo_lista = request.query_params.get("vista") == "lista"
         # Superusuario incluido: mismo alcance que el listado de recepciones (#834, #862).
         if not empresa:
             raise _error_detalle({"empresa": "El usuario no tiene empresa asignada."})
@@ -2455,7 +2461,7 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
 
         ordenes_limitadas, ordenes_truncado = recortar(ordenes_qs, TOPE_ORDENES_ONBOARDING)
         # ── Bulk-fetch detalle for all OCs (avoid N+1) ──
-        oc_ids = [oc.pk for oc in ordenes_limitadas]
+        oc_ids = [] if solo_lista else [oc.pk for oc in ordenes_limitadas]
         oc_detalles_map = {}  # oc_id → [detalle_dict, …]
         if oc_ids:
             detalles_qs = (
@@ -2523,7 +2529,7 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                     "sucursal_id": oc.sucursal_id,
                     "almacen_id": oc.almacen_id,
                     "fecha_oc": oc.fecha_oc,
-                    "detalle": oc_detalles_map.get(oc.pk, []),
+                    **({} if solo_lista else {"detalle": oc_detalles_map.get(oc.pk, [])}),
                 }
             )
 
@@ -2553,7 +2559,7 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
         ordenes_produccion = []
         ops_limitadas, ops_truncado = recortar(op_qs, TOPE_ORDENES_ONBOARDING)
         op_detalles_map = {}
-        op_ids = [op.pk for op in ops_limitadas]
+        op_ids = [] if solo_lista else [op.pk for op in ops_limitadas]
         if op_ids:
             op_detalles_qs = (
                 OrdenProduccionDetalle.objects
@@ -2627,7 +2633,7 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                     "sucursal_id": op.sucursal_id,
                     "fecha_inicio": op.fecha_inicio,
                     "cerrar_orden": op.cerrar_orden,
-                    "detalle": op_detalles_map.get(op.pk, []),
+                    **({} if solo_lista else {"detalle": op_detalles_map.get(op.pk, [])}),
                 }
             )
 
@@ -2674,7 +2680,7 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
             .values("id_serie_folio", "tipo_documento", "serie", "sucursal_id")
         )
 
-        salidas_maquila, salidas_truncado = _sm_pendientes(request)
+        salidas_maquila, salidas_truncado = ([], False) if solo_lista else _sm_pendientes(request)
 
         return {
             "user": {"id": getattr(user, "pk", None), "email": getattr(user, "email", None)},
@@ -2694,6 +2700,7 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
             },
         }
 
+    @extend_schema(methods=["GET"], parameters=[PARAM_VISTA_ONBOARDING])
     @action(detail=False, methods=["get", "post"], url_path="onboarding")
     def onboarding(self, request):
         user = request.user
@@ -4431,6 +4438,7 @@ class RecepcionRFIDEncuadreViewSet(viewsets.ModelViewSet):
         bloquea su lado NULL-able."""
         return generics.get_object_or_404(self.get_queryset().select_for_update(of=("self",)), pk=encuadre.pk)
 
+    @extend_schema(parameters=[PARAM_VISTA_ONBOARDING])
     @action(detail=False, methods=["get"])
     def onboarding(self, request):
         # Mismos candidatos que recibir normalmente (OC/OP con pendiente) +
