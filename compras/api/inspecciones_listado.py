@@ -7,6 +7,8 @@ diferencia de recepciones, ``filtros/`` y ``resumen/`` aplican los mismos filtro
 ``search`` que el listado. ``devolucion_pendiente`` sigue en la vista.
 """
 
+import re
+
 from django.db.models import Case, CharField, DecimalField, Exists, F, OuterRef, Q, Subquery, Sum, Value, When
 from django.db.models.functions import Coalesce, Concat
 from drf_spectacular.types import OpenApiTypes
@@ -17,7 +19,7 @@ from compras.models import CalidadInspeccion, CalidadInspeccionDetalle, Recepcio
 from compras.services.recepcion_pedidos import (
     ALIAS_PEDIDO_PRINCIPAL, folio_primer_pedido, ligadas_a, pedidos_ligados,
 )
-from nucleo.kpis import entero_param, rango_fechas
+from nucleo.kpis import entero_param, rango_fechas, vacio
 from nucleo.listados import BusquedaSoloListadoFilter, OrdenamientoPorColumnas, booleano_param
 from nucleo.opciones_filtros import clave_orden
 from nucleo.scope import empresa_ids_lectura
@@ -30,6 +32,7 @@ ACCIONES_FILTRADAS = (ACCION_LISTADO, ACCION_FILTROS, ACCION_RESUMEN)
 
 TIPOS_ORIGEN = tuple(Recepcion.TipoOrigen.values)
 ESTADOS = tuple(valor for valor, _ in CalidadInspeccion.ESTADO_CHOICES)
+FECHA_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 # --- Orden -----------------------------------------------------------------------
 
@@ -174,6 +177,16 @@ def _opcion_param(request, nombre, validas):
     return valor
 
 
+def _rango_fechas_exacto(request):
+    """``rango_fechas`` solo con ``YYYY-MM-DD``: ``parse_date`` también acepta
+    ``20260301``, ``2026-3-1`` y ``2026-W10-1``."""
+    for nombre in ("fecha_desde", "fecha_hasta"):
+        valor = request.query_params.get(nombre)
+        if not vacio(valor) and not FECHA_RE.fullmatch(valor.strip()):
+            raise ValidationError({nombre: "Fecha inválida; formato YYYY-MM-DD."})
+    return rango_fechas(request)
+
+
 def leer_filtros(request):
     """``{filtro: Q}`` de los filtros presentes; inválidos → 400. Un filtro puede juntar
     dos parámetros (``pedido`` y ``con_pedido``): es lo que cada lista de ``filtros/``
@@ -185,7 +198,7 @@ def leer_filtros(request):
     def agregar(filtro, condicion):
         filtros[filtro] = filtros.get(filtro, Q()) & condicion
 
-    desde, hasta = rango_fechas(request)
+    desde, hasta = _rango_fechas_exacto(request)
     if desde:
         agregar("fecha", Q(fecha__gte=desde))
     if hasta:
