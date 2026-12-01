@@ -978,6 +978,20 @@ class PolizaDetalleSerializer(serializers.ModelSerializer):
             "poliza": {"read_only": True},
         }
 
+    def validate(self, attrs):
+        # #1563: la regla de ``ck_poliza_detalle_cargo_xor_abono`` como 400 en la línea.
+        # DRF no deriva validadores de un ``CheckConstraint``: sin esto el
+        # ``IntegrityError`` salía como 500.
+        cargo = attrs.get("cargo", getattr(self.instance, "cargo", None)) or Decimal("0")
+        abono = attrs.get("abono", getattr(self.instance, "abono", None)) or Decimal("0")
+        if cargo < 0 or abono < 0:
+            raise ValidationError({"cargo" if cargo < 0 else "abono": "El importe no puede ser negativo."})
+        if cargo > 0 and abono > 0:
+            raise ValidationError({"abono": "Una línea lleva cargo o abono, no ambos."})
+        if cargo == 0 and abono == 0:
+            raise ValidationError({"cargo": "La línea necesita un cargo o un abono mayor que cero."})
+        return attrs
+
 
 class PolizaSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin, CreateOnlyNestedLinesMixin, EmpresaResueltaEnServidorMixin, serializers.ModelSerializer):
     nested_write_on_create_only = ("poliza_detalles",)

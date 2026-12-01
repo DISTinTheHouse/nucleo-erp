@@ -4,7 +4,8 @@ from django.db import transaction
 from django.utils import timezone
 
 from finanzas.exceptions import ErrorDeNegocio
-from finanzas.models import Poliza, PolizaDetalle
+from finanzas.models import CentroCosto, Poliza, PolizaDetalle
+from finanzas.services.plan_contable_service import PlanContableService
 from finanzas.utils.folios import generate_poliza_folio
 
 CENTAVO = Decimal("0.01")
@@ -38,17 +39,64 @@ class PolizaService:
         return cargos, abonos
 
     @staticmethod
+    def bloquear(poliza: Poliza) -> Poliza:
+        """La póliza releída con su fila bloqueada hasta el fin de la transacción (#1560).
+
+        Contabilizar, cancelar, editar y borrar deciden con el estatus de esta lectura,
+        no con el de la petición: la segunda de dos operaciones simultáneas espera a la
+        primera y ve su resultado. Usar dentro de ``transaction.atomic``.
+        """
+        return Poliza.objects.select_for_update().get(pk=poliza.pk)
+
+    @staticmethod
+    def validar_contabilizable(poliza: Poliza):
+        """Reglas para contabilizar una póliza capturada a mano (#1564).
+
+        Tiene al menos una línea; cada línea, una cuenta que pasa ``validar_cuenta``
+        (existe, de la empresa, activa, acepta movimientos), igual que en el motor; los
+        centros de costo de la póliza y de sus líneas están activos; y cuadra. Se revisa
+        al contabilizar porque la cuenta o el centro pudieron darse de baja después del
+        alta. Dos consultas, sin importar el número de líneas. Regresa ``(cargos, abonos)``.
+        """
+        detalles = list(
+            PolizaDetalle.objects.filter(poliza=poliza)
+            .select_related("cuenta_contable", "centro_costo")
+            .order_by("orden", "id")
+        )
+        if not detalles:
+            raise ErrorDeNegocio({"poliza_detalles": "La póliza no tiene líneas: agregue al menos un cargo y un abono."})
+
+        errores = []
+        for numero, detalle in enumerate(detalles, start=1):
+            try:
+                PlanContableService.validar_cuenta(detalle.cuenta_contable, poliza.empresa_id)
+            except ErrorDeNegocio as exc:
+                errores.append(f"Línea {numero}: {exc.message_dict['cuenta_contable'][0]}")
+            centro = detalle.centro_costo
+            if centro is not None and not centro.activo:
+                errores.append(f"Línea {numero}: el centro de costo {centro.codigo} está dado de baja.")
+        if errores:
+            raise ErrorDeNegocio({"poliza_detalles": errores})
+
+        if poliza.centro_costo_id and not CentroCosto.objects.filter(pk=poliza.centro_costo_id, activo=True).exists():
+            raise ErrorDeNegocio({"centro_costo": "El centro de costo de la póliza está dado de baja."})
+        return PolizaService.validar_suma_cero(poliza, detalles)
+
+    @staticmethod
     @transaction.atomic
-    def contabilizar(poliza: Poliza):
-        if poliza.estatus == Poliza.PolizaStatus.CONTABILIZADA:
-            return
-        if poliza.estatus == Poliza.PolizaStatus.CANCELADA:
+    def contabilizar(poliza: Poliza) -> Poliza:
+        """Regresa la póliza releída y bloqueada, con su estatus final."""
+        actual = PolizaService.bloquear(poliza)
+        if actual.estatus == Poliza.PolizaStatus.CONTABILIZADA:
+            return actual
+        if actual.estatus == Poliza.PolizaStatus.CANCELADA:
             raise ErrorDeNegocio(
                 {"estatus": "No se puede contabilizar una póliza cancelada."}
             )
-        PolizaService.validar_suma_cero(poliza)
-        poliza.estatus = Poliza.PolizaStatus.CONTABILIZADA
-        poliza.save(update_fields=["estatus", "updated_at"])
+        PolizaService.validar_contabilizable(actual)
+        actual.estatus = Poliza.PolizaStatus.CONTABILIZADA
+        actual.save(update_fields=["estatus", "updated_at"])
+        return actual
 
     @staticmethod
     @transaction.atomic
@@ -57,7 +105,7 @@ class PolizaService:
 
         Si ya tiene contrapóliza, regresa esa: cancelar dos veces no duplica nada.
         """
-        original = Poliza.objects.select_for_update().get(pk=poliza.pk)
+        original = PolizaService.bloquear(poliza)
         existente = Poliza.objects.filter(poliza_reversa_de=original, empresa_id=original.empresa_id).first()
         if existente:
             return existente
@@ -105,12 +153,15 @@ class PolizaService:
     def cancelar(poliza: Poliza, usuario=None):
         """Borrador: solo cambia el estatus. Contabilizada: genera su contrapóliza.
 
+        Decide con el estatus de la fila bloqueada (#1560): si otra petición la acaba
+        de contabilizar, genera la contrapóliza en lugar de dejarla Cancelada sin ella.
         Regresa la contrapóliza, o ``None`` si no hubo.
         """
-        if poliza.estatus == Poliza.PolizaStatus.CANCELADA:
-            return Poliza.objects.filter(poliza_reversa_de=poliza).first()
-        if poliza.estatus == Poliza.PolizaStatus.BORRADOR:
-            poliza.estatus = Poliza.PolizaStatus.CANCELADA
-            poliza.save(update_fields=["estatus", "updated_at"])
+        actual = PolizaService.bloquear(poliza)
+        if actual.estatus == Poliza.PolizaStatus.CANCELADA:
+            return Poliza.objects.filter(poliza_reversa_de=actual).first()
+        if actual.estatus == Poliza.PolizaStatus.BORRADOR:
+            actual.estatus = Poliza.PolizaStatus.CANCELADA
+            actual.save(update_fields=["estatus", "updated_at"])
             return None
-        return PolizaService.contrapoliza(poliza, usuario)
+        return PolizaService.contrapoliza(actual, usuario)

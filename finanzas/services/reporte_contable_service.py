@@ -1,13 +1,15 @@
 """Reportes contables sobre las pólizas: libro diario, auxiliar de cuenta y balanza.
 
-Cuentan las pólizas Contabilizadas y las Canceladas (una Cancelada fue contabilizada y su
-contrapóliza la neutraliza). Los Borradores no cuentan. Todo se calcula en la base con
-agregados: el número de consultas no depende del número de pólizas. Sin conversión de moneda.
+Cuentan las pólizas Contabilizadas y las Canceladas que tienen contrapóliza (se
+contabilizaron y la contrapóliza las neutraliza). No cuentan los Borradores ni las
+Canceladas sin contrapóliza: canceladas desde Borrador, nunca se contabilizaron (#1561).
+Todo se calcula en la base con agregados: el número de consultas no depende del número de
+pólizas. Sin conversión de moneda.
 """
 
 from decimal import Decimal
 
-from django.db.models import F, Q, Sum, Window
+from django.db.models import Exists, F, OuterRef, Q, Sum, Window
 
 from finanzas.models import CuentaContable, Poliza, PolizaDetalle
 
@@ -20,9 +22,12 @@ LIMITE_OMISION = 200
 
 def _renglones(empresa_id):
     """Renglones de pólizas que cuentan para los reportes."""
+    # Subconsulta por ``poliza_reversa_de`` (índice único parcial): no repite renglones.
+    con_contrapoliza = Exists(Poliza.objects.filter(poliza_reversa_de=OuterRef("poliza_id")))
     return PolizaDetalle.objects.filter(
+        Q(poliza__estatus=Poliza.PolizaStatus.CONTABILIZADA)
+        | Q(con_contrapoliza, poliza__estatus=Poliza.PolizaStatus.CANCELADA),
         poliza__empresa_id=empresa_id,
-        poliza__estatus__in=[Poliza.PolizaStatus.CONTABILIZADA, Poliza.PolizaStatus.CANCELADA],
     )
 
 

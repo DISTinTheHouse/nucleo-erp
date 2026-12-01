@@ -40,6 +40,7 @@ from finanzas.api.views import (
     ErroresDeNegocioComo400Mixin,
     FacturaProveedorViewSet,
     NotaCreditoViewSet,
+    PolizaViewSet,
 )
 from finanzas.exceptions import (
     CONCURRENT_OPERATION_MESSAGE,
@@ -14587,3 +14588,232 @@ class FinanzasIssues1517a1529Tests(FinanzasBase):
         partidas = c.get(f"{FACTURAS_PROVEEDOR_URL}{fp.pk}/").json()["factura_proveedor_detalles"]
         self.assertEqual([p["id"] for p in partidas], sorted(p["id"] for p in partidas))
 
+
+
+class PolizaCicloEC1006Tests(FinanzasBase):
+    """Alta, contabilización, cancelación y reportes de pólizas manuales
+    (#1560, #1561, #1563, #1564)."""
+
+    def setUp(self):
+        self.cargo, self.abono, self.centro = self._crear_cuentas_contables(self.a["empresa"])
+        self.client_a = self._client(self.a["usuario"])
+
+    def _poliza(self, estatus=Poliza.PolizaStatus.BORRADOR, lineas=True, fecha=None, **extra):
+        poliza = Poliza.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], centro_costo=self.centro,
+            estatus=estatus, fecha=fecha or timezone.localdate(), **extra,
+        )
+        if lineas:
+            PolizaDetalle.objects.create(poliza=poliza, cuenta_contable=self.cargo, cargo=Decimal("100.00"), orden=1)
+            PolizaDetalle.objects.create(poliza=poliza, cuenta_contable=self.abono, abono=Decimal("100.00"), orden=2)
+        return poliza
+
+    def _contabilizar(self, poliza):
+        return self.client_a.post(f"{POLIZAS_URL}{poliza.pk}/contabilizar/", {}, format="json")
+
+    def _cancelar(self, poliza, motivo=MOTIVO_PRUEBA):
+        return self.client_a.post(f"{POLIZAS_URL}{poliza.pk}/cancelar/", {"motivo": motivo}, format="json")
+
+    # -- #1563: importes de cada línea en el alta ----------------------------
+
+    def test_alta_con_importes_invalidos_responde_400_en_la_linea(self):
+        casos = [("100.00", "100.00"), ("0.00", "0.00"), ("-100.00", "0.00"), ("0.00", "-5.00"), (None, None)]
+        for cargo, abono in casos:
+            with self.subTest(cargo=cargo, abono=abono):
+                linea = {"cuenta_contable": self.cargo.pk}
+                if cargo is not None:
+                    linea.update(cargo=cargo, abono=abono)
+                resp = self.client_a.post(POLIZAS_URL, {
+                    "sucursal": self.a["sucursal"].pk,
+                    "poliza_detalles": [
+                        {"cuenta_contable": self.abono.pk, "abono": "10.00"},
+                        linea,
+                    ],
+                }, format="json")
+                self.assertEqual(resp.status_code, 400, resp.data)
+                errores = resp.data["poliza_detalles"]
+                self.assertEqual(errores[0], {})  # la primera línea es válida
+                self.assertTrue(set(errores[1]) & {"cargo", "abono"}, errores)
+        self.assertFalse(Poliza.objects.exists())
+
+    def test_alta_con_lineas_validas_sigue_respondiendo_201(self):
+        resp = self.client_a.post(POLIZAS_URL, {
+            "sucursal": self.a["sucursal"].pk,
+            "poliza_detalles": [
+                {"cuenta_contable": self.cargo.pk, "cargo": "100.00", "abono": "0.00"},
+                {"cuenta_contable": self.abono.pk, "abono": "100.00"},
+            ],
+        }, format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+
+    # -- #1564: reglas al contabilizar ---------------------------------------
+
+    def test_contabilizar_sin_lineas_responde_400(self):
+        poliza = self._poliza(lineas=False)
+        resp = self._contabilizar(poliza)
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertIn("poliza_detalles", resp.data)
+        poliza.refresh_from_db()
+        self.assertEqual(poliza.estatus, Poliza.PolizaStatus.BORRADOR)
+
+    def test_contabilizar_rechaza_cuentas_que_el_motor_rechaza(self):
+        otra_empresa, _, _ = self._crear_cuentas_contables(self.b["empresa"])
+        casos = {
+            "agrupacion": {"acepta_movimientos": False},
+            "baja": {"activo": False},
+        }
+        for nombre, cambios in casos.items():
+            with self.subTest(nombre):
+                poliza = self._poliza()
+                CuentaContable.objects.filter(pk=self.cargo.pk).update(**cambios)
+                resp = self._contabilizar(poliza)
+                CuentaContable.objects.filter(pk=self.cargo.pk).update(acepta_movimientos=True, activo=True)
+                self.assertEqual(resp.status_code, 400, resp.data)
+                self.assertIn("Línea 1", str(resp.data["poliza_detalles"]))
+                poliza.refresh_from_db()
+                self.assertEqual(poliza.estatus, Poliza.PolizaStatus.BORRADOR)
+        for nombre, cuenta in (("sin cuenta", None), ("otra empresa", otra_empresa)):
+            with self.subTest(nombre):
+                poliza = self._poliza()
+                poliza.poliza_detalles.filter(orden=2).update(cuenta_contable=cuenta)
+                resp = self._contabilizar(poliza)
+                self.assertEqual(resp.status_code, 400, resp.data)
+                self.assertIn("Línea 2", str(resp.data["poliza_detalles"]))
+
+    def test_contabilizar_rechaza_centros_de_costo_dados_de_baja(self):
+        baja = CentroCosto.objects.create(empresa=self.a["empresa"], codigo="CC99", nombre="Baja", activo=False)
+        en_linea = self._poliza()
+        en_linea.poliza_detalles.filter(orden=1).update(centro_costo=baja)
+        en_poliza = self._poliza()
+        Poliza.objects.filter(pk=en_poliza.pk).update(centro_costo=baja)
+
+        resp_linea = self._contabilizar(en_linea)
+        resp_poliza = self._contabilizar(en_poliza)
+
+        self.assertEqual(resp_linea.status_code, 400, resp_linea.data)
+        self.assertIn("CC99", str(resp_linea.data["poliza_detalles"]))
+        self.assertEqual(resp_poliza.status_code, 400, resp_poliza.data)
+        self.assertIn("centro_costo", resp_poliza.data)
+
+    def test_contabilizar_valida_con_consultas_fijas(self):
+        def consultas(poliza):
+            with CaptureQueriesContext(connection) as ctx:
+                resp = self._contabilizar(poliza)
+            self.assertEqual(resp.status_code, 200, resp.data)
+            return len(ctx)
+
+        chica = self._poliza()
+        grande = self._poliza()
+        for orden in range(3, 9):
+            PolizaDetalle.objects.create(poliza=grande, cuenta_contable=self.cargo, cargo=Decimal("1.00"), orden=orden)
+            PolizaDetalle.objects.create(poliza=grande, cuenta_contable=self.abono, abono=Decimal("1.00"), orden=orden)
+        self.assertEqual(consultas(chica), consultas(grande))
+
+    def test_la_contrapoliza_no_revisa_cuentas_dadas_de_baja_despues(self):
+        poliza = self._poliza()
+        self.assertEqual(self._contabilizar(poliza).status_code, 200)
+        CuentaContable.objects.filter(pk=self.cargo.pk).update(activo=False)
+
+        resp = self._cancelar(poliza)
+
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertIsNotNone(resp.data["contrapoliza_id"])
+
+    # -- #1560: bloqueo y estatus actual --------------------------------------
+
+    def _con_estatus_cambiado_tras_leer(self, poliza, estatus_nuevo):
+        """``get_object`` regresa la póliza leída y luego otra petición cambia su estatus:
+        reproduce la carrera sin hilos."""
+        original = PolizaViewSet.get_object
+
+        def get_object(viewset):
+            leida = original(viewset)
+            Poliza.objects.filter(pk=poliza.pk).update(estatus=estatus_nuevo)
+            return leida
+
+        return patch.object(PolizaViewSet, "get_object", get_object)
+
+    def test_las_operaciones_bloquean_la_fila(self):
+        poliza = self._poliza()
+        with CaptureQueriesContext(connection) as ctx:
+            self._contabilizar(poliza)
+        self.assertTrue(any("FOR UPDATE" in q["sql"] for q in ctx.captured_queries))
+
+    def test_cancelar_una_poliza_recien_contabilizada_genera_su_contrapoliza(self):
+        poliza = self._poliza()
+        with self._con_estatus_cambiado_tras_leer(poliza, Poliza.PolizaStatus.CONTABILIZADA):
+            resp = self._cancelar(poliza)
+
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertIsNotNone(resp.data["contrapoliza_id"])
+        self.assertTrue(Poliza.objects.filter(poliza_reversa_de=poliza).exists())
+
+    def test_contabilizar_una_poliza_recien_cancelada_responde_400(self):
+        poliza = self._poliza()
+        with self._con_estatus_cambiado_tras_leer(poliza, Poliza.PolizaStatus.CANCELADA):
+            resp = self._contabilizar(poliza)
+
+        self.assertEqual(resp.status_code, 400, resp.data)
+        poliza.refresh_from_db()
+        self.assertEqual(poliza.estatus, Poliza.PolizaStatus.CANCELADA)
+
+    def test_una_segunda_cancelacion_simultanea_no_reescribe_el_motivo(self):
+        poliza = self._poliza(estatus=Poliza.PolizaStatus.CONTABILIZADA)
+        self.assertEqual(self._cancelar(poliza, "Primera").status_code, 200)
+        Poliza.objects.filter(pk=poliza.pk).update(estatus=Poliza.PolizaStatus.CONTABILIZADA)
+
+        with self._con_estatus_cambiado_tras_leer(poliza, Poliza.PolizaStatus.CANCELADA):
+            resp = self._cancelar(poliza, "Segunda")
+
+        self.assertEqual(resp.status_code, 400, resp.data)
+        poliza.refresh_from_db()
+        self.assertEqual(poliza.motivo_cancelacion, "Primera")
+        self.assertEqual(Poliza.objects.filter(poliza_reversa_de=poliza).count(), 1)
+
+    def test_patch_no_regresa_a_borrador_una_poliza_recien_contabilizada(self):
+        poliza = self._poliza()
+        with self._con_estatus_cambiado_tras_leer(poliza, Poliza.PolizaStatus.CONTABILIZADA):
+            resp = self.client_a.patch(f"{POLIZAS_URL}{poliza.pk}/", {"concepto": "tarde"}, format="json")
+
+        self.assertEqual(resp.status_code, 400, resp.data)
+        poliza.refresh_from_db()
+        self.assertEqual((poliza.estatus, poliza.concepto), (Poliza.PolizaStatus.CONTABILIZADA, None))
+
+    def test_delete_no_borra_una_poliza_recien_contabilizada(self):
+        poliza = self._poliza()
+        with self._con_estatus_cambiado_tras_leer(poliza, Poliza.PolizaStatus.CONTABILIZADA):
+            resp = self.client_a.delete(f"{POLIZAS_URL}{poliza.pk}/")
+
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertTrue(Poliza.objects.filter(pk=poliza.pk).exists())
+
+    # -- #1561: reportes ------------------------------------------------------
+
+    def _balanza(self):
+        hoy = str(timezone.localdate())
+        return self.client_a.get(f"{REPORTES_URL}balanza/", {"fecha_inicio": hoy, "fecha_fin": hoy})
+
+    def test_una_cancelada_desde_borrador_no_cuenta_en_los_reportes(self):
+        poliza = self._poliza()
+        self.assertEqual(self._cancelar(poliza).status_code, 200)
+        hoy = str(timezone.localdate())
+
+        balanza = self._balanza()
+        diario = self.client_a.get(f"{REPORTES_URL}libro-diario/", {"fecha_inicio": hoy, "fecha_fin": hoy})
+        auxiliar = self.client_a.get(
+            f"{REPORTES_URL}auxiliar/", {"cuenta": self.cargo.pk, "fecha_inicio": hoy, "fecha_fin": hoy})
+
+        self.assertEqual(balanza.status_code, 200, balanza.data)
+        self.assertEqual((balanza.data["total_cargos"], balanza.data["total_abonos"]), ("0.00", "0.00"))
+        self.assertEqual(diario.data["renglones"], [])
+        self.assertEqual(auxiliar.data["movimientos"], [])
+
+    def test_una_cancelada_contabilizada_sigue_contando_con_su_contrapoliza(self):
+        poliza = self._poliza()
+        self.assertEqual(self._contabilizar(poliza).status_code, 200)
+        self.assertEqual(self._cancelar(poliza).status_code, 200)
+
+        resp = self._balanza()
+
+        self.assertEqual((resp.data["total_cargos"], resp.data["total_abonos"]), ("200.00", "200.00"))
+        self.assertTrue(resp.data["cuadre_correcto"])

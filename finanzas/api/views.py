@@ -1532,6 +1532,7 @@ class PolizaViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
                 _validate_related_parent_empresa(detalle_data.get(field_name), field_name, empresa)
             PolizaDetalle.objects.create(poliza=poliza, **detalle_data)
 
+    @transaction.atomic
     def perform_update(self, serializer):
         user = self.request.user
         _exigir_de_la_empresa_del_usuario(user, serializer.instance.empresa_id)
@@ -1539,7 +1540,10 @@ class PolizaViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         # póliza de reversa, no editándolo. Sin este guard, un PATCH podía
         # cambiarle concepto, tipo, centro de costo e incluso el ``estatus``
         # --saltándose ``PolizaService``, que es quien exige el cuadre--.
-        estatus_actual = serializer.instance.estatus
+        # #1560: con el estatus de la fila bloqueada, no el que se leyó al inicio
+        # de la petición; si no, el ``save()`` regresaba a Borrador una póliza que
+        # otra petición acababa de contabilizar o cancelar.
+        estatus_actual = PolizaService.bloquear(serializer.instance).estatus
         if estatus_actual in (Poliza.PolizaStatus.CONTABILIZADA, Poliza.PolizaStatus.CANCELADA):
             raise ValidationError({
                 "estatus": (
@@ -1552,16 +1556,16 @@ class PolizaViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
     def perform_destroy(self, instance):
         user = self.request.user
         _exigir_de_la_empresa_del_usuario(user, instance.empresa_id)
-        if instance.estatus == Poliza.PolizaStatus.CONTABILIZADA:
-            raise ValidationError("No se puede eliminar una póliza contabilizada. Cancelela primero.")
         with transaction.atomic():
+            # #1560: decide con la fila bloqueada; otra petición pudo contabilizarla.
+            if PolizaService.bloquear(instance).estatus == Poliza.PolizaStatus.CONTABILIZADA:
+                raise ValidationError("No se puede eliminar una póliza contabilizada. Cancelela primero.")
             canc.auditar_baja(instance, self.request)
             instance.delete()
 
     @action(detail=True, methods=["post"], url_path="contabilizar")
     def contabilizar(self, request, pk=None):
-        poliza = self.get_object()
-        PolizaService.contabilizar(poliza)
+        poliza = PolizaService.contabilizar(self.get_object())
         return Response(PolizaSerializer(poliza).data)
 
     @extend_schema(request=CancelacionInputSerializer, responses=PolizaSerializer)  # #1399
@@ -1571,8 +1575,13 @@ class PolizaViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         canc.exigir_permiso(request.user, canc.PERMISO_POLIZAS)
         canc.exigir_no_cancelado(poliza)
         motivo = canc.motivo_requerido(request)
-        antes = poliza.estatus
         with transaction.atomic():
+            # #1560: estatus de la fila bloqueada. Una cancelación simultánea ya
+            # terminada responde 400 sin reescribir motivo ni usuario; una póliza
+            # recién contabilizada genera su contrapóliza.
+            poliza = PolizaService.bloquear(poliza)
+            canc.exigir_no_cancelado(poliza)
+            antes = poliza.estatus
             contrapoliza = PolizaService.cancelar(poliza, request.user)
             poliza.refresh_from_db()
             canc.registrar_cancelacion(poliza, request, motivo, antes, {
