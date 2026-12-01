@@ -195,7 +195,9 @@ def armar_payload_vacio(con_catalogos=True):
         "pedidos": [],
         "pedidos_truncado": False,
         "operadores": [],
+        "operadores_truncado": False,
         "almacenes": [],
+        "almacenes_truncado": False,
         "almacenes_origen": [],
         "almacenes_destino": [],
     } if con_catalogos else {}
@@ -250,7 +252,8 @@ def pedidos_visibles(empresa, es_staff, sucursal_ids):
 
 def almacenes_visibles(empresa, es_staff, sucursal_ids):
     """Almacenes del usuario: los catálogos y el origen y destino pedidos por id."""
-    almacenes_qs = Almacen.objects.filter(empresa=empresa).order_by("codigo")
+    # ``codigo`` se repite entre sucursales: ``pk`` desempata para que el corte sea estable.
+    almacenes_qs = Almacen.objects.filter(empresa=empresa).order_by("codigo", "pk")
     return almacenes_qs if es_staff else almacenes_qs.filter(sucursal_id__in=sucursal_ids)
 
 
@@ -268,13 +271,30 @@ def _fila_almacen(almacen):
 
 
 def _catalogo_almacenes(almacenes_qs):
-    almacenes = [_fila_almacen(a) for a in almacenes_qs[:LIMITE_CATALOGO]]
-    # Fallback seguro: si ninguno tiene prendido el flag, el catálogo completo
-    # para no bloquear al operador.
+    """``almacenes``, ``almacenes_origen`` y ``almacenes_destino``, cada uno con su propio
+    tope: el flag se filtra antes del corte (EC-987). Si todos caben, origen y destino
+    salen de la misma consulta; si no, cada uno hace la suya.
+
+    ``almacenes_truncado`` habla de ``almacenes``; si es ``False``, ningún subconjunto
+    está recortado.
+    """
+    filas, truncado = recortar(almacenes_qs, LIMITE_CATALOGO)
+    almacenes = [_fila_almacen(a) for a in filas]
+
+    def con(flag):
+        if truncado:
+            subconjunto = [_fila_almacen(a) for a in almacenes_qs.filter(**{flag: True})[:LIMITE_CATALOGO]]
+        else:
+            subconjunto = [a for a in almacenes if a[flag]]
+        # Fallback seguro: si ninguno tiene prendido el flag, el catálogo completo
+        # para no bloquear al operador.
+        return subconjunto or list(almacenes)
+
     return {
         "almacenes": almacenes,
-        "almacenes_origen": [a for a in almacenes if a["permite_salida"]] or list(almacenes),
-        "almacenes_destino": [a for a in almacenes if a["permite_entrada"]] or list(almacenes),
+        "almacenes_truncado": truncado,
+        "almacenes_origen": con("permite_salida"),
+        "almacenes_destino": con("permite_entrada"),
     }
 
 
@@ -313,13 +333,15 @@ def cargar_catalogos(user, empresa, es_staff, sucursal_ids, pedido_qs, almacenes
     )
     if not es_staff:
         operadores_qs = operadores_qs.filter(sucursal_default_id__in=sucursal_ids)
+    operadores, operadores_truncado = recortar(operadores_qs, LIMITE_CATALOGO)
 
     payload = {
         "pedidos": pedidos_payload,
         "pedidos_truncado": truncado,
         "operadores": [
-            {"id": operador.id, "nombre": nombre_para_mostrar_usuario(operador)} for operador in operadores_qs[:LIMITE_CATALOGO]
+            {"id": operador.id, "nombre": nombre_para_mostrar_usuario(operador)} for operador in operadores
         ],
+        "operadores_truncado": operadores_truncado,
         **_catalogo_almacenes(almacenes_qs),
     }
     return payload, almacenes_por_sucursal

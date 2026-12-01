@@ -8153,3 +8153,104 @@ class VistaDetalleOnboardingEC987Tests(_OnboardingsEC987Fixture):
             with self.subTest(url=url):
                 self.assertEqual(self._consultas(url, **params), completa)
                 self.assertEqual(self._consultas(url, vista="detalle", **params), ligera)
+
+
+class TopesOnboardingPickingEC987Tests(_OnboardingsEC987Fixture):
+    """``operadores_truncado`` y ``almacenes_truncado``; origen y destino se filtran
+    antes del tope. ``self.empresa`` tiene 3 almacenes y 1 usuario."""
+
+    LIMITE = "wms.services.picking_pipeline.catalogs.LIMITE_CATALOGO"
+
+    def _onboarding(self, limite=3, user=None, **params):
+        with patch(self.LIMITE, limite):
+            return self._get_ok(f"{self.PICKINGS}onboarding/", user, **params)
+
+    def _almacen(self, codigo, **flags):
+        from inventarios.models import Almacen
+
+        return Almacen.objects.create(
+            codigo=codigo, nombre=codigo, empresa=self.empresa, sucursal=self.sucursal, **flags,
+        )
+
+    def test_las_banderas_solo_si_quedaron_filas_fuera(self):
+        for n in range(2):
+            _usuario_wms(self.empresa, self.sucursal, f"ec987-op{n}")
+        exacto = self._onboarding()
+        self.assertEqual((len(exacto["operadores"]), len(exacto["almacenes"])), (3, 3))
+        self.assertEqual((exacto["operadores_truncado"], exacto["almacenes_truncado"]), (False, False))
+
+        _usuario_wms(self.empresa, self.sucursal, "ec987-op-extra")
+        operadores = self._onboarding()
+        self.assertEqual(len(operadores["operadores"]), 3)
+        self.assertEqual((operadores["operadores_truncado"], operadores["almacenes_truncado"]), (True, False))
+
+        self._almacen("ZZ")
+        almacenes = self._onboarding()
+        self.assertEqual(len(almacenes["almacenes"]), 3)
+        self.assertEqual((almacenes["operadores_truncado"], almacenes["almacenes_truncado"]), (True, True))
+
+    def test_origen_y_destino_se_filtran_antes_del_tope(self):
+        from inventarios.models import Almacen
+
+        Almacen.objects.filter(empresa=self.empresa).update(permite_salida=False, permite_entrada=False)
+        # Por código quedan después de los tres primeros: antes se perdían con el corte.
+        salida = self._almacen("ZZ-S", permite_salida=True)
+        entrada = self._almacen("ZZ-E", permite_entrada=True)
+        datos = self._onboarding()
+        ids = {clave: [a["id"] for a in datos[clave]] for clave in ("almacenes", "almacenes_origen", "almacenes_destino")}
+        self.assertEqual(len(ids["almacenes"]), 3)
+        self.assertNotIn(salida.pk, ids["almacenes"])
+        self.assertEqual((ids["almacenes_origen"], ids["almacenes_destino"]), ([salida.pk], [entrada.pk]))
+        # La misma fila que en ``almacenes``.
+        self.assertEqual(set(datos["almacenes_origen"][0]), set(datos["almacenes"][0]))
+
+        for n in range(4):
+            self._almacen(f"ZZ-{n}", permite_salida=True)
+        self.assertEqual(len(self._onboarding()["almacenes_origen"]), 3)
+
+    def test_sin_flags_se_ofrece_el_catalogo_completo(self):
+        """El respaldo de siempre, con y sin recorte."""
+        from inventarios.models import Almacen
+
+        Almacen.objects.filter(empresa=self.empresa).update(permite_salida=False, permite_entrada=False)
+        for limite, truncado in ((3, False), (2, True)):
+            with self.subTest(limite=limite):
+                datos = self._onboarding(limite)
+                self.assertEqual(datos["almacenes_truncado"], truncado)
+                self.assertEqual(datos["almacenes_origen"], datos["almacenes"])
+                self.assertEqual(datos["almacenes_destino"], datos["almacenes"])
+
+    def test_origen_y_destino_conservan_el_alcance_con_recorte(self):
+        from inventarios.models import Almacen
+
+        norte = Sucursal.objects.create(empresa=self.empresa, codigo="NTE", nombre="Norte")
+        otra = Empresa.objects.create(codigo="ec987-c", razon_social="Otra SA")
+        for empresa, sucursal in ((self.empresa, norte), (otra, self.sucursal)):
+            Almacen.objects.create(
+                codigo="AA", nombre="Fuera", empresa=empresa, sucursal=sucursal, permite_salida=True, permite_entrada=True,
+            )
+        normal = _usuario_wms(self.empresa, self.sucursal, "ec987-alcance", "C-WMS-PICKING")
+        datos = self._onboarding(2, normal)
+        self.assertTrue(datos["almacenes_truncado"])
+        for clave in ("almacenes", "almacenes_origen", "almacenes_destino"):
+            with self.subTest(clave=clave):
+                self.assertEqual([a["codigo"] for a in datos[clave]], ["APA", "BOR"])
+
+    def test_consultas(self):
+        """Con todo dentro del tope no hay consultas nuevas; con recorte, dos fijas."""
+        url = f"{self.PICKINGS}onboarding/"
+        self.assertEqual(self._consultas(url), 5)
+        with patch(self.LIMITE, 2):
+            self.assertEqual(self._consultas(url), 7)
+            for n in range(5):
+                self._almacen(f"ZZ-{n}", permite_salida=True, permite_entrada=True)
+            self.assertEqual(self._consultas(url), 7)
+
+    def test_sin_empresa_las_banderas_van_en_false(self):
+        sin_empresa = Usuario.objects.create(
+            username="ec987-vacio", email="ec987-vacio@example.com", is_superuser=True,
+        )
+        datos = self._onboarding(user=sin_empresa)
+        self.assertEqual(set(datos), set(self._onboarding()))
+        for clave in ("pedidos_truncado", "operadores_truncado", "almacenes_truncado"):
+            self.assertIs(datos[clave], False)
