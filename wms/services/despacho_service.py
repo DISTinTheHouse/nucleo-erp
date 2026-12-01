@@ -111,6 +111,7 @@ class DespachoService:
             "packing": None,
             "despacho_detalle": [],
             "embarque": None,
+            "choferes": [],
         }
         empresa = getattr(user, "empresa", None)
         if empresa is None:

@@ -8105,6 +8105,19 @@ class VistaDetalleOnboardingEC987Tests(_OnboardingsEC987Fixture):
                 self.assertTrue(quita.isdisjoint(self._get_ok(url, sin_empresa, vista="detalle", **params)))
                 self.assertTrue(quita <= set(self._get_ok(url, sin_empresa, **params)))
 
+    def test_las_mismas_claves_con_y_sin_empresa(self):
+        sin_empresa = Usuario.objects.create(
+            username="ec987-claves", email="ec987-claves@example.com", is_superuser=True,
+        )
+        for url, params, _ in self._casos():
+            for consulta in ({}, params, {"vista": "detalle"}, {"vista": "detalle", **params}):
+                with self.subTest(url=url, consulta=consulta):
+                    con_empresa = self._get_ok(url, **consulta)
+                    self.assertEqual(set(self._get_ok(url, sin_empresa, **consulta)), set(con_empresa))
+        for vista in ({}, {"vista": "detalle"}):
+            datos = self._get_ok(f"{self.DESPACHOS}onboarding/", sin_empresa, packing=1, **vista)
+            self.assertEqual(datos["choferes"], [])
+
     def test_origen_y_destino_pedidos_con_nombre(self):
         datos = self._get_ok(
             f"{self.PICKINGS}onboarding/", vista="detalle", pedido=self.por_surtir.pk,
