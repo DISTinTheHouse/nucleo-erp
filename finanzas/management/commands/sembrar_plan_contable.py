@@ -38,9 +38,11 @@ CATALOGO = [
     ("4100", "Ventas", CuentaContable.CuentaTipo.INGRESO, ConceptoContable.INGRESO_VENTAS),
     ("4150", "Devoluciones y rebajas sobre ventas", CuentaContable.CuentaTipo.INGRESO, ConceptoContable.DEVOLUCIONES_VENTAS),
     ("4160", "Descuentos sobre ventas", CuentaContable.CuentaTipo.INGRESO, ConceptoContable.DESCUENTO_VENTAS),
+    ("4200", "Utilidad cambiaria", CuentaContable.CuentaTipo.INGRESO, ConceptoContable.UTILIDAD_CAMBIARIA),
     ("5100", "Sueldos y salarios", CuentaContable.CuentaTipo.GASTO, ConceptoContable.PERCEPCION_NOMINA),
     ("5900", "Descuentos sobre compras", CuentaContable.CuentaTipo.GASTO, ConceptoContable.DESCUENTO_COMPRAS),
     ("6100", "Gastos de compra", CuentaContable.CuentaTipo.GASTO, ConceptoContable.GASTOS_COMPRA),
+    ("6200", "Pérdida cambiaria", CuentaContable.CuentaTipo.GASTO, ConceptoContable.PERDIDA_CAMBIARIA),
 ]
 
 CENTRO_COSTO_DEFAULT = ("CC01", "General")

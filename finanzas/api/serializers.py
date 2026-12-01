@@ -356,6 +356,18 @@ class CuentaPorCobrarSerializer(serializers.ModelSerializer):
         # editables aquí, una CxC podía quedar con un saldo que ninguna póliza respalda.
         read_only_fields = ["fecha_emision", "saldo", "estatus", "fecha_ultimo_pago"]
 
+    #: #1518: datos que salen de la factura; ``null`` si la factura es de otra empresa.
+    CAMPOS_FACTURA_AJENA = ("factura_folio", "moneda_id", "moneda_codigo", "factura_cfdi_cancelado",
+                            "factura_cfdi_cancelacion_solicitada", "factura_cfdi_pendiente", "factura")
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if instance.factura_id and instance.factura.empresa_id != instance.empresa_efectiva_id:
+            for campo in self.CAMPOS_FACTURA_AJENA:
+                if campo in data:
+                    data[campo] = None
+        return data
+
     def validate(self, attrs):
         # #568: el cliente debe ser de la empresa de la CxC.
         cliente = attrs.get("cliente")
@@ -983,7 +995,7 @@ class PolizaSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin, Cre
         read_only_fields = ("estatus", "origen_tipo", "origen_id", "poliza_reversa_de", "usuario_creacion")
 
     def get_validators(self):
-        # Sin el validador que DRF deriva de ``uq_poliza_origen``: sus campos ya no
+        # Sin el validador que DRF deriva de ``uq_poliza_empresa_origen``: sus campos ya no
         # llegan del cliente (los pone el motor, que ya maneja el choque) y con ellos de
         # solo lectura el validador truena con ``KeyError`` en cada PATCH (#844).
         return []
@@ -1082,6 +1094,18 @@ class FacturaProveedorSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombre
     def get_tiene_pdf_adjunto(self, obj):
         anotado = getattr(obj, "_tiene_pdf", None)
         return anotado if anotado is not None else bool(obj.pdf_adjunto)
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if instance.oc_id and instance.oc.empresa_id != instance.empresa_id:
+            data["oc_folio"] = None  # #1518: OC de otra empresa
+        return data
+
+    def validate_oc(self, value):
+        # #1519: una factura de maquila nace sin OC y su origen es la salida de maquila.
+        if value is not None and self.instance is not None and self.instance.salida_maquila_id:
+            raise ValidationError("Una factura de maquila no puede ligarse a una OC.")
+        return value
 
     def validate(self, attrs):
         req = self.context.get("request")
@@ -1220,6 +1244,12 @@ class CuentaPorPagarSerializer(
     # EC-974: si el ``DELETE`` la borra (``false``) o la cancela con motivo (``true``).
     tiene_pagos = serializers.SerializerMethodField()
 
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        fp = instance.factura_proveedor if instance.factura_proveedor_id else None
+        if fp is not None and fp.empresa_id != instance.empresa_id:
+            data.update(dict.fromkeys(("factura_proveedor_folio", "moneda_id", "moneda_codigo")))  # #1518
+        return data
     class Meta:
         model = CuentaPorPagar
         fields = "__all__"

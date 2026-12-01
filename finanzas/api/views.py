@@ -463,14 +463,37 @@ _DESTROY_CON_MOTIVO = extend_schema(parameters=[OpenApiParameter(
 )])
 
 
+#: Filtros por id del módulo: un valor no numérico respondía 500 (``ValueError`` de
+#: Django al filtrar). Cada grupo es ``(principal, *alias)``: como ``_cliente_param``
+#: (EC-1016), vale el primero que no venga vacío y el 400 sale con la clave principal
+#: (#1517).
+FILTROS_ID = (
+    ("cliente", "cliente_id"), ("proveedor", "proveedor_id"), ("moneda", "moneda_id"),
+    ("factura", "factura_id"), ("pedido", "pedido_id"), ("oc", "orden_compra", "orden_compra_id"),
+    ("recepcion", "recepcion_id"), ("salida_maquila",), ("origen_id",), ("sucursal", "sucursal_id"),
+    ("centro_costo", "centro_costo_id"), ("cuenta_bancaria", "cuenta_bancaria_id"), ("cobro", "cobro_id"),
+    ("pago", "pago_id"), ("cuenta_por_cobrar", "cxc"), ("cuenta_por_pagar", "cxp"),
+    ("factura_proveedor", "factura_proveedor_id"),
+)
+
+
+class FiltrosIdComo400Mixin:
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        qp = request.query_params
+        for grupo in FILTROS_ID:
+            valor = next((qp.get(n) for n in grupo if (qp.get(n) or "").strip()), None)
+            entero_estricto(valor, grupo[0])
+
+
 class FinanzasBaseViewSet(
-    BorradoProtegidoComo409Mixin, ConcurrencyConflictsAs409Mixin, ErroresDeNegocioComo400Mixin, viewsets.ModelViewSet
+    FiltrosIdComo400Mixin, BorradoProtegidoComo409Mixin, ConcurrencyConflictsAs409Mixin, ErroresDeNegocioComo400Mixin, viewsets.ModelViewSet
 ):
     permission_classes = [IsAuthenticated, PermisoFinanzas]
 
 
 class FinanzasBaseReadOnlyViewSet(
-    BorradoProtegidoComo409Mixin, ConcurrencyConflictsAs409Mixin, ErroresDeNegocioComo400Mixin, viewsets.ReadOnlyModelViewSet
+    FiltrosIdComo400Mixin, BorradoProtegidoComo409Mixin, ConcurrencyConflictsAs409Mixin, ErroresDeNegocioComo400Mixin, viewsets.ReadOnlyModelViewSet
 ):
     permission_classes = [IsAuthenticated, PermisoFinanzas]
 
@@ -1571,6 +1594,8 @@ class FacturaProveedorViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
     queryset = FacturaProveedor.objects.all()
     serializer_class = FacturaProveedorSerializer
     serializer_lectura = FacturaProveedorLecturaSerializer
+    # Solo campos propios: ordenar por las partidas anidadas repetía facturas (#1528).
+    ordering_fields = [f.name for f in FacturaProveedor._meta.concrete_fields]
 
     def _es_listado_ligero(self):
         """``?ligero=1`` (EC-1015), solo en el listado; un valor inválido responde 400."""
@@ -1612,7 +1637,8 @@ class FacturaProveedorViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
             qs = qs.prefetch_related(
                 Prefetch(
                     "factura_proveedor_detalles",
-                    queryset=FacturaProveedorDetalle.objects.select_related("producto"),
+                    # Orden estable de las partidas (#1529).
+                    queryset=FacturaProveedorDetalle.objects.select_related("producto").order_by("pk"),
                 )
                 if self._es_lectura() else "factura_proveedor_detalles"
             )
@@ -1862,7 +1888,8 @@ class FacturaProveedorViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         factura = FacturaProveedor.objects.select_related(
             "proveedor", "moneda", "oc", "recepcion", "salida_maquila",
         ).prefetch_related(
-            Prefetch("factura_proveedor_detalles", queryset=FacturaProveedorDetalle.objects.select_related("producto"))
+            Prefetch("factura_proveedor_detalles",
+                     queryset=FacturaProveedorDetalle.objects.select_related("producto").order_by("pk"))
         ).get(pk=factura.pk)
         return Response(FacturaProveedorLecturaSerializer(factura, context=self.get_serializer_context()).data)
 
@@ -2014,7 +2041,8 @@ class CuentaPorPagarViewSet(FinanzasBaseViewSet):
         if estatus:
             qs = qs.filter(estatus=estatus)
         if _bool_param(saldo_pendiente, "saldo_pendiente"):
-            qs = qs.filter(saldo__gt=0)
+            # Una CxP cancelada conserva su saldo: no es pendiente (#1521, como CxC).
+            qs = qs.filter(saldo__gt=0).exclude(estatus=CuentaPorPagar.EstatusCxP.CANCELADA)
         if _bool_param(vencidas, "vencidas"):
             qs = qs.filter(
                 fecha_vencimiento__isnull=False,
