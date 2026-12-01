@@ -7626,6 +7626,79 @@ class OnboardingRecepcionesEC987Tests(TestCase):
                         self.assertEqual(self._ids(datos), [self.op.pk])
                         self.assertIs(datos["busqueda"]["ordenes_produccion_truncado"], False)
 
+    def test_q_busca_op_sin_repetir_ni_perder_ninguna(self):
+        """Varios renglones que coinciden no repiten la OP ni ocupan lugar en el tope, y
+        cada campo encuentra la suya sin distinguir mayúsculas."""
+        from catalogo.models import Talla, VarianteProductoProduccion
+        from produccion.models import OrdenProduccionDetalle
+        from terceros.models import Cliente
+        from ventas.models import Pedido
+
+        def variante(nombre, sku):
+            producto = Producto.objects.create(tipo=_tipo_producto(), empresa=self.empresa, nombre=nombre)
+            return ProductoVariante.objects.create(
+                producto=producto, empresa=self.empresa, color=self.op_detalle.producto_variante.color,
+                talla=Talla.objects.create(nombre=f"T-{sku}"), sku=sku, precio_base="1",
+            )
+
+        def cambiar(renglon, **campos):
+            OrdenProduccionDetalle.objects.filter(pk=renglon.pk).update(**campos)
+
+        # Tres renglones de cada OP coinciden con "chaleco" (nombre) y con "chq" (SKU).
+        chaleco = variante("Chaleco Táctico", "CHQ-1")
+        ops = []
+        for n in range(3):
+            op, renglones = self._op(f"VARIOS-{n}", 2, 2, 2)
+            for renglon in renglones:
+                cambiar(renglon, producto_variante=chaleco)
+            ops.append(op.pk)
+        # Sólo coincide el último renglón; el otro es de otro producto.
+        mixta, (_, ultimo) = self._op("MIXTA", 2, 2)
+        cambiar(ultimo, producto_variante=chaleco)
+        # Sólo coincide un renglón inactivo (la búsqueda no mira ``activo``); lo pendiente es el otro.
+        inactiva, (_, baja) = self._op("CON-BAJA", 2, 2)
+        cambiar(baja, producto_variante=chaleco, activo=False)
+        muestra, (renglon,) = self._op("MUESTRA", 2)
+        cambiar(renglon, producto_variante=None, variante_produccion=VarianteProductoProduccion.objects.create(
+            empresa=self.empresa, nombre="Bata especial", sku="MZ-77",
+        ))
+        # Coincide, pero no tiene nada por recibir.
+        recibida, (renglon,) = self._op("RECIBIDA-Q", 2)
+        cambiar(renglon, producto_variante=chaleco)
+        self._recibir(renglon, 2)
+        pedido = Pedido.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, folio="PED-XYZ", estatus=3,
+            cliente=Cliente.objects.create(empresa=self.empresa, nombre="Cliente"),
+            moneda=Moneda.objects.get(codigo_iso="MXN"), persona_pagos="Pagos", correo_facturas="p@ec987.test",
+            telefono_pagos="8100000000", forma_pago="03", metodo_pago="PUE", uso_cfdi="G03",
+        )
+        con_pedido = self._op("CON-PEDIDO", 2, pedido=pedido)[0]
+
+        con_chaleco = sorted([*ops, mixta.pk, inactiva.pk])
+        casos = {
+            "chaleco TÁC": con_chaleco, "chq-1": con_chaleco,
+            "bata ESP": [muestra.pk], "mz-7": [muestra.pk],
+            "ped-xy": [con_pedido.pk], "mixt": [mixta.pk], "varios-": sorted(ops),
+            "nada-de-esto": [],
+        }
+        for url in self.URLS:
+            for params in ({}, {"vista": "lista"}):
+                for q, esperadas in casos.items():
+                    with self.subTest(url=url, q=q, **params):
+                        datos = self._get(url, q=q, **params)
+                        self.assertEqual(sorted(self._ids(datos)), esperadas)  # lista: ve repetidas
+                        self.assertIs(datos["busqueda"]["ordenes_produccion_truncado"], False)
+                # 5 OP con 11 renglones que coinciden: el tope cuenta OP, no renglones.
+                for tope, truncado in ((5, False), (4, True)):
+                    with (
+                        self.subTest(url=url, tope=tope, **params),
+                        mock.patch("compras.api.views.TOPE_ORDENES_ONBOARDING", tope),
+                    ):
+                        datos = self._get(url, q="chaleco", **params)
+                        self.assertEqual(len(set(self._ids(datos))), tope)
+                        self.assertEqual(len(self._ids(datos)), tope)
+                        self.assertIs(datos["busqueda"]["ordenes_produccion_truncado"], truncado)
+
     def test_op_completada_entre_el_filtro_y_los_renglones_no_sale(self):
         """Otra recepción la completa después del filtro en SQL y antes de leer sus
         cantidades: la vista completa la descarta con los renglones que ya cargó."""

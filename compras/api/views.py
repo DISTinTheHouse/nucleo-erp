@@ -2547,14 +2547,18 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
             .order_by("-fecha_inicio", "-op_id")
         )
         if oc_q:
+            # ``Exists`` y no un join a los renglones con ``distinct()``: el join repetía la
+            # OP por renglón y ``op_por_recibir()`` se evaluaba en cada copia (EC-987).
+            renglon_con_q = OrdenProduccionDetalle.objects.filter(
+                Q(producto_variante__sku__icontains=oc_q)
+                | Q(producto_variante__producto__nombre__icontains=oc_q)
+                | Q(variante_produccion__sku__icontains=oc_q)
+                | Q(variante_produccion__nombre__icontains=oc_q),
+                op=OuterRef("pk"),
+            )
             op_qs = op_qs.filter(
-                Q(folio_op__icontains=oc_q)
-                | Q(pedido__folio__icontains=oc_q)
-                | Q(orden_produccion_detalle__producto_variante__sku__icontains=oc_q)
-                | Q(orden_produccion_detalle__producto_variante__producto__nombre__icontains=oc_q)
-                | Q(orden_produccion_detalle__variante_produccion__sku__icontains=oc_q)
-                | Q(orden_produccion_detalle__variante_produccion__nombre__icontains=oc_q)
-            ).distinct()
+                Q(folio_op__icontains=oc_q) | Q(pedido__folio__icontains=oc_q) | Exists(renglon_con_q)
+            )
 
         ordenes_produccion = []
         ops_limitadas, ops_truncado = recortar(op_qs, TOPE_ORDENES_ONBOARDING)
