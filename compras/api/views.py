@@ -4448,10 +4448,10 @@ class RecepcionRFIDEncuadreViewSet(viewsets.ModelViewSet):
     @extend_schema(parameters=[PARAM_VISTA_ONBOARDING])
     @action(detail=False, methods=["get"])
     def onboarding(self, request):
-        # Mismos candidatos que recibir normalmente (OC/OP con pendiente) +
-        # almacenes: un encuadre solo tiene sentido sobre algo que todavía
-        # falta por recibir. Reusa RecepcionViewSet.handle_get_onboarding
-        # para no duplicar esa lógica (pendiente ya resta rechazos de Calidad).
+        # Mismos candidatos que recibir normalmente, más almacenes: reusa
+        # RecepcionViewSet.handle_get_onboarding para no duplicar esa lógica.
+        # Las OP son las que tienen algo por recibir (``op_por_recibir()``, que
+        # resta los rechazos de Calidad); las OC no se filtran por pendiente (#1540).
         return Response(RecepcionViewSet().handle_get_onboarding(request))
 
     def create(self, request, *args, **kwargs):
