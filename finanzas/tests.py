@@ -1519,13 +1519,13 @@ class Defecto7ErroresDeNegocioYTransacciones(FinanzasBase):
 
     def test_cobro_borrador_patch_muchas_lineas_es_rapido(self):  # EC-541
         cuenta_bancaria = self._crear_cuenta_bancaria(self.a["empresa"])
-        cxc = self._cxc()
         cobro = Cobro.objects.create(
             empresa=self.a["empresa"], cliente=self.a["cliente"],
             cuenta_bancaria=cuenta_bancaria, total_cobrado=Decimal("0.00"),
             estatus=Cobro.Estatus.BORRADOR.value,
         )
-        lineas = [{"cxc": cxc.pk, "importe_aplicado": "1.00"} for _ in range(30)]
+        # 30 CxC distintas: repetir una en el borrador es 400 desde #1556.
+        lineas = [{"cxc": self._cxc().pk, "importe_aplicado": "1.00"} for _ in range(30)]
         inicio = time.perf_counter()
         resp = self._client(self.a["usuario"]).patch(
             f"{COBROS_URL}{cobro.pk}/", {"cobro_detalles": lineas}, format="json"

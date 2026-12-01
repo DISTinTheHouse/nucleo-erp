@@ -1,3 +1,4 @@
+from collections import Counter
 from decimal import Decimal
 
 from django.db.models import Manager, Q, Sum
@@ -1376,8 +1377,8 @@ def _exigir_lineas_sin_repetir(lineas, campo, documento, etiqueta):
     """#1556: la misma CxC/CxP en dos líneas del documento → 400 al validar, antes de
     escribir nada (un PATCH conserva las líneas anteriores). El servicio lo vuelve a
     revisar al aplicar, para los borradores que ya existan (#586, #1546)."""
-    ids = [getattr(l.get(campo), "pk", None) for l in lineas or ()]
-    repetidos = sorted({i for i in ids if i is not None and ids.count(i) > 1})
+    veces = Counter(getattr(l.get(campo), "pk", None) for l in lineas or ())
+    repetidos = sorted(i for i, n in veces.items() if i is not None and n > 1)
     if repetidos:
         lista = ", ".join(str(i) for i in repetidos)
         raise ValidationError(f"La {etiqueta} {lista} aparece más de una vez en el {documento}.")
