@@ -54,7 +54,7 @@ class BusquedaRecepcionesFilter(BusquedaSoloListadoFilter):
 
     Los pedidos van en subconsultas: con sus rutas en ``search_fields``, los JOIN de
     varios pedidos repiten filas y todas las palabras tendrían que coincidir en el
-    mismo pedido."""
+    mismo pedido. Solo los pedidos de la empresa activa, la de las recepciones (#1536)."""
 
     def filter_queryset(self, request, queryset, view):
         campos = self.get_search_fields(view, request)
@@ -63,8 +63,9 @@ class BusquedaRecepcionesFilter(BusquedaSoloListadoFilter):
             return queryset
         lookups = [self.construct_search(campo, queryset) for campo in campos]
         queryset = queryset.alias(**ALIAS_PEDIDO_PRINCIPAL)
+        pedidos = Pedido.objects.filter(empresa_id=getattr(request.user, "empresa_id", None))
         for palabra in palabras:
-            condicion = ligadas_a(Pedido.objects.filter(folio__icontains=palabra).values("pk"))
+            condicion = ligadas_a(pedidos.filter(folio__icontains=palabra).values("pk"))
             for lookup in lookups:
                 condicion |= Q(**{lookup: palabra})
             queryset = queryset.filter(condicion)

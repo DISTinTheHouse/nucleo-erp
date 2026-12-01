@@ -5565,6 +5565,27 @@ class RecepcionPuedeCancelarTests(TestCase):
         self.assertNotIn("puede_cancelar", r.json()[0])
         self.assertIn("motivo_cancelacion", r.json()[0])
 
+    def test_respuesta_de_cancelar_trae_puede_cancelar(self):
+        """#1541: la respuesta de ``cancelar/`` conserva la forma de ``RecepcionSerializer``
+        y suma ``puede_cancelar``, el mismo que da el retrieve después (``false``)."""
+        for user in (self.a["admin"], self.superusuario):
+            with self.subTest(user=user.email):
+                rc = self._rc()
+                data = self._cancelar(rc, user).json()
+                self.assertIs(data["puede_cancelar"], False)
+                self.assertIs(self._retrieve(rc, user).data["puede_cancelar"], False)
+                for campo in ("orden_compra", "op", "activo", "estatus", "cancelado_por_nombre"):
+                    self.assertIn(campo, data)
+
+    def test_tipo_origen_no_afecta_cancelar(self):
+        """#1536: ``?tipo_origen=`` es del listado; ``cancelar/`` no lo lee (antes, ``404``)."""
+        rc = self._rc()
+        resp = self._client(self.a["admin"]).post(
+            f"{RECEPCIONES_URL}{rc.pk}/cancelar/?tipo_origen=OP", {"motivo": "Duplicada"}, format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(Recepcion.objects.get(pk=rc.pk).estatus, Recepcion.EstatusRecepcion.CANCELADA)
+
     # --- motivo y campos persistentes ------------------------------------------
 
     def test_motivo_mas_largo_que_el_campo_es_400(self):
@@ -7172,11 +7193,58 @@ class RecepcionListadoServidorTests(TestCase):
         self.assertEqual(self._claves(search="PED-SEGUNDO PED-OB"), set())
 
     def test_los_parametros_del_listado_no_afectan_el_detalle(self):
-        resp = self._client().get(
-            f"{RECEPCIONES_URL}{self.r['oc'].pk}/",
+        client = self._client()
+        for params in (
             {"search": "nada", "pedido": "x", "con_pedido": "false", "con_rechazos": "true"},
-        )
-        self.assertEqual(resp.status_code, 200)
+            {"tipo_origen": "OP"}, {"tipo_origen": "XX"},  # #1536: antes 404 y 400
+        ):
+            with self.subTest(params=params):
+                resp = client.get(f"{RECEPCIONES_URL}{self.r['oc'].pk}/", params)
+                self.assertEqual(resp.status_code, 200, resp.content[:300])
+
+    def test_tipo_origen_invalido_es_400_solo_en_el_listado(self):
+        resp = self._client().get(RECEPCIONES_URL, {"tipo_origen": "XX"})
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(list(resp.json()), ["tipo_origen"])
+        self.assertEqual(self._client(self.sin_empresa).get(RECEPCIONES_URL, {"tipo_origen": "XX"}).json(), [])
+
+    def test_pedido_solo_en_la_fk_de_la_oc_o_la_op(self):
+        """#1536: el pedido solo en ``orden_compra.pedido`` u ``op.pedido``, sin
+        ``OrdenCompra.pedidos`` ni ``OrdenProduccionPedido``."""
+        from produccion.models import OrdenProduccion, OrdenProduccionPedido
+        from ventas.models import Pedido
+
+        base = {"empresa": self.a["empresa"], "sucursal": self.a["sucursal"]}
+        pedidos = {
+            clave: Pedido.objects.create(
+                **base, cliente=self.clientes["a"], moneda=self.moneda, folio=f"PED-FK-{clave.upper()}",
+                persona_pagos="Pagos", correo_facturas="p@1017.test", telefono_pagos="8100000000",
+                forma_pago="03", metodo_pago="PUE", uso_cfdi="G03",
+            )
+            for clave in ("oc", "op")
+        }
+        oc =self._crear_oc("a", "OC-1017-FK", pedido=pedidos["oc"])
+        op = OrdenProduccion.objects.create(**base, folio_op="OP-1017-FK", pedido=pedidos["op"])
+        self.assertFalse(oc.pedidos.exists())
+        self.assertFalse(OrdenProduccionPedido.objects.filter(op=op).exists())
+        E = Recepcion.EstatusRecepcion
+        rc = {
+            "oc": self._crear_recepcion("a", "fk_oc", E.PARCIAL, orden_compra=oc),
+            "op": self._crear_recepcion("a", "fk_op", E.EN_CALIDAD, tipo_origen="OP", op=op, proveedor=None),
+        }
+
+        filas = {f["id"]: f for f in self._filas()}
+        for clave in ("oc", "op"):
+            with self.subTest(origen=clave):
+                pedido, recepcion = pedidos[clave], rc[clave]
+                self.assertEqual(filas[recepcion.pk]["pedidos"], [{"id": pedido.pk, "folio": pedido.folio}])
+                self.assertEqual([f["id"] for f in self._filas(search=pedido.folio)], [recepcion.pk])
+                self.assertEqual([f["id"] for f in self._filas(pedido=pedido.pk)], [recepcion.pk])
+                self.assertIn(recepcion.pk, {f["id"] for f in self._filas(con_pedido="true")})
+                self.assertNotIn(recepcion.pk, {f["id"] for f in self._filas(con_pedido="false")})
+        opciones = self._client().get(self.FILTROS_URL).json()["pedidos"]
+        for pedido in pedidos.values():
+            self.assertIn({"id": pedido.pk, "folio": pedido.folio}, opciones)
 
     # --- filtros ---------------------------------------------------------------
 

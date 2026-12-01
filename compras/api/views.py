@@ -72,6 +72,7 @@ from compras.api.serializers import (
     OrdenCompraSerializer,
     con_pre_ordenes,
     OrdenCompraDetalleSerializer,
+    RecepcionCanceladaSerializer,
     RecepcionDetalleSerializer,
     RecepcionListSerializer,
     RecepcionOnboardingSerializer,
@@ -238,6 +239,10 @@ PARAMETROS_LISTADO_OC = PARAMETROS_LISTADO_COMPRAS + [
 PARAMETROS_LISTADO_RECEPCIONES = PARAMETROS_LISTADO_COMPRAS + [
     OpenApiParameter("almacen", OpenApiTypes.INT, description="Id del almacén destino."),
     OpenApiParameter("orden_compra", OpenApiTypes.INT, description="Id de la OC de origen."),
+    OpenApiParameter("tipo_origen", OpenApiTypes.STR, enum=["OC", "OP", "SM"], description=(
+        "OC (orden de compra), OP (orden de producción) o SM (salida a maquila). SM también incluye "
+        "las recepciones de OP con salida a maquila. Solo en el listado."
+    )),
 ]
 # Listado de encuadres RFID (EC-981): ``estatus`` es texto, no el entero de OC/recepciones.
 PARAMETROS_LISTADO_ENCUADRES_RFID = [
@@ -1877,34 +1882,31 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
             if puede_cancelar_recepciones(user):
                 qs = anotar_bloqueos_cancelacion(qs)
 
-        # Filtro opcional por origen (OC / OP). Sigue la convención del proyecto:
-        # query param manual validado en get_queryset (no se usa django-filter).
-        # Omitirlo devuelve todas las recepciones, exactamente como antes.
-        tipo_origen = (self.request.query_params.get("tipo_origen") or "").strip().upper()
-        if tipo_origen:
-            validos = {
-                Recepcion.TipoOrigen.ORDEN_COMPRA,
-                Recepcion.TipoOrigen.ORDEN_PRODUCCION,
-                Recepcion.TipoOrigen.SALIDA_MAQUILA,
-            }
-            if tipo_origen not in validos:
-                raise _error_detalle(
-                    {"tipo_origen": "Valor inválido. Usa OC (orden de compra), OP (orden de producción) o SM (salida a maquila)."}
-                )
-            if tipo_origen == Recepcion.TipoOrigen.SALIDA_MAQUILA:
-                # Toda recepción de una SM (#1238): las de OB/OR (``tipo_origen=SM``)
-                # y las de OP, que se guardan como ``OP`` con ``salida_maquila``.
-                qs = qs.filter(Q(tipo_origen=tipo_origen) | Q(salida_maquila__isnull=False))
-            else:
-                qs = qs.filter(tipo_origen=tipo_origen)
-
         # Sin empresa ya no hay filas: los filtros de abajo no se leen ni dan 400 (#511).
         if not getattr(user, "empresa", None):
             return qs
 
-        # Filtro opcional por tipo de la OC de origen: MP (serie OC) / PT (serie O).
-        # Es del listado: no altera el retrieve.
+        # Filtros del listado: no alteran el retrieve ni ``cancelar/`` (#1536).
         if self.action == "list":
+            # Origen (OC / OP / SM): query param manual validado aquí (no se usa django-filter).
+            tipo_origen = (self.request.query_params.get("tipo_origen") or "").strip().upper()
+            if tipo_origen:
+                validos = {
+                    Recepcion.TipoOrigen.ORDEN_COMPRA,
+                    Recepcion.TipoOrigen.ORDEN_PRODUCCION,
+                    Recepcion.TipoOrigen.SALIDA_MAQUILA,
+                }
+                if tipo_origen not in validos:
+                    raise _error_detalle(
+                        {"tipo_origen": "Valor inválido. Usa OC (orden de compra), OP (orden de producción) o SM (salida a maquila)."}
+                    )
+                if tipo_origen == Recepcion.TipoOrigen.SALIDA_MAQUILA:
+                    # Toda recepción de una SM (#1238): las de OB/OR (``tipo_origen=SM``)
+                    # y las de OP, que se guardan como ``OP`` con ``salida_maquila``.
+                    qs = qs.filter(Q(tipo_origen=tipo_origen) | Q(salida_maquila__isnull=False))
+                else:
+                    qs = qs.filter(tipo_origen=tipo_origen)
+            # Tipo de la OC de origen: MP (serie OC) / PT (serie O).
             tipo_compra = _tipo_compra_param(self.request)
             if tipo_compra:
                 qs = qs.filter(orden_compra__tipo_compra=tipo_compra)
@@ -1968,7 +1970,7 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
         conteos = recepciones_listado.resumen_pestanas(self._visibles(Recepcion.objects.all()))
         return Response({"generado_en": timezone.now(), **conteos})
 
-    @extend_schema(summary="Cancelar una recepción antes de calidad", responses=RecepcionSerializer)
+    @extend_schema(summary="Cancelar una recepción antes de calidad", responses=RecepcionCanceladaSerializer)
     @action(detail=True, methods=["post"], url_path="cancelar")
     def cancelar(self, request, pk=None):
         """Cancela una recepción registrada por error, solo antes de calidad (#1307).
@@ -2060,7 +2062,9 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                 ip=_ip_auditoria(request),
                 user_agent=request.META.get("HTTP_USER_AGENT"),
             )
-        return Response(RecepcionSerializer(recepcion).data, status=status.HTTP_200_OK)
+        # Con ``puede_cancelar`` (#1541), el del retrieve: ya cancelada es ``false``, sin consultas.
+        data = RecepcionCanceladaSerializer(recepcion, context=self.get_serializer_context()).data
+        return Response(data, status=status.HTTP_200_OK)
 
     def _ligar_encuadre_rfid(self, encuadre_id, recepcion, empresa):
         """#1441: liga el encuadre RFID con el que se recibe. Debe ser de la empresa,
