@@ -51,6 +51,8 @@ class PagoService:
         )
 
         cxp_ids = [d.cxp_id for d in detalles]
+        if len(set(cxp_ids)) != len(cxp_ids):  # #1546, como #586 en cobros
+            raise ErrorDeNegocio({"pago_detalles": "Una CxP aparece dos veces en el pago."})
         cxps = {
             cxp.pk: cxp
             for cxp in CuentaPorPagar.objects.select_for_update()
@@ -110,6 +112,19 @@ class PagoService:
             cxps, facturas
         )
 
+        cuenta = CuentaBancaria.objects.select_for_update().get(pk=pago.cuenta_bancaria_id)
+        if pago.empresa_id and cuenta.empresa_id and cuenta.empresa_id != pago.empresa_id:
+            raise ErrorDeNegocio(
+                {"cuenta_bancaria": "Cuenta bancaria no pertenece a la empresa."}
+            )
+        # #1545, como #587 en cobros: sin tipo de cambio, las CxP van en la moneda de
+        # la cuenta. Las facturas ya están en memoria: no agrega consultas.
+        for cxp in cxps.values():
+            if facturas[cxp.factura_proveedor_id].moneda_id != cuenta.moneda_id:
+                raise ErrorDeNegocio(
+                    {"cuenta_bancaria": f"La CxP {cxp.pk} está en otra moneda que la cuenta bancaria."}
+                )
+
         hoy = timezone.localdate()
         for det in detalles:
             cxp = cxps[det.cxp_id]
@@ -123,11 +138,6 @@ class PagoService:
                 cxp.estatus = CuentaPorPagar.EstatusCxP.PARCIAL
             cxp.save()
 
-        cuenta = CuentaBancaria.objects.select_for_update().get(pk=pago.cuenta_bancaria_id)
-        if pago.empresa_id and cuenta.empresa_id and cuenta.empresa_id != pago.empresa_id:
-            raise ErrorDeNegocio(
-                {"cuenta_bancaria": "Cuenta bancaria no pertenece a la empresa."}
-            )
         saldo_anterior = Decimal(str(cuenta.saldo_actual or 0))
         cuenta.saldo_actual = (saldo_anterior - total_pagado).quantize(Decimal("0.01"))
         cuenta.save()
