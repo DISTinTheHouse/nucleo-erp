@@ -14407,3 +14407,94 @@ class DiferenciaCambiariaCobroTests(SimpleTestCase):
             with self.subTest(moneda=cobro.moneda.codigo_iso):
                 lineas = self._lineas(cobro)
                 self.assertEqual(set(lineas), {"BANCO", ConceptoContable.CLIENTES})
+
+
+class FinanzasIssues1517a1529Tests(FinanzasBase):
+    """#1517 ids no numéricos → 400; #1518 datos de otra empresa en null; #1519 OC en
+    factura de maquila; #1520 origen de póliza por empresa; #1521 CxP cancelada no es
+    pendiente; #1528 ordering por partidas; #1529 partidas en orden estable."""
+
+    def test_filtros_por_id_no_numericos_responden_400(self):  # #1517
+        c = self._client(self.a["usuario"])
+        for url, param in ((CXC_URL, "cliente"), (FACTURAS_URL, "cliente"), (FACTURAS_PROVEEDOR_URL, "oc"),
+                           ("/api/v1/finanzas/cuentas-por-pagar/", "proveedor"), (POLIZAS_URL, "origen_id")):
+            with self.subTest(url=url, param=param):
+                resp = c.get(url, {param: "abc"})
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIn(param, resp.json())
+
+    def test_cxc_no_muestra_datos_de_una_factura_de_otra_empresa(self):  # #1518
+        ajena = Factura.objects.create(
+            empresa=self.b["empresa"], sucursal=self.b["sucursal"], cliente=self.b["cliente"], moneda=self.moneda,
+            folio="F-AJENA", subtotal=Decimal("10"), impuestos=Decimal("0"), total=Decimal("10"),
+        )
+        cxc = CuentaPorCobrar.objects.create(
+            empresa=self.a["empresa"], cliente=self.a["cliente"], factura=ajena, total=10, saldo=10,
+        )
+        data = self._client(self.a["usuario"]).get(f"{CXC_URL}{cxc.pk}/").json()
+        for campo in ("factura_folio", "moneda_id", "moneda_codigo", "factura"):
+            self.assertIsNone(data.get(campo), campo)
+
+    def test_factura_de_maquila_no_acepta_oc(self):  # #1519
+        from types import SimpleNamespace
+
+        from finanzas.api.serializers import FacturaProveedorSerializer
+
+        ser = FacturaProveedorSerializer(instance=SimpleNamespace(salida_maquila_id=7))
+        with self.assertRaises(DRFValidationError):
+            ser.validate_oc(object())
+        self.assertIsNone(ser.validate_oc(None))
+        self.assertEqual(FacturaProveedorSerializer(instance=SimpleNamespace(salida_maquila_id=None)).validate_oc(1), 1)
+
+    def test_origen_de_poliza_unico_por_empresa(self):  # #1520
+        datos = dict(origen_tipo="Factura", origen_id=999, tipo=Poliza.PolizaTipo.DIARIO, concepto="x")
+        Poliza.objects.create(empresa=self.a["empresa"], sucursal=self.a["sucursal"], **datos)
+        Poliza.objects.create(empresa=self.b["empresa"], sucursal=self.b["sucursal"], **datos)  # antes: IntegrityError
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            Poliza.objects.create(empresa=self.a["empresa"], sucursal=self.a["sucursal"], **datos)
+
+    def _factura_proveedor_con_partidas(self, n):
+        *_, fp = self._crear_oc_recepcion_y_factura_proveedor(self.a["empresa"], self.a["sucursal"], self.a["usuario"])
+        fp.factura_proveedor_detalles.all().delete()
+        for i in range(n):
+            FacturaProveedorDetalle.objects.create(
+                factura_proveedor=fp, descripcion=f"P{i}", cantidad=1, precio_unitario=1)
+        return fp
+
+    def test_cxp_cancelada_no_es_saldo_pendiente(self):  # #1521
+        fp = self._factura_proveedor_con_partidas(0)
+        CuentaPorPagar.objects.filter(factura_proveedor=fp).delete()
+        cxp = CuentaPorPagar.objects.create(
+            empresa=self.a["empresa"], proveedor=fp.proveedor, factura_proveedor=fp, total=10, saldo=10,
+            estatus=CuentaPorPagar.EstatusCxP.CANCELADA,
+        )
+        resp = self._client(self.a["usuario"]).get("/api/v1/finanzas/cuentas-por-pagar/", {"saldo_pendiente": "true"})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        datos = resp.json()
+        ids = [r["id"] for r in (datos["results"] if isinstance(datos, dict) else datos)]
+        self.assertNotIn(cxp.pk, ids)
+
+    def test_ordering_por_partidas_no_repite_y_partidas_en_orden(self):  # #1528, #1529
+        fp = self._factura_proveedor_con_partidas(3)
+        c = self._client(self.a["usuario"])
+        resp = c.get(FACTURAS_PROVEEDOR_URL, {"ordering": "factura_proveedor_detalles"})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        datos = resp.json()
+        ids = [r["id"] for r in (datos["results"] if isinstance(datos, dict) else datos)]
+        self.assertEqual(len(ids), len(set(ids)))
+        # Los ordenamientos de siempre (campos del serializer) se conservan.
+        from finanzas.api.views import FacturaProveedorViewSet
+
+        from rest_framework.request import Request
+        from rest_framework.test import APIRequestFactory
+
+        peticion = Request(APIRequestFactory().get(FACTURAS_PROVEEDOR_URL))
+        peticion.user = self.a["usuario"]
+        vista = FacturaProveedorViewSet(request=peticion, format_kwarg=None, kwargs={}, action="list")
+        campos = vista.ordering_fields
+        for campo in ("folio", "fecha_emision", "total", "proveedor__nombre"):
+            self.assertIn(campo, campos)
+        self.assertFalse([c for c in campos if c.startswith("factura_proveedor_detalles")])
+        partidas = c.get(f"{FACTURAS_PROVEEDOR_URL}{fp.pk}/").json()["factura_proveedor_detalles"]
+        self.assertEqual([p["id"] for p in partidas], sorted(p["id"] for p in partidas))
+

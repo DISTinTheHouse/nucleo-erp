@@ -275,9 +275,9 @@ class Poliza(CancelacionFinanzasMixin, models.Model):
         ]
         constraints = [
             models.UniqueConstraint(
-                fields=("origen_tipo", "origen_id"),
+                fields=("empresa", "origen_tipo", "origen_id"),
                 condition=models.Q(origen_tipo__isnull=False, poliza_reversa_de__isnull=True),
-                name="uq_poliza_origen",
+                name="uq_poliza_empresa_origen",
             ),
             models.UniqueConstraint(
                 fields=("poliza_reversa_de",),
