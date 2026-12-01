@@ -7626,6 +7626,36 @@ class OnboardingRecepcionesEC987Tests(TestCase):
                         self.assertEqual(self._ids(datos), [self.op.pk])
                         self.assertIs(datos["busqueda"]["ordenes_produccion_truncado"], False)
 
+    def test_op_completada_entre_el_filtro_y_los_renglones_no_sale(self):
+        """Otra recepción la completa después del filtro en SQL y antes de leer sus
+        cantidades: la vista completa la descarta con los renglones que ya cargó."""
+        from compras.api import views
+
+        op, (renglon,) = self._op("CARRERA", 5)
+        otra, (renglon_otra,) = self._op("CARRERA-SM", 5)
+        self._recibir(renglon_otra, 5)
+        self._sm("SM-CARRERA", (renglon_otra, 2))  # sin pendiente directo, pero con SM: se queda
+        recortar = views.recortar
+
+        def recortar_y_completar(qs, tope):
+            filas = recortar(qs, tope)
+            if qs.model is type(op):
+                self.assertIn(op, filas[0])
+                self._recibir(renglon, 5)
+            return filas
+
+        for url in self.URLS:
+            with self.subTest(url=url), mock.patch.object(views, "recortar", recortar_y_completar):
+                sid = transaction.savepoint()
+                with CaptureQueriesContext(connection) as ctx:
+                    ids = self._ids(self._get(url))
+                self.assertNotIn(op.pk, ids)
+                self.assertTrue({self.op.pk, otra.pk} <= set(ids))
+                # Ni una consulta más por OP descartada.
+                renglones = [q for q in ctx if 'FROM "ordenes_produccion_detalles"' in q["sql"].split("WHERE")[0]]
+                self.assertEqual(len(renglones), 1)
+                transaction.savepoint_rollback(sid)
+
     # ── avisos de recorte ─────────────────────────────────────────────
     def test_truncado_solo_si_quedaron_filas_fuera(self):
         def banderas(**params):

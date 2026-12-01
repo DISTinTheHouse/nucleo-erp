@@ -2624,6 +2624,13 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                 op_detalles_map.setdefault(op_detalle.op_id, []).append(item)
 
         for op in ops_limitadas:
+            detalle = op_detalles_map.get(op.pk, [])
+            # ``op_por_recibir()`` ya filtró, pero las cantidades se leyeron después: si otra
+            # recepción la completó en medio, ya no hay nada por recibir (directo ni con SM).
+            if not solo_lista and not any(
+                Decimal(item["cantidad_pendiente"]) > 0 or item["salidas_maquila"] for item in detalle
+            ):
+                continue
             ordenes_produccion.append(
                 {
                     "id": op.pk,
@@ -2633,7 +2640,7 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                     "sucursal_id": op.sucursal_id,
                     "fecha_inicio": op.fecha_inicio,
                     "cerrar_orden": op.cerrar_orden,
-                    **({} if solo_lista else {"detalle": op_detalles_map.get(op.pk, [])}),
+                    **({} if solo_lista else {"detalle": detalle}),
                 }
             )
 
