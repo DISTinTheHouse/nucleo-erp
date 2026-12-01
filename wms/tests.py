@@ -7986,3 +7986,32 @@ class ExclusionesOnboardingEC987Tests(_OnboardingsEC987Fixture):
             with self.subTest(url=url, params=params):
                 self.assertEqual(self._consultas(url, **params), previas)
                 self.assertLessEqual(previas, maximo)
+
+
+class OnboardingIdInvalidoEC987Tests(_OnboardingsEC987Fixture):
+    """Un id inválido en los onboardings de packing y despacho es 400 con su clave, como
+    en el de picking (antes, 500)."""
+
+    def test_id_invalido_es_400_con_su_clave(self):
+        for url, params in (
+            (f"{self.PACKINGS}onboarding/", ("picking", "picking_id")),
+            (f"{self.DESPACHOS}onboarding/", ("packing", "packing_id")),
+        ):
+            for param in params:
+                for valor in ("abc", "1.5", "0", "-1"):
+                    with self.subTest(url=url, param=param, valor=valor):
+                        resp = self.api.get(url, {param: valor})
+                        self.assertEqual(resp.status_code, 400, resp.content)
+                        self.assertEqual(resp.json(), {params[0]: "Debe ser un id numérico mayor a 0."})
+            with self.subTest(url=url, caso="fuera de rango"):
+                self.assertEqual(self.api.get(url, {params[0]: "9" * 25}).status_code, 400)
+
+    def test_id_vacio_es_el_paso_1(self):
+        for url, param, lista in (
+            (f"{self.PACKINGS}onboarding/", "picking", "pickings"),
+            (f"{self.DESPACHOS}onboarding/", "packing", "packings"),
+        ):
+            with self.subTest(url=url):
+                datos = self._get_ok(url, **{param: ""})
+                self.assertIsNone(datos[param])
+                self.assertIn(lista, datos)

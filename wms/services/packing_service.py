@@ -12,6 +12,7 @@ from wms.utils.decimales import normalizar_decimal
 from wms.utils.folios import generate_folio
 from wms.models import Packing, PackingCaja, PackingDetalle, Picking, PickingDetalle, Transferencia
 from wms.scope import documentos_wms_visibles
+from wms.services.picking_pipeline.context import parse_pk_estricto
 
 
 ALMACEN_APARTADOS = "APARTADOS"
@@ -134,6 +135,7 @@ class PackingService:
 
     @classmethod
     def onboarding_payload(cls, user, picking_id=None):
+        picking_id = parse_pk_estricto(picking_id, "picking")
         empresa = getattr(user, "empresa", None)
         if empresa is None:
             return {
@@ -149,7 +151,7 @@ class PackingService:
             "packing_detalle": [],
         }
 
-        if not picking_id:
+        if picking_id is None:
             return payload
 
         picking = (

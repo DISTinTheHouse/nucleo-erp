@@ -123,6 +123,7 @@ from compras.services.cancelacion_recepcion import (
     validar_cancelacion_recepcion,
 )
 from terceros.models import Proveedor, Transportista
+from wms.services.picking_pipeline.context import parse_pk_estricto
 from wms.services.rfid_scan_service import etiquetas_por_epc, formas_equivalentes_epc, normalizar_epc
 
 logger = logging.getLogger(__name__)
@@ -2414,7 +2415,7 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
             raise _error_detalle({"empresa": "El usuario no tiene empresa asignada."})
 
         oc_q = (request.query_params.get("q") or "").strip()
-        almacen_id = request.query_params.get("almacen_id")
+        almacen_id = parse_pk_estricto(request.query_params.get("almacen_id"), "almacen_id")
 
         ordenes_qs = (
             OrdenCompra.objects.filter(

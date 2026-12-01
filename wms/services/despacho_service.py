@@ -16,6 +16,7 @@ from wms.scope import documentos_wms_visibles
 from wms.services.existencia_service import SaldoExistenciaAlmacen
 from ventas.services.retencion_service import bloquear_pedido_vivo
 from wms.services.packing_service import _almacen_actual
+from wms.services.picking_pipeline.context import parse_pk_estricto
 
 # Línea de packing cuya línea de pedido no es muestra (mismo criterio que
 # ``TALLAS_DE_LINEA_NO_MUESTRA_Q``).
@@ -95,6 +96,7 @@ class DespachoService:
 
     @classmethod
     def onboarding_payload(cls, user, packing_id=None):
+        packing_id = parse_pk_estricto(packing_id, "packing")
         empresa = getattr(user, "empresa", None)
         if empresa is None:
             return {
@@ -120,7 +122,7 @@ class DespachoService:
             .only("id", "nombre", "apellido_paterno", "apellido_materno").order_by("nombre", "apellido_paterno")
         ]
 
-        if not packing_id:
+        if packing_id is None:
             return payload
 
         packing = (

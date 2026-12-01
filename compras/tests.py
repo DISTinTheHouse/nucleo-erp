@@ -7429,3 +7429,32 @@ class RecepcionListadoServidorTests(TestCase):
         self.assertEqual(antes[2], antes[1])
         self.assertLessEqual(antes[3], antes[1])
         self.assertEqual(antes[4:], [2, 1])
+
+
+class OnboardingRecepcionesEC987Tests(TestCase):
+    """EC-987: onboarding de recepciones y de encuadres RFID (comparten la respuesta)."""
+
+    URLS = (RECEPCION_ONBOARDING_URL, "/api/v1/compras/recepcion-rfid-encuadres/onboarding/")
+
+    setUpTestData = RecepcionOnboardingRenglonesTests.__dict__["setUpTestData"]
+
+    def setUp(self):
+        self.usuario.sucursales.add(self.sucursal)
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.usuario)
+
+    def _get(self, url=RECEPCION_ONBOARDING_URL, **params):
+        resp = self.client.get(url, params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    # ── almacen_id ────────────────────────────────────────────────────
+    def test_almacen_id_invalido_es_400(self):
+        for url in self.URLS:
+            for valor in ("abc", "1.5", "0", "-1"):
+                with self.subTest(url=url, valor=valor):
+                    resp = self.client.get(url, {"almacen_id": valor})
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(resp.json(), {"almacen_id": "Debe ser un id numérico mayor a 0."})
+            with self.subTest(url=url, caso="vacío"):
+                self.assertEqual(self._get(url, almacen_id="")["catalogos"]["ubicaciones"], [])
