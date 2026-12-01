@@ -58,6 +58,11 @@ _ORIGEN_FOLIO = Case(
     output_field=CharField(),
 )
 
+# ``inspector_nombre`` en SQL, para ordenar y buscar.
+_INSPECTOR_NOMBRE = Concat(
+    "inspector__nombre", Value(" "), "inspector__apellido_paterno", output_field=CharField(),
+)
+
 # ``?ordering=`` → ruta del ORM o anotación. Los cuatro primeros son los de antes.
 CAMPOS_ORDEN = {
     "id": "id",
@@ -81,9 +86,7 @@ class OrdenamientoInspeccionesFilter(OrdenamientoPorColumnas):
     anotaciones = {
         "orden_pedido_folio": folio_primer_pedido("recepcion"),
         "orden_origen_folio": _ORIGEN_FOLIO,
-        "orden_inspector_nombre": Concat(
-            "inspector__nombre", Value(" "), "inspector__apellido_paterno", output_field=CharField(),
-        ),
+        "orden_inspector_nombre": _INSPECTOR_NOMBRE,
         # Lo aprobado de una anulada ya salió del almacén.
         "orden_piezas_aprobadas": Case(
             When(estado=CalidadInspeccion.ESTADO_ANULADA, then=Value(0)),
@@ -101,10 +104,13 @@ class OrdenamientoInspeccionesFilter(OrdenamientoPorColumnas):
 
 # --- Búsqueda y filtros ----------------------------------------------------------
 
+# Nombre y apellido juntos: entre comillas, DRF busca la frase completa.
+CAMPO_INSPECTOR_NOMBRE = "busqueda_inspector_nombre"
+
 CAMPOS_BUSQUEDA = (
     "recepcion__folio", "recepcion__orden_compra__folio", "recepcion__proveedor__nombre",
     "recepcion__proveedor__razon_social", "recepcion__op__folio_op", "recepcion__salida_maquila__folio",
-    "inspector__nombre", "inspector__apellido_paterno",
+    CAMPO_INSPECTOR_NOMBRE,
 )
 
 
@@ -135,13 +141,20 @@ def _inspector_visible(request):
 
 class BusquedaInspeccionesFilter(BusquedaSoloListadoFilter):
     """``search_fields`` de la vista o el folio de cualquier pedido ligado. Cada palabra
-    puede coincidir en otro campo u otro pedido, como en ``BusquedaRecepcionesFilter``."""
+    puede coincidir en otro campo u otro pedido, como en ``BusquedaRecepcionesFilter``.
+    Sin empresa no hay filas y no se valida el texto."""
 
     def filter_queryset(self, request, queryset, view):
         campos = self.get_search_fields(view, request)
-        palabras = self.get_search_terms(request)
-        if not campos or not palabras:
+        if not campos or not empresa_ids_lectura(request.user):
             return queryset
+        try:
+            palabras = self.get_search_terms(request)
+        except ValidationError as error:  # carácter nulo: DRF responde una lista sin clave
+            raise ValidationError({self.search_param: error.detail[0]})
+        if not palabras:
+            return queryset
+        queryset = queryset.alias(**{CAMPO_INSPECTOR_NOMBRE: _INSPECTOR_NOMBRE})
         lookups = [self.construct_search(campo, queryset) for campo in campos]
         for palabra in palabras:
             condicion = _ligadas_a_pedidos(request, folio__icontains=palabra)
