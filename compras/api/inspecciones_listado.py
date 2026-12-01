@@ -315,22 +315,28 @@ PARAMETROS_FILTRO_OPENAPI = (
     OpenApiParameter("search", OpenApiTypes.STR, description=(
         "Contiene, en el folio de la recepción, OC, OP o SM, el nombre o razón social del proveedor, el nombre "
         "o apellido paterno del inspector, o el folio de cualquier pedido ligado. Varias palabras: cada una "
-        "debe coincidir en algún campo o pedido."
+        "debe coincidir en algún campo o pedido; entre comillas, la frase completa."
     )),
     OpenApiParameter("fecha_desde", OpenApiTypes.DATE, description="Fecha de la inspección desde, inclusive."),
     OpenApiParameter("fecha_hasta", OpenApiTypes.DATE, description="Fecha de la inspección hasta, inclusive."),
     OpenApiParameter("pedido", OpenApiTypes.INT, description=(
         "Id de cualquier pedido ligado de la empresa, no solo el principal."
     )),
-    OpenApiParameter("con_pedido", OpenApiTypes.BOOL, description="true: con algún pedido ligado; false: sin pedido."),
+    OpenApiParameter("con_pedido", OpenApiTypes.BOOL, description=(
+        "true: con algún pedido ligado de la empresa; false: sin ninguno."
+    )),
     OpenApiParameter("tipo_origen", OpenApiTypes.STR, enum=TIPOS_ORIGEN, description=(
         "El `tipo_origen` de la fila. Una OP recibida con salida a maquila es `OP`, no `SM`."
     )),
-    OpenApiParameter("proveedor", OpenApiTypes.INT, description="Id del proveedor de la recepción."),
+    OpenApiParameter("proveedor", OpenApiTypes.INT, description=(
+        "Id del proveedor de la recepción, de la empresa o sin empresa."
+    )),
     OpenApiParameter("con_proveedor", OpenApiTypes.BOOL, description=(
         "true: con proveedor; false: sin proveedor (internas)."
     )),
-    OpenApiParameter("inspector", OpenApiTypes.INT, description="Id del empleado que inspeccionó."),
+    OpenApiParameter("inspector", OpenApiTypes.INT, description=(
+        "Id del empleado de la empresa que inspeccionó."
+    )),
     OpenApiParameter("estado", OpenApiTypes.STR, enum=ESTADOS, description=(
         "Resultado de la inspección (`estado`), no el `resultado` de sus renglones."
     )),

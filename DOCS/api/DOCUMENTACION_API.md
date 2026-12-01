@@ -3327,16 +3327,17 @@ Ya NO trae `movimiento_id`/`movimiento_inventario_id` — no hubo movimiento de 
   |---|---|
   | `fecha_desde`, `fecha_hasta` | `YYYY-MM-DD`, inclusivas, sobre `fecha`. Rango invertido → `400 {"fecha_desde": "..."}` |
   | `pedido` | Id de cualquier pedido ligado de la empresa (los de `pedidos` en la fila), no solo el principal |
-  | `con_pedido` | `true`: con algún pedido; `false`: sin pedido |
+  | `con_pedido` | `true`: con algún pedido ligado de la empresa; `false`: sin ninguno |
   | `tipo_origen` | `OC`, `OP` o `SM`, exacto: el de la fila. **A diferencia de recepciones**, `SM` no incluye las OP recibidas con SM |
-  | `proveedor`, `inspector` | Id (`inspector` es un `hr.Empleado`) |
+  | `proveedor` | Id de un proveedor de la empresa o sin empresa |
+  | `inspector` | Id de un empleado (`hr.Empleado`) de la empresa |
   | `con_proveedor` | `true`: con proveedor; `false`: sin proveedor (internas) |
   | `estado` | Resultado de la inspección: `pendiente`, `aprobada`, `rechazada`, `aprobada_condicion` o `anulada`, un solo valor. No es el `resultado` de los renglones |
   | `con_rechazos` | `true`: algún renglón con `cantidad_rechazada` mayor a 0, también en las anuladas y aunque el estado sea `aprobada`; `false`: ninguno |
   | `devolucion_pendiente` | `true\|false`: lo pendiente de devolver (ver la sección siguiente) |
 
-  Los `con_*` también aceptan `1` y `0`.
-  - `?search=`: folio de la recepción, OC, OP o SM, nombre o razón social del proveedor, nombre o apellido paterno del inspector, o folio de cualquier pedido ligado de la empresa. Una OP recibida con SM sale por los dos folios. Con varias palabras, cada una puede coincidir en otro campo o en otro pedido.
+  Los `con_*` también aceptan `1` y `0`. Las fechas solo aceptan `YYYY-MM-DD` exacto (`2026-3-1` → `400`). Un pedido de otra empresa ligado por error no cuenta en `pedido`, `con_pedido`, `search` ni `filtros/`, aunque la fila lo siga mostrando en `pedidos`. Un proveedor o empleado que pasó a otra empresa tampoco se puede filtrar ni sale en `filtros/`.
+  - `?search=`: folio de la recepción, OC, OP o SM, nombre o razón social del proveedor, nombre o apellido paterno del inspector, o folio de cualquier pedido ligado de la empresa. Una OP recibida con SM sale por los dos folios. Con varias palabras, cada una puede coincidir en otro campo o en otro pedido; entre comillas se busca la frase completa, también el nombre del inspector (`"Ana Ruiz"`). Un carácter nulo → `400 {"search": "..."}`.
   - `?ordering=`: `id`, `fecha`, `estado`, `recepcion__folio` (o `recepcion_folio`), `pedido_folio` (el primer pedido de la fila), `origen_folio`, `proveedor_nombre`, `inspector_nombre`, `piezas_aprobadas` (0 en las anuladas) y `piezas_rechazadas`. Las piezas solo sirven para ordenar: no vienen en la fila. Los nulos van al final y `id` desempata en la dirección del primer campo. Por defecto, o con un campo fuera de la lista, `-fecha,-id`.
 - **`GET /api/v1/compras/calidad-inspecciones/filtros/`** (EC-1018): opciones presentes, con los inspectores dados de baja que tienen inspecciones.
   ```json
@@ -3348,7 +3349,7 @@ Ya NO trae `movimiento_id`/`movimiento_inventario_id` — no hubo movimiento de 
     "inspectores": [{ "id": 5, "nombre": "Ana Ruiz", "numero_empleado": "E-005" }]
   }
   ```
-  Cada lista aplica `search` y todos los filtros **menos el suyo**. `pedido` y `con_pedido` cuentan como uno, igual que `proveedor` y `con_proveedor`. Sin parámetros trae todas las opciones. Pedidos por folio (los que no tienen, al final), proveedores e inspectores por nombre. 5 consultas, más la del permiso.
+  Cada lista aplica `search` y todos los filtros **menos el suyo**. `pedido` y `con_pedido` cuentan como uno, igual que `proveedor` y `con_proveedor`. Sin parámetros trae todas las opciones. Pedidos por folio (los que no tienen, al final), proveedores e inspectores por nombre. 5 consultas (6 si `search` trae más de 3 palabras), más la del permiso.
 - **`GET /api/v1/compras/calidad-inspecciones/resumen/`** (EC-1018): `{"generado_en": "...", "inspeccionadas": 37}`. Es el `count` del listado con los mismos filtros y `search`, con las anuladas. 1 consulta, más la del permiso.
 - `filtros/` y `resumen/` piden `R-WMS-RECEPCIONES`, tienen el alcance del listado y sus mismos `400` en los filtros. Ignoran `limit`, `offset` y `ordering`.
 
