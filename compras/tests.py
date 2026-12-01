@@ -7458,3 +7458,194 @@ class OnboardingRecepcionesEC987Tests(TestCase):
                     self.assertEqual(resp.json(), {"almacen_id": "Debe ser un id numérico mayor a 0."})
             with self.subTest(url=url, caso="vacío"):
                 self.assertEqual(self._get(url, almacen_id="")["catalogos"]["ubicaciones"], [])
+
+    # ── helpers de OP ─────────────────────────────────────────────────
+    def _op(self, folio, *cantidades, activo=True, **campos):
+        """OP recibible con un renglón por cantidad. Regresa ``(op, [renglones])``."""
+        from produccion.models import OrdenProduccion, OrdenProduccionDetalle
+
+        op = OrdenProduccion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, folio_op=folio, **campos,
+        )
+        return op, [
+            OrdenProduccionDetalle.objects.create(
+                op=op, cantidad=cantidad, producto_variante=self.op_detalle.producto_variante,
+                unidad=self.op_detalle.unidad, bom=self.op_detalle.bom, activo=activo,
+            )
+            for cantidad in cantidades
+        ]
+
+    def _recibir(self, renglon, cantidad, estatus=Recepcion.EstatusRecepcion.RECIBIDA, **campos):
+        self.folios = getattr(self, "folios", 0) + 1
+        recepcion = Recepcion.objects.create(
+            tipo_origen="OP", op=renglon.op, empresa=self.empresa, sucursal=self.sucursal,
+            almacen=self.almacen, usuario=self.usuario, folio=f"RC-987-{self.folios}",
+            fecha_recepcion=timezone.now(), estatus=estatus, **campos,
+        )
+        return RecepcionDetalle.objects.create(
+            recepcion=recepcion, producto=renglon.producto_variante.producto,
+            orden_produccion_detalle=renglon, cantidad_recibida=cantidad,
+        )
+
+    def _rechazar(self, recibido, cantidad, estado="rechazada"):
+        if not hasattr(self, "inspector"):
+            departamento = Departamento.objects.create(
+                empresa=self.empresa, sucursal=self.sucursal, codigo="CAL", nombre="Calidad",
+            )
+            self.inspector = Empleado.objects.create(
+                empresa=self.empresa, sucursal=self.sucursal, departamento=departamento,
+                puesto=Puesto.objects.create(empresa=self.empresa, nombre="Inspector"),
+                numero_empleado="EMP-987", nombre="Ana", apellido_paterno="Lopez",
+                fecha_ingreso=timezone.localdate(),
+            )
+        inspeccion = CalidadInspeccion.objects.create(
+            recepcion=recibido.recepcion, inspector=self.inspector, fecha=timezone.localdate(), estado=estado,
+        )
+        CalidadInspeccionDetalle.objects.create(
+            calidad_inspeccion=inspeccion, recepcion_detalle=recibido,
+            cantidad_inspeccionada=recibido.cantidad_recibida,
+            cantidad_aprobada=recibido.cantidad_recibida - cantidad, cantidad_rechazada=cantidad,
+            resultado="rechazo", motivo_rechazo="x",
+        )
+
+    def _sm(self, folio, *renglones, **campos):
+        """SM de OP con ``(renglón, cantidad)``."""
+        from produccion.models import SalidaMaquila, SalidaMaquilaDetalle
+
+        maquilero = Proveedor.objects.filter(empresa=self.empresa).first()
+        sm = SalidaMaquila.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, op=renglones[0][0].op, centro_confeccion=maquilero,
+            folio=folio, fecha_envio=timezone.localdate(), total_piezas=sum(c for _, c in renglones), **campos,
+        )
+        for renglon, cantidad in renglones:
+            SalidaMaquilaDetalle.objects.create(
+                salida=sm, op_detalle=renglon, descripcion="Costura", cantidad=cantidad,
+            )
+        return sm
+
+    def _op_recibida(self, folio, **campos):
+        op, (renglon,) = self._op(folio, 1, **campos)
+        self._recibir(renglon, 1)
+        return op
+
+    def _ids(self, datos, lista="ordenes_produccion"):
+        return [fila["id"] for fila in datos["busqueda"][lista]]
+
+    # ── OP por recibir ────────────────────────────────────────────────
+    def test_que_op_se_ofrecen(self):
+        """El filtro en SQL, caso por caso, y contra los renglones que trae la respuesta."""
+        cancelada = Recepcion.EstatusRecepcion.CANCELADA
+        casos = {"sin recibir": (self._op("SIN", 5)[0], True)}
+
+        op, (a, _) = self._op("PARCIAL", 5, 5)
+        self._recibir(a, 5)
+        casos["falta un renglón"] = (op, True)
+
+        op, (a, b) = self._op("COMPLETA", 5, 5)
+        self._recibir(a, 2)
+        self._recibir(a, 3)
+        self._recibir(b, 5)
+        casos["completa en varias recepciones"] = (op, False)
+
+        op, (a, _) = self._op("DE-MAS", 5, 5)
+        self._recibir(a, 10)
+        casos["de más en un renglón no cubre al otro"] = (op, True)
+
+        op, (a,) = self._op("RECHAZO", 5)
+        self._rechazar(self._recibir(a, 5), 1)
+        casos["lo rechazado vuelve a estar pendiente"] = (op, True)
+
+        op, (a,) = self._op("RECHAZO-ANULADO", 5)
+        self._rechazar(self._recibir(a, 5), 1, estado=CalidadInspeccion.ESTADO_ANULADA)
+        casos["inspección anulada"] = (op, False)
+
+        op, (a,) = self._op("REC-CANCELADA", 5)
+        self._rechazar(self._recibir(a, 5, estatus=cancelada), 5)
+        casos["recepción cancelada"] = (op, True)
+
+        op, (a,) = self._op("CANCELADA-Y-OTRA", 5)
+        # Lo rechazado en la cancelada tampoco cuenta.
+        self._rechazar(self._recibir(a, 5, estatus=cancelada), 5)
+        self._recibir(a, 5)
+        casos["recepción cancelada y otra completa"] = (op, False)
+
+        op, (a,) = self._op("REC-INACTIVA", 5)
+        self._recibir(a, 5, activo=False)
+        casos["recepción inactiva"] = (op, True)
+
+        casos["sin renglones"] = (self._op("VACIA")[0], False)
+        casos["renglón inactivo"] = (self._op("R-INACTIVO", 5, activo=False)[0], False)
+        casos["renglón en 0"] = (self._op("CERO", 0)[0], False)
+
+        op, (a,) = self._op("TODO-EN-SM", 5)
+        self._sm("SM-1", (a, 5))
+        casos["todo en maquila"] = (op, True)
+
+        op, (a,) = self._op("SM-PARCIAL", 5)
+        self._recibir(a, 2, salida_maquila=self._sm("SM-2", (a, 5)))
+        casos["SM recibida en parte"] = (op, True)
+
+        op, (a,) = self._op("SM-COMPLETA", 5)
+        self._recibir(a, 5, salida_maquila=self._sm("SM-3", (a, 5)))
+        casos["SM recibida completa"] = (op, False)
+
+        op, (a,) = self._op("SM-SOBRE-RECIBIDA", 5)
+        self._recibir(a, 5)
+        self._sm("SM-4", (a, 2))
+        casos["recibida pero con piezas en otra SM"] = (op, True)
+
+        for nombre, campos in (("cancelada", {"estatus": "CANCELADA"}), ("inactiva", {"activo": False})):
+            op, (a,) = self._op(f"SM-{nombre}", 5)
+            self._recibir(a, 5)
+            self._sm(f"SM-{nombre}", (a, 2), **campos)
+            casos[f"recibida con una SM {nombre}"] = (op, False)
+
+        for url in self.URLS:
+            datos = self._get(url)
+            ofrecidas = self._ids(datos)
+            for nombre, (op, se_ofrece) in casos.items():
+                with self.subTest(url=url, caso=nombre):
+                    self.assertEqual(op.pk in ofrecidas, se_ofrece)
+            for fila in datos["busqueda"]["ordenes_produccion"]:
+                with self.subTest(url=url, op=fila["folio"]):
+                    self.assertTrue(any(
+                        Decimal(r["cantidad_pendiente"]) > 0 or r["salidas_maquila"] for r in fila["detalle"]
+                    ))
+
+    def test_las_op_se_filtran_antes_del_tope(self):
+        manana = timezone.now() + timedelta(days=1)
+        for n in range(3):
+            self._op_recibida(f"RECIBIDA-{n}", fecha_inicio=manana)
+        with mock.patch("compras.api.views.TOPE_ORDENES_ONBOARDING", 2):
+            for url in self.URLS:
+                for params in ({}, {"q": "894"}):
+                    with self.subTest(url=url, params=params):
+                        datos = self._get(url, **params)
+                        self.assertEqual(self._ids(datos), [self.op.pk])
+                        self.assertIs(datos["busqueda"]["ordenes_produccion_truncado"], False)
+
+    # ── avisos de recorte ─────────────────────────────────────────────
+    def test_truncado_solo_si_quedaron_filas_fuera(self):
+        def banderas(**params):
+            busqueda = self._get(**params)["busqueda"]
+            return tuple(
+                (len(busqueda[lista]), busqueda[f"{lista}_truncado"])
+                for lista in ("ordenes_compra", "ordenes_produccion", "salidas_maquila")
+            )
+
+        self._sm("SM-A", (self.op_detalle, 1))
+        with (
+            mock.patch("compras.api.views.TOPE_ORDENES_ONBOARDING", 1),
+            mock.patch("compras.api.views.TOPE_SM_ONBOARDING", 1),
+        ):
+            self.assertEqual(banderas(), ((1, False), (1, False), (1, False)))
+            self._op("OTRA-OP", 1)
+            self.assertEqual(banderas(), ((1, False), (1, True), (1, False)))
+            self._sm("SM-B", (self.op_detalle, 1))
+            self.assertEqual(banderas(), ((1, False), (1, True), (1, True)))
+            otra = OrdenCompra.objects.get(pk=self.oc.pk)
+            otra.pk, otra.folio, otra._state.adding = None, "OC-OTRA", True
+            otra.save()
+            self.assertEqual(banderas(), ((1, True), (1, True), (1, True)))
+            # ``q`` acota OC y OP antes del tope; las SM no tienen búsqueda.
+            self.assertEqual(banderas(q="OTRA"), ((1, False), (1, False), (1, True)))

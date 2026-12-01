@@ -26,15 +26,15 @@ maquilero es lo que se le paga; el rechazo se ajusta en CxP).
 from collections import defaultdict
 from decimal import ROUND_HALF_UP, Decimal
 
-from django.db.models import DecimalField, OuterRef, Subquery, Sum, Value
+from django.db.models import DecimalField, Exists, F, OuterRef, Q, Subquery, Sum, Value
 from django.db.models.functions import Coalesce
 from rest_framework.exceptions import ValidationError
 
-from compras.models import Recepcion, RecepcionDetalle
+from compras.models import CalidadInspeccion, CalidadInspeccionDetalle, Recepcion, RecepcionDetalle
 from finanzas.models import FacturaProveedor, FacturaProveedorDetalle
 from finanzas.services.factura_proveedor_montos import totales_desde_lineas
 from nucleo.models import Moneda
-from produccion.models import OrdenProduccion, SalidaMaquila, SalidaMaquilaDetalle
+from produccion.models import OrdenProduccion, OrdenProduccionDetalle, SalidaMaquila, SalidaMaquilaDetalle
 
 CERO = Decimal("0")
 CENTAVO = Decimal("0.01")
@@ -96,6 +96,55 @@ def pendiente_de_sm(sm):
     return {opd: total - recibido.get((sm.pk, opd), CERO) for opd, total in piezas.items()}
 
 
+def _enviado_por_sm(**filtro):
+    """Por SM Enviada y renglón de OP: ``total`` enviado y ``recibido`` con esa SM. Lo
+    pendiente es ``total - recibido`` si es positivo."""
+    return (
+        SalidaMaquilaDetalle.objects.filter(
+            salida__activo=True, salida__estatus=SalidaMaquila.Estatus.ENVIADA, **filtro
+        )
+        .values("salida_id", "salida__folio", "op_detalle_id")
+        .annotate(total=Sum("cantidad"))
+        .annotate(recibido=recibido_sm_subquery(OuterRef("salida_id"), OuterRef("op_detalle_id")))
+    )
+
+
+def op_por_recibir():
+    """``Exists`` de ``OrdenProduccion``: algún renglón activo con algo por recibir,
+    directo o con una SM (EC-987). Filtra en la consulta, antes del tope del onboarding.
+
+    Es la regla de ``cantidad_pendiente``/``salidas_maquila`` del onboarding: con algo
+    pendiente en una SM el renglón cuenta; sin eso no hay nada apartado y lo directo es
+    lo ordenado menos lo recibido, más lo que Calidad rechazó (#511).
+    """
+    def suma(renglones, campo, renglon):
+        decimal = DecimalField(max_digits=18, decimal_places=4)
+        sub = renglones.order_by().values(renglon).annotate(t=Sum(campo)).values("t")
+        return Coalesce(Subquery(sub, output_field=decimal), Value(CERO), output_field=decimal)
+
+    recibido = (
+        RecepcionDetalle.objects.filter(orden_produccion_detalle=OuterRef("pk"), recepcion__activo=True)
+        .exclude(recepcion__estatus=Recepcion.EstatusRecepcion.CANCELADA)
+    )
+    rechazado = (
+        CalidadInspeccionDetalle.objects.filter(
+            recepcion_detalle__orden_produccion_detalle=OuterRef("pk"), recepcion_detalle__recepcion__activo=True,
+        )
+        .exclude(recepcion_detalle__recepcion__estatus=Recepcion.EstatusRecepcion.CANCELADA)
+        .exclude(calidad_inspeccion__estado=CalidadInspeccion.ESTADO_ANULADA)
+    )
+    con_sm = _enviado_por_sm(op_detalle=OuterRef("pk")).filter(total__gt=F("recibido"))
+    return Exists(
+        OrdenProduccionDetalle.objects.filter(op=OuterRef("pk"), activo=True)
+        .alias(
+            total_recibido=suma(recibido, "cantidad_recibida", "orden_produccion_detalle"),
+            total_rechazado=suma(
+                rechazado, "cantidad_rechazada", "recepcion_detalle__orden_produccion_detalle"),
+        )
+        .filter(Q(cantidad__gt=F("total_recibido") - F("total_rechazado")) | Exists(con_sm))
+    )
+
+
 def apartado_en_maquila(op_detalle_ids, excluir_sm_id=None):
     """Piezas en maquila (SM de OP Enviadas, aún no recibidas) por renglón de OP:
     ``{op_detalle_id: (piezas, [folios], [{id, folio, cantidad_pendiente}])}``; la
@@ -104,20 +153,11 @@ def apartado_en_maquila(op_detalle_ids, excluir_sm_id=None):
     op_detalle_ids = list(op_detalle_ids)
     if not op_detalle_ids:
         return {}
-    smd = SalidaMaquilaDetalle.objects.filter(
-        op_detalle_id__in=op_detalle_ids, salida__activo=True,
-        salida__estatus=SalidaMaquila.Estatus.ENVIADA,
-    )
+    filas = _enviado_por_sm(op_detalle_id__in=op_detalle_ids)
     if excluir_sm_id:
-        smd = smd.exclude(salida_id=excluir_sm_id)
-    filas = (
-        smd.values("salida_id", "salida__folio", "op_detalle_id")
-        .annotate(total=Sum("cantidad"))
-        .annotate(recibido=recibido_sm_subquery(OuterRef("salida_id"), OuterRef("op_detalle_id")))
-        .order_by("salida_id")
-    )
+        filas = filas.exclude(salida_id=excluir_sm_id)
     apartado = {}
-    for f in filas:
+    for f in filas.order_by("salida_id"):
         pend = (f["total"] or CERO) - f["recibido"]
         if pend <= 0:
             continue

@@ -3,7 +3,7 @@ from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from inventarios.models import Almacen
-from nucleo.listados import nombre_para_mostrar_usuario
+from nucleo.listados import nombre_para_mostrar_usuario, recortar
 from nucleo.models import SerieFolio
 from ventas.models import Pedido
 from wms.services.picking_pipeline.pendientes import pedidos_por_surtir_q
@@ -225,12 +225,6 @@ LIMITE_PEDIDOS = 50
 LIMITE_PEDIDOS_MAX = 500
 # Tope de ``operadores`` y de cada lista de almacenes.
 LIMITE_CATALOGO = 100
-
-
-def recortar(qs, tope):
-    """``(filas, ¿quedaron más?)``: pide una fila extra en lugar de contar (#818)."""
-    filas = list(qs[:tope + 1])
-    return filas[:tope], len(filas) > tope
 
 
 def pedidos_visibles(empresa, es_staff, sucursal_ids):
