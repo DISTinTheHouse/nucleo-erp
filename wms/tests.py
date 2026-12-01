@@ -8037,6 +8037,9 @@ class VistaDetalleOnboardingEC987Tests(_OnboardingsEC987Fixture):
     CATALOGOS = {
         "pedidos", "pedidos_truncado", "operadores", "almacenes", "almacenes_origen", "almacenes_destino",
     }
+    BANDERAS = {
+        "operadores_truncado", "almacenes_truncado", "almacenes_origen_truncado", "almacenes_destino_truncado",
+    }
     DETALLE_PICKING = {"almacen_origen", "almacen_destino", "header", "pedido", "picking_detalle"}
 
     def setUp(self):
@@ -8059,7 +8062,7 @@ class VistaDetalleOnboardingEC987Tests(_OnboardingsEC987Fixture):
                 completa = self._get_ok(url, **params)
                 ligera = self._get_ok(url, vista="detalle", **params)
                 self.assertTrue(quita <= set(completa))
-                self.assertEqual(set(completa) - set(ligera) - {"operadores_truncado", "almacenes_truncado"}, quita)
+                self.assertEqual(set(completa) - set(ligera) - self.BANDERAS, quita)
                 for datos in (completa, ligera):
                     datos.get("header", {}).pop("fecha_picking_sugerida", None)  # la hora de la petición
                 self.assertEqual(ligera, {k: v for k, v in completa.items() if k in ligera})
@@ -8171,8 +8174,8 @@ class VistaDetalleOnboardingEC987Tests(_OnboardingsEC987Fixture):
 
 
 class TopesOnboardingPickingEC987Tests(_OnboardingsEC987Fixture):
-    """``operadores_truncado`` y ``almacenes_truncado``; origen y destino se filtran
-    antes del tope. ``self.empresa`` tiene 3 almacenes y 1 usuario."""
+    """Las banderas ``*_truncado``; origen y destino se filtran antes del tope y siempre
+    están en ``almacenes``. ``self.empresa`` tiene 3 almacenes y 1 usuario."""
 
     LIMITE = "wms.services.picking_pipeline.catalogs.LIMITE_CATALOGO"
 
@@ -8199,7 +8202,7 @@ class TopesOnboardingPickingEC987Tests(_OnboardingsEC987Fixture):
         self.assertEqual(len(operadores["operadores"]), 3)
         self.assertEqual((operadores["operadores_truncado"], operadores["almacenes_truncado"]), (True, False))
 
-        self._almacen("ZZ")
+        self._almacen("ZZ")  # sin flags: no entra en origen ni en destino
         almacenes = self._onboarding()
         self.assertEqual(len(almacenes["almacenes"]), 3)
         self.assertEqual((almacenes["operadores_truncado"], almacenes["almacenes_truncado"]), (True, True))
@@ -8213,15 +8216,50 @@ class TopesOnboardingPickingEC987Tests(_OnboardingsEC987Fixture):
         entrada = self._almacen("ZZ-E", permite_entrada=True)
         datos = self._onboarding()
         ids = {clave: [a["id"] for a in datos[clave]] for clave in ("almacenes", "almacenes_origen", "almacenes_destino")}
-        self.assertEqual(len(ids["almacenes"]), 3)
-        self.assertNotIn(salida.pk, ids["almacenes"])
         self.assertEqual((ids["almacenes_origen"], ids["almacenes_destino"]), ([salida.pk], [entrada.pk]))
+        # Los 3 primeros por código y, al final, los dos que no cabían.
+        self.assertEqual(ids["almacenes"], [self.destino.pk, self.otro.pk, self.origen.pk, salida.pk, entrada.pk])
+        self.assertIs(datos["almacenes_truncado"], True)
+        self.assertEqual((datos["almacenes_origen_truncado"], datos["almacenes_destino_truncado"]), (False, False))
         # La misma fila que en ``almacenes``.
         self.assertEqual(set(datos["almacenes_origen"][0]), set(datos["almacenes"][0]))
 
+        # Cada bandera es de su lista: sólo se recorta origen.
         for n in range(4):
             self._almacen(f"ZZ-{n}", permite_salida=True)
-        self.assertEqual(len(self._onboarding()["almacenes_origen"]), 3)
+        datos = self._onboarding()
+        self.assertEqual((len(datos["almacenes_origen"]), len(datos["almacenes_destino"])), (3, 1))
+        self.assertEqual((datos["almacenes_origen_truncado"], datos["almacenes_destino_truncado"]), (True, False))
+
+    def test_mas_de_100_almacenes_con_el_tope_real(self):
+        """El paso 2 busca en ``almacenes`` el nombre del origen y del destino elegidos."""
+        from inventarios.models import Almacen
+
+        Almacen.objects.filter(empresa=self.empresa).update(permite_salida=False, permite_entrada=False)
+        comun = {"empresa": self.empresa, "sucursal": self.sucursal}
+        # ``n`` fija el orden por código: los de entrada y salida quedan al final.
+        Almacen.objects.bulk_create([
+            Almacen(codigo=f"M{n:03}", nombre=f"Almacén {n}", permite_salida=n >= 130, permite_entrada=n == 249, **comun)
+            for n in range(250)
+        ])
+        por_surtir = self._pedido_por_surtir("P-100")
+        for params in ({}, {"pedido": por_surtir.pk, "almacen_origen": self.origen.pk}):
+            with self.subTest(params=params):
+                datos = self._get_ok(f"{self.PICKINGS}onboarding/", **params)
+                ids = {c: [a["id"] for a in datos[c]] for c in ("almacenes", "almacenes_origen", "almacenes_destino")}
+                self.assertEqual((len(ids["almacenes_origen"]), len(ids["almacenes_destino"])), (100, 1))
+                self.assertEqual(
+                    [datos[f"{c}_truncado"] for c in ("almacenes", "almacenes_origen", "almacenes_destino")],
+                    [True, True, False],
+                )
+                # 100 primeros + 100 de origen + 1 de destino, sin repetir.
+                self.assertEqual(len(ids["almacenes"]), 201)
+                self.assertEqual(len(set(ids["almacenes"])), 201)
+                self.assertTrue({*ids["almacenes_origen"], *ids["almacenes_destino"]} <= set(ids["almacenes"]))
+        self.assertEqual(
+            set(self._get_ok(f"{self.PICKINGS}onboarding/", vista="detalle", **params)),
+            VistaDetalleOnboardingEC987Tests.DETALLE_PICKING,
+        )
 
     def test_sin_flags_se_ofrece_el_catalogo_completo(self):
         """El respaldo de siempre, con y sin recorte."""
@@ -8231,9 +8269,10 @@ class TopesOnboardingPickingEC987Tests(_OnboardingsEC987Fixture):
         for limite, truncado in ((3, False), (2, True)):
             with self.subTest(limite=limite):
                 datos = self._onboarding(limite)
-                self.assertEqual(datos["almacenes_truncado"], truncado)
                 self.assertEqual(datos["almacenes_origen"], datos["almacenes"])
                 self.assertEqual(datos["almacenes_destino"], datos["almacenes"])
+                for clave in ("almacenes", "almacenes_origen", "almacenes_destino"):
+                    self.assertIs(datos[f"{clave}_truncado"], truncado)
 
     def test_origen_y_destino_conservan_el_alcance_con_recorte(self):
         from inventarios.models import Almacen
@@ -8267,7 +8306,7 @@ class TopesOnboardingPickingEC987Tests(_OnboardingsEC987Fixture):
         )
         datos = self._onboarding(user=sin_empresa)
         self.assertEqual(set(datos), set(self._onboarding()))
-        for clave in ("pedidos_truncado", "operadores_truncado", "almacenes_truncado"):
+        for clave in ("pedidos_truncado", *VistaDetalleOnboardingEC987Tests.BANDERAS):
             self.assertIs(datos[clave], False)
 
 

@@ -199,7 +199,9 @@ def armar_payload_vacio(con_catalogos=True):
         "almacenes": [],
         "almacenes_truncado": False,
         "almacenes_origen": [],
+        "almacenes_origen_truncado": False,
         "almacenes_destino": [],
+        "almacenes_destino_truncado": False,
     } if con_catalogos else {}
     return {
         **catalogos,
@@ -266,29 +268,37 @@ def _fila_almacen(almacen):
 
 def _catalogo_almacenes(almacenes_qs):
     """``almacenes``, ``almacenes_origen`` y ``almacenes_destino``, cada uno con su propio
-    tope: el flag se filtra antes del corte (EC-987). Si todos caben, origen y destino
-    salen de la misma consulta; si no, cada uno hace la suya.
+    tope y su ``*_truncado``: el flag se filtra antes del corte (EC-987). Si todos caben,
+    origen y destino salen de la misma consulta; si no, cada uno hace la suya.
 
-    ``almacenes_truncado`` habla de ``almacenes``; si es ``False``, ningún subconjunto
-    está recortado.
+    ``almacenes`` trae los primeros por código y, además, los de origen y destino que no
+    quepan ahí: el paso 2 del front busca en ella el nombre del almacén elegido. Por eso
+    con recorte puede pasar del tope; ``almacenes_truncado`` dice si hubo más almacenes
+    que el tope, antes de agregarlos.
     """
     filas, truncado = recortar(almacenes_qs, LIMITE_CATALOGO)
-    almacenes = [_fila_almacen(a) for a in filas]
+    primeros = [_fila_almacen(a) for a in filas]
 
     def con(flag):
         if truncado:
-            subconjunto = [_fila_almacen(a) for a in almacenes_qs.filter(**{flag: True})[:LIMITE_CATALOGO]]
+            filas_con_flag, recortado = recortar(almacenes_qs.filter(**{flag: True}), LIMITE_CATALOGO)
+            subconjunto = [_fila_almacen(a) for a in filas_con_flag]
         else:
-            subconjunto = [a for a in almacenes if a[flag]]
+            subconjunto, recortado = [a for a in primeros if a[flag]], False
         # Fallback seguro: si ninguno tiene prendido el flag, el catálogo completo
-        # para no bloquear al operador.
-        return subconjunto or list(almacenes)
+        # para no bloquear al operador (recortado si el catálogo lo está).
+        return (subconjunto, recortado) if subconjunto else (list(primeros), truncado)
 
+    origen, origen_truncado = con("permite_salida")
+    destino, destino_truncado = con("permite_entrada")
     return {
-        "almacenes": almacenes,
+        # Sin repetidos: los primeros y después los que solo están en origen o destino.
+        "almacenes": list({a["id"]: a for a in (*primeros, *origen, *destino)}.values()),
         "almacenes_truncado": truncado,
-        "almacenes_origen": con("permite_salida"),
-        "almacenes_destino": con("permite_entrada"),
+        "almacenes_origen": origen,
+        "almacenes_origen_truncado": origen_truncado,
+        "almacenes_destino": destino,
+        "almacenes_destino_truncado": destino_truncado,
     }
 
 
