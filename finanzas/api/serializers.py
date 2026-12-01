@@ -1417,6 +1417,10 @@ class CobroSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin, Crea
         help_text="Código de la sucursal del cobro; null si aún no tiene líneas.",
     )
 
+    def get_moneda_codigo(self, obj) -> str | None:
+        moneda = obj.moneda if obj.moneda_id else getattr(obj.cuenta_bancaria, "moneda", None)
+        return (moneda.codigo_iso or None) if moneda is not None else None
+
     class Meta:
         model = Cobro
         fields = "__all__"
@@ -1446,10 +1450,6 @@ class CobroSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin, Crea
         user = getattr(self.context.get("request"), "user", None)
         fields["cobro_detalles"].child.fields["cxc"].queryset = por_sucursal(cxcs, user, "factura__sucursal") if user else cxcs
         return fields
-
-    def get_moneda_codigo(self, obj) -> str | None:
-        moneda = obj.moneda if obj.moneda_id else getattr(obj.cuenta_bancaria, "moneda", None)
-        return (moneda.codigo_iso or None) if moneda is not None else None
 
     def validate(self, attrs):
         # EC-874: con líneas nuevas (Borrador) la vista recalcula la sucursal y compara
