@@ -2,7 +2,7 @@ from collections import defaultdict
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import Sum
+from django.db.models import Exists, OuterRef, Sum
 from rest_framework.exceptions import ValidationError
 
 from logistica.models import Envio
@@ -12,6 +12,7 @@ from ventas.services.sku_produccion_service import TALLAS_DE_LINEA_NO_MUESTRA_Q,
 from wms.models import Despacho, DespachoDetalle, Packing, PackingDetalle, PickingDetalle
 from inventarios.models import Existencia, MovimientoInventario, MovimientoInventarioDetalle, TipoMovimiento
 from inventarios.services import costeo
+from wms.scope import documentos_wms_visibles
 from wms.services.existencia_service import SaldoExistenciaAlmacen
 from ventas.services.retencion_service import bloquear_pedido_vivo
 from wms.services.packing_service import _almacen_actual
@@ -39,63 +40,24 @@ class DespachoService:
         return map_ids
 
     @classmethod
-    def _packings_totalmente_despachados(cls, base_qs):
-        """IDs de packings de ``base_qs`` donde ya no queda ningún renglón por despachar.
+    def packings_candidatos(cls, user):
+        """Packings que ``user`` puede despachar, el más reciente primero. Única definición
+        (EC-987): la lista y el ``?packing=`` del onboarding, y ``packings/selector/``.
 
-        Un ``packing_detalle`` activo cuenta como pendiente si NO tiene
-        ningún ``DespachoDetalle`` ligado; si todos los renglones activos de
-        un packing ya lo tienen, el packing queda fuera de candidatos.
+        Empresa activa y sus sucursales, no cancelados, con el pedido sin retener y con
+        algún renglón vivo fuera de todo despacho activo: cancelar un despacho libera los
+        suyos. Un packing sin renglones vivos se ofrece.
         """
-        activos_por_packing = defaultdict(set)
-        for pd_id, packing_id in (
-            PackingDetalle.objects.filter(packing__in=base_qs)
-            .exclude(estado="CANCELADO")
-            .values_list("id", "packing_id")
-        ):
-            activos_por_packing[packing_id].add(pd_id)
-
-        despachados_ids = set(
-            DespachoDetalle.objects.filter(
-                packing_detalle__packing__in=base_qs, despacho__estado=Despacho.Estado.ACTIVO
-            ).values_list("packing_detalle_id", flat=True)
+        vivos = PackingDetalle.objects.filter(packing=OuterRef("pk")).exclude(estado="CANCELADO")
+        despachado = DespachoDetalle.objects.filter(
+            packing_detalle=OuterRef("pk"), despacho__estado=Despacho.Estado.ACTIVO
         )
-
-        return {
-            packing_id
-            for packing_id, pd_ids in activos_por_packing.items()
-            if pd_ids and pd_ids.issubset(despachados_ids)
-        }
-
-    @classmethod
-    def onboarding_payload(cls, user, packing_id=None):
-        empresa = getattr(user, "empresa", None)
-        if empresa is None:
-            return {
-                "packings": [],
-                "envios": [],
-                "packing": None,
-                "despacho_detalle": [],
-                "embarque": None,
-            }
-
-        es_staff = getattr(user, "is_superuser", False) or getattr(
-            user, "is_admin_empresa", False
-        )
-        sucursal_ids = user.sucursales_permitidas()
-
-        packings_qs = (
-            Packing.objects.filter(empresa=empresa)
+        return (
+            documentos_wms_visibles(Packing.objects.all(), user)
             .exclude(estado="CANCELADO")
             # Pedido retenido por mesa de control: no se ofrece (el alta lo rechazaría).
             .exclude(pedido__retenido=True)
-        )
-        if not es_staff:
-            packings_qs = packings_qs.filter(sucursal_id__in=sucursal_ids)
-
-        # Un packing ya despachado por completo no tiene nada más que ofrecer
-        # aquí: fuera de la lista de candidatos.
-        packings_qs = (
-            packings_qs.exclude(pk__in=cls._packings_totalmente_despachados(packings_qs))
+            .filter(~Exists(vivos) | Exists(vivos.filter(~Exists(despachado))))
             .select_related(
                 "pedido",
                 "pedido__cliente",
@@ -110,27 +72,42 @@ class DespachoService:
             .order_by("-created_at", "-id")
         )
 
+    @staticmethod
+    def fila_candidato(packing):
+        """Fila de ``packings`` del onboarding y de ``packings/selector/``."""
+        return {
+            "id": packing.id,
+            "folio": packing.folio,
+            "pedido": packing.pedido_id,
+            "pedido_folio": getattr(packing.pedido, "folio", None),
+            "cliente_nombre": getattr(packing.pedido.cliente, "nombre", None)
+            if getattr(packing, "pedido_id", None)
+            else None,
+            "sucursal": packing.sucursal_id,
+            "sucursal_nombre": getattr(packing.sucursal, "nombre", None),
+            "picking": packing.picking_id,
+            "picking_folio": getattr(packing.picking, "folio", None),
+            "almacen": getattr(packing.picking, "almacen_id", None),
+            "almacen_nombre": getattr(getattr(packing.picking, "almacen", None), "nombre", None),
+            **_almacen_actual(packing.picking),
+            "estado": packing.estado,
+        }
+
+    @classmethod
+    def onboarding_payload(cls, user, packing_id=None):
+        empresa = getattr(user, "empresa", None)
+        if empresa is None:
+            return {
+                "packings": [],
+                "envios": [],
+                "packing": None,
+                "despacho_detalle": [],
+                "embarque": None,
+            }
+
+        packings_qs = cls.packings_candidatos(user)
         payload = {
-            "packings": [
-                {
-                    "id": packing.id,
-                    "folio": packing.folio,
-                    "pedido": packing.pedido_id,
-                    "pedido_folio": getattr(packing.pedido, "folio", None),
-                    "cliente_nombre": getattr(packing.pedido.cliente, "nombre", None)
-                    if getattr(packing, "pedido_id", None)
-                    else None,
-                    "sucursal": packing.sucursal_id,
-                    "sucursal_nombre": getattr(packing.sucursal, "nombre", None),
-                    "picking": packing.picking_id,
-                    "picking_folio": getattr(packing.picking, "folio", None),
-                    "almacen": getattr(packing.picking, "almacen_id", None),
-                    "almacen_nombre": getattr(getattr(packing.picking, "almacen", None), "nombre", None),
-                    **_almacen_actual(packing.picking),
-                    "estado": packing.estado,
-                }
-                for packing in packings_qs[:50]
-            ],
+            "packings": [cls.fila_candidato(packing) for packing in packings_qs[:50]],
             "envios": [],
             "packing": None,
             "despacho_detalle": [],
