@@ -1183,7 +1183,7 @@ Gestión de productos, variantes, y catálogos auxiliares (Tallas, Colores, Cate
 Entidad principal que agrupa las variantes. Contiene la información general (nombre, descripción, categoría, impuestos).
 
 - **Listar**: `GET /api/v1/catalogo/producto/`
-  - `q` (opcional): busca por coincidencia parcial en `nombre`, `codigo` o `cod_proscai`.
+  - `q` (opcional): busca por coincidencia parcial en `nombre`, `codigo` o `cod_proscai`. Un byte nulo es `400` (EC-987).
   - `tipo_id` (opcional): filtra por `TipoProducto`. Uno o varios ids (repetido o separado por comas), enteros positivos, máx. 500; vacío no filtra; un id inválido (`x`, `0`, `1,`) → `400` (EC-896: antes `int()` y el mensaje `Must be an integer.`).
   - `categoria_producto` (opcional, EC-896): uno o varios ids de categoría, con las mismas reglas que `tipo_id` (máx. 500). Una categoría de otra empresa o inexistente responde lista vacía.
   - `linea` (opcional): filtra por la línea de su categoría (`INDUSTRIAL`, `EMPRESARIAL`, `ROPA_FRIO`, `EJECUTIVO`, `SERVICIOS`, `EPP`, `OTROS`). Acepta varios (repetido o separado por comas) y no distingue mayúsculas; `SIN_LINEA` = categoría con línea vacía (materia prima) o producto sin categoría; vacío no filtra; otro valor → `400` (#922, #923).
@@ -1224,7 +1224,7 @@ Entidad principal que agrupa las variantes. Contiene la información general (no
 Gestiona las combinaciones específicas (SKU, color, talla, precio).
 
 - **Listar**: `GET /api/v1/catalogo/producto-variante/`
-  - `q` (opcional): busca por coincidencia parcial en `sku`, `cod_proscai` (propio o del producto), `nombre` de la variante o `nombre` del producto.
+  - `q` (opcional): busca por coincidencia parcial en `sku`, `cod_proscai` (propio o del producto), `nombre` de la variante o `nombre` del producto. Un byte nulo es `400` (EC-987).
   - `con_bom` (opcional, `true`/`false`): solo variantes con un BOM activo.
   - `producto`, `color`, `talla` (opcionales, EC-896): uno o varios ids (repetido o separado por comas, máx. 500), enteros positivos; vacío no filtra; un id inválido → `400`. Un producto de otra empresa responde lista vacía; una variante sin talla no coincide con ningún `talla`.
   - `activo` (opcional, EC-896): `true`/`false`; sin él salen activas e inactivas, como siempre. Otro valor → `400`.
@@ -6128,6 +6128,8 @@ En el listado, `almacen_sugerido` se resuelve con una sola consulta para todas l
   "operadores": [{ "id": 8, "nombre": "Juan Perez" }],
   "operadores_truncado": false,
   "almacenes_truncado": false,
+  "almacenes_origen_truncado": false,
+  "almacenes_destino_truncado": false,
   "almacenes": [
     {
       "id": 3,
@@ -6206,7 +6208,7 @@ En el listado, `almacen_sugerido` se resuelve con una sola consulta para todas l
 | `almacenes_destino` | `{id, codigo, nombre, sucursal, tipo_almacen, permite_salida, permite_entrada}` | Úsalo como **datasource del selector DESTINO**. Trae los de `permite_entrada=True`; si ninguno lo tiene, el catálogo completo (ver _Fallback seguro_). No filtra `estatus`. El usuario cambia libremente la sugerencia default de APARTADOS por cualquier otra estación. |
 | `almacenes`         | Catálogo completo (sin filtros). Backward-compat.                               | Úsalo solo si el UI requiere vista completa del catálogo. Para los selectores de origen/destino prefiere los dos de arriba.                                                  |
 
-> **Topes (EC-987)**: `operadores` y cada lista de almacenes traen hasta 100 filas. `operadores_truncado` y `almacenes_truncado` son `true` si quedaron filas fuera. `almacenes_origen` y `almacenes_destino` filtran su flag **antes** del tope: pueden traer almacenes que no caben en `almacenes`. Si `almacenes_truncado` es `false`, ninguna de las tres listas está recortada.
+> **Topes (EC-987)**: `operadores`, `almacenes_origen` y `almacenes_destino` traen hasta 100 filas, y cada lista tiene su bandera: `operadores_truncado`, `almacenes_origen_truncado` y `almacenes_destino_truncado` son `true` si quedaron filas fuera. Origen y destino filtran su flag **antes** del tope. `almacenes_truncado` es `true` si hay más de 100 almacenes. `almacenes` trae los primeros 100 por código y, al final, los de origen y destino que no estén entre ellos (por eso puede pasar de 100): todo almacén elegible está en `almacenes`.
 
 > **Fallback seguro**: Si el catálogo de almacenes **no tiene bien prendidos los flags** `permite_salida` / `permite_entrada` (ej: data vieja sin configurar), ambos subsets `almacenes_origen` / `almacenes_destino` **degeneran al catálogo completo** para no bloquear al operador. El admin debe prender estos flags en el catálogo `Almacen` para obtener el filtro óptimo.
 
@@ -6594,7 +6596,7 @@ GET /api/v1/wms/surtido-pedidos/?estatus=todos&completo=1&etapa=DESPACHADO
 - **Permiso**: `C-WMS-PACKING`, el del alta de packing; sin el código → `403`.
 - **Qué trae**: los mismos candidatos que `packings/onboarding/`, con su alcance, exclusiones y fila, pero sin el tope de 50. Los dos usan la misma función (`PackingService.pickings_candidatos`). El más reciente primero; en empate, el de mayor `id`.
 - **Contrato de los selectores de catálogo (EC-886)**: siempre responde `{count, next, previous, results}`. `limit` es 50 por omisión y 500 como máximo; `limit`, `offset` o `ids` inválidos → `400`.
-- `q`: contiene, sin distinguir mayúsculas, en el folio del picking, el folio del pedido, el cliente, el almacén o el almacén actual.
+- `q`: contiene, sin distinguir mayúsculas, en el folio del picking, el folio del pedido, el cliente, el almacén o el almacén actual. Un byte nulo es `400 {"q": "No se permiten caracteres nulos."}`.
 - `ids=1,2,3` (máx. 500): solo esos, sin aplicar `q`. A diferencia de EC-886, **no salta las exclusiones**: si un documento ya no es candidato, no sale. Sin `limit`, todos caben en una página.
 - 2 consultas, más la de permisos si no eres superusuario ni admin.
 
@@ -6841,7 +6843,7 @@ Fila de `vista=lista` (mismos nombres y valores que el detalle, más `piezas`):
   - líneas `despacho_detalle` candidatas
   - bandera `ya_despachado`
   - bandera `disponible_para_despacho`
-- Con `packing` y `vista=detalle` (EC-987), la respuesta no trae la lista `packings`; `choferes` se queda. Sin `packing`, o con otro valor de `vista`, no cambia nada.
+- Con `packing` y `vista=detalle` (EC-987), la respuesta no trae la lista `packings`; `choferes` se queda (siempre viene: `[]` sin empresa). Sin `packing`, o con otro valor de `vista`, no cambia nada.
 - Un id no numérico o `<= 0` es `400 {"packing": "Debe ser un id numérico mayor a 0."}` (EC-987). Un packing que ya no es candidato es `400 {"packing": "Packing no encontrado o sin acceso."}`.
 - `packings` trae hasta 50. Para buscar entre todos, usa `packings/selector/` (abajo).
 - **Qué se ofrece**: packings no cancelados, con el pedido sin retener y algún renglón vivo fuera de todo despacho activo (cancelar un despacho libera los suyos). También salen los que no tienen renglones vivos y los de pedidos cancelados, aunque el alta los rechaza (#1538).
@@ -6926,7 +6928,7 @@ Fila de `vista=lista` (mismos nombres y valores que el detalle, más `piezas`):
 - **Permiso**: `C-WMS-ENVIO`, el del alta de despacho; sin el código → `403`.
 - **Qué trae**: los mismos candidatos que `despachos/onboarding/`, con su alcance, exclusiones y fila, pero sin el tope de 50. Los dos usan la misma función (`DespachoService.packings_candidatos`). El más reciente primero; en empate, el de mayor `id`.
 - **Contrato de los selectores de catálogo (EC-886)**: siempre responde `{count, next, previous, results}`. `limit` es 50 por omisión y 500 como máximo; `limit`, `offset` o `ids` inválidos → `400`.
-- `q`: contiene, sin distinguir mayúsculas, en el folio del packing, el folio del pedido, el cliente, el almacén o el folio del picking.
+- `q`: contiene, sin distinguir mayúsculas, en el folio del packing, el folio del pedido, el cliente, el almacén o el folio del picking. Un byte nulo es `400 {"q": "No se permiten caracteres nulos."}`.
 - `ids=1,2,3` (máx. 500): solo esos, sin aplicar `q`. A diferencia de EC-886, **no salta las exclusiones**: si un documento ya no es candidato, no sale. Sin `limit`, todos caben en una página.
 - 2 consultas, más la de permisos si no eres superusuario ni admin.
 
