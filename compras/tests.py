@@ -12,7 +12,7 @@ producción en solo lectura o dentro de una transacción con rollback (ver
 import copy
 import threading
 import time
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 from unittest import mock
 
@@ -7429,6 +7429,607 @@ class RecepcionListadoServidorTests(TestCase):
         self.assertEqual(antes[2], antes[1])
         self.assertLessEqual(antes[3], antes[1])
         self.assertEqual(antes[4:], [2, 1])
+
+
+class CalidadInspeccionListadoServidorTests(TestCase):
+    """EC-1018: búsqueda, filtros, orden, ``filtros/`` y ``resumen/`` de las inspecciones.
+
+    Una inspección por cada recepción de ``RecepcionListadoServidorTests`` (todos los
+    orígenes, también una OP recibida con SM), más la de una recepción inactiva y la de
+    otra empresa.
+    """
+
+    URL = "/api/v1/compras/calidad-inspecciones/"
+    FILTROS_URL = f"{URL}filtros/"
+    RESUMEN_URL = f"{URL}resumen/"
+    ORDENES_NUEVOS = (
+        "recepcion_folio", "pedido_folio", "origen_folio", "proveedor_nombre", "inspector_nombre",
+        "piezas_aprobadas", "piezas_rechazadas",
+    )
+    _crear_oc = classmethod(RecepcionListadoServidorTests._crear_oc.__func__)
+    _crear_recepcion = classmethod(RecepcionListadoServidorTests._crear_recepcion.__func__)
+    _client = RecepcionListadoServidorTests._client
+
+    @classmethod
+    def setUpTestData(cls):
+        RecepcionListadoServidorTests.setUpTestData.__func__(cls)
+        _conceder(cls.a["usuario"], "R-WMS-RECEPCIONES")
+        _conceder(cls.b["usuario"], "R-WMS-RECEPCIONES")
+
+        cls.otro_proveedor = copy.copy(cls.a["proveedor"])
+        cls.otro_proveedor.pk, cls.otro_proveedor._state.adding = None, True
+        cls.otro_proveedor.codigo, cls.otro_proveedor.nombre = "PROV-1018", "Zeta textiles"
+        cls.otro_proveedor.razon_social = "Zeta SA"
+        cls.otro_proveedor.save(force_insert=True)
+        cls.r["sm_ob"].proveedor = cls.otro_proveedor
+        cls.r["sm_ob"].save(update_fields=["proveedor"])
+
+        def empleado(tenant, numero, nombre, apellido, **extra):
+            t = getattr(cls, tenant)
+            base = {"empresa": t["empresa"], "sucursal": t["sucursal"]}
+            return Empleado.objects.create(
+                **base, departamento=Departamento.objects.create(**base, codigo=numero, nombre=numero),
+                puesto=Puesto.objects.create(empresa=t["empresa"], nombre=f"Puesto {numero}"),
+                numero_empleado=numero, nombre=nombre, apellido_paterno=apellido,
+                fecha_ingreso=timezone.localdate(), **extra,
+            )
+
+        cls.ana = cls.inspector
+        cls.beto = empleado("a", "E1018", "Beto", "Ruiz", activo=False)  # de baja, con historial
+        cls.sin_historial = empleado("a", "E1018S", "Carla", "Soto")
+        cls.ajeno = empleado("b", "E1018B", "Dora", "Vega")
+
+        # Por recepción: día de marzo, estado, inspector y (aprobadas, rechazadas) por renglón.
+        datos = {
+            "oc": (1, "aprobada", cls.ana, ((3, 2), (5, 0))),  # aprobada con piezas rechazadas
+            "oc_m2m": (2, "rechazada", cls.ana, ((0, 5), (0, 5))),
+            "oc_sin": (3, "aprobada_condicion", cls.beto, ((4, 1), (2, 3))),
+            "op": (3, "aprobada", cls.beto, ((5, 0), (5, 0))),
+            "op_sin": (4, "anulada", cls.ana, ((4, 1), (5, 0))),
+            "op_con_sm": (5, "aprobada", cls.ana, ((5, 0), (4, 0))),
+            "sm_ob": (6, "pendiente", cls.beto, ()),  # sin renglones
+            "sm_or": (7, "aprobada", cls.beto, ((1, 0), (0, 0))),
+        }
+        cls.i = {clave: cls._crear_inspeccion(cls.r[clave], *valores) for clave, valores in datos.items()}
+        cls.de_inactiva = cls._crear_inspeccion(cls.inactiva, 1, "aprobada", cls.sin_historial, ((0, 5),))
+        cls.de_ajena = cls._crear_inspeccion(cls.ajena, 1, "aprobada", cls.ajeno, ((0, 5),))
+
+    @classmethod
+    def _crear_inspeccion(cls, recepcion, dia, estado, inspector, cantidades):
+        inspeccion = CalidadInspeccion.objects.create(
+            recepcion=recepcion, inspector=inspector, fecha=date(2026, 3, dia), estado=estado,
+        )
+        for renglon, (aprobadas, rechazadas) in zip(recepcion.recepciondetalle_set.order_by("id"), cantidades):
+            CalidadInspeccionDetalle.objects.create(
+                calidad_inspeccion=inspeccion, recepcion_detalle=renglon, resultado="liberado",
+                cantidad_inspeccionada=aprobadas + rechazadas, cantidad_aprobada=aprobadas,
+                cantidad_rechazada=rechazadas,
+            )
+        return inspeccion
+
+    # --- helpers ---------------------------------------------------------------
+
+    def _filas(self, user=None, **params):
+        """Filas con y sin paginar: las mismas, sin repetidas, y su total es el ``count``
+        y el de ``resumen/``."""
+        client = self._client(user)
+        completa = client.get(self.URL, params)
+        self.assertEqual(completa.status_code, 200, (params, completa.content[:300]))
+        filas = completa.json()
+        self.assertIsInstance(filas, list)
+        ids = [f["id"] for f in filas]
+        self.assertEqual(len(ids), len(set(ids)), params)
+        pagina = client.get(self.URL, {**params, "limit": 100}).json()
+        self.assertEqual((pagina["count"], [f["id"] for f in pagina["results"]]), (len(ids), ids), params)
+        resumen = client.get(self.RESUMEN_URL, params)
+        self.assertEqual(resumen.status_code, 200, (params, resumen.content[:300]))
+        self.assertEqual(resumen.json()["inspeccionadas"], len(ids), params)
+        return filas
+
+    def _claves(self, **params):
+        por_id = {i.pk: clave for clave, i in self.i.items()}
+        return {por_id[f["id"]] for f in self._filas(**params)}
+
+    def _opciones(self, user=None, **params):
+        resp = self._client(user).get(self.FILTROS_URL, params)
+        self.assertEqual(resp.status_code, 200, (params, resp.content[:300]))
+        return resp.json()
+
+    def _usuario(self, nombre, *claves, **kwargs):
+        kwargs.setdefault("empresa", self.a["empresa"])
+        usuario = Usuario.objects.create(username=f"{nombre}@1018.test", email=f"{nombre}@1018.test", **kwargs)
+        _conceder(usuario, *claves)
+        return usuario
+
+    # --- sin parámetros nuevos -------------------------------------------------
+
+    def test_sin_parametros_nuevos_la_respuesta_no_cambia(self):
+        campos = {
+            "id", "recepcion", "recepcion_folio", "tipo_origen", "origen_folio", "proveedor_nombre",
+            "almacen_nombre", "recepcion_estatus", "orden_compra", "pedido_id", "pedido_folio", "pedidos",
+            "inspector", "inspector_nombre", "fecha", "estado", "estado_label", "observaciones", "detalles",
+            "motivo_anulacion", "fecha_anulacion", "anulada_por", "anulada_por_nombre",
+            "tiene_devolucion_pendiente",
+        }
+        por_defecto = ["sm_or", "sm_ob", "op_con_sm", "op_sin", "op", "oc_sin", "oc_m2m", "oc"]
+        esperado = [self.i[c].pk for c in por_defecto]
+        filas = self._filas()
+        self.assertEqual([f["id"] for f in filas], esperado)
+        for params in ({}, {"ordering": "piezas_aprobadas"}, {"ordering": "pedido_folio"}):
+            for fila in self._filas(**params):
+                self.assertEqual(set(fila), campos)
+        pagina = self._client().get(self.URL, {"limit": 3, "offset": 3}).json()
+        self.assertEqual(set(pagina), {"count", "next", "previous", "results"})
+        self.assertEqual([f["id"] for f in pagina["results"]], esperado[3:6])
+        # Los parámetros y los órdenes desconocidos se siguen ignorando.
+        for params in ({"resultado": "liberado", "mes": "2026-03"}, {"ordering": "inspector__curp"}):
+            self.assertEqual([f["id"] for f in self._filas(**params)], esperado)
+
+    def test_devolucion_pendiente_no_cambia(self):
+        CalidadInspeccionDetalle.objects.filter(calidad_inspeccion=self.i["oc_m2m"]).update(resultado="rechazo")
+        for valor, esperado in (("true", {"oc_m2m"}), ("false", set(self.i) - {"oc_m2m"})):
+            self.assertEqual(self._claves(devolucion_pendiente=valor), esperado)
+        self.assertEqual(self._claves(devolucion_pendiente="true", estado="aprobada"), set())
+        self.assertEqual(self._opciones(devolucion_pendiente="true")["estados"], ["rechazada"])
+        for url in (self.URL, self.FILTROS_URL, self.RESUMEN_URL):
+            resp = self._client().get(url, {"devolucion_pendiente": "quizas"})
+            self.assertEqual(
+                (resp.status_code, resp.json()), (400, {"devolucion_pendiente": "Debe ser true o false."}))
+
+    def test_los_parametros_no_afectan_el_detalle_ni_revertir(self):
+        params = {"search": "nada", "pedido": "x", "estado": "x", "con_rechazos": "true", "ordering": "pedido_folio"}
+        detalle = f"{self.URL}{self.i['op'].pk}/"
+        client = self._client()
+        self.assertEqual(client.get(detalle, params).json(), client.get(detalle).json())
+        admin = self._client(self._usuario("admin-rev", is_admin_empresa=True))
+        consulta = "&".join(f"{k}={v}" for k, v in params.items())
+        # Llega a la regla de negocio (ya está anulada), no a un 404 ni al 400 del filtro.
+        resp = admin.post(
+            f"{self.URL}{self.i['op_sin'].pk}/revertir/?{consulta}", {"motivo": "Prueba"}, format="json")
+        self.assertEqual((resp.status_code, list(resp.json())), (400, ["estado"]), resp.content[:300])
+
+    # --- search ----------------------------------------------------------------
+
+    def test_search(self):
+        acme = {"oc", "oc_m2m", "oc_sin", "sm_or"}
+        casos = {
+            # Los cuatro campos de antes.
+            "RC-1017-op_sin": {"op_sin"}, "oc-1017-3": {"oc_sin"}, "Proveedor acme": acme, "Zeta SA": {"sm_ob"},
+            # OP y SM: la OP recibida con SM sale por los dos folios.
+            "OP-1017-SIN": {"op_sin"}, "SM-1017-OB": {"sm_ob"}, "SM-1017-OR": {"sm_or"},
+            "SM-1017-OP": {"op_con_sm"},
+            # Cualquier pedido ligado.
+            "ped-principal": {"oc"}, "ped-segundo": {"oc"}, "ped-solo_m2m": {"oc_m2m"},
+            "ped-op_principal": {"op", "op_con_sm"}, "ped-op_extra": {"op", "op_con_sm"},
+            "ped-ob": {"sm_ob"}, "ped-reflejante": {"sm_or"},
+            "PED-": {"oc", "oc_m2m", "op", "op_con_sm", "sm_ob", "sm_or"},
+            "ped-ajeno": set(), "ped-de_inactiva": set(),
+            # Inspector: nombre y apellido paterno.
+            "beto": {"oc_sin", "op", "sm_ob", "sm_or"}, "lopez": {"oc", "oc_m2m", "op_sin", "op_con_sm"},
+            "Ana Lopez": {"oc", "oc_m2m", "op_sin", "op_con_sm"}, "Ana Ruiz": set(),
+            # Cada palabra, en otro campo o en otro pedido.
+            "PED-PRINCIPAL PED-SEGUNDO": {"oc"}, "ruiz PED-OP_EXTRA": {"op"}, "PED-SEGUNDO PED-OB": set(),
+        }
+        for texto, esperado in casos.items():
+            with self.subTest(search=texto):
+                self.assertEqual(self._claves(search=texto), esperado)
+        # ``OP-1017`` está en la OP de ``op``, ``op_sin`` y también en la de ``op_con_sm``.
+        self.assertEqual(self._claves(search="OP-1017"), {"op", "op_sin", "op_con_sm"})
+
+    def test_search_del_nombre_completo_entre_comillas(self):
+        # ``_claves`` también compara el total de ``resumen/``.
+        self.assertEqual(self._claves(search='"Ana Lopez"'), {"oc", "oc_m2m", "op_sin", "op_con_sm"})
+        self.assertEqual(self._claves(search='"ana lopez" PED-SEGUNDO'), {"oc"})
+        self.assertEqual(self._claves(search='"Lopez Ana"'), set())
+        self.assertEqual([i["id"] for i in self._opciones(search='"Ana Lopez"')["inspectores"]], [self.ana.pk])
+        # Se combina con el orden, que usa la misma expresión.
+        filas = self._filas(search='"Beto Ruiz"', ordering="inspector_nombre")
+        self.assertEqual([f["id"] for f in filas], [self.i[c].pk for c in ("oc_sin", "op", "sm_ob", "sm_or")])
+
+    def test_search_con_caracter_nulo(self):
+        client, sin_empresa = self._client(), self._client(self._sin_empresa())
+        for url in (self.URL, self.FILTROS_URL, self.RESUMEN_URL):
+            with self.subTest(url=url):
+                resp = client.get(url, {"search": "a\x00b"})
+                self.assertEqual((resp.status_code, list(resp.json())), (400, ["search"]))
+                self.assertIsInstance(resp.json()["search"], str)
+                self.assertEqual(sin_empresa.get(url, {"search": "a\x00b"}).status_code, 200)
+
+    # --- filtros ---------------------------------------------------------------
+
+    def test_fechas_inclusivas(self):
+        self.assertEqual(self._claves(fecha_desde="2026-03-03", fecha_hasta="2026-03-04"), {"oc_sin", "op", "op_sin"})
+        self.assertEqual(self._claves(fecha_desde="2026-03-06"), {"sm_ob", "sm_or"})
+        self.assertEqual(self._claves(fecha_hasta="2026-03-01"), {"oc"})
+
+    def test_pedido_y_con_pedido_son_los_pedidos_de_la_fila(self):
+        ligados = {f["id"]: {p["id"] for p in f["pedidos"]} for f in self._filas()}
+        for clave, pedido in self.pedidos.items():
+            with self.subTest(pedido=clave):
+                self.assertEqual(
+                    {f["id"] for f in self._filas(pedido=pedido.pk)},
+                    {pk for pk, de_la_fila in ligados.items() if pedido.pk in de_la_fila},
+                )
+        self.assertEqual(self._claves(pedido=self.pedidos["segundo"].pk), {"oc"})
+        self.assertEqual(self._claves(pedido=self.pedidos["op_extra"].pk), {"op", "op_con_sm"})
+        self.assertEqual(self._claves(con_pedido="0"), {"oc_sin", "op_sin"})
+        self.assertEqual(self._claves(con_pedido="1"), set(self.i) - {"oc_sin", "op_sin"})
+        self.assertEqual(self._claves(con_pedido="false", pedido=self.pedidos["ob"].pk), set())
+
+    def test_tipo_origen_es_el_de_la_fila(self):
+        # La OP recibida con SM sale en OP, no en SM (en recepciones sale en las dos).
+        casos = {"OC": {"oc", "oc_m2m", "oc_sin"}, "OP": {"op", "op_sin", "op_con_sm"}, "SM": {"sm_ob", "sm_or"}}
+        for tipo, esperado in casos.items():
+            with self.subTest(tipo_origen=tipo):
+                self.assertEqual(self._claves(tipo_origen=tipo), esperado)
+                self.assertEqual({f["tipo_origen"] for f in self._filas(tipo_origen=tipo)}, {tipo})
+
+    def test_proveedor_e_inspector(self):
+        internas = {"op", "op_sin", "op_con_sm"}
+        self.assertEqual(self._claves(proveedor=self.otro_proveedor.pk), {"sm_ob"})
+        self.assertEqual(self._claves(con_proveedor="false"), internas)
+        self.assertEqual(self._claves(con_proveedor="true"), set(self.i) - internas)
+        self.assertEqual(self._claves(con_proveedor="false", proveedor=self.otro_proveedor.pk), set())
+        self.assertEqual(self._claves(inspector=self.beto.pk), {"oc_sin", "op", "sm_ob", "sm_or"})
+
+    def test_estado(self):
+        casos = {
+            "pendiente": {"sm_ob"}, "aprobada": {"oc", "op", "op_con_sm", "sm_or"}, "rechazada": {"oc_m2m"},
+            "aprobada_condicion": {"oc_sin"}, "anulada": {"op_sin"},
+        }
+        self.assertEqual(set(casos), {valor for valor, _ in CalidadInspeccion.ESTADO_CHOICES})
+        for estado, esperado in casos.items():
+            with self.subTest(estado=estado):
+                self.assertEqual(self._claves(estado=estado), esperado)
+
+    def test_con_rechazos_es_de_cada_inspeccion_tambien_anulada(self):
+        con = {"oc", "oc_m2m", "oc_sin", "op_sin"}  # ``op_sin`` está anulada
+        self.assertEqual(self._claves(con_rechazos="true"), con)
+        self.assertEqual(self._claves(con_rechazos="false"), set(self.i) - con)
+        # Reinspeccionada sin rechazos: la anulada conserva los suyos.
+        self.i["otra"] = self._crear_inspeccion(self.r["op_sin"], 8, "aprobada", self.ana, ((5, 0), (5, 0)))
+        self.assertEqual(self._claves(con_rechazos="true"), con)
+        self.assertIn("otra", self._claves(con_rechazos="false"))
+
+    def test_los_filtros_se_combinan(self):
+        self.assertEqual(
+            self._claves(tipo_origen="OP", con_pedido="true", inspector=self.ana.pk, con_rechazos="false",
+                         search="SM-1017", fecha_desde="2026-03-05"),
+            {"op_con_sm"},
+        )
+        self.assertEqual(self._claves(estado="aprobada", con_rechazos="true"), {"oc"})
+
+    def test_parametros_vacios_cuentan_como_ausentes(self):
+        nombres = ("fecha_desde", "fecha_hasta", "pedido", "con_pedido", "tipo_origen", "proveedor",
+                   "con_proveedor", "inspector", "estado", "con_rechazos", "devolucion_pendiente", "search")
+        vacios = {n: "" for n in nombres}
+        self.assertEqual(self._claves(**vacios), set(self.i))
+        self.assertEqual(self._opciones(**vacios), self._opciones())
+
+    def test_id_inexistente_o_de_otra_empresa_no_trae_filas(self):
+        casos = {
+            "pedido": self.pedido_ajeno.pk, "proveedor": self.b["proveedor"].pk, "inspector": self.ajeno.pk,
+        }
+        for nombre, ajeno in casos.items():
+            for valor in (ajeno, 2**63 - 1):
+                with self.subTest(parametro=nombre, valor=valor):
+                    self.assertEqual(self._filas(**{nombre: valor}), [])
+
+    def test_pedido_de_otra_empresa_ligado_por_error(self):
+        # Ni el filtro, ni la búsqueda, ni las opciones usan pedidos de otra empresa.
+        self.oc_sin.pedidos.add(self.pedido_ajeno)
+        self.assertEqual(self._filas(pedido=self.pedido_ajeno.pk), [])
+        self.assertEqual(self._filas(search="PED-AJENO"), [])
+        self.assertNotIn("PED-AJENO", [p["folio"] for p in self._opciones()["pedidos"]])
+        # Tampoco cuenta como ligado, sea del M2M o el principal; con otro propio, sí.
+        sin_pedido = {"oc_sin", "op_sin"}
+        type(self.op_sin).objects.filter(pk=self.op_sin.pk).update(pedido=self.pedido_ajeno)
+        self.oc_m2m.pedidos.add(self.pedido_ajeno)
+        self.assertEqual(self._claves(con_pedido="false"), sin_pedido)
+        self.assertEqual(self._claves(con_pedido="true"), set(self.i) - sin_pedido)
+        # La fila no cambia: lo sigue mostrando.
+        fila = next(f for f in self._filas() if f["id"] == self.i["oc_sin"].pk)
+        self.assertEqual(fila["pedidos"], [{"id": self.pedido_ajeno.pk, "folio": "PED-AJENO"}])
+
+    def test_proveedor_con_historial_que_pasa_a_otra_empresa(self):
+        pk, filtro = self.otro_proveedor.pk, {"proveedor": self.otro_proveedor.pk}
+        proveedores = type(self.otro_proveedor).objects.filter(pk=pk)
+        # Sin empresa sigue contando; de otra empresa, no.
+        for empresa, filas in ((None, {"sm_ob"}), (self.b["empresa"], set())):
+            with self.subTest(empresa=empresa):
+                proveedores.update(empresa=empresa)
+                self.assertEqual(self._claves(**filtro), filas)
+                ids = {p["id"] for p in self._opciones()["proveedores"]}
+                self.assertEqual(ids, {self.a["proveedor"].pk} | ({pk} if filas else set()))
+        self.assertEqual(self._claves(), set(self.i))  # sin el filtro, la fila sigue
+
+    def test_inspector_con_historial_que_pasa_a_otra_empresa(self):
+        Empleado.objects.filter(pk=self.beto.pk).update(empresa=self.b["empresa"])
+        self.assertEqual(self._filas(inspector=self.beto.pk), [])
+        self.assertEqual([i["id"] for i in self._opciones()["inspectores"]], [self.ana.pk])
+        self.assertEqual(self._claves(), set(self.i))
+        # Tampoco lo trae la empresa nueva: sus inspecciones son de la otra.
+        self.assertEqual(self._filas(self.b["usuario"], inspector=self.beto.pk), [])
+
+    def test_parametros_invalidos_son_400_con_texto(self):
+        casos = [(n, v) for n in ("pedido", "proveedor", "inspector") for v in ("x", "0", "-1", "1.5", "1,2", "9" * 25)]
+        casos += [(n, v) for n in ("con_pedido", "con_proveedor", "con_rechazos") for v in ("tal-vez", "2", "si")]
+        casos += [(n, v) for n in ("fecha_desde", "fecha_hasta") for v in (
+            "ayer", "2026-13-01", "2026-02-30", "20260301", "2026-3-1", "2026-W10-1", "٢٠٢٦-٠٣-٠١",
+        )]
+        casos += [("tipo_origen", v) for v in ("XX", "oc", "OC,OP")]
+        casos += [("estado", v) for v in ("liberado", "Aprobada", "aprobada,anulada")]
+        client, sin_empresa = self._client(), self._client(self._sin_empresa())
+        for nombre, valor in casos:
+            for url in (self.URL, self.FILTROS_URL, self.RESUMEN_URL):
+                with self.subTest(parametro=nombre, valor=valor, url=url):
+                    resp = client.get(url, {nombre: valor})
+                    self.assertEqual(resp.status_code, 400)
+                    self.assertEqual(list(resp.json()), [nombre])
+                    self.assertIsInstance(resp.json()[nombre], str)
+                    self.assertEqual(sin_empresa.get(url, {nombre: valor}).status_code, 200)
+        for url in (self.URL, self.FILTROS_URL, self.RESUMEN_URL):
+            resp = client.get(url, {"fecha_desde": "2026-03-02", "fecha_hasta": "2026-03-01"})
+            self.assertEqual((resp.status_code, list(resp.json())), (400, ["fecha_desde"]))
+
+    # --- ordering --------------------------------------------------------------
+
+    def _folios_alfanumericos(self):
+        """Solo letras mayúsculas y dígitos: el orden no depende de la collation."""
+        from produccion.models import OrdenProduccion, SalidaMaquila
+        from ventas.models import Pedido
+
+        for modelo, campo in ((Recepcion, "folio"), (OrdenCompra, "folio"), (OrdenProduccion, "folio_op"),
+                              (SalidaMaquila, "folio"), (Pedido, "folio")):
+            for pk, folio in modelo.objects.values_list("pk", campo):
+                limpio = "".join(c for c in folio or "" if c.isalnum()).upper()
+                modelo.objects.filter(pk=pk).update(**{campo: limpio or None})
+
+    @staticmethod
+    def _valor(fila, orden):
+        if orden == "piezas_aprobadas" and fila["estado"] == "anulada":
+            return Decimal(0)
+        if orden.startswith("piezas_"):
+            campo = {"piezas_aprobadas": "cantidad_aprobada", "piezas_rechazadas": "cantidad_rechazada"}[orden]
+            return sum((Decimal(d[campo]) for d in fila["detalles"]), Decimal(0))
+        return fila[orden]
+
+    def test_cada_orden_nuevo_es_el_de_la_fila_y_estable_entre_paginas(self):
+        self._folios_alfanumericos()
+        filas = self._filas()
+        for orden in self.ORDENES_NUEVOS:
+            for signo in ("", "-"):
+                with self.subTest(ordering=f"{signo}{orden}"):
+                    # Nulos al final en ambas direcciones; el ``id`` sigue la dirección.
+                    con = [f for f in filas if self._valor(f, orden) is not None]
+                    sin = [f for f in filas if self._valor(f, orden) is None]
+                    esperado = [
+                        *sorted(con, key=lambda f: (self._valor(f, orden), f["id"]), reverse=bool(signo)),
+                        *sorted(sin, key=lambda f: f["id"], reverse=bool(signo)),
+                    ]
+                    client, obtenido = self._client(), []
+                    for offset in (0, 3, 6):
+                        pagina = client.get(
+                            self.URL, {"ordering": f"{signo}{orden}", "limit": 3, "offset": offset}).json()
+                        self.assertEqual(pagina["count"], len(filas))
+                        obtenido += pagina["results"]
+                    self.assertEqual([f["id"] for f in obtenido], [f["id"] for f in esperado])
+
+    def test_los_ordenes_de_antes_no_cambian(self):
+        filas = self._filas()
+        for orden, campo in (("id", "id"), ("fecha", "fecha"), ("estado", "estado")):
+            for signo in ("", "-"):
+                esperado = sorted(filas, key=lambda f: (f[campo], f["id"]), reverse=bool(signo))
+                self.assertEqual(
+                    [f["id"] for f in self._filas(ordering=f"{signo}{orden}")], [f["id"] for f in esperado])
+        self.assertEqual(self._filas(ordering="-recepcion__folio"), self._filas(ordering="-recepcion_folio"))
+
+    def test_pedido_folio_es_el_primer_pedido_visible(self):
+        self._folios_alfanumericos()
+        por_id = {i.pk: clave for clave, i in self.i.items()}
+        # El M2M de ``oc_m2m`` no tiene principal: cuenta su primer pedido.
+        self.oc_m2m.pedidos.add(self.pedidos["sin_recepcion"])
+        self.pedidos["solo_m2m"].folio, self.pedidos["sin_recepcion"].folio = "ZZZ", "AAA"
+        # El principal de ``oc`` no tiene folio: va al final, sin tomar el del segundo.
+        self.pedidos["principal"].folio = None
+        for clave in ("solo_m2m", "sin_recepcion", "principal"):
+            self.pedidos[clave].save(update_fields=["folio"])
+        orden = [por_id[f["id"]] for f in self._filas(ordering="pedido_folio")]
+        self.assertEqual(orden[4:], ["oc_m2m", "oc", "oc_sin", "op_sin"])
+
+    def test_pedido_folio_de_una_op_sin_principal(self):
+        from produccion.models import OrdenProduccion, OrdenProduccionPedido
+
+        self._folios_alfanumericos()
+        OrdenProduccionPedido.objects.filter(op=self.op_sin).delete()
+        OrdenProduccionPedido.objects.create(op=self.op_sin, pedido=self.pedidos["sin_recepcion"])
+        OrdenProduccion.objects.filter(pk=self.op_sin.pk).update(pedido=None)
+        type(self.pedidos["ob"]).objects.filter(pk=self.pedidos["sin_recepcion"].pk).update(folio="AAA")
+        primera = self._filas(ordering="pedido_folio")[0]
+        self.assertEqual((primera["id"], primera["pedido_folio"]), (self.i["op_sin"].pk, "AAA"))
+
+    def test_origen_folio_sin_folio_no_toma_el_de_otro_documento(self):
+        self._folios_alfanumericos()
+        Recepcion.objects.filter(pk=self.r["oc"].pk).update(op=self.op)
+        OrdenCompra.objects.filter(pk=self.oc.pk).update(folio=None)
+        for signo in ("", "-"):
+            ultima = self._filas(ordering=f"{signo}origen_folio")[-1]
+            self.assertEqual((ultima["id"], ultima["origen_folio"]), (self.i["oc"].pk, None))
+
+    # --- filtros/ --------------------------------------------------------------
+
+    def test_filtros_sin_parametros(self):
+        data = self._opciones()
+        self.assertEqual(set(data), {"pedidos", "tipos_origen", "proveedores", "estados", "inspectores"})
+        filas = self._filas()
+        self.assertEqual(
+            sorted((p["id"], p["folio"]) for p in data["pedidos"]),
+            sorted({(p["id"], p["folio"]) for f in filas for p in f["pedidos"]}),
+        )
+        self.assertEqual([p["folio"] for p in data["pedidos"]], sorted(p["folio"] for p in data["pedidos"]))
+        self.assertEqual(data["tipos_origen"], ["OC", "OP", "SM"])
+        self.assertEqual(data["proveedores"], [
+            {"id": self.a["proveedor"].pk, "nombre": "Proveedor acme-cx"},
+            {"id": self.otro_proveedor.pk, "nombre": "Zeta textiles"},
+        ])
+        self.assertEqual(data["estados"], ["pendiente", "aprobada", "rechazada", "aprobada_condicion", "anulada"])
+        # Con el dado de baja; sin quien solo tiene una inspección de recepción inactiva.
+        self.assertEqual(data["inspectores"], [
+            {"id": self.ana.pk, "nombre": "Ana Lopez", "numero_empleado": "EMP-1017"},
+            {"id": self.beto.pk, "nombre": "Beto Ruiz", "numero_empleado": "E1018"},
+        ])
+
+    def test_filtros_solo_trae_los_valores_presentes(self):
+        self.assertEqual(self._opciones(search="RC-1017-oc_m2m"), {
+            "pedidos": [{"id": self.pedidos["solo_m2m"].pk, "folio": "PED-SOLO_M2M"}],
+            "tipos_origen": ["OC"],
+            "proveedores": [{"id": self.a["proveedor"].pk, "nombre": "Proveedor acme-cx"}],
+            "estados": ["rechazada"],
+            "inspectores": [{"id": self.ana.pk, "nombre": "Ana Lopez", "numero_empleado": "EMP-1017"}],
+        })
+
+    def test_filtros_pedido_sin_folio_va_al_final(self):
+        self.pedidos["ob"].folio = None
+        self.pedidos["ob"].save(update_fields=["folio"])
+        self.assertEqual(self._opciones()["pedidos"][-1], {"id": self.pedidos["ob"].pk, "folio": None})
+
+    def test_filtros_cada_lista_ignora_solo_su_propio_filtro(self):
+        """Cada lista es la de las filas con los demás filtros y ``search``."""
+        propios = {
+            "pedidos": ("pedido", "con_pedido"), "tipos_origen": ("tipo_origen",),
+            "proveedores": ("proveedor", "con_proveedor"), "estados": ("estado",), "inspectores": ("inspector",),
+        }
+        valores = {
+            "pedidos": lambda f: {p["id"] for p in f["pedidos"]},
+            "tipos_origen": lambda f: {f["tipo_origen"]},
+            "proveedores": lambda f: {self.r[claves[f["id"]]].proveedor_id} - {None},
+            "estados": lambda f: {f["estado"]},
+            "inspectores": lambda f: {f["inspector"]},
+        }
+        claves = {i.pk: clave for clave, i in self.i.items()}
+        combinaciones = (
+            {"pedido": self.pedidos["op_extra"].pk}, {"con_pedido": "false"},
+            {"pedido": self.pedidos["op_extra"].pk, "con_pedido": "false"},
+            {"tipo_origen": "SM"}, {"proveedor": self.otro_proveedor.pk}, {"con_proveedor": "false"},
+            {"proveedor": self.otro_proveedor.pk, "con_proveedor": "false"},
+            {"estado": "anulada"}, {"inspector": self.beto.pk}, {"con_rechazos": "true"},
+            {"fecha_desde": "2026-03-03", "fecha_hasta": "2026-03-05"},
+            {"tipo_origen": "OP", "inspector": self.ana.pk, "estado": "aprobada", "search": "PED-"},
+            {"con_proveedor": "true", "tipo_origen": "OC", "con_rechazos": "true", "inspector": self.ana.pk},
+        )
+        for params in combinaciones:
+            data = self._opciones(**params)
+            for lista, propio in propios.items():
+                with self.subTest(params=params, lista=lista):
+                    filas = self._filas(**{k: v for k, v in params.items() if k not in propio})
+                    esperado = set().union(*(valores[lista](f) for f in filas))
+                    obtenido = [o["id"] if isinstance(o, dict) else o for o in data[lista]]
+                    self.assertEqual(len(obtenido), len(set(obtenido)))
+                    self.assertEqual(set(obtenido), esperado)
+
+    def test_filtros_y_resumen_ignoran_paginacion_y_orden(self):
+        client = self._client()
+        for params in ({"limit": "1", "offset": "5", "ordering": "-piezas_aprobadas"},
+                       {"limit": "0", "offset": "x", "ordering": "nada"}):
+            self.assertEqual(self._opciones(**params), self._opciones())
+            data = client.get(self.RESUMEN_URL, params).json()
+            self.assertIsNotNone(data.pop("generado_en"))
+            self.assertEqual(data, {"inspeccionadas": len(self.i)})  # con la anulada
+
+    # --- permisos y alcance ----------------------------------------------------
+
+    def _sin_empresa(self):
+        return self._usuario("su-sin", empresa=None, is_superuser=True)
+
+    def test_permisos_de_filtros_y_resumen(self):
+        casos = (
+            (self._usuario("sin"), 403),
+            (self._usuario("solo-c", "C-WMS-RECEPCIONES"), 403),
+            (self._usuario("con-r", "R-WMS-RECEPCIONES"), 200),
+            (self._usuario("admin", is_admin_empresa=True), 200),
+            (self._usuario("super", is_superuser=True), 200),
+        )
+        for url in (self.FILTROS_URL, self.RESUMEN_URL):
+            for usuario, estatus in casos:
+                with self.subTest(url=url, usuario=usuario.username):
+                    self.assertEqual(self._client(usuario).get(url).status_code, estatus)
+            self.assertIn(APIClient().get(url).status_code, (401, 403))
+
+    def test_aislamiento_entre_empresas(self):
+        superusuario = self._usuario("su-b", empresa=self.b["empresa"], is_superuser=True)
+        for user in (self.b["usuario"], superusuario):
+            for params in ({}, {"search": "PED-"}, {"search": "dora"}, {"pedido": self.pedido_ajeno.pk},
+                           {"con_pedido": "true"}, {"con_rechazos": "true"}, {"inspector": self.ajeno.pk}):
+                with self.subTest(user=user.email, params=params):
+                    self.assertEqual([f["id"] for f in self._filas(user, **params)], [self.de_ajena.pk])
+            self.assertEqual(self._filas(user, pedido=self.pedidos["principal"].pk), [])
+            self.assertEqual(self._opciones(user), {
+                "pedidos": [{"id": self.pedido_ajeno.pk, "folio": "PED-AJENO"}],
+                "tipos_origen": ["OC"],
+                "proveedores": [{"id": self.b["proveedor"].pk, "nombre": "Proveedor globex-cx"}],
+                "estados": ["aprobada"],
+                "inspectores": [{"id": self.ajeno.pk, "nombre": "Dora Vega", "numero_empleado": "E1018B"}],
+            })
+
+    def test_sin_empresa_todo_vacio(self):
+        user = self._sin_empresa()
+        self.assertEqual(self._filas(user), [])
+        self.assertEqual(self._opciones(user), {
+            "pedidos": [], "tipos_origen": [], "proveedores": [], "estados": [], "inspectores": [],
+        })
+
+    # --- consultas -------------------------------------------------------------
+
+    def test_consultas_no_crecen_con_las_filas(self):
+        todos = {
+            "search": "PED-", "pedido": self.pedidos["segundo"].pk, "con_pedido": "true", "con_proveedor": "true",
+            "tipo_origen": "OC", "con_rechazos": "true", "inspector": self.ana.pk, "estado": "aprobada",
+        }
+        peticiones = [
+            (self.URL, {}), (self.URL, {"limit": 100}), (self.URL, {"limit": 100, **todos}),
+            *((self.URL, {"limit": 100, "ordering": orden}) for orden in self.ORDENES_NUEVOS),
+            (self.FILTROS_URL, {}), (self.FILTROS_URL, todos), (self.RESUMEN_URL, {}), (self.RESUMEN_URL, todos),
+        ]
+        usuario = self._usuario("consultas", is_admin_empresa=True)  # sin la consulta del permiso
+
+        def medir():
+            client, total = self._client(usuario), []
+            for url, params in peticiones:
+                with CaptureQueriesContext(connection) as ctx:
+                    self.assertEqual(client.get(url, params).status_code, 200)
+                total.append(len(ctx))
+            return total
+
+        medir()  # deja ``user.empresa`` en caché
+        antes = medir()
+        for n in range(6):
+            oc = self._crear_oc("a", f"OC-1018-N{n}", pedido=self.pedidos["principal"])
+            oc.pedidos.add(self.pedidos["principal"], self.pedidos["segundo"])
+            recepcion = self._crear_recepcion("a", f"nueva_{n}", Recepcion.EstatusRecepcion.CERRADA, orden_compra=oc)
+            self._crear_inspeccion(recepcion, 9, "aprobada", self.ana, ((4, 1), (5, 0)))
+        self.assertEqual(medir(), antes)
+        # Ningún orden agrega viajes; los filtros tampoco (con solo OC no se lee la tabla de las OP).
+        self.assertEqual(set(antes[3:10]), {antes[1]})
+        self.assertLessEqual(antes[2], antes[1])
+        self.assertEqual(antes[10:], [5, 5, 1, 1])
+
+    def test_filtros_con_busqueda_larga_busca_una_sola_vez(self):
+        client = self._client(self._usuario("larga", is_admin_empresa=True))
+        client.get(self.FILTROS_URL)  # deja ``user.empresa`` en caché
+        # Mismas filas con 3 palabras que con 4: las opciones y sus filtros no cambian.
+        for extra in ({}, {"tipo_origen": "OC", "inspector": self.ana.pk}, {"con_pedido": "false"},
+                      {"devolucion_pendiente": "false"}):
+            respuestas = []
+            for search, consultas in (("PED- RC- 1017", 5), ("PED- RC- 1017 C", 6)):
+                with self.subTest(search=search, extra=extra):
+                    with CaptureQueriesContext(connection) as ctx:
+                        respuestas.append(client.get(self.FILTROS_URL, {"search": search, **extra}).json())
+                    self.assertEqual(len(ctx), consultas)
+            self.assertEqual(respuestas[0], respuestas[1])
+        self.assertTrue(respuestas[0]["pedidos"])
+        self.assertEqual(self._opciones(search="a b c zzz"), {
+            "pedidos": [], "tipos_origen": [], "proveedores": [], "estados": [], "inspectores": [],
+        })
 
 
 class OnboardingRecepcionesEC987Tests(TestCase):

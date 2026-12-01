@@ -61,7 +61,7 @@ from nucleo.listados import (
     filtrar_listado_compras,
     recortar,
 )
-from compras.api import recepciones_listado
+from compras.api import inspecciones_listado, recepciones_listado
 from compras.api.serializers import (
     direccion_sucursal,
     CalidadInspeccionInputSerializer,
@@ -3319,6 +3319,9 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
         }
 
 
+@extend_schema_view(list=extend_schema(parameters=[
+    *inspecciones_listado.PARAMETROS_FILTRO_OPENAPI, inspecciones_listado.PARAMETRO_ORDERING_OPENAPI,
+]))
 class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
     """Filtro de calidad entre Recepción y Existencia.
 
@@ -3335,7 +3338,9 @@ class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
     # EC-990: el código de Recepciones, con el que también se leen las devoluciones a
     # proveedor, que eligen aquí su inspección.
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
-    codigos_lectura = {"list": (PERMISO_LEER_RECEPCIONES,), "retrieve": (PERMISO_LEER_RECEPCIONES,)}
+    codigos_lectura = {
+        accion: (PERMISO_LEER_RECEPCIONES,) for accion in ("retrieve", *inspecciones_listado.ACCIONES_FILTRADAS)
+    }
     # ``onboarding/`` exige el suyo según el método: ``R-`` para leer, ``C-`` para registrar.
     acciones_sin_codigo = ("onboarding",)
     queryset = CalidadInspeccion.objects.all().select_related(
@@ -3348,15 +3353,17 @@ class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
     # #1411: como OC, recepciones y devoluciones. Sin ``?limit=`` la lista completa
     # (compatible con el front actual); con él, ``{count, next, previous, results}``.
     pagination_class = PaginacionOpcionalLimitOffset
-    search_fields = [
-        "recepcion__folio", "recepcion__orden_compra__folio", "recepcion__proveedor__nombre",
-        "recepcion__proveedor__razon_social",
-    ]
+    # ``BusquedaInspeccionesFilter`` agrega el folio de los pedidos ligados (EC-1018).
+    search_fields = inspecciones_listado.CAMPOS_BUSQUEDA
     filter_backends = [
-        *[b for b in viewsets.ReadOnlyModelViewSet.filter_backends if b is not OrderingFilter],
-        OrdenamientoEstableFilter,
+        *[
+            b for b in viewsets.ReadOnlyModelViewSet.filter_backends
+            if not issubclass(b, (OrderingFilter, SearchFilter))
+        ],
+        inspecciones_listado.BusquedaInspeccionesFilter,
+        inspecciones_listado.OrdenamientoInspeccionesFilter,
     ]
-    ordering_fields = ["id", "fecha", "estado", "recepcion__folio"]
+    ordering_fields = tuple(inspecciones_listado.CAMPOS_ORDEN)
 
     def list(self, request, *args, **kwargs):
         # ``pedidos`` de todas las recepciones de la página en bloque (2 consultas).
@@ -3394,12 +3401,44 @@ class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
                 )
             )
         )
-        # Solo en el listado: en el detalle o una acción un filtro suelto daría 404.
-        if self.action == "list":
+        # Nunca en el detalle ni en ``revertir/``: un filtro suelto daría 404.
+        if self.action in inspecciones_listado.ACCIONES_FILTRADAS:
             pendiente = booleano_param(self.request, "devolucion_pendiente", None)
             if pendiente is not None:
                 qs = qs.filter(tiene_devolucion_pendiente=pendiente)
+            # ``filtros/`` los aplica por lista: cada una ignora el suyo.
+            if self.action != inspecciones_listado.ACCION_FILTROS:
+                qs = inspecciones_listado.filtrar(qs, inspecciones_listado.leer_filtros(self.request))
         return qs.order_by("-fecha", "-id")
+
+    @extend_schema(
+        summary="Opciones de los filtros de las inspecciones de calidad",
+        description=(
+            "Solo valores presentes: `{pedidos: [{id, folio}], tipos_origen: [...], proveedores: [{id, nombre}], "
+            "estados: [...], inspectores: [{id, nombre, numero_empleado}]}`. Cada lista aplica `search` y todos "
+            "los filtros menos el suyo; `pedido` y `con_pedido` cuentan como uno, igual que `proveedor` y "
+            "`con_proveedor`. Ignora `limit`, `offset` y `ordering`."
+        ),
+        parameters=[*inspecciones_listado.PARAMETROS_FILTRO_OPENAPI],
+        responses=OpenApiTypes.OBJECT,
+    )
+    @action(detail=False, methods=["get"], url_path=inspecciones_listado.ACCION_FILTROS)
+    def filtros(self, request):
+        return Response(inspecciones_listado.catalogos_filtros(request, self.filter_queryset(self.get_queryset())))
+
+    @extend_schema(
+        summary="Total de inspecciones de calidad con los filtros del listado",
+        description=(
+            "`generado_en` e `inspeccionadas`: el `count` del listado con los mismos filtros y `search`, con las "
+            "anuladas. Ignora `limit`, `offset` y `ordering`."
+        ),
+        parameters=[*inspecciones_listado.PARAMETROS_FILTRO_OPENAPI],
+        responses=OpenApiTypes.OBJECT,
+    )
+    @action(detail=False, methods=["get"], url_path=inspecciones_listado.ACCION_RESUMEN)
+    def resumen(self, request):
+        total = self.filter_queryset(self.get_queryset()).count()
+        return Response({"generado_en": timezone.now(), "inspeccionadas": total})
 
     def _abonar_renglon(self, recepcion, renglon, cantidad_aprobada):
         existencia = (
