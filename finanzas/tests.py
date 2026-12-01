@@ -11864,6 +11864,137 @@ class FacturaProveedorLigeroEC1015Tests(DatosPdfBase):
         self.assertEqual(ligera["num_partidas"]["type"], "integer")
 
 
+class LineasCobroPagoEC1005Tests(FinanzasBase):
+    """#1553: datos de la factura de cada línea solo si es de la empresa del documento;
+    #1556: la misma CxC/CxP no se repite en un borrador."""
+
+    def setUp(self):
+        self.client_a = self._client(self.a["usuario"])
+        self.cuenta = self._crear_cuenta_bancaria(self.a["empresa"])
+
+    def _cxc(self, folio, factura_empresa=None):
+        tenant = factura_empresa or self.a
+        factura = Factura.objects.create(
+            empresa=tenant["empresa"], sucursal=tenant["sucursal"], cliente=tenant["cliente"],
+            moneda=self.moneda, folio=folio, total=Decimal("100.00"),
+        )
+        return CuentaPorCobrar.objects.create(
+            empresa=self.a["empresa"], cliente=self.a["cliente"], factura=factura,
+            total=Decimal("100.00"), saldo=Decimal("100.00"),
+        )
+
+    def _cxp(self, tenant=None):
+        tenant = tenant or self.a
+        proveedor, *_, factura_proveedor = self._crear_oc_recepcion_y_factura_proveedor(
+            tenant["empresa"], tenant["sucursal"], tenant["usuario"])
+        return CuentaPorPagar.objects.create(
+            empresa=self.a["empresa"], proveedor=proveedor, factura_proveedor=factura_proveedor,
+            total=Decimal("100.00"), saldo=Decimal("100.00"),
+        )
+
+    @staticmethod
+    def _filas(data):
+        return data["results"] if isinstance(data, dict) and "results" in data else data
+
+    # -- #1553 ----------------------------------------------------------------
+
+    def test_cobro_no_muestra_la_factura_de_otra_empresa(self):
+        # Admin de empresa: sin acotar por sucursal, ve el cobro aunque la factura sea ajena.
+        self.a["usuario"].is_admin_empresa = True
+        self.a["usuario"].save(update_fields=["is_admin_empresa"])
+        propia, ajena = self._cxc("F-PROPIA"), self._cxc("F-AJENA", factura_empresa=self.b)
+        cobro = Cobro.objects.create(
+            empresa=self.a["empresa"], cliente=self.a["cliente"], cuenta_bancaria=self.cuenta,
+            sucursal=self.a["sucursal"], total_cobrado=Decimal("20.00"))
+        for cxc in (propia, ajena):
+            CobroDetalle.objects.create(cobro=cobro, cxc=cxc, importe_aplicado=Decimal("10.00"))
+
+        detalle = self.client_a.get(f"{COBROS_URL}{cobro.pk}/").data
+        listado = self._filas(self.client_a.get(COBROS_URL).data)[0]
+
+        for fuente, data in (("detalle", detalle), ("listado", listado)):
+            with self.subTest(fuente):
+                por_cxc = {l["cxc"]: l for l in data["cobro_detalles"]}
+                self.assertEqual((por_cxc[propia.pk]["factura_id"], por_cxc[propia.pk]["factura_folio"]),
+                                 (propia.factura_id, "F-PROPIA"))
+                self.assertEqual((por_cxc[ajena.pk]["factura_id"], por_cxc[ajena.pk]["factura_folio"]), (None, None))
+
+    def test_pago_no_muestra_la_factura_de_proveedor_de_otra_empresa(self):
+        propia, ajena = self._cxp(), self._cxp(self.b)
+        CuentaPorPagar.objects.filter(pk=ajena.pk).update(proveedor=propia.proveedor)
+        pago = Pago.objects.create(
+            empresa=self.a["empresa"], proveedor=propia.proveedor, cuenta_bancaria=self.cuenta,
+            total_pagado=Decimal("20.00"))
+        for cxp in (propia, ajena):
+            PagoDetalle.objects.create(pago=pago, cxp=cxp, importe_aplicado=Decimal("10.00"))
+
+        data = self.client_a.get(f"{PAGOS_URL}{pago.pk}/").data
+
+        por_cxp = {l["cxp"]: l for l in data["pago_detalles"]}
+        self.assertEqual(por_cxp[propia.pk]["factura_proveedor_folio"], propia.factura_proveedor.folio)
+        self.assertIsNone(por_cxp[ajena.pk]["factura_proveedor_folio"])
+
+    def test_listado_de_cobros_sin_consultas_por_linea(self):
+        def consultas():
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(self.client_a.get(COBROS_URL).status_code, 200)
+            return len(ctx)
+
+        def cobro(n):
+            c = Cobro.objects.create(empresa=self.a["empresa"], cliente=self.a["cliente"], sucursal=self.a["sucursal"],
+                                     cuenta_bancaria=self.cuenta, total_cobrado=Decimal("10.00") * n)
+            for i in range(n):
+                CobroDetalle.objects.create(cobro=c, cxc=self._cxc(f"F-{c.pk}-{i}"), importe_aplicado=Decimal("10.00"))
+
+        self.client_a.get(COBROS_URL)  # calienta sesión y permisos
+        cobro(1)
+        pocas = consultas()
+        for _ in range(4):
+            cobro(3)
+        self.assertEqual(pocas, consultas())
+
+    # -- #1556 ----------------------------------------------------------------
+
+    def _post_cobro(self, cxcs):
+        return self.client_a.post(COBROS_URL, {
+            "cliente": self.a["cliente"].pk, "cuenta_bancaria": self.cuenta.pk, "estatus": "Borrador",
+            "total_cobrado": str(Decimal("10.00") * len(cxcs)),
+            "cobro_detalles": [{"cxc": c.pk, "importe_aplicado": "10.00"} for c in cxcs],
+        }, format="json")
+
+    def test_borrador_de_cobro_con_cxc_repetida_responde_400(self):
+        cxc = self._cxc("F-1")
+        resp = self._post_cobro([cxc, cxc])
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertIn(str(cxc.pk), str(resp.data["cobro_detalles"]))
+        self.assertFalse(Cobro.objects.exists())
+
+    def test_patch_con_cxc_repetida_conserva_las_lineas(self):
+        uno, dos = self._cxc("F-1"), self._cxc("F-2")
+        creado = self._post_cobro([uno, dos])
+        self.assertEqual(creado.status_code, 201, creado.data)
+
+        resp = self.client_a.patch(f"{COBROS_URL}{creado.data['id']}/", {
+            "cobro_detalles": [{"cxc": uno.pk, "importe_aplicado": "10.00"}] * 2,
+        }, format="json")
+
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertIn("cobro_detalles", resp.data)
+        lineas = CobroDetalle.objects.filter(cobro_id=creado.data["id"]).values_list("cxc_id", flat=True)
+        self.assertEqual(sorted(lineas), sorted([uno.pk, dos.pk]))
+
+    def test_borrador_de_pago_con_cxp_repetida_responde_400(self):
+        cxp = self._cxp()
+        resp = self.client_a.post(PAGOS_URL, {
+            "proveedor": cxp.proveedor_id, "cuenta_bancaria": self.cuenta.pk, "estatus": "Borrador",
+            "total_pagado": "20.00",
+            "pago_detalles": [{"cxp": cxp.pk, "importe_aplicado": "10.00"}] * 2,
+        }, format="json")
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertIn(str(cxp.pk), str(resp.data["pago_detalles"]))
+        self.assertFalse(Pago.objects.exists())
+
+
 class CobroDatosPdfTests(DatosPdfBase):
     """Cobro: id y folio de la factura de cada línea (vía su CxC), sin saldo."""
 
@@ -14587,134 +14718,3 @@ class FinanzasIssues1517a1529Tests(FinanzasBase):
         partidas = c.get(f"{FACTURAS_PROVEEDOR_URL}{fp.pk}/").json()["factura_proveedor_detalles"]
         self.assertEqual([p["id"] for p in partidas], sorted(p["id"] for p in partidas))
 
-
-
-class LineasCobroPagoEC1005Tests(FinanzasBase):
-    """#1553: datos de la factura de cada línea solo si es de la empresa del documento;
-    #1556: la misma CxC/CxP no se repite en un borrador."""
-
-    def setUp(self):
-        self.client_a = self._client(self.a["usuario"])
-        self.cuenta = self._crear_cuenta_bancaria(self.a["empresa"])
-
-    def _cxc(self, folio, factura_empresa=None):
-        tenant = factura_empresa or self.a
-        factura = Factura.objects.create(
-            empresa=tenant["empresa"], sucursal=tenant["sucursal"], cliente=tenant["cliente"],
-            moneda=self.moneda, folio=folio, total=Decimal("100.00"),
-        )
-        return CuentaPorCobrar.objects.create(
-            empresa=self.a["empresa"], cliente=self.a["cliente"], factura=factura,
-            total=Decimal("100.00"), saldo=Decimal("100.00"),
-        )
-
-    def _cxp(self, tenant=None):
-        tenant = tenant or self.a
-        proveedor, *_, factura_proveedor = self._crear_oc_recepcion_y_factura_proveedor(
-            tenant["empresa"], tenant["sucursal"], tenant["usuario"])
-        return CuentaPorPagar.objects.create(
-            empresa=self.a["empresa"], proveedor=proveedor, factura_proveedor=factura_proveedor,
-            total=Decimal("100.00"), saldo=Decimal("100.00"),
-        )
-
-    @staticmethod
-    def _filas(data):
-        return data["results"] if isinstance(data, dict) and "results" in data else data
-
-    # -- #1553 ----------------------------------------------------------------
-
-    def test_cobro_no_muestra_la_factura_de_otra_empresa(self):
-        # Admin de empresa: sin acotar por sucursal, ve el cobro aunque la factura sea ajena.
-        self.a["usuario"].is_admin_empresa = True
-        self.a["usuario"].save(update_fields=["is_admin_empresa"])
-        propia, ajena = self._cxc("F-PROPIA"), self._cxc("F-AJENA", factura_empresa=self.b)
-        cobro = Cobro.objects.create(
-            empresa=self.a["empresa"], cliente=self.a["cliente"], cuenta_bancaria=self.cuenta,
-            sucursal=self.a["sucursal"], total_cobrado=Decimal("20.00"))
-        for cxc in (propia, ajena):
-            CobroDetalle.objects.create(cobro=cobro, cxc=cxc, importe_aplicado=Decimal("10.00"))
-
-        detalle = self.client_a.get(f"{COBROS_URL}{cobro.pk}/").data
-        listado = self._filas(self.client_a.get(COBROS_URL).data)[0]
-
-        for fuente, data in (("detalle", detalle), ("listado", listado)):
-            with self.subTest(fuente):
-                por_cxc = {l["cxc"]: l for l in data["cobro_detalles"]}
-                self.assertEqual((por_cxc[propia.pk]["factura_id"], por_cxc[propia.pk]["factura_folio"]),
-                                 (propia.factura_id, "F-PROPIA"))
-                self.assertEqual((por_cxc[ajena.pk]["factura_id"], por_cxc[ajena.pk]["factura_folio"]), (None, None))
-
-    def test_pago_no_muestra_la_factura_de_proveedor_de_otra_empresa(self):
-        propia, ajena = self._cxp(), self._cxp(self.b)
-        CuentaPorPagar.objects.filter(pk=ajena.pk).update(proveedor=propia.proveedor)
-        pago = Pago.objects.create(
-            empresa=self.a["empresa"], proveedor=propia.proveedor, cuenta_bancaria=self.cuenta,
-            total_pagado=Decimal("20.00"))
-        for cxp in (propia, ajena):
-            PagoDetalle.objects.create(pago=pago, cxp=cxp, importe_aplicado=Decimal("10.00"))
-
-        data = self.client_a.get(f"{PAGOS_URL}{pago.pk}/").data
-
-        por_cxp = {l["cxp"]: l for l in data["pago_detalles"]}
-        self.assertEqual(por_cxp[propia.pk]["factura_proveedor_folio"], propia.factura_proveedor.folio)
-        self.assertIsNone(por_cxp[ajena.pk]["factura_proveedor_folio"])
-
-    def test_listado_de_cobros_sin_consultas_por_linea(self):
-        def consultas():
-            with CaptureQueriesContext(connection) as ctx:
-                self.assertEqual(self.client_a.get(COBROS_URL).status_code, 200)
-            return len(ctx)
-
-        def cobro(n):
-            c = Cobro.objects.create(empresa=self.a["empresa"], cliente=self.a["cliente"], sucursal=self.a["sucursal"],
-                                     cuenta_bancaria=self.cuenta, total_cobrado=Decimal("10.00") * n)
-            for i in range(n):
-                CobroDetalle.objects.create(cobro=c, cxc=self._cxc(f"F-{c.pk}-{i}"), importe_aplicado=Decimal("10.00"))
-
-        self.client_a.get(COBROS_URL)  # calienta sesión y permisos
-        cobro(1)
-        pocas = consultas()
-        for _ in range(4):
-            cobro(3)
-        self.assertEqual(pocas, consultas())
-
-    # -- #1556 ----------------------------------------------------------------
-
-    def _post_cobro(self, cxcs):
-        return self.client_a.post(COBROS_URL, {
-            "cliente": self.a["cliente"].pk, "cuenta_bancaria": self.cuenta.pk, "estatus": "Borrador",
-            "total_cobrado": str(Decimal("10.00") * len(cxcs)),
-            "cobro_detalles": [{"cxc": c.pk, "importe_aplicado": "10.00"} for c in cxcs],
-        }, format="json")
-
-    def test_borrador_de_cobro_con_cxc_repetida_responde_400(self):
-        cxc = self._cxc("F-1")
-        resp = self._post_cobro([cxc, cxc])
-        self.assertEqual(resp.status_code, 400, resp.data)
-        self.assertIn(str(cxc.pk), str(resp.data["cobro_detalles"]))
-        self.assertFalse(Cobro.objects.exists())
-
-    def test_patch_con_cxc_repetida_conserva_las_lineas(self):
-        uno, dos = self._cxc("F-1"), self._cxc("F-2")
-        creado = self._post_cobro([uno, dos])
-        self.assertEqual(creado.status_code, 201, creado.data)
-
-        resp = self.client_a.patch(f"{COBROS_URL}{creado.data['id']}/", {
-            "cobro_detalles": [{"cxc": uno.pk, "importe_aplicado": "10.00"}] * 2,
-        }, format="json")
-
-        self.assertEqual(resp.status_code, 400, resp.data)
-        self.assertIn("cobro_detalles", resp.data)
-        lineas = CobroDetalle.objects.filter(cobro_id=creado.data["id"]).values_list("cxc_id", flat=True)
-        self.assertEqual(sorted(lineas), sorted([uno.pk, dos.pk]))
-
-    def test_borrador_de_pago_con_cxp_repetida_responde_400(self):
-        cxp = self._cxp()
-        resp = self.client_a.post(PAGOS_URL, {
-            "proveedor": cxp.proveedor_id, "cuenta_bancaria": self.cuenta.pk, "estatus": "Borrador",
-            "total_pagado": "20.00",
-            "pago_detalles": [{"cxp": cxp.pk, "importe_aplicado": "10.00"}] * 2,
-        }, format="json")
-        self.assertEqual(resp.status_code, 400, resp.data)
-        self.assertIn(str(cxp.pk), str(resp.data["pago_detalles"]))
-        self.assertFalse(Pago.objects.exists())
