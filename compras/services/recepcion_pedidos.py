@@ -14,7 +14,7 @@ El principal va primero. Quien llama trae en ``select_related``
 ``folio_primer_pedido`` (EC-1018) son la misma regla en SQL: si cambia una, cambian
 las demás.
 """
-from django.db.models import Exists, OuterRef, Q, Subquery
+from django.db.models import Case, CharField, Exists, F, OuterRef, Q, Subquery, When
 from django.db.models.functions import Coalesce
 
 from compras.models import OrdenCompra
@@ -103,14 +103,21 @@ def sin_pedido():
 def folio_primer_pedido(recepcion):
     """Folio del primer pedido de ``pedidos_de_recepciones`` (el principal o, si no hay,
     el primero de la OC o de la OP) como expresión; ``recepcion`` es la ruta a la
-    recepción. Primero el id y luego su folio: si ese pedido no tiene folio, NULL."""
+    recepción. Se elige por el id: si ese pedido no tiene folio, NULL. El folio del
+    principal sale del JOIN de ``RELACIONES_PEDIDO``; solo sin principal se consulta."""
     de_oc = OrdenCompra.pedidos.through.objects.filter(ordencompra=OuterRef(OuterRef(f"{recepcion}__orden_compra")))
     de_op = OrdenProduccionPedido.objects.filter(op=OuterRef(OuterRef(f"{recepcion}__op")))
-    primero = Coalesce(
-        *(OuterRef(f"{recepcion}__{relacion}_id") for relacion in RELACIONES_PEDIDO),
+    secundario = Coalesce(
         *(Subquery(filas.order_by("id").values("pedido")[:1]) for filas in (de_oc, de_op)),
     )
-    return Subquery(Pedido.objects.filter(pk=primero).values("folio")[:1])
+    return Case(
+        *(
+            When(**{f"{recepcion}__{relacion}__isnull": False}, then=F(f"{recepcion}__{relacion}__folio"))
+            for relacion in RELACIONES_PEDIDO
+        ),
+        default=Subquery(Pedido.objects.filter(pk=secundario).values("folio")[:1]),
+        output_field=CharField(),
+    )
 
 
 def pedidos_ligados(recepciones):
