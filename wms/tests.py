@@ -7686,3 +7686,303 @@ class DespachosListadoEC986Tests(_ListadoWmsEC986Mixin, TestCase):
         with CaptureQueriesContext(connection) as ctx:
             self.assertEqual(api.get(f"{self.URL}filtros/").status_code, 200)
         self.assertEqual(len(ctx), 1)
+
+
+class _OnboardingsEC987Fixture(_SurtidoPorEmpacarTestCase):
+    """Documentos armados a mano para los candidatos de packing y despacho (EC-987).
+    ``self.picking`` (4 + 2 piezas surtidas, en APARTADOS) siempre es candidato."""
+
+    PICKINGS = "/api/v1/wms/pickings/"
+    PACKINGS = "/api/v1/wms/packings/"
+    DESPACHOS = "/api/v1/wms/despachos/"
+
+    def _crear_picking(self, folio, *surtidas, **campos):
+        """``surtidas``: ``cantidad`` o ``(cantidad, estado del renglón)``. Regresa
+        ``(picking, [renglones])``."""
+        from wms.models import Picking, PickingDetalle
+
+        campos = {"almacen": self.destino, "pedido": self.pedido, **campos}
+        picking = Picking.objects.create(
+            folio=folio, empresa=self.empresa, sucursal=self.sucursal, operador=self.usuario,
+            usuario=self.usuario, **campos,
+        )
+        renglones = []
+        for fila in surtidas:
+            cantidad, estado = fila if isinstance(fila, tuple) else (fila, "SURTIDA")
+            renglones.append(PickingDetalle.objects.create(
+                picking=picking, pedido_detalle=self.linea_m.pedido_detalle, pedido_detalle_talla=self.talla_m,
+                producto=self.linea_m.producto, cantidad_solicitada=cantidad, cantidad_asignada=cantidad,
+                cantidad_surtida=cantidad, estado=estado,
+            ))
+        return picking, renglones
+
+    def _crear_packing(self, folio, picking, *renglones, estado="PENDIENTE", **campos):
+        """``renglones``: ``(renglón de picking, cantidad[, estado])``."""
+        from wms.models import Packing, PackingDetalle
+
+        packing = Packing.objects.create(
+            folio=folio, empresa=self.empresa, sucursal=self.sucursal, pedido=picking.pedido, picking=picking,
+            operador=self.usuario, usuario=self.usuario, estado=estado, **campos,
+        )
+        detalles = [
+            PackingDetalle.objects.create(
+                packing=packing, picking_detalle=linea, cantidad_empacada=cantidad,
+                estado=extra[0] if extra else "PENDIENTE",
+            )
+            for linea, cantidad, *extra in renglones
+        ]
+        return packing, detalles
+
+    def _crear_despacho(self, packing, *detalles, estado="ACTIVO"):
+        from wms.models import Despacho, DespachoDetalle
+
+        despacho = Despacho.objects.create(packing=packing, usuario=self.usuario, estado=estado)
+        for detalle in detalles:
+            DespachoDetalle.objects.create(despacho=despacho, packing_detalle=detalle)
+        return despacho
+
+    def _pedido_copia(self, folio, **campos):
+        """Otro pedido con los datos de ``self.pedido``; ``campos`` sin pasar por ``save()``."""
+        from ventas.models import Pedido
+
+        pedido = Pedido.objects.get(pk=self.pedido.pk)
+        pedido.pk, pedido.folio = None, folio
+        pedido._state.adding = True
+        pedido.save()
+        Pedido.objects.filter(pk=pedido.pk).update(**{"estatus": 3, "activo": True, **campos})
+        return Pedido.objects.get(pk=pedido.pk)
+
+    def _get_ok(self, url, user=None, **params):
+        resp = _api_de(user or self.usuario).get(url, params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    def _consultas(self, url, user=None, **params):
+        """Consultas de un GET con un usuario recién leído (sin relaciones en caché)."""
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        api = _api_de(Usuario.objects.get(pk=(user or self.usuario).pk))
+        with CaptureQueriesContext(connection) as ctx:
+            resp = api.get(url, params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return len(ctx)
+
+
+class ExclusionesOnboardingEC987Tests(_OnboardingsEC987Fixture):
+    """Qué pickings ofrece el onboarding de packing y qué packings el de despacho, caso
+    por caso. Escritas antes de pasar las exclusiones a SQL: no cambian con el refactor.
+
+    Que se ofrezcan documentos sin renglones vivos o de pedidos cancelados (el alta los
+    rechaza) es la regla de hoy, no la deseada: aquí sólo se conserva."""
+
+    def _assert_candidatos(self, recurso, lista, casos):
+        """``casos``: ``{nombre: (documento, ¿se ofrece?)}``. La lista y el documento
+        pedido por id siguen la misma exclusión."""
+        url = f"/api/v1/wms/{recurso}/onboarding/"
+        param = {"pickings": "picking", "packings": "packing"}[lista]
+        mensaje = {"picking": "Picking no encontrado o sin acceso.",
+                   "packing": "Packing no encontrado o sin acceso."}[param]
+        ofrecidos = {fila["id"] for fila in self._get_ok(url)[lista]}
+        for nombre, (documento, se_ofrece) in casos.items():
+            with self.subTest(caso=nombre):
+                self.assertEqual(documento.pk in ofrecidos, se_ofrece)
+                resp = self.api.get(url, {param: documento.pk})
+                if se_ofrece:
+                    self.assertEqual(resp.status_code, 200, resp.content)
+                    self.assertEqual(resp.json()[param]["id"], documento.pk)
+                else:
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(resp.json(), {param: mensaje})
+
+    # ── packing ───────────────────────────────────────────────────────
+    def test_packing_totales_por_picking(self):
+        casos = {"sin empacar": (self.picking, True)}
+
+        picking, (a, b) = self._crear_picking("PARCIAL", 2, 2)
+        self._crear_packing("K1", picking, (a, 1), (a, 1), (b, 1))
+        casos["parcial, varios empaques del mismo renglón"] = (picking, True)
+
+        picking, (a, b) = self._crear_picking("COMPLETO", 2, 2)
+        self._crear_packing("K2", picking, (a, 1), (b, 1))
+        self._crear_packing("K3", picking, (a, 1), (b, 1))
+        casos["completo en dos packings"] = (picking, False)
+
+        picking, (a, _) = self._crear_picking("TOTAL", 2, 2)
+        self._crear_packing("K4", picking, (a, 4))
+        casos["el total cubre aunque un renglón no"] = (picking, False)
+
+        picking, (a,) = self._crear_picking("DE-MAS", 2)
+        self._crear_packing("K5", picking, (a, 3))
+        casos["empacado de más"] = (picking, False)
+
+        picking, (a,) = self._crear_picking("DECIMAL", Decimal("2.0001"))
+        self._crear_packing("K6", picking, (a, 2))
+        casos["falta una fracción"] = (picking, True)
+        self._assert_candidatos("packings", "pickings", casos)
+
+    def test_packing_lo_cancelado_no_cuenta(self):
+        casos = {}
+
+        picking, (a, _) = self._crear_picking("R-CANC", 2, (5, "CANCELADA"))
+        self._crear_packing("K1", picking, (a, 2))
+        casos["completo sin su renglón cancelado"] = (picking, False)
+
+        picking, (_, cancelada) = self._crear_picking("E-R-CANC", 2, (5, "CANCELADA"))
+        self._crear_packing("K2", picking, (cancelada, 5))
+        casos["lo empacado del renglón cancelado no cuenta"] = (picking, True)
+
+        picking, (a,) = self._crear_picking("PD-CANC", 2)
+        self._crear_packing("K3", picking, (a, 2, "CANCELADO"))
+        casos["renglón de packing cancelado"] = (picking, True)
+
+        picking, (a,) = self._crear_picking("K-CANC", 2)
+        self._crear_packing("K4", picking, (a, 2), estado="CANCELADO")
+        casos["packing cancelado"] = (picking, True)
+
+        picking, (a,) = self._crear_picking("K-CANC-Y-VIVO", 2)
+        self._crear_packing("K5", picking, (a, 2), estado="CANCELADO")
+        self._crear_packing("K6", picking, (a, 2))
+        casos["cancelado y vuelto a empacar"] = (picking, False)
+        self._assert_candidatos("packings", "pickings", casos)
+
+    def test_packing_sin_renglones_vivos_o_con_surtido_cero_se_ofrece(self):
+        casos = {"sin renglones": (self._crear_picking("VACIO")[0], True)}
+
+        picking, (cancelada,) = self._crear_picking("SOLO-CANC", (3, "CANCELADA"))
+        self._crear_packing("K1", picking, (cancelada, 3))
+        casos["sólo renglones cancelados"] = (picking, True)
+
+        casos["surtido 0"] = (self._crear_picking("CERO", 0)[0], True)
+
+        picking, (a,) = self._crear_picking("CERO-EMPACADO", 0)
+        self._crear_packing("K2", picking, (a, 1))
+        casos["surtido 0 con empaque"] = (picking, True)
+        self._assert_candidatos("packings", "pickings", casos)
+
+    def test_packing_estado_pedido_y_ubicacion(self):
+        from wms.models import Picking, Transferencia
+
+        def tr(folio, estado):
+            return Transferencia.objects.create(
+                empresa=self.empresa, sucursal=self.sucursal, almacen_origen=self.origen,
+                almacen_destino=self.destino, folio=folio, usuario=self.usuario, status=estado,
+            )
+
+        estados = Transferencia.TransferenciaStatus
+        pendiente = next(e for e in estados.values if e != estados.COMPLETADA)
+        hacia_apartados = {"almacen": self.origen, "almacen_destino": self.destino}
+        casos = {
+            "cancelado": (self._crear_picking("CANC", 1, estado=Picking.Estado.CANCELADO)[0], False),
+            "pedido retenido": (
+                self._crear_picking("RET", 1, pedido=self._pedido_copia("P-RET", retenido=True))[0], False),
+            "pedido cancelado": (
+                self._crear_picking("PCANC", 1, pedido=self._pedido_copia("P-CANC", estatus=self.pedido.ESTATUS_CANCELADO))[0],
+                True),
+            "pedido dado de baja": (
+                self._crear_picking("PBAJA", 1, pedido=self._pedido_copia("P-BAJA", activo=False))[0], True),
+            "fuera de APARTADOS": (self._crear_picking("FUERA", 1, almacen=self.otro)[0], False),
+            "TR completada": (
+                self._crear_picking("TR-OK", 1, transferencia=tr("TR-1", estados.COMPLETADA), **hacia_apartados)[0], True),
+            "TR sin completar": (
+                self._crear_picking("TR-PEND", 1, transferencia=tr("TR-2", pendiente), **hacia_apartados)[0], False),
+            "TR sin estatus": (
+                self._crear_picking("TR-NULL", 1, transferencia=tr("TR-3", None), **hacia_apartados)[0], False),
+            "destino sin TR": (self._crear_picking("SIN-TR", 1, **hacia_apartados)[0], False),
+        }
+        self._assert_candidatos("packings", "pickings", casos)
+
+    # ── despacho ──────────────────────────────────────────────────────
+    def test_despacho_todos_los_renglones_vivos(self):
+        _, (a, b) = self._crear_picking("BASE", 5, 5)
+        picking = a.picking
+        casos = {"sin despachar": (self._crear_packing("K0", picking, (a, 1))[0], True)}
+
+        packing, (x, _) = self._crear_packing("K1", picking, (a, 1), (b, 1))
+        self._crear_despacho(packing, x)
+        casos["falta un renglón"] = (packing, True)
+
+        packing, (x, y) = self._crear_packing("K2", picking, (a, 1), (b, 1))
+        self._crear_despacho(packing, x)
+        self._crear_despacho(packing, y)
+        casos["completo en dos despachos"] = (packing, False)
+
+        packing, (x, _) = self._crear_packing("K3", picking, (a, 1), (b, 1, "CANCELADO"))
+        self._crear_despacho(packing, x)
+        casos["completo sin su renglón cancelado"] = (packing, False)
+
+        packing, (_, cancelado) = self._crear_packing("K4", picking, (a, 1), (b, 1, "CANCELADO"))
+        self._crear_despacho(packing, cancelado)
+        casos["sólo se despachó el renglón cancelado"] = (packing, True)
+
+        packing, (x,) = self._crear_packing("K5", picking, (a, 0))
+        self._crear_despacho(packing, x)
+        casos["la cantidad no importa"] = (packing, False)
+        self._assert_candidatos("despachos", "packings", casos)
+
+    def test_despacho_cancelado_libera_sus_renglones(self):
+        _, (a, b) = self._crear_picking("BASE", 5, 5)
+        picking = a.picking
+        casos = {}
+
+        packing, (x,) = self._crear_packing("K1", picking, (a, 1))
+        self._crear_despacho(packing, x, estado="CANCELADO")
+        casos["despacho cancelado"] = (packing, True)
+
+        packing, (x,) = self._crear_packing("K2", picking, (a, 1))
+        self._crear_despacho(packing, x, estado="CANCELADO")
+        self._crear_despacho(packing, x)
+        casos["cancelado y vuelto a despachar"] = (packing, False)
+
+        packing, (x, y) = self._crear_packing("K3", picking, (a, 1), (b, 1))
+        self._crear_despacho(packing, x)
+        self._crear_despacho(packing, y, estado="CANCELADO")
+        casos["uno activo y otro cancelado"] = (packing, True)
+        self._assert_candidatos("despachos", "packings", casos)
+
+    def test_despacho_sin_renglones_vivos_estado_y_pedido(self):
+        from wms.models import Picking
+
+        picking, (a, linea_cancelada) = self._crear_picking("BASE", 5, (5, "CANCELADA"))
+        packing, (cancelado,) = self._crear_packing("K1", picking, (a, 1, "CANCELADO"))
+        self._crear_despacho(packing, cancelado)
+        casos = {
+            "sin renglones": (self._crear_packing("K0", picking)[0], True),
+            "sólo renglones cancelados": (packing, True),
+            "cancelado": (self._crear_packing("K2", picking, (a, 1), estado="CANCELADO")[0], False),
+            "renglón de picking cancelado": (self._crear_packing("K3", picking, (linea_cancelada, 1))[0], True),
+        }
+        for nombre, campos, se_ofrece in (
+            ("pedido retenido", {"retenido": True}, False),
+            ("pedido cancelado", {"estatus": self.pedido.ESTATUS_CANCELADO}, True),
+            ("pedido dado de baja", {"activo": False}, True),
+        ):
+            otro, (linea,) = self._crear_picking(nombre, 1, pedido=self._pedido_copia(nombre, **campos))
+            casos[nombre] = (self._crear_packing(f"K-{nombre}", otro, (linea, 1))[0], se_ofrece)
+        otro, (linea,) = self._crear_picking("PK-CANC", 1, estado=Picking.Estado.CANCELADO)
+        casos["picking cancelado"] = (self._crear_packing("K-PK-CANC", otro, (linea, 1))[0], True)
+        self._assert_candidatos("despachos", "packings", casos)
+
+    # ── consultas ─────────────────────────────────────────────────────
+    def test_las_consultas_no_crecen_con_el_historial(self):
+        pendiente, _ = self._crear_packing("K-PEND", self.picking, (self.linea_m, 1))
+        casos = (
+            # (url, parámetros, máximo: lo que costaba antes del refactor)
+            (f"{self.PICKINGS}onboarding/", {}, 8),
+            (f"{self.PICKINGS}onboarding/", {"almacen_origen": self.origen.pk}, 9),
+            (f"{self.PACKINGS}onboarding/", {}, 5),
+            (f"{self.PACKINGS}onboarding/", {"picking": self.picking.pk}, 10),
+            (f"{self.DESPACHOS}onboarding/", {}, 6),
+            (f"{self.DESPACHOS}onboarding/", {"packing": pendiente.pk}, 15),
+        )
+        antes = [self._consultas(url, **params) for url, params, _ in casos]
+        for n in range(5):
+            picking, (a,) = self._crear_picking(f"H-{n}", 1)
+            packing, (x,) = self._crear_packing(f"HK-{n}", picking, (a, 1))
+            self._crear_despacho(packing, x)
+            self._crear_picking(f"C-{n}", 1)
+            self._crear_packing(f"CK-{n}", self.picking, (self.linea_g, 0))
+        for (url, params, maximo), previas in zip(casos, antes):
+            with self.subTest(url=url, params=params):
+                self.assertEqual(self._consultas(url, **params), previas)
+                self.assertLessEqual(previas, maximo)
