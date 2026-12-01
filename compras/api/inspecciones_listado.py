@@ -254,11 +254,25 @@ def filtrar(qs, filtros, excepto=None):
 # --- filtros/ y resumen/ ---------------------------------------------------------
 
 
+# Con más palabras, ``filtros/`` busca una vez y reutiliza los ids: repetir la búsqueda
+# en sus 5 consultas pasaba de 2 s. Con pocas no compensa otro viaje a la BD.
+PALABRAS_SIN_FIJAR = 3
+
+
+def _fijar_busqueda(request, qs):
+    if not empresa_ids_lectura(request.user):
+        return qs
+    if len(BusquedaInspeccionesFilter().get_search_terms(request)) <= PALABRAS_SIN_FIJAR:
+        return qs
+    return CalidadInspeccion.objects.filter(pk__in=list(qs.values_list("pk", flat=True)))
+
+
 def catalogos_filtros(request, qs):
     """Valores presentes en ``qs`` (alcance, ``devolucion_pendiente`` y ``search``), una
-    consulta por lista. Cada lista aplica todos los filtros menos el suyo."""
+    consulta por lista (y una más si ``search`` es largo). Cada lista aplica todos los
+    filtros menos el suyo."""
     filtros = leer_filtros(request)
-    qs = qs.prefetch_related(None).select_related(None).order_by()
+    qs = _fijar_busqueda(request, qs.prefetch_related(None).select_related(None).order_by())
 
     def distintos(filtro, *campos):
         return filtrar(qs, filtros, excepto=filtro).values_list(*campos).distinct()
