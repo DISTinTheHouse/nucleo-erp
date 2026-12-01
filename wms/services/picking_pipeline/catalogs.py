@@ -1,4 +1,4 @@
-from django.db.models import Sum
+from django.db.models import Exists, OuterRef, Q, Sum
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
@@ -249,7 +249,8 @@ def pedidos_visibles(empresa, es_staff, sucursal_ids):
 def almacenes_visibles(empresa, es_staff, sucursal_ids):
     """Almacenes del usuario: los catálogos y el origen y destino pedidos por id."""
     # ``codigo`` se repite entre sucursales: ``pk`` desempata para que el corte sea estable.
-    almacenes_qs = Almacen.objects.filter(empresa=empresa).order_by("codigo", "pk")
+    # #1539: solo ``ACTIVO``, lo único que acepta el alta.
+    almacenes_qs = Almacen.objects.filter(empresa=empresa, estatus=ALMACEN_ACTIVO).order_by("codigo", "pk")
     return almacenes_qs if es_staff else almacenes_qs.filter(sucursal_id__in=sucursal_ids)
 
 
@@ -285,9 +286,8 @@ def _catalogo_almacenes(almacenes_qs):
             subconjunto = [_fila_almacen(a) for a in filas_con_flag]
         else:
             subconjunto, recortado = [a for a in primeros if a[flag]], False
-        # Fallback seguro: si ninguno tiene prendido el flag, el catálogo completo
-        # para no bloquear al operador (recortado si el catálogo lo está).
-        return (subconjunto, recortado) if subconjunto else (list(primeros), truncado)
+        # #1539: sin respaldo al catálogo completo; el alta rechazaría esos almacenes.
+        return subconjunto, recortado
 
     origen, origen_truncado = con("permite_salida")
     destino, destino_truncado = con("permite_entrada")
@@ -336,7 +336,11 @@ def cargar_catalogos(user, empresa, es_staff, sucursal_ids, pedido_qs, almacenes
         .only("id", "first_name", "last_name", "email")
     )
     if not es_staff:
-        operadores_qs = operadores_qs.filter(sucursal_default_id__in=sucursal_ids)
+        # #1539: como ``sucursales_permitidas()``: la sucursal por omisión o el M2M.
+        por_m2m = user.__class__.sucursales.through.objects.filter(
+            usuario_id=OuterRef("pk"), sucursal_id__in=sucursal_ids
+        )
+        operadores_qs = operadores_qs.filter(Q(sucursal_default_id__in=sucursal_ids) | Exists(por_m2m))
     operadores, operadores_truncado = recortar(operadores_qs, LIMITE_CATALOGO)
 
     payload = {

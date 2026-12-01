@@ -2891,6 +2891,25 @@ class DocumentosWmsLineasVarianteTests(TestCase):
             esperado = {k: v for k, v in esperado.items() if k not in sin_campos_de_packing}
             self.assertEqual({k: linea[k] for k in esperado}, esperado)
 
+    def test_onboarding_de_despacho_con_muestra_igual_que_packing(self):
+        """#1544: el onboarding arma su respuesta aparte del serializer del detalle."""
+        from wms.models import Packing
+        from wms.services.despacho_service import DespachoService
+
+        with patch.object(DespachoService, "packings_candidatos", lambda user: Packing.objects.all()):
+            resp = _api_de(self.d["usuario"]).get(
+                "/api/v1/wms/despachos/onboarding/", {"packing": self.d["packing"].pk})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        catalogo, muestra = resp.json()["despacho_detalle"]
+        d = self.d
+        self.assertEqual(
+            {k: muestra[k] for k in ("producto_nombre", "sku_muestra", "talla", "talla_nombre", "color", "color_nombre")},
+            {"producto_nombre": d["muestra"].nombre, "sku_muestra": d["muestra"].sku, "talla": d["talla_muestra"].pk,
+             "talla_nombre": d["talla_muestra"].nombre, "color": d["color_muestra"].pk,
+             "color_nombre": d["color_muestra"].nombre},
+        )
+        self.assertEqual((catalogo["talla"], catalogo["sku_muestra"]), (d["talla"].pk, None))
+
     def test_los_listados_de_picking_y_packing_traen_los_mismos_campos(self):
         api = _api_de(self.d["usuario"])
         (picking,) = api.get("/api/v1/wms/pickings/").json()
@@ -7859,18 +7878,19 @@ class ExclusionesOnboardingEC987Tests(_OnboardingsEC987Fixture):
         casos["cancelado y vuelto a empacar"] = (picking, False)
         self._assert_candidatos("packings", "pickings", casos)
 
-    def test_packing_sin_renglones_vivos_o_con_surtido_cero_se_ofrece(self):
-        casos = {"sin renglones": (self._crear_picking("VACIO")[0], True)}
+    def test_packing_sin_renglones_vivos_o_con_surtido_cero_no_se_ofrece(self):
+        """#1538: no hay nada que empacar."""
+        casos = {"sin renglones": (self._crear_picking("VACIO")[0], False)}
 
         picking, (cancelada,) = self._crear_picking("SOLO-CANC", (3, "CANCELADA"))
         self._crear_packing("K1", picking, (cancelada, 3))
-        casos["sólo renglones cancelados"] = (picking, True)
+        casos["sólo renglones cancelados"] = (picking, False)
 
-        casos["surtido 0"] = (self._crear_picking("CERO", 0)[0], True)
+        casos["surtido 0"] = (self._crear_picking("CERO", 0)[0], False)
 
         picking, (a,) = self._crear_picking("CERO-EMPACADO", 0)
         self._crear_packing("K2", picking, (a, 1))
-        casos["surtido 0 con empaque"] = (picking, True)
+        casos["surtido 0 con empaque"] = (picking, False)
         self._assert_candidatos("packings", "pickings", casos)
 
     def test_packing_estado_pedido_y_ubicacion(self):
@@ -7891,9 +7911,9 @@ class ExclusionesOnboardingEC987Tests(_OnboardingsEC987Fixture):
                 self._crear_picking("RET", 1, pedido=self._pedido_copia("P-RET", retenido=True))[0], False),
             "pedido cancelado": (
                 self._crear_picking("PCANC", 1, pedido=self._pedido_copia("P-CANC", estatus=self.pedido.ESTATUS_CANCELADO))[0],
-                True),
+                False),  # #1538
             "pedido dado de baja": (
-                self._crear_picking("PBAJA", 1, pedido=self._pedido_copia("P-BAJA", activo=False))[0], True),
+                self._crear_picking("PBAJA", 1, pedido=self._pedido_copia("P-BAJA", activo=False))[0], False),
             "fuera de APARTADOS": (self._crear_picking("FUERA", 1, almacen=self.otro)[0], False),
             "TR completada": (
                 self._crear_picking("TR-OK", 1, transferencia=tr("TR-1", estados.COMPLETADA), **hacia_apartados)[0], True),
@@ -7960,15 +7980,16 @@ class ExclusionesOnboardingEC987Tests(_OnboardingsEC987Fixture):
         packing, (cancelado,) = self._crear_packing("K1", picking, (a, 1, "CANCELADO"))
         self._crear_despacho(packing, cancelado)
         casos = {
-            "sin renglones": (self._crear_packing("K0", picking)[0], True),
-            "sólo renglones cancelados": (packing, True),
+            # #1538: sin renglones vivos no hay nada que despachar.
+            "sin renglones": (self._crear_packing("K0", picking)[0], False),
+            "sólo renglones cancelados": (packing, False),
             "cancelado": (self._crear_packing("K2", picking, (a, 1), estado="CANCELADO")[0], False),
             "renglón de picking cancelado": (self._crear_packing("K3", picking, (linea_cancelada, 1))[0], True),
         }
         for nombre, campos, se_ofrece in (
             ("pedido retenido", {"retenido": True}, False),
-            ("pedido cancelado", {"estatus": self.pedido.ESTATUS_CANCELADO}, True),
-            ("pedido dado de baja", {"activo": False}, True),
+            ("pedido cancelado", {"estatus": self.pedido.ESTATUS_CANCELADO}, False),
+            ("pedido dado de baja", {"activo": False}, False),
         ):
             otro, (linea,) = self._crear_picking(nombre, 1, pedido=self._pedido_copia(nombre, **campos))
             casos[nombre] = (self._crear_packing(f"K-{nombre}", otro, (linea, 1))[0], se_ofrece)
@@ -8261,18 +8282,40 @@ class TopesOnboardingPickingEC987Tests(_OnboardingsEC987Fixture):
             VistaDetalleOnboardingEC987Tests.DETALLE_PICKING,
         )
 
-    def test_sin_flags_se_ofrece_el_catalogo_completo(self):
-        """El respaldo de siempre, con y sin recorte."""
+    def test_sin_flags_origen_y_destino_vacios(self):
+        """#1539: sin respaldo al catálogo completo; el alta rechazaría esos almacenes."""
         from inventarios.models import Almacen
 
         Almacen.objects.filter(empresa=self.empresa).update(permite_salida=False, permite_entrada=False)
-        for limite, truncado in ((3, False), (2, True)):
+        for limite in (3, 2):
             with self.subTest(limite=limite):
                 datos = self._onboarding(limite)
-                self.assertEqual(datos["almacenes_origen"], datos["almacenes"])
-                self.assertEqual(datos["almacenes_destino"], datos["almacenes"])
-                for clave in ("almacenes", "almacenes_origen", "almacenes_destino"):
-                    self.assertIs(datos[f"{clave}_truncado"], truncado)
+                for clave in ("almacenes_origen", "almacenes_destino"):
+                    self.assertEqual(datos[clave], [])
+                    self.assertIs(datos[f"{clave}_truncado"], False)
+
+    def test_operadores_con_la_sucursal_por_m2m(self):
+        """#1539: como ``sucursales_permitidas()``: ``sucursal_default`` o el M2M."""
+        norte = Sucursal.objects.create(empresa=self.empresa, codigo="NTE-1539", nombre="Norte")
+        por_m2m = Usuario.objects.create(
+            username="ec1539-m2m", email="ec1539-m2m@x.test", empresa=self.empresa, sucursal_default=norte)
+        por_m2m.sucursales.add(self.sucursal)
+        fuera = Usuario.objects.create(
+            username="ec1539-fuera", email="ec1539-fuera@x.test", empresa=self.empresa, sucursal_default=norte)
+        normal = _usuario_wms(self.empresa, self.sucursal, "ec1539-normal", "C-WMS-PICKING")
+        ids = [o["id"] for o in self._onboarding(100, normal)["operadores"]]
+        self.assertIn(por_m2m.pk, ids)
+        self.assertNotIn(fuera.pk, ids)
+
+    def test_almacen_inactivo_no_se_ofrece(self):
+        """#1539: solo ``ACTIVO``, como el alta."""
+        from inventarios.models import Almacen
+
+        inactivo = Almacen.objects.filter(empresa=self.empresa).order_by("codigo", "pk").first()
+        Almacen.objects.filter(pk=inactivo.pk).update(estatus="INACTIVO")
+        datos = self._onboarding(100)
+        for clave in ("almacenes", "almacenes_origen", "almacenes_destino"):
+            self.assertNotIn(inactivo.pk, [a["id"] for a in datos[clave]])
 
     def test_origen_y_destino_conservan_el_alcance_con_recorte(self):
         from inventarios.models import Almacen

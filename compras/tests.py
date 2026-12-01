@@ -7730,6 +7730,22 @@ class OnboardingRecepcionesEC987Tests(TestCase):
                 transaction.savepoint_rollback(sid)
 
     # ── avisos de recorte ─────────────────────────────────────────────
+    def test_oc_sin_nada_por_recibir_no_ocupa_lugar(self):
+        """#1540: las OC se filtran por pendiente antes del tope, como las OP."""
+        vacia = OrdenCompra.objects.get(pk=self.oc.pk)
+        vacia.pk, vacia.folio, vacia._state.adding = None, "OC-VACIA", True
+        vacia.save()
+        recibida = OrdenCompra.objects.get(pk=self.oc.pk)
+        recibida.pk, recibida.folio, recibida._state.adding = None, "OC-CERO", True
+        recibida.save()
+        for renglon in OrdenCompraDetalle.objects.filter(orden_compra=self.oc):
+            renglon.pk, renglon.orden_compra, renglon.cantidad, renglon._state.adding = None, recibida, 0, True
+            renglon.save()
+        with mock.patch("compras.api.views.TOPE_ORDENES_ONBOARDING", 1):
+            busqueda = self._get()["busqueda"]
+        self.assertEqual([oc["id"] for oc in busqueda["ordenes_compra"]], [self.oc.pk])
+        self.assertIs(busqueda["ordenes_compra_truncado"], False)
+
     def test_truncado_solo_si_quedaron_filas_fuera(self):
         def banderas(**params):
             busqueda = self._get(**params)["busqueda"]
@@ -7745,15 +7761,20 @@ class OnboardingRecepcionesEC987Tests(TestCase):
         ):
             self.assertEqual(banderas(), ((1, False), (1, False), (1, False)))
             self._op("OTRA-OP", 1)
-            self.assertEqual(banderas(), ((1, False), (1, True), (1, False)))
+            # La OP de la SM viene aunque pase del tope (#1543).
+            self.assertEqual(banderas(), ((1, False), (2, True), (1, False)))
             self._sm("SM-B", (self.op_detalle, 1))
-            self.assertEqual(banderas(), ((1, False), (1, True), (1, True)))
+            self.assertEqual(banderas(), ((1, False), (2, True), (1, True)))
+            renglones = list(OrdenCompraDetalle.objects.filter(orden_compra=self.oc))
             otra = OrdenCompra.objects.get(pk=self.oc.pk)
             otra.pk, otra.folio, otra._state.adding = None, "OC-OTRA", True
             otra.save()
-            self.assertEqual(banderas(), ((1, True), (1, True), (1, True)))
+            for renglon in renglones:  # con algo por recibir (#1540)
+                renglon.pk, renglon.orden_compra, renglon._state.adding = None, otra, True
+                renglon.save()
+            self.assertEqual(banderas(), ((1, True), (2, True), (1, True)))
             # ``q`` acota OC y OP antes del tope; las SM no tienen búsqueda.
-            self.assertEqual(banderas(q="OTRA"), ((1, False), (1, False), (1, True)))
+            self.assertEqual(banderas(q="OTRA"), ((1, False), (2, False), (1, True)))
             # En la vista ligera no hay SM que recortar.
             self.assertEqual(banderas(vista="lista"), ((1, True), (1, True), (0, False)))
 

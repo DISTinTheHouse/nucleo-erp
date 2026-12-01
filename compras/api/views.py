@@ -111,7 +111,7 @@ from nucleo.models import Moneda, SerieFolio, Sucursal
 from ventas.models import Pedido
 from produccion.models import OrdenProduccion, OrdenProduccionDetalle, SalidaMaquila
 from compras.services.maquila import (
-    CENTAVO, ESTATUS_OP_RECIBIBLES, apartado_en_maquila, facturar_maquila, marcar_recibida, op_por_recibir,
+    CENTAVO, ESTATUS_OP_RECIBIBLES, apartado_en_maquila, facturar_maquila, marcar_recibida, oc_por_recibir, op_por_recibir,
     origen_sm,
     renglones_sm_servicio, pendiente_de_sm, pendiente_por_renglon_sm, recibido_sm_subquery,
 )
@@ -2436,6 +2436,8 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                 empresa=empresa,
                 estatus__in=self.ESTATUS_OC_RECIBIBLES,
             )
+            # #1540: con algo por recibir, antes del tope, como las OP (EC-987).
+            .filter(oc_por_recibir())
             .select_related("proveedor", "sucursal")
             .order_by("-updated_at", "-id")
         )
@@ -2546,6 +2548,7 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
             .select_related("pedido", "sucursal")
             .order_by("-fecha_inicio", "-op_id")
         )
+        op_qs_sin_q = op_qs
         if oc_q:
             # ``Exists`` y no un join a los renglones con ``distinct()``: el join repetía la
             # OP por renglón y ``op_por_recibir()`` se evaluaba en cada copia (EC-987).
@@ -2562,6 +2565,12 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
 
         ordenes_produccion = []
         ops_limitadas, ops_truncado = recortar(op_qs, TOPE_ORDENES_ONBOARDING)
+        salidas_maquila, salidas_truncado = ([], False) if solo_lista else _sm_pendientes(request)
+        # #1543: la OP de cada SM devuelta viene siempre, aunque pase del tope o de ``q``;
+        # el front abre la SM con los renglones de su OP.
+        faltantes = {sm["op_id"] for sm in salidas_maquila if sm["op_id"]} - {op.pk for op in ops_limitadas}
+        if faltantes:
+            ops_limitadas = [*ops_limitadas, *op_qs_sin_q.filter(pk__in=faltantes)]
         op_detalles_map = {}
         op_ids = [] if solo_lista else [op.pk for op in ops_limitadas]
         if op_ids:
@@ -2690,8 +2699,6 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
             series_qs.order_by("sucursal_id", "serie", "tipo_documento")
             .values("id_serie_folio", "tipo_documento", "serie", "sucursal_id")
         )
-
-        salidas_maquila, salidas_truncado = ([], False) if solo_lista else _sm_pendientes(request)
 
         return {
             "user": {"id": getattr(user, "pk", None), "email": getattr(user, "email", None)},
