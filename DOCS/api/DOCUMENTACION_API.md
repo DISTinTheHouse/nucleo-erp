@@ -2996,6 +2996,11 @@ Seguimiento **informativo** de la OC: la fecha en que compras supo que llegó la
 - **Query Params (opcionales)**:
   - `orden_compra_id`: si se envía, `busqueda.ordenes_compra[]` trae solo esa orden (si es recibible); no es entero → `400`.
   - `tipo_compra`: `MP` (folio OC) o `PT` (folio O, producto terminado). Omitirlo devuelve ambas; otro valor es `400`. En `GET /recepciones/{id}/` no aplica.
+  - `q`: busca OC y OP (no SM), antes del tope.
+  - `almacen_id`: sus ubicaciones. Un valor no numérico o `<= 0` es `400 {"almacen_id": "Debe ser un id numérico mayor a 0."}` (EC-987).
+  - `vista=lista` (EC-987): las mismas OC y OP, sin `detalle`, y `salidas_maquila: []` sin consultarlas. Sirve para elegir la orden. Nueva Recepción usa la vista completa. Otro valor se ignora.
+- **Topes (EC-987)**: hasta 50 OC, 50 OP y 200 SM. `busqueda.ordenes_compra_truncado`, `ordenes_produccion_truncado` y `salidas_maquila_truncado` son `true` si quedaron filas fuera. Con `vista=lista`, el de SM siempre es `false`.
+- **Qué OP salen**: las que tienen algo por recibir, directo o con una SM. Se filtran en la consulta, **antes** del tope (EC-987). Las OC no se filtran por pendiente (#1540).
 - **Listado `GET /api/v1/compras/recepciones/`**: cada fila trae el folio del origen, `orden_compra_folio` (`null` si es de OP o si la OC no tiene folio) y `op_folio` (`OrdenProduccion.folio_op`; `null` si es de OC). Ambas llaves vienen siempre (EC-879). Sin consultas extra.
 - **Búsqueda, filtros y conteos del listado (EC-1017)**. Solo en el listado (no afectan el detalle), se combinan con los demás y no repiten filas ni alteran `count`. Vacíos cuentan como ausentes; inválidos → `400 {"<parámetro>": "..."}`. Sin empresa, lista vacía sin `400`.
   - `?tipo_origen=OC|OP|SM`: origen de la recepción; `SM` también incluye las de OP recibidas con salida a maquila. Como los demás, solo en el listado: el detalle y `cancelar/` lo ignoran (antes respondían `404` si no coincidía, #1536).
@@ -3044,6 +3049,7 @@ Seguimiento **informativo** de la OC: la fecha en que compras supo que llegó la
           ]
         }
       ],
+      "ordenes_compra_truncado": false,
       "ordenes_produccion": [
         {
           "id": 88,
@@ -3061,7 +3067,10 @@ Seguimiento **informativo** de la OC: la fecha en que compras supo que llegó la
             }
           ]
         }
-      ]
+      ],
+      "ordenes_produccion_truncado": false,
+      "salidas_maquila": [],
+      "salidas_maquila_truncado": false
     }
   }
   ```
@@ -3336,7 +3345,7 @@ Conteo RFID previo a la recepción formal (OC u OP).
 
 **0) Candidatos** — `GET /api/v1/compras/recepcion-rfid-encuadres/onboarding/`
 
-Mismo payload que `recepciones/onboarding/` (reusa la lógica, no la duplica): `busqueda.ordenes_compra[]` / `busqueda.ordenes_produccion[]` (ya filtradas a las que tienen algo pendiente) y `catalogos.almacenes[]`. Úsalo para llenar el formulario de "crear encuadre" — solo tiene sentido levantar un encuadre sobre una OC/OP que todavía le falta recibir algo.
+Mismo payload y parámetros que `recepciones/onboarding/` (reusa la lógica, no la duplica): `busqueda.ordenes_compra[]`, `busqueda.ordenes_produccion[]` y `catalogos.almacenes[]`. Las OP ya vienen filtradas a las que tienen algo pendiente; las OC no (#1540). Úsalo con **`?vista=lista`** (EC-987) para llenar el formulario de "crear encuadre": no necesita `detalle` ni SM. Solo tiene sentido levantar un encuadre sobre una OC/OP a la que todavía le falta recibir algo.
 
 **1) Crear encuadre** — `POST /api/v1/compras/recepcion-rfid-encuadres/`
 
@@ -6048,6 +6057,8 @@ Para que producción vea qué pedidos traen muestras/renglones sin SKU de catál
 ### 1) Onboarding de Picking
 
 - **Endpoint**: `GET /api/v1/wms/pickings/onboarding/`
+- **Permiso (EC-987)**: `C-WMS-PICKING`, el código de "Nuevo surtido" en el frontend, también en `HEAD`. Superusuario y admin de empresa pasan siempre; sin el código → `403 {"detail": "No tienes permiso para esta acción (C-WMS-PICKING)."}`. `R-WMS-PICKING` no basta.
+- **Paso 2 sin catálogos (EC-987)**: con `?pedido=` y `vista=detalle`, la respuesta trae solo `almacen_origen`, `almacen_destino`, `header`, `pedido` y `picking_detalle`. No trae `pedidos`, `operadores`, `almacenes`, `almacenes_origen`, `almacenes_destino` ni sus `*_truncado`. `almacen_origen` y `almacen_destino` son los pedidos por query param (o la sugerencia si no se mandan), con su `nombre`: para mostrar el destino elegido en el paso 1, manda `almacen_destino`. Sin `?pedido=`, o con otro valor de `vista`, no cambia nada.
 - **Solo pedidos programados**: `pedidos` trae únicamente los que mesa de control ya programó (`PATCH /ventas/pedidos/{id}/programar/`). Un `POST` con un pedido sin programar → `400 {"pedido": "El pedido no está programado; prográmalo antes de surtirlo."}`.
 - **Mismo conjunto que `surtido-pedidos/?por_surtir=1`** (EC-988): `pedidos` sale de la misma expresión (activo, estatus 3 o 4, programado, no retenido y con alguna talla surtible pendiente), aquí con tope `pedidos_limit` (50 por omisión, máximo 500) y `pedidos_truncado`. Para listar sin tope, paginado y con filtros, usar `surtido-pedidos` (ver _WMS - Avance de surtido por pedido_).
 - **Hacia dónde surtir**: cada pedido trae `programaciones: [{destino, cantidad, comentarios, almacen_sugerido}]`, tanto en el listado `pedidos[]` como en `pedido` (con `?pedido=`); para un mismo pedido ambas respuestas traen lo mismo. `almacen_sugerido` es `{id, nombre}` o `null` (ver _Regla de sugerencia de almacenes_ abajo). Front: mostrarlo como pista junto al selector de almacén destino, p. ej. "Programado: APARTADO · 4 pzs → APARTADOS".
@@ -6073,6 +6084,7 @@ Para que producción vea qué pedidos traen muestras/renglones sin SKU de catál
 | (listado)                               | —         | Solo pedidos activos, estatus 3/4, programados y **con algo pendiente por surtir** (talla con producto y cantidad > asignada). El alta (POST) rechaza con 400 un pedido inactivo o fuera de estatus 3/4. |
 | `pedidos_limit`                         | No        | Tope del listado `pedidos` (default 50, máx. 500). La respuesta trae `pedidos_truncado: true` si quedaron pedidos fuera. |
 | `almacen_destino` / `almacen_destino_id` | No        | Preselecciona el almacén destino. Si no se envía: el almacén al que apuntan las programaciones del pedido cuando es uno solo (y no es el origen pedido); si no, `APARTADOS`. |
+| `vista`                                  | No        | `detalle`, con `pedido`: sin los catálogos del paso 1 (EC-987). Otro valor se ignora. |
 
 Un id no numérico o `<= 0` en cualquiera de los tres es `400` con la clave del parámetro; un `almacen_origen`/`almacen_destino` inexistente o fuera de alcance también es `400` (`"Almacén no encontrado o sin acceso."`), igual que `pedido`.
 
@@ -6084,11 +6096,11 @@ Toda sugerencia del GET (`programaciones[].almacen_sugerido`, `almacen_destino` 
 | ----------------------------------- | ----------------------------------------------------------------------------------------------------------- | ----------------------------- |
 | `almacen_sugerido` de `APARTADO`    | Nombre `APARTADOS` (sin distinguir mayúsculas), `ACTIVO`, `permite_entrada=True`.                           | Menor `id`.                   |
 | `almacen_sugerido` de `BORDADO`     | Nombre `BORDADOS` (sin distinguir mayúsculas), `ACTIVO`, `permite_entrada=True`.                            | Menor `id`.                   |
-| `almacen_sugerido` de otro destino  | `EMBARQUE`, `REFLEJANTE` y `CORTE_MANGA` no tienen almacén propio: siempre `null`.                          | —                             |
-| `almacen_destino`                   | El mismo de `APARTADO`.                                                                                     | Menor `id`.                   |
+| `almacen_sugerido` de otro destino  | `EMBARQUE` → `APARTADOS`, `CORTE_MANGA` → `CORTE DE MANGA`, `REFLEJANTE` → `REFLEJANTES`; `ACTIVO`, `permite_entrada=True`. | Menor `id`. |
+| `almacen_destino`                   | El de las programaciones del pedido si es uno solo (y no es el origen pedido); si no, el de `APARTADO`.      | Menor `id`.                   |
 | `almacen_origen`                    | `ACTIVO`, `permite_salida=True`, nunca un almacén llamado `APARTADOS` ni el destino. Sin candidato: `null`. | Menor `id`. |
 
-En el listado, `almacen_sugerido` se resuelve con una sola consulta para todas las sucursales de los pedidos devueltos (hasta 50), no una por pedido. Un `almacen_origen`/`almacen_destino` enviado por query param al que el usuario tiene acceso se devuelve tal cual, sin esta regla; uno sin acceso se ignora y se sugiere.
+En el listado, `almacen_sugerido` se resuelve con una sola consulta para todas las sucursales de los pedidos devueltos (hasta 50), no una por pedido. Un `almacen_origen`/`almacen_destino` enviado por query param al que el usuario tiene acceso se devuelve tal cual, sin esta regla; uno sin acceso es `400`.
 
 **Ejemplo**
 
@@ -6112,7 +6124,10 @@ En el listado, `almacen_sugerido` se resuelve con una sola consulta para todas l
       ]
     }
   ],
+  "pedidos_truncado": false,
   "operadores": [{ "id": 8, "nombre": "Juan Perez" }],
+  "operadores_truncado": false,
+  "almacenes_truncado": false,
   "almacenes": [
     {
       "id": 3,
@@ -6191,6 +6206,8 @@ En el listado, `almacen_sugerido` se resuelve con una sola consulta para todas l
 | `almacenes_destino` | `{id, codigo, nombre, sucursal, tipo_almacen, permite_salida, permite_entrada}` | Úsalo como **datasource del selector DESTINO**. Trae los de `permite_entrada=True`; si ninguno lo tiene, el catálogo completo (ver _Fallback seguro_). No filtra `estatus`. El usuario cambia libremente la sugerencia default de APARTADOS por cualquier otra estación. |
 | `almacenes`         | Catálogo completo (sin filtros). Backward-compat.                               | Úsalo solo si el UI requiere vista completa del catálogo. Para los selectores de origen/destino prefiere los dos de arriba.                                                  |
 
+> **Topes (EC-987)**: `operadores` y cada lista de almacenes traen hasta 100 filas. `operadores_truncado` y `almacenes_truncado` son `true` si quedaron filas fuera. `almacenes_origen` y `almacenes_destino` filtran su flag **antes** del tope: pueden traer almacenes que no caben en `almacenes`. Si `almacenes_truncado` es `false`, ninguna de las tres listas está recortada.
+
 > **Fallback seguro**: Si el catálogo de almacenes **no tiene bien prendidos los flags** `permite_salida` / `permite_entrada` (ej: data vieja sin configurar), ambos subsets `almacenes_origen` / `almacenes_destino` **degeneran al catálogo completo** para no bloquear al operador. El admin debe prender estos flags en el catálogo `Almacen` para obtener el filtro óptimo.
 
 **`header.tracker` — KPIs del pedido (v2)**
@@ -6236,6 +6253,7 @@ Por cada línea/talla se exponen tres booleanos + su JSON config:
 ### 2) Crear Picking desde Onboarding
 
 - **Endpoint**: `POST /api/v1/wms/pickings/onboarding/` (o `POST /api/v1/wms/pickings/`)
+- **Permiso (EC-987)**: `C-WMS-PICKING` en las dos rutas, con la misma regla y el mismo `403` que el onboarding; se revisa antes que el body.
 - **Objetivo (rediseño v2: _Tracker de prendas_)**: crea `Picking` + `PickingDetalle` con su folio y una **transferencia (folio TR)** que mueve las prendas de `almacén origen → almacén destino` (`Existencia` + `MovimientoInventario`), timbrada con la empresa/sucursal del pedido. No crea reservas ni órdenes de producción.
 
 **Qué hace el POST (3 pasos)**
@@ -6500,6 +6518,10 @@ GET /api/v1/wms/surtido-pedidos/?estatus=todos&completo=1&etapa=DESPACHADO
   - líneas `packing_detalle` candidatas
   - cantidad ya empacada históricamente
   - cantidad pendiente por empacar por cada `picking_detalle`
+- Con `picking` y `vista=detalle` (EC-987), la respuesta trae solo `picking` y `packing_detalle`, sin la lista `pickings`. Sin `picking`, o con otro valor de `vista`, no cambia nada.
+- Un id no numérico o `<= 0` es `400 {"picking": "Debe ser un id numérico mayor a 0."}` (EC-987). Un picking que ya no es candidato es `400 {"picking": "Picking no encontrado o sin acceso."}`.
+- `pickings` trae hasta 50. Para buscar entre todos, usa `pickings/selector/` (abajo).
+- **Qué se ofrece**: pickings no cancelados, en APARTADOS, con el pedido sin retener y lo empacado por debajo de lo surtido (totales del picking, sin contar nada cancelado). También salen los que no tienen renglones vivos o tienen surtido 0, y los de pedidos cancelados, aunque el alta los rechaza (#1538).
 
 **Ejemplo**
 
@@ -6565,6 +6587,16 @@ GET /api/v1/wms/surtido-pedidos/?estatus=todos&completo=1&etapa=DESPACHADO
   ]
 }
 ```
+
+### 1.1) Selector de pickings por empacar (EC-987)
+
+- **Endpoint**: `GET /api/v1/wms/pickings/selector/`
+- **Permiso**: `C-WMS-PACKING`, el del alta de packing; sin el código → `403`.
+- **Qué trae**: los mismos candidatos que `packings/onboarding/`, con su alcance, exclusiones y fila, pero sin el tope de 50. Los dos usan la misma función (`PackingService.pickings_candidatos`). El más reciente primero; en empate, el de mayor `id`.
+- **Contrato de los selectores de catálogo (EC-886)**: siempre responde `{count, next, previous, results}`. `limit` es 50 por omisión y 500 como máximo; `limit`, `offset` o `ids` inválidos → `400`.
+- `q`: contiene, sin distinguir mayúsculas, en el folio del picking, el folio del pedido, el cliente, el almacén o el almacén actual.
+- `ids=1,2,3` (máx. 500): solo esos, sin aplicar `q`. A diferencia de EC-886, **no salta las exclusiones**: si un documento ya no es candidato, no sale. Sin `limit`, todos caben en una página.
+- 2 consultas, más la de permisos si no eres superusuario ni admin.
 
 ### 2) Crear Packing desde Onboarding
 
@@ -6809,6 +6841,10 @@ Fila de `vista=lista` (mismos nombres y valores que el detalle, más `piezas`):
   - líneas `despacho_detalle` candidatas
   - bandera `ya_despachado`
   - bandera `disponible_para_despacho`
+- Con `packing` y `vista=detalle` (EC-987), la respuesta no trae la lista `packings`; `choferes` se queda. Sin `packing`, o con otro valor de `vista`, no cambia nada.
+- Un id no numérico o `<= 0` es `400 {"packing": "Debe ser un id numérico mayor a 0."}` (EC-987). Un packing que ya no es candidato es `400 {"packing": "Packing no encontrado o sin acceso."}`.
+- `packings` trae hasta 50. Para buscar entre todos, usa `packings/selector/` (abajo).
+- **Qué se ofrece**: packings no cancelados, con el pedido sin retener y algún renglón vivo fuera de todo despacho activo (cancelar un despacho libera los suyos). También salen los que no tienen renglones vivos y los de pedidos cancelados, aunque el alta los rechaza (#1538).
 
 **Ejemplo**
 
@@ -6883,6 +6919,16 @@ Fila de `vista=lista` (mismos nombres y valores que el detalle, más `piezas`):
   ]
 }
 ```
+
+### 1.1) Selector de packings por despachar (EC-987)
+
+- **Endpoint**: `GET /api/v1/wms/packings/selector/`
+- **Permiso**: `C-WMS-ENVIO`, el del alta de despacho; sin el código → `403`.
+- **Qué trae**: los mismos candidatos que `despachos/onboarding/`, con su alcance, exclusiones y fila, pero sin el tope de 50. Los dos usan la misma función (`DespachoService.packings_candidatos`). El más reciente primero; en empate, el de mayor `id`.
+- **Contrato de los selectores de catálogo (EC-886)**: siempre responde `{count, next, previous, results}`. `limit` es 50 por omisión y 500 como máximo; `limit`, `offset` o `ids` inválidos → `400`.
+- `q`: contiene, sin distinguir mayúsculas, en el folio del packing, el folio del pedido, el cliente, el almacén o el folio del picking.
+- `ids=1,2,3` (máx. 500): solo esos, sin aplicar `q`. A diferencia de EC-886, **no salta las exclusiones**: si un documento ya no es candidato, no sale. Sin `limit`, todos caben en una página.
+- 2 consultas, más la de permisos si no eres superusuario ni admin.
 
 ### 2) Crear Despacho desde Onboarding
 
