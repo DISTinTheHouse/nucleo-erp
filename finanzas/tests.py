@@ -1303,9 +1303,9 @@ class Defecto6AltaLineasHijas(FinanzasBase):
                 "factura": factura.pk,
                 "cliente": self.a["cliente"].pk,
                 "estatus": NotaCredito.Estatus.EMITIDA.value,
-                "total": "116.00",
+                "subtotal": "116.00", "total": "116.00",
                 "nota_credito_detalles": [
-                    {"factura_detalle": factura_detalle.pk, "cantidad": 1, "total": "116.00"},
+                    {"factura_detalle": factura_detalle.pk, "cantidad": 1, "subtotal": "116.00", "total": "116.00"},
                 ],
             },
             format="json",
@@ -1335,9 +1335,9 @@ class Defecto6AltaLineasHijas(FinanzasBase):
             {
                 "factura": factura.pk,
                 "cliente": self.a["cliente"].pk,
-                "total": "50.00",
+                "subtotal": "50.00", "total": "50.00",
                 "nota_credito_detalles": [
-                    {"factura_detalle": detalle_ajeno.pk, "cantidad": 1, "total": "50.00"},
+                    {"factura_detalle": detalle_ajeno.pk, "cantidad": 1, "subtotal": "50.00", "total": "50.00"},
                 ],
             },
             format="json",
@@ -1369,7 +1369,7 @@ class Defecto6AltaLineasHijas(FinanzasBase):
                         "producto": producto.pk,
                         "cantidad": "10",
                         "precio_unitario": "50.00",
-                        "total": "500.00",
+                        "subtotal": "500.00", "total": "500.00",
                     },
                 ],
             },
@@ -1403,7 +1403,7 @@ class Defecto6AltaLineasHijas(FinanzasBase):
                         "recepcion_detalle": recepcion_detalle.pk,
                         "producto": producto.pk,
                         "cantidad": "10",
-                        "total": "500.00",
+                        "subtotal": "500.00", "total": "500.00",
                     },
                 ],
             },
@@ -1599,7 +1599,7 @@ class Defecto7ErroresDeNegocioYTransacciones(FinanzasBase):
             cantidad=1, total=Decimal("50.00"),
         )
         nota = NotaCredito.objects.create(
-            factura=factura, cliente=self.a["cliente"], total=Decimal("50.00"),
+            factura=factura, cliente=self.a["cliente"], subtotal=Decimal("50.00"), total=Decimal("50.00"),
             estatus=NotaCredito.Estatus.BORRADOR.value, motivo="antes",
         )
         client = self._client(self.a["usuario"])
@@ -1609,7 +1609,7 @@ class Defecto7ErroresDeNegocioYTransacciones(FinanzasBase):
             {
                 "motivo": "despues",
                 "nota_credito_detalles": [
-                    {"factura_detalle": factura_detalle.pk, "cantidad": 1, "total": "50.00"},
+                    {"factura_detalle": factura_detalle.pk, "cantidad": 1, "subtotal": "50.00", "total": "50.00"},
                 ],
             },
             format="json",
@@ -2039,7 +2039,7 @@ class Defecto8NotaCreditoCancelarRevierteCxC(FinanzasBase):
             NOTAS_CREDITO_URL,
             {
                 "factura": factura.pk, "cliente": self.a["cliente"].pk,
-                "estatus": NotaCredito.Estatus.EMITIDA.value, "total": "250.00",
+                "estatus": NotaCredito.Estatus.EMITIDA.value, "subtotal": "250.00", "total": "250.00",
             },
             format="json",
         )
@@ -2064,7 +2064,7 @@ class Defecto8NotaCreditoCancelarRevierteCxC(FinanzasBase):
             NOTAS_CREDITO_URL,
             {
                 "factura": factura.pk, "cliente": self.a["cliente"].pk,
-                "estatus": NotaCredito.Estatus.EMITIDA.value, "total": "500.00",
+                "estatus": NotaCredito.Estatus.EMITIDA.value, "subtotal": "500.00", "total": "500.00",
             },
             format="json",
         )
@@ -2082,7 +2082,7 @@ class Defecto8NotaCreditoCancelarRevierteCxC(FinanzasBase):
     def test_cancelar_nota_en_borrador_no_acredita_nada(self):
         factura, cxc = self._factura_con_cxc("1000.00")
         nota = NotaCredito.objects.create(
-            factura=factura, cliente=self.a["cliente"], total=Decimal("300.00"),
+            factura=factura, cliente=self.a["cliente"], subtotal=Decimal("300.00"), total=Decimal("300.00"),
             estatus=NotaCredito.Estatus.BORRADOR.value,
         )
         client = self._client(self.a["usuario"])
@@ -2103,7 +2103,7 @@ class Defecto8NotaCreditoCancelarRevierteCxC(FinanzasBase):
             NOTAS_CREDITO_URL,
             {
                 "factura": factura.pk, "cliente": self.a["cliente"].pk,
-                "estatus": NotaCredito.Estatus.EMITIDA.value, "total": "400.00",
+                "estatus": NotaCredito.Estatus.EMITIDA.value, "subtotal": "400.00", "total": "400.00",
             },
             format="json",
         )
@@ -2129,7 +2129,7 @@ class Defecto8NotaCreditoCancelarRevierteCxC(FinanzasBase):
             total=Decimal("100.00"), saldo=Decimal("100.00"),
         )
         nota = NotaCredito.objects.create(
-            factura=factura, cliente=self.b["cliente"], total=Decimal("100.00"),
+            factura=factura, cliente=self.b["cliente"], subtotal=Decimal("100.00"), total=Decimal("100.00"),
             estatus=NotaCredito.Estatus.EMITIDA.value,
         )
         client = self._client(self.a["usuario"])
@@ -2165,12 +2165,35 @@ class Defecto9NotaCreditoFechaEmisionYCxCFaltante(FinanzasBase):
         )
         return factura, cxc
 
+    def test_1537_nota_sin_desglose_o_que_no_cuadra_da_400(self):
+        factura, cxc = self._factura_con_cxc("1000.00")
+        client = self._client(self.a["usuario"])
+        for extra in ({}, {"subtotal": "100.00", "impuestos": "10.00"}):
+            with self.subTest(extra=extra):
+                resp = client.post(NOTAS_CREDITO_URL, {
+                    "factura": factura.pk, "cliente": self.a["cliente"].pk,
+                    "estatus": NotaCredito.Estatus.EMITIDA.value, "total": "116.00", **extra,
+                }, format="json")
+                self.assertEqual(resp.status_code, 400, resp.data)
+                self.assertIn("total", resp.data)
+        cxc.refresh_from_db()
+        self.assertEqual(cxc.saldo, Decimal("1000.00"))
+        # Un Borrador viejo sin desglose tampoco se puede emitir.
+        nota = NotaCredito.objects.create(factura=factura, cliente=self.a["cliente"], total=Decimal("50.00"))
+        resp = client.patch(f"{NOTAS_CREDITO_URL}{nota.pk}/", {"estatus": "Emitida"}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.data)
+        resp = client.post(NOTAS_CREDITO_URL, {
+            "factura": factura.pk, "cliente": self.a["cliente"].pk, "estatus": NotaCredito.Estatus.EMITIDA.value,
+            "subtotal": "100.00", "impuestos": "16.00", "total": "116.00",
+        }, format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+
     def _emitir(self, client, factura, total):
         return client.post(
             NOTAS_CREDITO_URL,
             {
                 "factura": factura.pk, "cliente": self.a["cliente"].pk,
-                "estatus": NotaCredito.Estatus.EMITIDA.value, "total": total,
+                "estatus": NotaCredito.Estatus.EMITIDA.value, "subtotal": total, "total": total,
             },
             format="json",
         )
@@ -2203,7 +2226,7 @@ class Defecto9NotaCreditoFechaEmisionYCxCFaltante(FinanzasBase):
     def test_editar_una_nota_no_mueve_la_fecha_de_emision(self):
         factura = self._factura()
         nota = NotaCredito.objects.create(
-            factura=factura, cliente=self.a["cliente"], total=Decimal("50.00"),
+            factura=factura, cliente=self.a["cliente"], subtotal=Decimal("50.00"), total=Decimal("50.00"),
             estatus=NotaCredito.Estatus.BORRADOR.value, motivo="antes",
         )
         ayer = timezone.localdate() - timedelta(days=30)
@@ -2231,7 +2254,7 @@ class Defecto9NotaCreditoFechaEmisionYCxCFaltante(FinanzasBase):
     def test_patch_a_emitida_sin_cxc_es_rechazado(self):
         factura = self._factura()
         nota = NotaCredito.objects.create(
-            factura=factura, cliente=self.a["cliente"], total=Decimal("100.00"),
+            factura=factura, cliente=self.a["cliente"], subtotal=Decimal("100.00"), total=Decimal("100.00"),
             estatus=NotaCredito.Estatus.BORRADOR.value,
         )
 
@@ -2278,7 +2301,7 @@ class NotaCreditoTimbraAntesDeGuardar(Defecto9NotaCreditoFechaEmisionYCxCFaltant
         client = self._client(self.a["usuario"])
         resp = client.post(
             NOTAS_CREDITO_URL,
-            {"factura": factura.pk, "cliente": self.a["cliente"].pk, "estatus": estatus, "total": "100.00"},
+            {"factura": factura.pk, "cliente": self.a["cliente"].pk, "estatus": estatus, "subtotal": "100.00", "total": "100.00"},
             format="json",
         )
         return client, cxc, resp
@@ -2314,14 +2337,14 @@ class NotaCreditoTimbraAntesDeGuardar(Defecto9NotaCreditoFechaEmisionYCxCFaltant
         factura, _ = self._factura_con_cxc()
         nota = NotaCredito.objects.create(
             factura=factura, cliente=self.a["cliente"],
-            estatus="Emitida", total=Decimal("100.00"), cfdi_uuid="U-9",
+            estatus="Emitida", subtotal=Decimal("100.00"), total=Decimal("100.00"), cfdi_uuid="U-9",
         )
         r = self._client(self.a["usuario"]).post(f"{NOTAS_CREDITO_URL}{nota.pk}/cancelar/", {"motivo": MOTIVO_PRUEBA}, format="json")
         self.assertEqual(r.status_code, 400, r.data)
 
     def test_emitida_no_edita_importes_ni_factura_cancelada_no_emite(self):
         client, _, resp = self._post()
-        r = client.patch(f"{NOTAS_CREDITO_URL}{resp.data['id']}/", {"total": "10.00"}, format="json")
+        r = client.patch(f"{NOTAS_CREDITO_URL}{resp.data['id']}/", {"subtotal": "10.00", "total": "10.00"}, format="json")
         self.assertEqual(r.status_code, 400, r.data)
         r = client.patch(f"{NOTAS_CREDITO_URL}{resp.data['id']}/", {"observaciones": "ok"}, format="json")
         self.assertEqual(r.status_code, 200, r.data)
@@ -2329,7 +2352,7 @@ class NotaCreditoTimbraAntesDeGuardar(Defecto9NotaCreditoFechaEmisionYCxCFaltant
         Factura.objects.filter(pk=factura.pk).update(estatus="Cancelada")
         r = client.post(
             NOTAS_CREDITO_URL,
-            {"factura": factura.pk, "cliente": self.a["cliente"].pk, "estatus": "Emitida", "total": "10.00"},
+            {"factura": factura.pk, "cliente": self.a["cliente"].pk, "estatus": "Emitida", "subtotal": "10.00", "total": "10.00"},
             format="json",
         )
         self.assertEqual(r.status_code, 400, r.data)
@@ -2411,7 +2434,7 @@ class NotaCreditoTimbraAntesDeGuardar(Defecto9NotaCreditoFechaEmisionYCxCFaltant
         Factura.objects.filter(pk=factura.pk).update(activo=False)
         resp = self._client(self.a["usuario"]).post(
             NOTAS_CREDITO_URL,
-            {"factura": factura.pk, "cliente": self.a["cliente"].pk, "estatus": "Emitida", "total": "100.00"},
+            {"factura": factura.pk, "cliente": self.a["cliente"].pk, "estatus": "Emitida", "subtotal": "100.00", "total": "100.00"},
             format="json",
         )
         self.assertEqual(resp.status_code, 400, resp.data)
@@ -2480,7 +2503,7 @@ class Defecto10NotaCreditoDobleAplicacionConcurrente(FinanzasBase):
 
     def _nota_borrador(self, factura, total="250.00"):
         return NotaCredito.objects.create(
-            factura=factura, cliente=self.a["cliente"], total=Decimal(total),
+            factura=factura, cliente=self.a["cliente"], subtotal=Decimal(total), total=Decimal(total),
             estatus=NotaCredito.Estatus.BORRADOR.value,
         )
 
@@ -2643,7 +2666,7 @@ class Defecto10NotaCreditoDobleAplicacionConcurrente(FinanzasBase):
             total=Decimal("100.00"), saldo=Decimal("100.00"),
         )
         nota = NotaCredito.objects.create(
-            factura=factura, cliente=self.b["cliente"], total=Decimal("50.00"),
+            factura=factura, cliente=self.b["cliente"], subtotal=Decimal("50.00"), total=Decimal("50.00"),
             estatus=NotaCredito.Estatus.BORRADOR.value,
         )
 
@@ -2693,7 +2716,7 @@ class Defecto11NotaCreditoTransicionesDeEstatus(FinanzasBase):
 
     def _nota_borrador(self, factura, total="250.00"):
         return NotaCredito.objects.create(
-            factura=factura, cliente=self.a["cliente"], total=Decimal(total),
+            factura=factura, cliente=self.a["cliente"], subtotal=Decimal(total), total=Decimal(total),
             estatus=NotaCredito.Estatus.BORRADOR.value, motivo="antes",
         )
 
@@ -2810,7 +2833,7 @@ class Defecto11NotaCreditoTransicionesDeEstatus(FinanzasBase):
             NOTAS_CREDITO_URL,
             {
                 "factura": factura.pk, "cliente": self.a["cliente"].pk,
-                "estatus": NotaCredito.Estatus.BORRADOR.value, "total": "250.00",
+                "estatus": NotaCredito.Estatus.BORRADOR.value, "subtotal": "250.00", "total": "250.00",
                 "motivo": "antes",
             },
             format="json",
@@ -8009,6 +8032,56 @@ class F3PolizaDeCobroYPagoTests(MotorPolizasBase):
     def _renglones(self, poliza):
         return {d.cuenta_contable_id: (d.cargo, d.abono) for d in poliza.poliza_detalles.all()}
 
+    def _cxp_registrada(self):
+        proveedor, _, _, _, _, _, factura = self._crear_oc_recepcion_y_factura_proveedor(
+            self.empresa, self.sucursal, self.a["usuario"]
+        )
+        FacturaProveedor.objects.filter(pk=factura.pk).update(
+            total=Decimal("100.00"), estatus=FacturaProveedor.FacturaProveedorStatus.REGISTRADA
+        )
+        cxp = CuentaPorPagar.objects.create(
+            empresa=self.empresa, proveedor=proveedor, factura_proveedor=factura,
+            total=Decimal("100.00"), saldo=Decimal("100.00"),
+        )
+        return proveedor, factura, cxp
+
+    def _post_pago(self, proveedor, total, detalles):
+        return self._client(self.a["usuario"]).post(PAGOS_URL, {
+            "proveedor": proveedor.pk, "cuenta_bancaria": self.cuenta_bancaria.pk, "estatus": "Aplicado",
+            "total_pagado": total, "fecha_pago": "2026-03-06", "pago_detalles": detalles,
+        }, format="json")
+
+    def _saldo_banco(self):
+        return CuentaBancaria.objects.get(pk=self.cuenta_bancaria.pk).saldo_actual
+
+    def test_1546_cxp_repetida_en_el_pago_da_400_sin_mover_saldos(self):
+        proveedor, _, cxp = self._cxp_registrada()
+        saldo_banco = self._saldo_banco()
+
+        resp = self._post_pago(proveedor, "120.00", [
+            {"cxp": cxp.pk, "importe_aplicado": "60.00"}, {"cxp": cxp.pk, "importe_aplicado": "60.00"},
+        ])
+
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertIn("pago_detalles", resp.data)
+        cxp.refresh_from_db()
+        self.assertEqual(cxp.saldo, Decimal("100.00"))
+        self.assertEqual(self._saldo_banco(), saldo_banco)
+
+    def test_1545_cxp_en_otra_moneda_que_la_cuenta_da_400(self):
+        proveedor, factura, cxp = self._cxp_registrada()
+        usd = Moneda.objects.create(codigo_iso="USD", nombre="Dolar 1545")
+        FacturaProveedor.objects.filter(pk=factura.pk).update(moneda=usd)
+        saldo_banco = self._saldo_banco()
+
+        resp = self._post_pago(proveedor, "100.00", [{"cxp": cxp.pk, "importe_aplicado": "100.00"}])
+
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertIn("cuenta_bancaria", resp.data)
+        cxp.refresh_from_db()
+        self.assertEqual(cxp.saldo, Decimal("100.00"))
+        self.assertEqual(self._saldo_banco(), saldo_banco)
+
     # -- cobro ---------------------------------------------------------------
 
     def test_el_cobro_asienta_banco_contra_clientes(self):
@@ -12303,7 +12376,7 @@ class RespuestasDeEscrituraSinCamposPdfTests(DatosPdfBase):
         def crear(doc):
             resp = self.client_a.post(NOTAS_CREDITO_URL, {
                 "factura": doc["factura"].pk, "cliente": self.a["cliente"].pk,
-                "estatus": NotaCredito.Estatus.EMITIDA.value, "total": "10.00",
+                "estatus": NotaCredito.Estatus.EMITIDA.value, "subtotal": "10.00", "total": "10.00",
                 "nota_credito_detalles": [
                     {"factura_detalle": r.pk, "cantidad": "1", "precio_unitario": "1.00"} for r in doc["renglones"]
                 ],
@@ -13818,11 +13891,27 @@ class FiltrosInvalidosEC1016Tests(VendedorEnListadosBase):
                     resp = self.client_a.get(url, {"cliente": valor})
                     self.assertEqual((resp.status_code, self._filas(resp.data)), (200, []))
 
-    def test_el_detalle_tambien_valida_cliente_y_fechas(self):
+    def test_el_detalle_valida_ids_pero_ignora_los_filtros_del_listado(self):
+        """#1526: el detalle solo respeta empresa y sucursal; un filtro del listado que
+        no coincide (cliente, fechas, estatus) ya no da 404. Un id mal formado sigue en 400."""
         cxc = self._cxc()
         url = f"{CXC_URL}{cxc.pk}/"
         self._assert_400(self.client_a, url, {"cliente": "abc"}, "cliente", "Debe ser un entero válido.")
-        self._assert_400(self.client_a, url, {"fecha_desde": "abc"}, "fecha_inicio", self.FORMATO)
+        for params in (
+            {"cliente": cxc.cliente_id + 999999},
+            {"fecha_desde": "2099-01-01"},
+            {"fecha_desde": "abc"},
+            {"estatus": "Pagada"},
+            {"saldo_pendiente": "false"},
+        ):
+            with self.subTest(params=params):
+                resp = self.client_a.get(url, params)
+                self.assertEqual(resp.status_code, 200, resp.data)
+                self.assertEqual(resp.data["id"], cxc.pk)
+        # El listado sí sigue filtrando.
+        resp = self.client_a.get(CXC_URL, {"cliente": cxc.cliente_id + 999999})
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotIn(cxc.pk, [f["id"] for f in self._filas(resp.data)])
 
     def test_fechas_invalidas_y_rango_invertido_en_los_nueve_listados(self):
         casos = [

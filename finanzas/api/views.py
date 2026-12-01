@@ -9,6 +9,7 @@ from django.db.models import (
 from django.db.models.functions import Coalesce
 from django.http import HttpResponse
 from django.utils import timezone
+from django.http import QueryDict
 from rest_framework.filters import OrderingFilter
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
@@ -65,6 +66,7 @@ from finanzas.models import (
 )
 
 from finanzas.api.serializers import (
+    validar_desglose_nota_credito,
     AjusteMaquilaSerializer,
     AlertaMoraSerializer,
     BancoSerializer,
@@ -487,14 +489,31 @@ class FiltrosIdComo400Mixin:
             entero_estricto(valor, grupo[0])
 
 
+class DetalleSinFiltrosDeListadoMixin:
+    """#1526: los filtros del listado (``?cliente=``, ``?estatus=``, fechas…) viven en cada
+    ``get_queryset`` y ``get_object`` usa ese mismo queryset, así que un detalle o una
+    acción respondía 404 con un filtro que no coincidía. Al buscar el registro se leen
+    los parámetros vacíos: solo queda el alcance por empresa y sucursal. Los listados y
+    las acciones tipo listado (que no llaman ``get_object``) no cambian."""
+
+    def get_object(self):
+        django_request = self.request._request
+        originales = django_request.GET
+        django_request.GET = QueryDict()
+        try:
+            return super().get_object()
+        finally:
+            django_request.GET = originales
+
+
 class FinanzasBaseViewSet(
-    FiltrosIdComo400Mixin, BorradoProtegidoComo409Mixin, ConcurrencyConflictsAs409Mixin, ErroresDeNegocioComo400Mixin, viewsets.ModelViewSet
+    DetalleSinFiltrosDeListadoMixin, FiltrosIdComo400Mixin, BorradoProtegidoComo409Mixin, ConcurrencyConflictsAs409Mixin, ErroresDeNegocioComo400Mixin, viewsets.ModelViewSet
 ):
     permission_classes = [IsAuthenticated, PermisoFinanzas]
 
 
 class FinanzasBaseReadOnlyViewSet(
-    FiltrosIdComo400Mixin, BorradoProtegidoComo409Mixin, ConcurrencyConflictsAs409Mixin, ErroresDeNegocioComo400Mixin, viewsets.ReadOnlyModelViewSet
+    DetalleSinFiltrosDeListadoMixin, FiltrosIdComo400Mixin, BorradoProtegidoComo409Mixin, ConcurrencyConflictsAs409Mixin, ErroresDeNegocioComo400Mixin, viewsets.ReadOnlyModelViewSet
 ):
     permission_classes = [IsAuthenticated, PermisoFinanzas]
 
@@ -3120,6 +3139,8 @@ class NotaCreditoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         nota = self.get_object()  # otra empresa -> 404
         if not request.user.tiene_permiso(PERMISO_CANCELAR_FACTURA):
             raise PermissionDenied("No tienes permiso para timbrar notas de crédito.")
+        # #1537: notas guardadas antes de la validación del desglose.
+        validar_desglose_nota_credito(nota.subtotal, nota.impuestos, nota.total)
         FacturaTimbradoService.timbrar_nota_credito(nota)
         return Response(NotaCreditoSerializer(nota).data)
 
