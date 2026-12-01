@@ -1624,6 +1624,16 @@ class NotaCreditoDetalleSerializer(serializers.ModelSerializer):
         }
 
 
+def validar_desglose_nota_credito(subtotal, impuestos, total):
+    """#1537: ``subtotal + impuestos`` debe dar ``total`` (±0.01), en cualquier moneda y
+    con o sin contabilización. Una nota con solo ``total`` se rechaza."""
+    subtotal, impuestos, total = (Decimal(str(v or 0)) for v in (subtotal, impuestos, total))
+    if abs(subtotal + impuestos - total) > Decimal("0.01"):
+        raise ValidationError({
+            "total": f"subtotal ({subtotal}) + impuestos ({impuestos}) debe ser igual a total ({total}).",
+        })
+
+
 class NotaCreditoSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin, CreateOnlyNestedLinesMixin, serializers.ModelSerializer):
     nested_write_on_create_only = ("nota_credito_detalles",)
     nota_credito_detalles = NotaCreditoDetalleSerializer(many=True, required=False)
@@ -1649,6 +1659,11 @@ class NotaCreditoSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin
                 cliente = cliente or self.instance.cliente
             if cliente and factura and cliente.pk != getattr(factura, "cliente_id", None):
                 raise ValidationError({"cliente": "Cliente no coincide con la factura."})
+        if {"subtotal", "impuestos", "total", "estatus"} & attrs.keys() or self.instance is None:
+            validar_desglose_nota_credito(*(
+                attrs[c] if c in attrs else getattr(self.instance, c, 0)
+                for c in ("subtotal", "impuestos", "total")
+            ))
         return attrs
 
 

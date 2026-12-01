@@ -66,6 +66,7 @@ from finanzas.models import (
 )
 
 from finanzas.api.serializers import (
+    validar_desglose_nota_credito,
     AjusteMaquilaSerializer,
     AlertaMoraSerializer,
     BancoSerializer,
@@ -3138,6 +3139,8 @@ class NotaCreditoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         nota = self.get_object()  # otra empresa -> 404
         if not request.user.tiene_permiso(PERMISO_CANCELAR_FACTURA):
             raise PermissionDenied("No tienes permiso para timbrar notas de crédito.")
+        # #1537: notas guardadas antes de la validación del desglose.
+        validar_desglose_nota_credito(nota.subtotal, nota.impuestos, nota.total)
         FacturaTimbradoService.timbrar_nota_credito(nota)
         return Response(NotaCreditoSerializer(nota).data)
 
