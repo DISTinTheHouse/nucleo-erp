@@ -134,22 +134,22 @@ class PackingService:
         }
 
     @classmethod
-    def onboarding_payload(cls, user, picking_id=None):
+    def onboarding_payload(cls, user, picking_id=None, vista_detalle=False):
+        """``vista_detalle`` (``?vista=detalle``, EC-987) con ``picking_id``: sin la lista
+        ``pickings``. Sin picking no cambia nada."""
         picking_id = parse_pk_estricto(picking_id, "picking")
-        empresa = getattr(user, "empresa", None)
-        if empresa is None:
-            return {
-                "pickings": [],
-                "picking": None,
-                "packing_detalle": [],
-            }
-
-        pickings_qs = cls.pickings_candidatos(user)
+        solo_detalle = vista_detalle and picking_id is not None
         payload = {
-            "pickings": [cls.fila_candidato(picking) for picking in pickings_qs[:50]],
+            **({} if solo_detalle else {"pickings": []}),
             "picking": None,
             "packing_detalle": [],
         }
+        if getattr(user, "empresa", None) is None:
+            return payload
+
+        pickings_qs = cls.pickings_candidatos(user)
+        if not solo_detalle:
+            payload["pickings"] = [cls.fila_candidato(picking) for picking in pickings_qs[:50]]
 
         if picking_id is None:
             return payload

@@ -95,26 +95,25 @@ class DespachoService:
         }
 
     @classmethod
-    def onboarding_payload(cls, user, packing_id=None):
+    def onboarding_payload(cls, user, packing_id=None, vista_detalle=False):
+        """``vista_detalle`` (``?vista=detalle``, EC-987) con ``packing_id``: sin la lista
+        ``packings``. ``choferes`` se queda. Sin packing no cambia nada."""
         packing_id = parse_pk_estricto(packing_id, "packing")
-        empresa = getattr(user, "empresa", None)
-        if empresa is None:
-            return {
-                "packings": [],
-                "envios": [],
-                "packing": None,
-                "despacho_detalle": [],
-                "embarque": None,
-            }
-
-        packings_qs = cls.packings_candidatos(user)
+        solo_detalle = vista_detalle and packing_id is not None
         payload = {
-            "packings": [cls.fila_candidato(packing) for packing in packings_qs[:50]],
+            **({} if solo_detalle else {"packings": []}),
             "envios": [],
             "packing": None,
             "despacho_detalle": [],
             "embarque": None,
         }
+        empresa = getattr(user, "empresa", None)
+        if empresa is None:
+            return payload
+
+        packings_qs = cls.packings_candidatos(user)
+        if not solo_detalle:
+            payload["packings"] = [cls.fila_candidato(packing) for packing in packings_qs[:50]]
         # Choferes locales (``Empleado.es_chofer``) para envíos ``LOCAL``.
         payload["choferes"] = [
             {"id": e.id, "nombre": " ".join(x for x in (e.nombre, e.apellido_paterno, e.apellido_materno) if x)}

@@ -7752,6 +7752,17 @@ class _OnboardingsEC987Fixture(_SurtidoPorEmpacarTestCase):
         Pedido.objects.filter(pk=pedido.pk).update(**{"estatus": 3, "activo": True, **campos})
         return Pedido.objects.get(pk=pedido.pk)
 
+    def _pedido_por_surtir(self, folio):
+        """Pedido programado a APARTADO con 5 piezas pendientes."""
+        from ventas.models import PedidoDetalle, PedidoDetalleTalla
+
+        pedido = self._pedido_copia(folio)
+        PedidoDetalleTalla.objects.create(
+            pedido_detalle=PedidoDetalle.objects.create(pedido=pedido, producto=self.linea_m.producto),
+            talla=self.talla_m.talla, cantidad=5,
+        )
+        return pedido
+
     def _get_ok(self, url, user=None, **params):
         resp = _api_de(user or self.usuario).get(url, params)
         self.assertEqual(resp.status_code, 200, resp.content)
@@ -8015,3 +8026,130 @@ class OnboardingIdInvalidoEC987Tests(_OnboardingsEC987Fixture):
                 datos = self._get_ok(url, **{param: ""})
                 self.assertIsNone(datos[param])
                 self.assertIn(lista, datos)
+
+
+class VistaDetalleOnboardingEC987Tests(_OnboardingsEC987Fixture):
+    """``?vista=detalle`` en el paso 2 de los onboardings: sin lo que ya trajo el paso 1.
+    Sin el parámetro, con otro valor o sin documento, la respuesta de siempre."""
+
+    CATALOGOS = {
+        "pedidos", "pedidos_truncado", "operadores", "almacenes", "almacenes_origen", "almacenes_destino",
+    }
+    DETALLE_PICKING = {"almacen_origen", "almacen_destino", "header", "pedido", "picking_detalle"}
+
+    def setUp(self):
+        super().setUp()
+        self.por_surtir = self._pedido_por_surtir("P-987")
+
+    def _casos(self):
+        """``(url, parámetros del paso 2, claves que quita la vista)``."""
+        packing, _ = self._crear_packing("K-987", self.picking, (self.linea_m, 1))
+        return (
+            (f"{self.PICKINGS}onboarding/",
+             {"pedido": self.por_surtir.pk, "almacen_origen": self.origen.pk}, self.CATALOGOS),
+            (f"{self.PACKINGS}onboarding/", {"picking": self.picking.pk}, {"pickings"}),
+            (f"{self.DESPACHOS}onboarding/", {"packing": packing.pk}, {"packings"}),
+        )
+
+    def test_quita_solo_lo_del_paso_1(self):
+        for url, params, quita in self._casos():
+            with self.subTest(url=url):
+                completa = self._get_ok(url, **params)
+                ligera = self._get_ok(url, vista="detalle", **params)
+                self.assertTrue(quita <= set(completa))
+                self.assertEqual(set(completa) - set(ligera) - {"operadores_truncado", "almacenes_truncado"}, quita)
+                for datos in (completa, ligera):
+                    datos.get("header", {}).pop("fecha_picking_sugerida", None)  # la hora de la petición
+                self.assertEqual(ligera, {k: v for k, v in completa.items() if k in ligera})
+
+    def test_claves_del_detalle(self):
+        picking, packing, despacho = [
+            set(self._get_ok(url, vista="detalle", **params)) for url, params, _ in self._casos()
+        ]
+        self.assertEqual(picking, self.DETALLE_PICKING)
+        self.assertEqual(packing, {"picking", "packing_detalle"})
+        self.assertEqual(despacho, {"envios", "packing", "despacho_detalle", "embarque", "choferes"})
+
+    def test_otro_valor_o_sin_documento_no_cambia_nada(self):
+        for url, params, quita in self._casos():
+            for vista in ("lista", "DETALLE", "x", ""):
+                with self.subTest(url=url, vista=vista):
+                    self.assertEqual(set(self._get_ok(url, vista=vista, **params)), set(self._get_ok(url, **params)))
+            with self.subTest(url=url, caso="paso 1"):
+                paso_1 = self._get_ok(url, vista="detalle")
+                self.assertEqual(set(paso_1), set(self._get_ok(url)))
+                self.assertTrue(quita <= set(paso_1))
+
+    def test_el_documento_que_ya_no_es_candidato_sigue_en_400(self):
+        picking, (a,) = self._crear_picking("COMPLETO", 1)
+        packing, (x,) = self._crear_packing("K-COMPLETO", picking, (a, 1))
+        self._crear_despacho(packing, x)
+        for url, params in (
+            (f"{self.PICKINGS}onboarding/", {"pedido": self.pedido.pk}),  # ya no tiene nada por surtir
+            (f"{self.PACKINGS}onboarding/", {"picking": picking.pk}),
+            (f"{self.DESPACHOS}onboarding/", {"packing": packing.pk}),
+        ):
+            with self.subTest(url=url):
+                resp = self.api.get(url, {"vista": "detalle", **params})
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(list(resp.json()), list(params))
+
+    def test_sin_empresa_tampoco_trae_el_paso_1(self):
+        sin_empresa = Usuario.objects.create(
+            username="ec987-sin", email="ec987-sin@example.com", is_superuser=True,
+        )
+        for url, params, quita in self._casos():
+            with self.subTest(url=url):
+                self.assertTrue(quita.isdisjoint(self._get_ok(url, sin_empresa, vista="detalle", **params)))
+                self.assertTrue(quita <= set(self._get_ok(url, sin_empresa, **params)))
+
+    def test_origen_y_destino_pedidos_con_nombre(self):
+        datos = self._get_ok(
+            f"{self.PICKINGS}onboarding/", vista="detalle", pedido=self.por_surtir.pk,
+            almacen_origen=self.origen.pk, almacen_destino=self.otro.pk,
+        )
+        for clave, almacen in (("almacen_origen", self.origen), ("almacen_destino", self.otro)):
+            with self.subTest(clave=clave):
+                self.assertEqual(datos[clave], {
+                    "id": almacen.pk, "codigo": almacen.codigo, "nombre": almacen.nombre,
+                    "sucursal": self.sucursal.pk,
+                })
+        # Sin pedirlo, la sugerencia: el de la programación (APARTADOS).
+        datos = self._get_ok(f"{self.PICKINGS}onboarding/", vista="detalle", pedido=self.por_surtir.pk)
+        self.assertEqual(datos["almacen_destino"]["id"], self.destino.pk)
+
+    def test_destino_inaccesible_es_400_como_el_origen(self):
+        from inventarios.models import Almacen
+
+        otra = Empresa.objects.create(codigo="ec987-b", razon_social="Otra SA")
+        matriz_b = Sucursal.objects.create(empresa=otra, codigo="MTB", nombre="Matriz B")
+        norte = Sucursal.objects.create(empresa=self.empresa, codigo="NTE", nombre="Norte")
+        ajeno = Almacen.objects.create(codigo="X", nombre="Ajeno", empresa=otra, sucursal=matriz_b, permite_entrada=True)
+        del_norte = Almacen.objects.create(
+            codigo="N", nombre="Norte", empresa=self.empresa, sucursal=norte, permite_entrada=True,
+        )
+        normal = _usuario_wms(self.empresa, self.sucursal, "ec987-destino", "C-WMS-PICKING")
+        casos = (
+            (self.usuario, ajeno.pk, "Almacén no encontrado o sin acceso."),
+            (self.usuario, 999999, "Almacén no encontrado o sin acceso."),
+            (normal, del_norte.pk, "Almacén no encontrado o sin acceso."),
+            (self.usuario, "abc", "Debe ser un id numérico mayor a 0."),
+        )
+        for param in ("almacen_destino", "almacen_origen"):
+            for user, valor, mensaje in casos:
+                with self.subTest(param=param, user=user.username, valor=valor):
+                    resp = _api_de(user).get(
+                        f"{self.PICKINGS}onboarding/",
+                        {"vista": "detalle", "pedido": self.por_surtir.pk, param: valor},
+                    )
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(resp.json(), {param: mensaje})
+        self._get_ok(  # el admin sí alcanza el almacén de la otra sucursal
+            f"{self.PICKINGS}onboarding/", vista="detalle", pedido=self.por_surtir.pk, almacen_destino=del_norte.pk,
+        )
+
+    def test_consultas_que_ahorra(self):
+        for (url, params, _), (completa, ligera) in zip(self._casos(), ((16, 12), (7, 6), (12, 11))):
+            with self.subTest(url=url):
+                self.assertEqual(self._consultas(url, **params), completa)
+                self.assertEqual(self._consultas(url, vista="detalle", **params), ligera)

@@ -183,21 +183,24 @@ def sugerir_apartados_por_defecto(pedido):
     return resolver_apartados_safe(pedido.empresa_id, pedido.sucursal_id)
 
 
-def armar_payload_vacio():
+def armar_payload_vacio(con_catalogos=True):
     """Esqueleto del GET onboarding cuando no hay contexto suficiente.
 
-    El ``PickingService.onboarding_payload`` lo devuelve directamente si
-    faltan ``empresa`` (usuario sin asignar) o ``pedido_id`` (primer paso
-    del flujo). Debe tener el mismo shape que el payload completo para que
-    Next.js no dependa de si el backend sugiere datos o no.
+    El ``PickingService.onboarding_payload`` lo devuelve directamente si el
+    usuario no tiene ``empresa``. Debe tener el mismo shape que el payload
+    completo para que Next.js no dependa de si el backend sugiere datos o no:
+    con ``?vista=detalle`` tampoco trae los catálogos (``con_catalogos=False``).
     """
-    return {
+    catalogos = {
         "pedidos": [],
         "pedidos_truncado": False,
         "operadores": [],
         "almacenes": [],
         "almacenes_origen": [],
         "almacenes_destino": [],
+    } if con_catalogos else {}
+    return {
+        **catalogos,
         "almacen_origen": None,
         "almacen_destino": None,
         "header": {
@@ -218,17 +221,18 @@ def armar_payload_vacio():
 
 LIMITE_PEDIDOS = 50
 LIMITE_PEDIDOS_MAX = 500
+# Tope de ``operadores`` y de cada lista de almacenes.
+LIMITE_CATALOGO = 100
 
 
-def cargar_catalogos(user, empresa, es_staff, sucursal_ids, limite_pedidos=LIMITE_PEDIDOS):
-    """Devuelve (pedido_qs, pedidos_payload, operadores_payload, almacenes_qs,
-    almacenes_payload, almacenes_origen_payload, almacenes_destino_payload,
-    almacenes_por_sucursal).
+def recortar(qs, tope):
+    """``(filas, ¿quedaron más?)``: pide una fila extra en lugar de contar (#818)."""
+    filas = list(qs[:tope + 1])
+    return filas[:tope], len(filas) > tope
 
-    Se extrajo como función compartida porque el GET onboarding necesita
-    los tres catálogos y además re-filtra ``almacenes_qs`` más adelante
-    para sugerir el origen/destino sin correr una segunda consulta.
-    """
+
+def pedidos_visibles(empresa, es_staff, sucursal_ids):
+    """Pedidos por surtir del usuario: la lista del onboarding y su ``?pedido=``."""
     pedido_qs = (
         # Activo, autorizado o en proceso, programado, no retenido y con algo surtible
         # pendiente (#823): misma regla que ``surtido-pedidos/?por_surtir=1`` (EC-988).
@@ -241,13 +245,46 @@ def cargar_catalogos(user, empresa, es_staff, sucursal_ids, limite_pedidos=LIMIT
         .select_related("cliente", "sucursal", "empresa")
         .order_by("-id")
     )
-    if not es_staff:
-        pedido_qs = pedido_qs.filter(sucursal_id__in=sucursal_ids)
+    return pedido_qs if es_staff else pedido_qs.filter(sucursal_id__in=sucursal_ids)
 
-    # Uno de más para saber si el listado se recortó (#818).
-    pedidos = list(pedido_qs[:limite_pedidos + 1])
-    truncado = len(pedidos) > limite_pedidos
-    pedidos = pedidos[:limite_pedidos]
+
+def almacenes_visibles(empresa, es_staff, sucursal_ids):
+    """Almacenes del usuario: los catálogos y el origen y destino pedidos por id."""
+    almacenes_qs = Almacen.objects.filter(empresa=empresa).order_by("codigo")
+    return almacenes_qs if es_staff else almacenes_qs.filter(sucursal_id__in=sucursal_ids)
+
+
+def _fila_almacen(almacen):
+    return {
+        "id": almacen.pk,
+        "codigo": almacen.codigo,
+        "nombre": almacen.nombre,
+        "sucursal": almacen.sucursal_id,
+        "tipo_almacen": almacen.tipo_almacen,
+        "permite_entrada": bool(getattr(almacen, "permite_entrada", False)),
+        "permite_salida": bool(getattr(almacen, "permite_salida", False)),
+        "permite_transferencia": bool(getattr(almacen, "permite_transferencia", False)),
+    }
+
+
+def _catalogo_almacenes(almacenes_qs):
+    almacenes = [_fila_almacen(a) for a in almacenes_qs[:LIMITE_CATALOGO]]
+    # Fallback seguro: si ninguno tiene prendido el flag, el catálogo completo
+    # para no bloquear al operador.
+    return {
+        "almacenes": almacenes,
+        "almacenes_origen": [a for a in almacenes if a["permite_salida"]] or list(almacenes),
+        "almacenes_destino": [a for a in almacenes if a["permite_entrada"]] or list(almacenes),
+    }
+
+
+def cargar_catalogos(user, empresa, es_staff, sucursal_ids, pedido_qs, almacenes_qs, limite_pedidos=LIMITE_PEDIDOS):
+    """Catálogos del paso 1 del GET onboarding: ``(payload, almacenes_por_sucursal)``.
+
+    ``pedido_qs`` y ``almacenes_qs`` son los de ``pedidos_visibles`` y
+    ``almacenes_visibles``, que el onboarding también usa para resolver los ids pedidos.
+    """
+    pedidos, truncado = recortar(pedido_qs, limite_pedidos)
     # Almacén sugerido por destino: una consulta para las sucursales de los 50, no una por pedido.
     almacenes_por_sucursal = almacenes_por_destino_de_sucursales(
         empresa.pk, {pedido.sucursal_id for pedido in pedidos}
@@ -277,51 +314,15 @@ def cargar_catalogos(user, empresa, es_staff, sucursal_ids, limite_pedidos=LIMIT
     if not es_staff:
         operadores_qs = operadores_qs.filter(sucursal_default_id__in=sucursal_ids)
 
-    operadores_payload = [
-        {
-            "id": operador.id,
-            "nombre": nombre_para_mostrar_usuario(operador),
-        }
-        for operador in operadores_qs[:100]
-    ]
-
-    almacenes_qs = Almacen.objects.filter(empresa=empresa).order_by("codigo")
-    if not es_staff:
-        almacenes_qs = almacenes_qs.filter(sucursal_id__in=sucursal_ids)
-    almacenes_payload = [
-        {
-            "id": almacen.pk,
-            "codigo": almacen.codigo,
-            "nombre": almacen.nombre,
-            "sucursal": almacen.sucursal_id,
-            "tipo_almacen": almacen.tipo_almacen,
-            "permite_entrada": bool(getattr(almacen, "permite_entrada", False)),
-            "permite_salida": bool(getattr(almacen, "permite_salida", False)),
-            "permite_transferencia": bool(getattr(almacen, "permite_transferencia", False)),
-        }
-        for almacen in almacenes_qs[:100]
-    ]
-    # Subsets para selector UI (origen / destino) con fallback seguro:
-    # si el catálogo no tiene bien prendidos los flags, caemos al catalogo
-    # completo para no bloquear al operador.
-    almacenes_origen_payload = [
-        a for a in almacenes_payload if a["permite_salida"]
-    ] or list(almacenes_payload)
-    almacenes_destino_payload = [
-        a for a in almacenes_payload if a["permite_entrada"]
-    ] or list(almacenes_payload)
-
-    return (
-        pedido_qs,
-        pedidos_payload,
-        truncado,
-        operadores_payload,
-        almacenes_qs,
-        almacenes_payload,
-        almacenes_origen_payload,
-        almacenes_destino_payload,
-        almacenes_por_sucursal,
-    )
+    payload = {
+        "pedidos": pedidos_payload,
+        "pedidos_truncado": truncado,
+        "operadores": [
+            {"id": operador.id, "nombre": nombre_para_mostrar_usuario(operador)} for operador in operadores_qs[:LIMITE_CATALOGO]
+        ],
+        **_catalogo_almacenes(almacenes_qs),
+    }
+    return payload, almacenes_por_sucursal
 
 
 def serializar_almacen(almacen):

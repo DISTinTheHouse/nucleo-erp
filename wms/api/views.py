@@ -99,6 +99,18 @@ class _ReleerAltaMixin:
         return self.get_queryset().get(pk=documento.pk)
 
 
+def _vista_detalle(request):
+    """``?vista=detalle`` de los onboardings (EC-987): sólo el paso 2. Otro valor se
+    ignora, como en ``vista=lista`` (EC-986)."""
+    return request.query_params.get("vista") == "detalle"
+
+
+def _parametro_vista_detalle(param, quita):
+    return OpenApiParameter("vista", OpenApiTypes.STR, enum=["detalle"], description=(
+        f"`detalle`, con `{param}`: la respuesta no trae {quita}. Sin `{param}` o con otro valor no cambia nada."
+    ))
+
+
 class TransferenciaViewSet(
     mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet
 ):
@@ -356,6 +368,7 @@ class PickingViewSet(_ReleerAltaMixin, mixins.RetrieveModelMixin, mixins.ListMod
         return Response(pickings_listado.catalogos_filtros(self.get_queryset().prefetch_related(None)))
 
 
+    @extend_schema(methods=["GET"], parameters=[_parametro_vista_detalle("pedido", "los catálogos del paso 1")])
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
         if request.method in SAFE_METHODS:  # HEAD también llega aquí: es lectura
@@ -368,6 +381,7 @@ class PickingViewSet(_ReleerAltaMixin, mixins.RetrieveModelMixin, mixins.ListMod
                 almacen_origen_id=almacen_origen_id,
                 almacen_destino_id=almacen_destino_id,
                 limite_pedidos=request.query_params.get("pedidos_limit"),
+                vista_detalle=_vista_detalle(request),
             )
             return Response(payload)
 
@@ -547,6 +561,7 @@ class PackingViewSet(
         Globales: sin ``filter_queryset``, no siguen la búsqueda."""
         return Response({"generado_en": timezone.now(), **packings_listado.kpis(self.get_queryset())})
 
+    @extend_schema(methods=["GET"], parameters=[_parametro_vista_detalle("picking", "`pickings`")])
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
         _exigir_codigo(request, CODIGO_WMS_PACKING_ALTA)
@@ -557,6 +572,7 @@ class PackingViewSet(
             payload = PackingService.onboarding_payload(
                 request.user,
                 picking_id=picking_id,
+                vista_detalle=_vista_detalle(request),
             )
             return Response(payload)
 
@@ -719,6 +735,7 @@ class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveMo
     def filtros(self, request):
         return Response(despachos_listado.catalogos_filtros(self.get_queryset()))
 
+    @extend_schema(methods=["GET"], parameters=[_parametro_vista_detalle("packing", "`packings` (`choferes` se queda)")])
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
         _exigir_codigo(request, CODIGO_WMS_ENVIO_ALTA)
@@ -729,6 +746,7 @@ class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveMo
             payload = DespachoService.onboarding_payload(
                 request.user,
                 packing_id=packing_id,
+                vista_detalle=_vista_detalle(request),
             )
             return Response(payload)
 
