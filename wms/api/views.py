@@ -55,7 +55,6 @@ from wms.models import (
     Transferencia,
     TransferenciaDetalle,
 )
-from catalogo.api.views import PaginacionSelector
 from nucleo.kpis import entero_param
 from nucleo.listados import PaginacionOpcionalLimitOffset
 from nucleo.permisos import (
@@ -69,6 +68,7 @@ from nucleo.permisos import (
     permisos_de_la_peticion,
 )
 from nucleo.scope import empresa_ids_lectura, sucursales_permitidas_q
+from nucleo.selectores import PaginacionSelector
 from wms.api.lectores_rfid import lectores_visibles
 from wms.api import despachos_listado, etiquetas_rfid_listado, packings_listado, pickings_listado, selectores
 from wms.scope import documentos_wms_visibles

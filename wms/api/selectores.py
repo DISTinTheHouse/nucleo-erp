@@ -13,7 +13,7 @@ from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter
 from rest_framework import serializers
 
-from catalogo.api.views import PARAM_Q, _ids_param, _respuesta_selector
+from nucleo.selectores import PARAM_Q, ids_param, q_param, respuesta_selector
 from wms.services.despacho_service import DespachoService
 from wms.services.packing_service import PackingService, movido_a_destino_q
 
@@ -82,13 +82,12 @@ def _buscar_packing(q):
 
 
 def _responder(view, candidatos, buscar, serializer_class):
-    ids = _ids_param(view.request)
-    q = (view.request.query_params.get("q") or "").strip()
+    ids = ids_param(view.request)
     if ids is not None:
         candidatos = candidatos.filter(pk__in=ids)
-    elif q:
+    elif q := q_param(view.request):
         candidatos = candidatos.filter(buscar(q))
-    return _respuesta_selector(view, candidatos, serializer_class)
+    return respuesta_selector(view, candidatos, serializer_class)
 
 
 def pickings(view):

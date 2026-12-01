@@ -1302,6 +1302,23 @@ class SelectorProductosTests(CatalogoSelectorBase):
             self.assertEqual(client.get(SELECTOR_PRODUCTOS_URL).status_code, 200)
 
 
+class QConByteNuloTests(CatalogoSelectorBase):
+    """Un byte NUL en ``?q=`` es 400 y no 500 (EC-987): PostgreSQL no lo acepta en un
+    texto. ``selector/`` y el listado leen ``q`` con el mismo parser."""
+
+    def test_es_400_con_la_clave_q(self):
+        for url in (SELECTOR_PRODUCTOS_URL, SELECTOR_VARIANTES_URL, PRODUCTOS_URL, VARIANTES_URL):
+            for valor in ("\x00", "tela\x00", " \x00 "):
+                with self.subTest(url=url, valor=valor):
+                    resp = self._get(url, q=valor)
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(resp.json(), {"q": "No se permiten caracteres nulos."})
+
+    def test_con_ids_el_selector_no_lee_q(self):
+        datos = self._ok(SELECTOR_PRODUCTOS_URL, ids=self.p_activo.pk, q="\x00")
+        self.assertEqual(self._ids(datos), [self.p_activo.pk])
+
+
 class SchemaCatalogoSelectorTests(SimpleTestCase):
     """drf-spectacular: los selectores con su sobre y campos ligeros; las listas,
     arreglo plano u (opcional) sobre."""

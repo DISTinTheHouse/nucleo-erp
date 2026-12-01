@@ -8333,6 +8333,16 @@ class SelectoresEC987Tests(_OnboardingsEC987Fixture):
                     self.assertEqual(resp.status_code, 400, resp.content)
                     self.assertEqual(list(resp.json()), list(params))
 
+    def test_byte_nulo_en_q_es_400(self):
+        for url, documento in ((self.SEL_PICKINGS, self.picking), (self.SEL_PACKINGS, self.packing)):
+            for valor in ("\x00", "PK\x00", " \x00 "):
+                with self.subTest(url=url, valor=valor):
+                    resp = self.api.get(url, {"q": valor})
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(resp.json(), {"q": "No se permiten caracteres nulos."})
+            with self.subTest(url=url, caso="con ids no se lee q"):
+                self.assertEqual(self._ids(url, ids=documento.pk, q="\x00"), [documento.pk])
+
     def test_busca_en_lo_que_busca_el_front(self):
         from inventarios.models import Almacen
         from terceros.models import Cliente

@@ -15,7 +15,7 @@ from catalogo.tallas import talla_sort_key
 from catalogo.validaciones import talla_permitida_para_producto
 from catalogo.models import TipoProducto, CategoriaProducto, Color, Talla, Producto, ProductoVariante, CategoriaProductoProceso, VarianteProductoProduccion
 from catalogo.api.serializers import ANOTACIONES_PRODUCTO, ANOTACIONES_UNIDAD, REGLA_DUPLICADA, CategoriaProductoProcesoSerializer, TipoProductoSerializer, CategoriaProductoSerializer, ColorSerializer, TallaSerializer, ProductoSerializer, ProductoOnboardingSerializer, ProductoSelectorSerializer,ProductoVarianteSerializer, ProductoVarianteOnboardingSerializer, ProductoVarianteSelectorSerializer
-from nucleo.kpis import MENSAJE_ENTERO, entero_estricto, vacio
+from nucleo.kpis import vacio
 from nucleo.listados import (
     OrdenamientoEstableFilter,
     OrdenamientoNullsAlFinal,
@@ -24,6 +24,14 @@ from nucleo.listados import (
     filtrar_rango,
 )
 from nucleo.permisos import permisos_de_la_peticion
+from nucleo.selectores import (
+    PARAM_Q,
+    PaginacionSelector,
+    ids_de_tokens,
+    ids_param,
+    q_param,
+    respuesta_selector,
+)
 from produccion.models import ListaMaterialBom
 
 # Solo Producto Terminado exige talla en el onboarding de variante; materia
@@ -115,59 +123,6 @@ class PaginacionOpcionalCatalogo(PaginacionOpcionalLimitOffset):
         }
 
 
-class PaginacionSelector(PaginacionOpcionalLimitOffset):
-    """``selector/`` (EC-886) siempre pagina: sin ``?limit=`` usa ``default_limit``.
-    Mismas reglas que la paginación opcional (400 con valores inválidos, tope 500).
-    50 es el tamaño por defecto de la otra paginación opcional del ERP
-    (``produccion.api.views.PaginacionOpcional``); el selector puede pedir más."""
-
-    default_limit = 50
-
-    def get_limit(self, request):
-        # Con ``?ids=`` y sin ``?limit=``, una sola página con todos los pedidos
-        # (``TOPE_IDS_SELECTOR`` como máximo): el selector resuelve la etiqueta de
-        # todo lo ya elegido aunque pase de 50. Un ``limit`` explícito manda.
-        if vacio(request.query_params.get(self.limit_query_param)):
-            ids = _ids_param(request)
-            if ids is not None:
-                return len(ids)
-        return super().get_limit(request)
-
-
-# Tope de ``?ids=`` en ``selector/``: el mismo que ``limit``, una página llena.
-TOPE_IDS_SELECTOR = PaginacionSelector.max_limit
-
-
-def _ids_param(request):
-    """``?ids=1,2,3`` de ``selector/`` (EC-886); ausente o vacío → ``None``.
-
-    Se parsea una vez por petición y se guarda en el ``request``: la acción, el
-    queryset y ``PaginacionSelector.get_limit`` leen el mismo resultado."""
-    if not hasattr(request, "_ids_selector"):
-        request._ids_selector = _parsear_ids(request)
-    return request._ids_selector
-
-
-def _parsear_ids(request):
-    """Cada id con el parser estricto de EC-829 (``entero_estricto``, positivo): un
-    token inválido o vacío (``1,,2``) es 400, y también más de ``TOPE_IDS_SELECTOR``."""
-    crudo = request.query_params.get("ids")
-    if vacio(crudo):
-        return None
-    return _ids_de_tokens(crudo.split(","), "ids")
-
-
-def _ids_de_tokens(tokens, nombre):
-    """Ids enteros positivos (``entero_estricto``) de ``tokens``, con 400 bajo la clave
-    ``nombre`` si alguno es inválido o vacío o si pasan de ``TOPE_IDS_SELECTOR``."""
-    if len(tokens) > TOPE_IDS_SELECTOR:
-        raise ValidationError({nombre: f"Máximo {TOPE_IDS_SELECTOR} ids."})
-    ids = [entero_estricto(token, nombre, positivo=True) for token in tokens]
-    if None in ids:
-        raise ValidationError({nombre: MENSAJE_ENTERO})
-    return ids
-
-
 def _ids_filtro(request, nombre):
     """Filtro por FK (EC-896): ``?{nombre}=3``, ``?{nombre}=1,3`` o repetido
     (``?{nombre}=1&{nombre}=3``). Ausente o vacío → ``None`` (sin filtro, como
@@ -177,7 +132,7 @@ def _ids_filtro(request, nombre):
     crudos = [crudo for crudo in request.query_params.getlist(nombre) if not vacio(crudo)]
     if not crudos:
         return None
-    return _ids_de_tokens([token for crudo in crudos for token in crudo.split(",")], nombre)
+    return ids_de_tokens([token for crudo in crudos for token in crudo.split(",")], nombre)
 
 
 def _filtrar_por_ids(qs, request, nombre, campo=None):
@@ -194,12 +149,6 @@ def _filtrar_precio(qs, request):
     return filtrar_rango(request, qs, "precio_base")
 
 
-def _respuesta_selector(view, qs, serializer_class):
-    # ``view.paginator`` es ``PaginacionSelector`` (``pagination_class`` de la acción).
-    pagina = view.paginate_queryset(qs)
-    return view.get_paginated_response(serializer_class(pagina, many=True).data)
-
-
 def _param_texto(nombre, descripcion, tipo=OpenApiTypes.STR):
     return OpenApiParameter(nombre, tipo, OpenApiParameter.QUERY, description=descripcion)
 
@@ -214,7 +163,6 @@ PARAM_IDS_SELECTOR = _param_texto(
     "Regresa cada id de la empresa del usuario, activo o no, sin aplicar los demás "
     "filtros; sin ``limit`` todos caben en una página.",
 )
-PARAM_Q = _param_texto("q", "Búsqueda por subcadena, sin distinguir mayúsculas.")
 
 
 def _param_ids(nombre, que):
@@ -496,7 +444,7 @@ class ProductoViewSet(viewsets.ModelViewSet):
             if es_compras not in ('true', 'false', '1', '0'):
                 raise ValidationError({"es_compras": "Usa true o false."})
             qs = qs.filter(es_compras=es_compras in ('true', '1'))
-        q = (self.request.query_params.get('q') or '').strip()
+        q = q_param(self.request)
         if q:
             filtro_q = Q(nombre__icontains=q) | Q(codigo__icontains=q) | Q(cod_proscai__icontains=q)
             if buscar_en_descripcion:
@@ -536,7 +484,7 @@ class ProductoViewSet(viewsets.ModelViewSet):
 
         Sólo productos activos, salvo con ``?ids=1,2``: entonces regresa esos, activos o
         no, sin aplicar ``q`` ni los demás filtros, siempre de la empresa del usuario."""
-        ids = _ids_param(request)
+        ids = ids_param(request)
         qs = self._productos_de_la_empresa().annotate(**ANOTACIONES_UNIDAD)
         if ids is not None:
             # Sólo el alcance por empresa: lo ya elegido conserva su etiqueta aunque
@@ -544,7 +492,7 @@ class ProductoViewSet(viewsets.ModelViewSet):
             qs = qs.filter(pk__in=ids)
         else:
             qs = self._filtrar(qs.filter(activo=True), buscar_en_descripcion=True)
-        return _respuesta_selector(self, self.filter_queryset(qs), ProductoSelectorSerializer)
+        return respuesta_selector(self, self.filter_queryset(qs), ProductoSelectorSerializer)
 
     def perform_destroy(self, instance):
         # Baja lógica (#531): el DELETE físico arrastraba en cascada compras,
@@ -686,7 +634,7 @@ class ProductoVarianteViewSet(viewsets.ModelViewSet):
             qs = qs.filter(Exists(self._bom_activo()))
         for nombre in ("producto", "color", "talla"):
             qs = _filtrar_por_ids(qs, self.request, nombre)
-        q = (self.request.query_params.get('q') or '').strip()
+        q = q_param(self.request)
         if q:
             qs = qs.filter(
                 Q(sku__icontains=q)
@@ -742,7 +690,7 @@ class ProductoVarianteViewSet(viewsets.ModelViewSet):
         regresa esas, activas o no y sin aplicar ``q`` ni los demás filtros,
         siempre de la empresa del usuario, para que lo ya elegido conserve su etiqueta
         (con su ``tiene_bom``). ``?tiene_bom=true|false`` filtra por BOM activo."""
-        ids = _ids_param(request)
+        ids = ids_param(request)
         qs = self._variantes_de_la_empresa()
         if ids is not None:
             qs = qs.filter(pk__in=ids)
@@ -758,7 +706,7 @@ class ProductoVarianteViewSet(viewsets.ModelViewSet):
             tiene_bom = booleano_param(request, 'tiene_bom', None)
             if tiene_bom is not None:
                 qs = qs.filter(tiene_bom=tiene_bom)
-        return _respuesta_selector(self, self.filter_queryset(qs), ProductoVarianteSelectorSerializer)
+        return respuesta_selector(self, self.filter_queryset(qs), ProductoVarianteSelectorSerializer)
 
     @action(detail=False, methods=['post'])
     def onboarding(self, request):
