@@ -31,9 +31,18 @@ def _de_la_empresa(qs, empresa, *campos):
     for campo in campos:
         condicion |= Q(**{campo: empresa})
     qs = qs.filter(condicion)
-    # Con varios caminos (empresa directa o la de la factura) se conserva el
-    # ``distinct()`` que ya tenía la consulta de CxC.
-    return qs.distinct() if len(campos) > 1 else qs
+    # Los caminos son FK (uno a uno por fila): el ``OR`` no repite filas y no hace
+    # falta ``distinct()``, que impedía juntar los totales en una sola consulta.
+    return qs
+
+
+def _totales(qs, **sumas):
+    """Varios ``Count``/``Sum`` con su propio ``filter`` en una sola consulta.
+    ``sumas``: ``{nombre: (campo o None para contar, Q o None)}``."""
+    return qs.aggregate(**{
+        nombre: (Count("id", filter=cond) if campo is None else Sum(campo, filter=cond))
+        for nombre, (campo, cond) in sumas.items()
+    })
 
 
 class DashboardFinancieroService:
@@ -56,23 +65,20 @@ class DashboardFinancieroService:
         if moneda_id:
             cxc_qs = cxc_qs.filter(factura__moneda_id=moneda_id)
 
-        cxc_vencida = cxc_qs.filter(
-            saldo__gt=0,
-            fecha_vencimiento__isnull=False,
-            fecha_vencimiento__lt=hoy,
+        vencida = Q(saldo__gt=0, fecha_vencimiento__isnull=False, fecha_vencimiento__lt=hoy)
+        por_vencer = Q(
+            saldo__gt=0, fecha_vencimiento__isnull=False, fecha_vencimiento__gte=hoy, fecha_vencimiento__lte=dentro_7,
         )
-        cxc_x_vencer_7 = cxc_qs.filter(
-            saldo__gt=0,
-            fecha_vencimiento__isnull=False,
-            fecha_vencimiento__gte=hoy,
-            fecha_vencimiento__lte=dentro_7,
+        t = _totales(
+            cxc_qs, n=(None, None), saldo_t=("saldo", None), n_venc=(None, vencida), m_venc=("saldo", vencida),
+            n_xv=(None, por_vencer), m_xv=("saldo", por_vencer),
         )
-        total_cxc = cxc_qs.count()
-        saldo_total_cxc = _quantize(cxc_qs.aggregate(s=Sum("saldo"))["s"] or 0)
-        cantidad_cxc_vencida = cxc_vencida.count()
-        monto_cxc_vencida = _quantize(cxc_vencida.aggregate(s=Sum("saldo"))["s"] or 0)
-        cantidad_cxc_por_vencer = cxc_x_vencer_7.count()
-        monto_cxc_por_vencer = _quantize(cxc_x_vencer_7.aggregate(s=Sum("saldo"))["s"] or 0)
+        total_cxc = t["n"]
+        saldo_total_cxc = _quantize(t["saldo_t"] or 0)
+        cantidad_cxc_vencida = t["n_venc"]
+        monto_cxc_vencida = _quantize(t["m_venc"] or 0)
+        cantidad_cxc_por_vencer = t["n_xv"]
+        monto_cxc_por_vencer = _quantize(t["m_xv"] or 0)
 
         cxp_qs = CuentaPorPagar.objects.exclude(
             estatus__in=[CuentaPorPagar.EstatusCxP.CANCELADA]
@@ -81,15 +87,11 @@ class DashboardFinancieroService:
         if moneda_id:
             cxp_qs = cxp_qs.filter(factura_proveedor__moneda_id=moneda_id)
 
-        cxp_vencida = cxp_qs.filter(
-            saldo__gt=0,
-            fecha_vencimiento__isnull=False,
-            fecha_vencimiento__lt=hoy,
-        )
-        total_cxp = cxp_qs.count()
-        saldo_total_cxp = _quantize(cxp_qs.aggregate(s=Sum("saldo"))["s"] or 0)
-        cantidad_cxp_vencida = cxp_vencida.count()
-        monto_cxp_vencida = _quantize(cxp_vencida.aggregate(s=Sum("saldo"))["s"] or 0)
+        t = _totales(cxp_qs, n=(None, None), saldo_t=("saldo", None), n_venc=(None, vencida), m_venc=("saldo", vencida))
+        total_cxp = t["n"]
+        saldo_total_cxp = _quantize(t["saldo_t"] or 0)
+        cantidad_cxp_vencida = t["n_venc"]
+        monto_cxp_vencida = _quantize(t["m_venc"] or 0)
 
         cobros_periodo = Cobro.objects.filter(
             fecha_cobro__gte=fecha_inicio,
@@ -99,10 +101,8 @@ class DashboardFinancieroService:
         cobros_periodo = _de_la_empresa(cobros_periodo, empresa)
         if moneda_id:
             cobros_periodo = cobros_periodo.filter(cuenta_bancaria__moneda_id=moneda_id)
-        total_cobros = _quantize(
-            cobros_periodo.aggregate(s=Sum("total_cobrado"))["s"] or 0
-        )
-        cantidad_cobros = cobros_periodo.count()
+        t = _totales(cobros_periodo, s=("total_cobrado", None), n=(None, None))
+        total_cobros, cantidad_cobros = _quantize(t["s"] or 0), t["n"]
 
         pagos_periodo = Pago.objects.filter(
             fecha_pago__gte=fecha_inicio,
@@ -112,10 +112,8 @@ class DashboardFinancieroService:
         pagos_periodo = _de_la_empresa(pagos_periodo, empresa)
         if moneda_id:
             pagos_periodo = pagos_periodo.filter(cuenta_bancaria__moneda_id=moneda_id)
-        total_pagos = _quantize(
-            pagos_periodo.aggregate(s=Sum("total_pagado"))["s"] or 0
-        )
-        cantidad_pagos = pagos_periodo.count()
+        t = _totales(pagos_periodo, s=("total_pagado", None), n=(None, None))
+        total_pagos, cantidad_pagos = _quantize(t["s"] or 0), t["n"]
 
         cobros_por_dia = defaultdict(lambda: Decimal("0.00"))
         for c in cobros_periodo.values("fecha_cobro").annotate(s=Sum("total_cobrado")):
@@ -187,13 +185,14 @@ class DashboardFinancieroService:
 
         alertas_qs = AlertaMora.objects.all()
         alertas_qs = _de_la_empresa(alertas_qs, empresa)
-        alertas_stats = {
-            "total": alertas_qs.count(),
-            "leve": alertas_qs.filter(nivel=AlertaMora.Nivel.LEVE).count(),
-            "moderada": alertas_qs.filter(nivel=AlertaMora.Nivel.MODERADA).count(),
-            "grave": alertas_qs.filter(nivel=AlertaMora.Nivel.GRAVE).count(),
-            "critica": alertas_qs.filter(nivel=AlertaMora.Nivel.CRITICA).count(),
-        }
+        alertas_stats = _totales(
+            alertas_qs,
+            total=(None, None),
+            leve=(None, Q(nivel=AlertaMora.Nivel.LEVE)),
+            moderada=(None, Q(nivel=AlertaMora.Nivel.MODERADA)),
+            grave=(None, Q(nivel=AlertaMora.Nivel.GRAVE)),
+            critica=(None, Q(nivel=AlertaMora.Nivel.CRITICA)),
+        )
 
         return {
             "periodo": {

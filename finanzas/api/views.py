@@ -557,7 +557,8 @@ class ClienteViewSetContabilidad(FinanzasBaseViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        qs = Cliente.objects.all()
+        # ``vendedores`` (M2M del serializer) en una sola consulta, no una por cliente.
+        qs = Cliente.objects.prefetch_related("vendedores")
         qs = _aplicar_scope_empresa(qs, user, lookup="empresa")
         qp = self.request.query_params
         nombre = (qp.get("nombre") or "").strip()
