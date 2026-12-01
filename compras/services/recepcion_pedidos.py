@@ -10,10 +10,11 @@ El principal va primero. Quien llama trae en ``select_related``
 ``RELACIONES_PEDIDO``; aquí solo se consultan las dos tablas de varios pedidos
 (OC y OP), en bloque: dos consultas sin importar cuántas recepciones.
 
-``ligadas_a``, ``sin_pedido`` y ``pedidos_ligados`` son la misma regla en SQL
-(EC-1017): si cambia una, cambian las demás.
+``ligadas_a``, ``sin_pedido``, ``pedidos_ligados`` (EC-1017) y
+``folio_primer_pedido`` (EC-1018) son la misma regla en SQL: si cambia una, cambian
+las demás.
 """
-from django.db.models import Exists, OuterRef, Q
+from django.db.models import Exists, OuterRef, Q, Subquery
 from django.db.models.functions import Coalesce
 
 from compras.models import OrdenCompra
@@ -97,6 +98,19 @@ def sin_pedido():
     de_oc = OrdenCompra.pedidos.through.objects.filter(ordencompra=OuterRef("orden_compra"))
     de_op = OrdenProduccionPedido.objects.filter(op=OuterRef("op"))
     return Q(pedido_principal_id__isnull=True) & ~Exists(de_oc) & ~Exists(de_op)
+
+
+def folio_primer_pedido(recepcion):
+    """Folio del primer pedido de ``pedidos_de_recepciones`` (el principal o, si no hay,
+    el primero de la OC o de la OP) como expresión; ``recepcion`` es la ruta a la
+    recepción. Primero el id y luego su folio: si ese pedido no tiene folio, NULL."""
+    de_oc = OrdenCompra.pedidos.through.objects.filter(ordencompra=OuterRef(OuterRef(f"{recepcion}__orden_compra")))
+    de_op = OrdenProduccionPedido.objects.filter(op=OuterRef(OuterRef(f"{recepcion}__op")))
+    primero = Coalesce(
+        *(OuterRef(f"{recepcion}__{relacion}_id") for relacion in RELACIONES_PEDIDO),
+        *(Subquery(filas.order_by("id").values("pedido")[:1]) for filas in (de_oc, de_op)),
+    )
+    return Subquery(Pedido.objects.filter(pk=primero).values("folio")[:1])
 
 
 def pedidos_ligados(recepciones):
