@@ -48,17 +48,22 @@ class DespachoService:
         Empresa activa y sus sucursales, no cancelados, con el pedido sin retener y con
         algún renglón vivo fuera de todo despacho activo: cancelar un despacho libera los
         suyos. Un packing sin renglones vivos se ofrece.
+
+        Queda fuera el que tiene un renglón vivo y ninguno pendiente. Los ``EXISTS`` van
+        anidados, sin ``OR``, para que Postgres los resuelva con anti-joins y no fila por fila.
         """
-        vivos = PackingDetalle.objects.filter(packing=OuterRef("pk")).exclude(estado="CANCELADO")
+        vivos = PackingDetalle.objects.exclude(estado="CANCELADO")
         despachado = DespachoDetalle.objects.filter(
             packing_detalle=OuterRef("pk"), despacho__estado=Despacho.Estado.ACTIVO
         )
+        pendientes = vivos.filter(~Exists(despachado), packing=OuterRef("packing"))
+        sin_pendientes = vivos.filter(~Exists(pendientes), packing=OuterRef("pk"))
         return (
             documentos_wms_visibles(Packing.objects.all(), user)
             .exclude(estado="CANCELADO")
             # Pedido retenido por mesa de control: no se ofrece (el alta lo rechazaría).
             .exclude(pedido__retenido=True)
-            .filter(~Exists(vivos) | Exists(vivos.filter(~Exists(despachado))))
+            .filter(~Exists(sin_pendientes))
             .select_related(
                 "pedido",
                 "pedido__cliente",

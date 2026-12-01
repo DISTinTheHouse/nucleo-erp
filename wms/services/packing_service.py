@@ -2,8 +2,9 @@ from collections import defaultdict
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import DecimalField, F, OuterRef, Q, Subquery, Sum, Value
-from django.db.models.functions import Coalesce
+from django.db.models import BooleanField, DecimalField, OuterRef, Q, Subquery, Sum, Value
+from django.db.models.functions import Coalesce, NullIf
+from django.db.models.lookups import LessThan
 from rest_framework.exceptions import ValidationError
 
 from ventas.services.retencion_service import bloquear_pedido_vivo
@@ -80,7 +81,8 @@ class PackingService:
         contar nada cancelado. Un picking sin renglones vivos o con surtido 0 se ofrece.
 
         Los dos totales son subconsultas aparte: un join de ambas tablas repetiría cada
-        renglón surtido por cada uno empacado e inflaría las dos sumas.
+        renglón surtido por cada uno empacado e inflaría las dos sumas. Cada una va una
+        sola vez en la consulta: corren por fila y repetirlas encarece el plan.
         """
         surtido = (
             PickingDetalle.objects.filter(picking=OuterRef("pk"))
@@ -94,15 +96,15 @@ class PackingService:
             .exclude(packing__estado="CANCELADO")
             .order_by().values("picking_detalle__picking").annotate(t=Sum("cantidad_empacada")).values("t")
         )
+        # Surtido 0 o sin renglones pasa a NULL, la comparación da NULL y el picking se ofrece.
+        por_empacar = LessThan(total_o_cero(empacado), NullIf(total_o_cero(surtido), Value(Decimal("0"))))
         return (
             documentos_wms_visibles(Picking.objects.all(), user)
             .exclude(estado=Picking.Estado.CANCELADO)
             # Pedido retenido por mesa de control: no se ofrece (el alta lo rechazaría).
             .exclude(pedido__retenido=True)
             .filter(en_apartados_q())
-            # Sin renglones el total es 0, no NULL: un NULL sacaría al picking de la lista.
-            .alias(total_surtido=total_o_cero(surtido), total_empacado=total_o_cero(empacado))
-            .filter(Q(total_surtido=0) | Q(total_empacado__lt=F("total_surtido")))
+            .filter(Coalesce(por_empacar, Value(True), output_field=BooleanField()))
             .select_related(
                 "pedido",
                 "pedido__cliente",
