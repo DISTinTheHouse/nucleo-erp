@@ -13818,11 +13818,27 @@ class FiltrosInvalidosEC1016Tests(VendedorEnListadosBase):
                     resp = self.client_a.get(url, {"cliente": valor})
                     self.assertEqual((resp.status_code, self._filas(resp.data)), (200, []))
 
-    def test_el_detalle_tambien_valida_cliente_y_fechas(self):
+    def test_el_detalle_valida_ids_pero_ignora_los_filtros_del_listado(self):
+        """#1526: el detalle solo respeta empresa y sucursal; un filtro del listado que
+        no coincide (cliente, fechas, estatus) ya no da 404. Un id mal formado sigue en 400."""
         cxc = self._cxc()
         url = f"{CXC_URL}{cxc.pk}/"
         self._assert_400(self.client_a, url, {"cliente": "abc"}, "cliente", "Debe ser un entero válido.")
-        self._assert_400(self.client_a, url, {"fecha_desde": "abc"}, "fecha_inicio", self.FORMATO)
+        for params in (
+            {"cliente": cxc.cliente_id + 999999},
+            {"fecha_desde": "2099-01-01"},
+            {"fecha_desde": "abc"},
+            {"estatus": "Pagada"},
+            {"saldo_pendiente": "false"},
+        ):
+            with self.subTest(params=params):
+                resp = self.client_a.get(url, params)
+                self.assertEqual(resp.status_code, 200, resp.data)
+                self.assertEqual(resp.data["id"], cxc.pk)
+        # El listado sí sigue filtrando.
+        resp = self.client_a.get(CXC_URL, {"cliente": cxc.cliente_id + 999999})
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotIn(cxc.pk, [f["id"] for f in self._filas(resp.data)])
 
     def test_fechas_invalidas_y_rango_invertido_en_los_nueve_listados(self):
         casos = [
