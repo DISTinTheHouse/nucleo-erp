@@ -26,10 +26,15 @@ def _almacen_actual(picking):
     return {"almacen_actual": getattr(actual, "pk", None), "almacen_actual_nombre": getattr(actual, "nombre", None)}
 
 
+def movido_a_destino_q():
+    """Pickings que ya están en su ``almacen_destino`` (misma regla que ``Picking.almacen_actual``)."""
+    return Q(transferencia__isnull=False, almacen_destino__isnull=False,
+             transferencia__status=Transferencia.TransferenciaStatus.COMPLETADA)
+
+
 def en_apartados_q():
     """Pickings cuyas prendas están hoy en APARTADOS (misma regla que ``Picking.almacen_actual``)."""
-    movido = Q(transferencia__isnull=False, almacen_destino__isnull=False,
-               transferencia__status=Transferencia.TransferenciaStatus.COMPLETADA)
+    movido = movido_a_destino_q()
     return (movido & Q(almacen_destino__nombre__iexact=ALMACEN_APARTADOS)) | (
         ~movido & Q(almacen__nombre__iexact=ALMACEN_APARTADOS))
 

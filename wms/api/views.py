@@ -55,6 +55,7 @@ from wms.models import (
     Transferencia,
     TransferenciaDetalle,
 )
+from catalogo.api.views import PaginacionSelector
 from nucleo.kpis import entero_param
 from nucleo.listados import PaginacionOpcionalLimitOffset
 from nucleo.permisos import (
@@ -68,7 +69,7 @@ from nucleo.permisos import (
 )
 from nucleo.scope import empresa_ids_lectura, sucursales_permitidas_q
 from wms.api.lectores_rfid import lectores_visibles
-from wms.api import despachos_listado, etiquetas_rfid_listado, packings_listado, pickings_listado
+from wms.api import despachos_listado, etiquetas_rfid_listado, packings_listado, pickings_listado, selectores
 from wms.scope import documentos_wms_visibles
 from wms.services import cancelacion_service
 from wms.services.despacho_service import DespachoService
@@ -367,6 +368,21 @@ class PickingViewSet(_ReleerAltaMixin, mixins.RetrieveModelMixin, mixins.ListMod
     def filtros(self, request):
         return Response(pickings_listado.catalogos_filtros(self.get_queryset().prefetch_related(None)))
 
+    @extend_schema(
+        summary="Pickings por empacar, para selectores (paginado)",
+        description=(
+            "Los candidatos de `packings/onboarding/` (mismo alcance, exclusiones y fila), el "
+            "más reciente primero. Pide `C-WMS-PACKING`. "
+            "`q`: folio, pedido, cliente, almacén o almacén actual."
+        ),
+        parameters=[*selectores.PARAMETROS_OPENAPI],
+        responses=selectores.PickingCandidatoSerializer(many=True),
+        filters=False,
+    )
+    @action(detail=False, methods=["get"], pagination_class=PaginacionSelector)
+    def selector(self, request):
+        _exigir_codigo(request, CODIGO_WMS_PACKING_ALTA)
+        return selectores.pickings(self)
 
     @extend_schema(methods=["GET"], parameters=[_parametro_vista_detalle("pedido", "los catálogos del paso 1")])
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
@@ -485,8 +501,9 @@ class PackingViewSet(
         "retrieve": CODIGOS_WMS_PACKING + CODIGOS_PEDIDO_NEUTRO,
         "pdf": CODIGOS_WMS_PACKING + CODIGOS_PEDIDO_NEUTRO,
     }
-    # Sin código de lectura: la acción exige el del alta (``_exigir_codigo``).
-    acciones_sin_codigo = ("onboarding",)
+    # Sin código de lectura: la acción exige el del alta (``_exigir_codigo``); el
+    # selector, el del despacho, que es quien elige packings (EC-987).
+    acciones_sin_codigo = ("onboarding", "selector")
     queryset = Packing.objects.all()
     serializer_class = PackingSerializer
     pagination_class = PaginacionOpcionalLimitOffset
@@ -560,6 +577,22 @@ class PackingViewSet(
         """Tarjetas de ``PackingView`` en una consulta, con el alcance del listado.
         Globales: sin ``filter_queryset``, no siguen la búsqueda."""
         return Response({"generado_en": timezone.now(), **packings_listado.kpis(self.get_queryset())})
+
+    @extend_schema(
+        summary="Packings por despachar, para selectores (paginado)",
+        description=(
+            "Los candidatos de `despachos/onboarding/` (mismo alcance, exclusiones y fila), el "
+            "más reciente primero. Pide `C-WMS-ENVIO`. "
+            "`q`: folio, pedido, cliente, almacén o folio del picking."
+        ),
+        parameters=[*selectores.PARAMETROS_OPENAPI],
+        responses=selectores.PackingCandidatoSerializer(many=True),
+        filters=False,
+    )
+    @action(detail=False, methods=["get"], pagination_class=PaginacionSelector)
+    def selector(self, request):
+        _exigir_codigo(request, CODIGO_WMS_ENVIO_ALTA)
+        return selectores.packings(self)
 
     @extend_schema(methods=["GET"], parameters=[_parametro_vista_detalle("picking", "`pickings`")])
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")

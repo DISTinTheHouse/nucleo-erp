@@ -8254,3 +8254,185 @@ class TopesOnboardingPickingEC987Tests(_OnboardingsEC987Fixture):
         self.assertEqual(set(datos), set(self._onboarding()))
         for clave in ("pedidos_truncado", "operadores_truncado", "almacenes_truncado"):
             self.assertIs(datos[clave], False)
+
+
+class SelectoresEC987Tests(_OnboardingsEC987Fixture):
+    """``pickings/selector/`` (empacar) y ``packings/selector/`` (despachar): contrato de
+    EC-886 sobre los mismos candidatos del onboarding."""
+
+    SEL_PICKINGS = "/api/v1/wms/pickings/selector/"
+    SEL_PACKINGS = "/api/v1/wms/packings/selector/"
+
+    def setUp(self):
+        super().setUp()
+        self.packing, _ = self._crear_packing("EMB-1", self.picking, (self.linea_m, 1))
+
+    def _ids(self, url, user=None, **params):
+        return [fila["id"] for fila in self._get_ok(url, user, **params)["results"]]
+
+    def _no_candidatos(self):
+        """``{url: documento que dejó de ser candidato}``."""
+        picking, (a,) = self._crear_picking("CERRADO", 1)
+        packing, (x,) = self._crear_packing("EMB-CERRADO", picking, (a, 1))
+        self._crear_despacho(packing, x)
+        return {self.SEL_PICKINGS: picking, self.SEL_PACKINGS: packing}
+
+    def test_mismos_documentos_orden_y_fila_que_el_onboarding(self):
+        from wms.models import Packing, Picking
+
+        self._no_candidatos()
+        for n in range(3):
+            picking, (a,) = self._crear_picking(f"MAS-{n}", 2)
+            self._crear_packing(f"EMB-MAS-{n}", picking, (a, 1))
+        # Misma fecha: desempata el id.
+        for modelo in (Picking, Packing):
+            modelo.objects.filter(folio__contains="MAS-").update(created_at=self.picking.created_at)
+        for url, onboarding, lista in (
+            (self.SEL_PICKINGS, f"{self.PACKINGS}onboarding/", "pickings"),
+            (self.SEL_PACKINGS, f"{self.DESPACHOS}onboarding/", "packings"),
+        ):
+            with self.subTest(url=url):
+                datos = self._get_ok(url)
+                self.assertEqual(set(datos), {"count", "next", "previous", "results"})
+                self.assertEqual(datos["results"], self._get_ok(onboarding)[lista])
+                self.assertEqual(datos["count"], 4)
+                nuevos = [f["id"] for f in datos["results"] if "MAS-" in f["folio"]]
+                self.assertEqual(nuevos, sorted(nuevos, reverse=True))
+
+    def test_los_campos_de_openapi_son_los_de_la_fila(self):
+        from wms.api.selectores import PackingCandidatoSerializer, PickingCandidatoSerializer
+
+        for url, serializer in (
+            (self.SEL_PICKINGS, PickingCandidatoSerializer), (self.SEL_PACKINGS, PackingCandidatoSerializer),
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(set(serializer().fields), set(self._get_ok(url)["results"][0]))
+
+    def test_pagina_y_llega_a_lo_que_el_onboarding_corta(self):
+        for n in range(51):
+            picking, (a,) = self._crear_picking(f"N-{n}", 2)
+            self._crear_packing(f"EMB-N-{n}", picking, (a, 1))
+        for url, documento in ((self.SEL_PICKINGS, self.picking), (self.SEL_PACKINGS, self.packing)):
+            with self.subTest(url=url):
+                primera = self._get_ok(url)  # 50 por omisión
+                self.assertEqual((primera["count"], len(primera["results"])), (52, 50))
+                self.assertIsNotNone(primera["next"])
+                self.assertNotIn(documento.pk, [f["id"] for f in primera["results"]])
+                ultima = self._get_ok(url, limit=10, offset=50)
+                self.assertEqual((len(ultima["results"]), ultima["next"]), (2, None))
+                self.assertEqual(ultima["results"][-1]["id"], documento.pk)
+                self.assertEqual(self._ids(url, q=documento.folio), [documento.pk])
+
+    def test_parametros_invalidos_son_400(self):
+        for url in (self.SEL_PICKINGS, self.SEL_PACKINGS):
+            for params in ({"limit": "0"}, {"limit": "x"}, {"offset": "-1"}, {"ids": "1,x"}, {"ids": "1,,2"}, {"ids": "0"}):
+                with self.subTest(url=url, params=params):
+                    resp = self.api.get(url, params)
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(list(resp.json()), list(params))
+
+    def test_busca_en_lo_que_busca_el_front(self):
+        from inventarios.models import Almacen
+        from terceros.models import Cliente
+
+        pedido = self._pedido_copia("PED-ROJO", cliente=Cliente.objects.create(empresa=self.empresa, nombre="Hospital Sur"))
+        bodega = Almacen.objects.create(
+            codigo="BOD", nombre="Bodega Azul", empresa=self.empresa, sucursal=self.sucursal,
+        )
+        # Salió de la bodega y su TR ya lo dejó en APARTADOS.
+        picking, (a,) = self._crear_picking(
+            "SURT-VERDE", 2, pedido=pedido, almacen=bodega, almacen_destino=self.destino,
+            transferencia=self.picking.transferencia,
+        )
+        packing, _ = self._crear_packing("EMB-GRIS", picking, (a, 1))
+        comunes = ("ped-rojo", "hospital", "  bodega az  ")
+        for url, documento, terminos in (
+            (self.SEL_PICKINGS, picking, (*comunes, "surt-ver")),
+            (self.SEL_PACKINGS, packing, (*comunes, "emb-gr", "surt-ver")),
+        ):
+            for q in terminos:
+                with self.subTest(url=url, q=q):
+                    self.assertEqual(self._ids(url, q=q), [documento.pk])
+            with self.subTest(url=url, caso="sin coincidencias"):
+                self.assertEqual(self._get_ok(url, q="nada-de-esto")["count"], 0)
+            with self.subTest(url=url, caso="vacío"):
+                self.assertEqual(len(self._ids(url, q=" ")), 2)
+
+    def test_pickings_busca_por_almacen_actual(self):
+        # En APARTADOS por su TR (``self.picking``) o porque ahí está su ``almacen``.
+        fijo, _ = self._crear_picking("FIJO", 1)
+        self.assertEqual(self._ids(self.SEL_PICKINGS, q="apartad"), [fijo.pk, self.picking.pk])
+        # El destino de un picking que aún no se mueve no es su almacén actual.
+        sin_mover, _ = self._crear_picking("SIN-MOVER", 1, almacen_destino=self.otro)
+        self.assertEqual(self._ids(self.SEL_PICKINGS, q="bordados"), [])
+        self.assertIn(sin_mover.pk, self._ids(self.SEL_PICKINGS, q="apartad"))
+
+    def test_ids_no_salta_las_exclusiones_ni_aplica_q(self):
+        cerrados = self._no_candidatos()
+        for url, vigente in ((self.SEL_PICKINGS, self.picking), (self.SEL_PACKINGS, self.packing)):
+            with self.subTest(url=url):
+                cerrado = cerrados[url]
+                datos = self._get_ok(url, ids=f"{vigente.pk},{cerrado.pk},999999", q="nada-de-esto")
+                self.assertEqual((datos["count"], [f["id"] for f in datos["results"]]), (1, [vigente.pk]))
+                self.assertEqual(self._ids(url, ids=cerrado.pk), [])
+
+    def test_mas_de_50_ids_caben_en_una_pagina(self):
+        pks = [self._crear_picking(f"L-{n}", 1)[0].pk for n in range(55)]
+        datos = self._get_ok(self.SEL_PICKINGS, ids=",".join(map(str, pks)))
+        self.assertEqual((len(datos["results"]), datos["next"]), (55, None))
+
+    def test_permiso_el_del_alta(self):
+        otros = {
+            self.SEL_PICKINGS: ("C-WMS-PACKING", ("R-WMS-PACKING", "R-WMS-PICKING", "C-WMS-PICKING", "C-WMS-ENVIO")),
+            self.SEL_PACKINGS: ("C-WMS-ENVIO", ("R-WMS-PACKING", "R-WMS-ENVIO", "C-WMS-PACKING", "C-WMS-PICKING")),
+        }
+        for n, (url, (codigo, sin_acceso)) in enumerate(otros.items()):
+            con = _api_de(_usuario_wms(self.empresa, self.sucursal, f"ec987-con{n}", codigo))
+            sin = _api_de(_usuario_wms(self.empresa, self.sucursal, f"ec987-sin{n}", *sin_acceso))
+            with self.subTest(url=url):
+                for metodo in ("get", "head"):
+                    self.assertEqual(getattr(con, metodo)(url).status_code, 200)
+                    self.assertEqual(getattr(sin, metodo)(url).status_code, 403)
+                self.assertEqual(sin.get(url).json(), {"detail": f"No tienes permiso para esta acción ({codigo})."})
+                self.assertEqual(APIClient().get(url).status_code, 401)
+                self.assertEqual(con.post(url, {}, format="json").status_code, 405)
+
+    def test_empresa_y_sucursal(self):
+        otra = Empresa.objects.create(codigo="ec987-d", razon_social="Otra SA")
+        matriz_b = Sucursal.objects.create(empresa=otra, codigo="MTB", nombre="Matriz B")
+        norte = Sucursal.objects.create(empresa=self.empresa, codigo="NTE", nombre="Norte")
+        codigos = ("C-WMS-PACKING", "C-WMS-ENVIO")
+        sin_empresa = Usuario.objects.create(
+            username="ec987-nadie", email="ec987-nadie@example.com", is_superuser=True,
+        )
+        por_m2m = _usuario_wms(self.empresa, norte, "ec987-m2m", *codigos)
+        por_m2m.sucursales.add(self.sucursal)
+        for url, documento in ((self.SEL_PICKINGS, self.picking), (self.SEL_PACKINGS, self.packing)):
+            for user, visible in (
+                (_usuario_wms(otra, matriz_b, f"ec987-b{documento.pk}{url[14]}", *codigos), False),
+                (_usuario_wms(otra, matriz_b, f"ec987-sb{documento.pk}{url[14]}", is_superuser=True), False),
+                (_usuario_wms(self.empresa, norte, f"ec987-n{documento.pk}{url[14]}", *codigos), False),
+                (sin_empresa, False),
+                (por_m2m, True),
+                (_usuario_wms(self.empresa, norte, f"ec987-sa{documento.pk}{url[14]}", is_superuser=True), True),
+            ):
+                for params in ({}, {"ids": documento.pk}, {"q": documento.folio}):
+                    with self.subTest(url=url, user=user.username, params=params):
+                        self.assertEqual(self._ids(url, user, **params), [documento.pk] if visible else [])
+
+    def test_consultas_fijas(self):
+        normal = _usuario_wms(self.empresa, self.sucursal, "ec987-consultas", "C-WMS-PACKING", "C-WMS-ENVIO")
+
+        def medir():
+            for url in (self.SEL_PICKINGS, self.SEL_PACKINGS):
+                for params in ({}, {"q": "e"}, {"limit": 20}):
+                    with self.subTest(url=url, params=params):
+                        # El conteo y la página; el usuario normal suma la de sus permisos.
+                        self.assertEqual(self._consultas(url, **params), 2)
+                        self.assertEqual(self._consultas(url, normal, **params), 3)
+
+        medir()
+        for n in range(5):
+            picking, (a,) = self._crear_picking(f"EXTRA-{n}", 2)
+            self._crear_packing(f"EMB-EXTRA-{n}", picking, (a, 1))
+        medir()
