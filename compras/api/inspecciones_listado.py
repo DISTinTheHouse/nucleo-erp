@@ -15,11 +15,12 @@ from rest_framework.exceptions import ValidationError
 
 from compras.models import CalidadInspeccion, CalidadInspeccionDetalle, Recepcion
 from compras.services.recepcion_pedidos import (
-    ALIAS_PEDIDO_PRINCIPAL, folio_primer_pedido, ligadas_a, pedidos_ligados, sin_pedido,
+    ALIAS_PEDIDO_PRINCIPAL, folio_primer_pedido, ligadas_a, pedidos_ligados,
 )
 from nucleo.kpis import entero_param, rango_fechas
 from nucleo.listados import BusquedaSoloListadoFilter, OrdenamientoPorColumnas, booleano_param
 from nucleo.opciones_filtros import clave_orden
+from nucleo.scope import empresa_ids_lectura
 from ventas.models import Pedido
 
 ACCION_LISTADO = "list"
@@ -107,23 +108,29 @@ CAMPOS_BUSQUEDA = (
 )
 
 
-def _empresa_id(request):
-    return getattr(request.user, "empresa_id", None)
-
-
-def _con_recepcion(request, condicion):
-    """``Q`` de las inspecciones cuya recepción, de la empresa activa, cumple
-    ``condicion`` (``ligadas_a``, ``sin_pedido``). En subconsulta: no repite filas."""
+def _ligadas_a_pedidos(request, **lookups):
+    """``Q`` de las inspecciones ligadas a algún pedido de la empresa activa con
+    ``lookups``; uno de otra empresa, ligado por error, no cuenta. En subconsulta: no
+    repite filas."""
+    empresas = empresa_ids_lectura(request.user)
+    pedidos = Pedido.objects.filter(empresa_id__in=empresas, **lookups)
     return Q(recepcion__in=(
-        Recepcion.objects.filter(empresa_id=_empresa_id(request))
-        .alias(**ALIAS_PEDIDO_PRINCIPAL).filter(condicion).values("pk")
+        Recepcion.objects.filter(empresa_id__in=empresas)
+        .alias(**ALIAS_PEDIDO_PRINCIPAL).filter(ligadas_a(pedidos.values("pk"))).values("pk")
     ))
 
 
-def _ligadas_a_pedidos(request, **lookups):
-    """``Q`` de las inspecciones ligadas a algún pedido de la empresa activa con ``lookups``."""
-    pedidos = Pedido.objects.filter(empresa_id=_empresa_id(request), **lookups)
-    return _con_recepcion(request, ligadas_a(pedidos.values("pk")))
+def _proveedor_visible(request):
+    """``Q`` de las inspecciones con proveedor de la empresa activa o sin empresa."""
+    return Q(recepcion__proveedor__isnull=False) & (
+        Q(recepcion__proveedor__empresa__isnull=True)
+        | Q(recepcion__proveedor__empresa_id__in=empresa_ids_lectura(request.user))
+    )
+
+
+def _inspector_visible(request):
+    """``Q`` de las inspecciones cuyo inspector es empleado de la empresa activa."""
+    return Q(inspector__empresa_id__in=empresa_ids_lectura(request.user))
 
 
 class BusquedaInspeccionesFilter(BusquedaSoloListadoFilter):
@@ -158,7 +165,7 @@ def leer_filtros(request):
     """``{filtro: Q}`` de los filtros presentes; inválidos → 400. Un filtro puede juntar
     dos parámetros (``pedido`` y ``con_pedido``): es lo que cada lista de ``filtros/``
     ignora. Sin empresa no hay filas y no se lee ni valida ninguno."""
-    if not getattr(request.user, "empresa", None):
+    if not empresa_ids_lectura(request.user):
         return {}
     filtros = {}
 
@@ -176,7 +183,8 @@ def leer_filtros(request):
         agregar("pedido", _ligadas_a_pedidos(request, pk=pedido))
     con_pedido = booleano_param(request, "con_pedido", None)
     if con_pedido is not None:
-        agregar("pedido", _con_recepcion(request, ~sin_pedido() if con_pedido else sin_pedido()))
+        ligadas = _ligadas_a_pedidos(request)
+        agregar("pedido", ligadas if con_pedido else ~ligadas)
 
     # El de la fila: una OP recibida con SM es ``OP`` (en recepciones también sale en ``SM``).
     tipo_origen = _opcion_param(request, "tipo_origen", TIPOS_ORIGEN)
@@ -185,14 +193,14 @@ def leer_filtros(request):
 
     proveedor = entero_param(request, "proveedor", positivo=True)
     if proveedor is not None:
-        agregar("proveedor", Q(recepcion__proveedor_id=proveedor))
+        agregar("proveedor", Q(recepcion__proveedor_id=proveedor) & _proveedor_visible(request))
     con_proveedor = booleano_param(request, "con_proveedor", None)
     if con_proveedor is not None:
         agregar("proveedor", Q(recepcion__proveedor__isnull=not con_proveedor))
 
     inspector = entero_param(request, "inspector", positivo=True)
     if inspector is not None:
-        agregar("inspector", Q(inspector_id=inspector))
+        agregar("inspector", Q(inspector_id=inspector) & _inspector_visible(request))
 
     estado = _opcion_param(request, "estado", ESTADOS)
     if estado is not None:
@@ -232,7 +240,7 @@ def catalogos_filtros(request, qs):
     recepciones = Recepcion.objects.filter(
         pk__in=filtrar(qs, filtros, excepto="pedido").values("recepcion")
     )
-    pedidos = pedidos_ligados(recepciones).filter(empresa_id=_empresa_id(request))
+    pedidos = pedidos_ligados(recepciones).filter(empresa_id__in=empresa_ids_lectura(request.user))
     tipos = {tipo for tipo, in distintos("tipo_origen", "recepcion__tipo_origen")}
     estados = {estado for estado, in distintos("estado", "estado")}
     proveedores = distintos("proveedor", "recepcion__proveedor_id", "recepcion__proveedor__nombre")
@@ -250,13 +258,13 @@ def catalogos_filtros(request, qs):
         ),
         "tipos_origen": [tipo for tipo in TIPOS_ORIGEN if tipo in tipos],
         "proveedores": por_nombre(
-            {"id": pk, "nombre": nombre} for pk, nombre in proveedores.filter(recepcion__proveedor__isnull=False)
+            {"id": pk, "nombre": nombre} for pk, nombre in proveedores.filter(_proveedor_visible(request))
         ),
         "estados": [estado for estado in ESTADOS if estado in estados],
         "inspectores": por_nombre(
             # Mismo texto que ``inspector_nombre`` de la fila.
             {"id": pk, "nombre": f"{nombre} {apellido}".strip(), "numero_empleado": numero}
-            for pk, nombre, apellido, numero in inspectores
+            for pk, nombre, apellido, numero in inspectores.filter(_inspector_visible(request))
         ),
     }
 
