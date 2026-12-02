@@ -5259,6 +5259,19 @@ class RecepcionSalidaMaquilaServicioTests(TestCase):
         self.assertIsNone(linea.producto_id)
         self.assertEqual(linea.descripcion, "Bata")
 
+    def test_encuadre_rfid_con_sm_de_ob_es_400(self):
+        """#1599: un encuadre es de una OC u OP; con una SM de OB/OR se ignoraba en
+        silencio (aun con un id inexistente). Ahora 400 y no se recibe nada."""
+        for encuadre_id in (999999, 1):
+            with self.subTest(encuadre_id=encuadre_id):
+                r = self._post(encuadre_rfid=encuadre_id)
+                self.assertEqual(r.status_code, 400, r.data)
+                self.assertEqual(r.json(), {"encuadre_rfid": [
+                    "Un encuadre RFID es de una OC u OP; no aplica a una SM de bordado o reflejante."]})
+        self.assertFalse(Recepcion.objects.filter(salida_maquila=self.sm).exists())
+        self.sm.refresh_from_db()
+        self.assertEqual(self.sm.estatus, "ENVIADA")
+
     def test_renglon_de_op_o_excedido_es_400(self):
         for renglon in ({"orden_produccion_detalle": 1, "cantidad_recibida": 1},
                         {"salida_maquila_detalle": self.smd.pk, "cantidad_recibida": 3}):
@@ -5386,6 +5399,78 @@ class RecepcionSalidaMaquilaServicioTests(TestCase):
     def test_cerrar_sigue_en_400(self):
         r = self.client.post(f"/api/v1/produccion/salidas-maquila/{self.sm.pk}/cerrar/")
         self.assertIn(r.status_code, (400, 403))
+
+
+class RecepcionConEncuadreRFIDTests(TestCase):
+    """#1441: recibir con un encuadre RFID aceptado lo liga a la recepción. #1598: el
+    encuadre debe ser del mismo almacén (400 sin escrituras si no). #1600: el detalle
+    de la recepción dice con qué encuadre se recibió, sin consultas por renglón."""
+
+    setUpTestData = RecepcionOnboardingRenglonesTests.__dict__["setUpTestData"]
+    _huella = RecepcionOnboardingRenglonesTests._huella
+
+    def setUp(self):
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.usuario)
+
+    def _encuadre(self, almacen=None):
+        return RecepcionRFIDEncuadre.objects.create(
+            tipo_origen="OC", orden_compra=self.oc, empresa=self.empresa, sucursal=self.sucursal,
+            almacen=almacen or self.almacen, usuario=self.usuario, fecha_recepcion=timezone.now(),
+            estatus=RecepcionRFIDEncuadre.Estatus.ACEPTADO,
+        )
+
+    def _recibir(self, encuadre=None, cantidad="1"):
+        encabezado = {"orden_compra": self.oc.pk, "almacen": self.almacen.pk, "serie_codigo": "RC"}
+        if encuadre is not None:
+            encabezado["encuadre_rfid"] = encuadre.pk
+        return self.client.post(RECEPCION_ONBOARDING_URL, {
+            "recepcion": encabezado,
+            "detalle": [{"orden_compra_detalle": self.oc_detalle.pk, "cantidad_recibida": cantidad}],
+        }, format="json")
+
+    def _detalle(self, recepcion_id):
+        resp = self.client.get(f"{RECEPCIONES_URL}{recepcion_id}/")
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        return resp.json()
+
+    def test_liga_el_encuadre_y_el_detalle_lo_expone(self):
+        encuadre = self._encuadre()
+        resp = self._recibir(encuadre)
+        self.assertIn(resp.status_code, (200, 201), resp.content[:300])
+        recepcion = Recepcion.objects.get(orden_compra=self.oc)
+        encuadre.refresh_from_db()
+        self.assertEqual(encuadre.recepcion_id, recepcion.pk)
+        self.assertEqual(self._detalle(recepcion.pk)["encuadre_rfid"], encuadre.pk)
+
+    def test_sin_encuadre_el_detalle_trae_null(self):
+        resp = self._recibir()
+        self.assertIn(resp.status_code, (200, 201), resp.content[:300])
+        self.assertIsNone(self._detalle(Recepcion.objects.get(orden_compra=self.oc).pk)["encuadre_rfid"])
+
+    def test_encuadre_de_otro_almacen_es_400_sin_escrituras(self):
+        otro = Almacen.objects.create(empresa=self.empresa, sucursal=self.sucursal, codigo="B94", nombre="B94")
+        encuadre = self._encuadre(almacen=otro)
+        antes = self._huella()
+        resp = self._recibir(encuadre)
+        self.assertEqual(resp.status_code, 400, resp.content[:300])
+        self.assertEqual(resp.json(), {"encuadre_rfid": ["El encuadre es de otro almacén."]})
+        self.assertEqual(self._huella(), antes)  # ni recepción, ni folio, ni estatus de la OC
+        encuadre.refresh_from_db()
+        self.assertIsNone(encuadre.recepcion_id)
+
+    def test_el_detalle_no_suma_consultas_por_el_encuadre(self):
+        def consultas(recepcion_id):
+            with CaptureQueriesContext(connection) as ctx:
+                self._detalle(recepcion_id)
+            return len(ctx)
+
+        self._recibir(cantidad="1")
+        sin = Recepcion.objects.get(orden_compra=self.oc)
+        encuadre = self._encuadre()
+        self._recibir(encuadre, cantidad="2")
+        con = Recepcion.objects.exclude(pk=sin.pk).get(orden_compra=self.oc)
+        self.assertEqual(consultas(sin.pk), consultas(con.pk))
 
 
 class RecepcionPuedeCancelarTests(TestCase):

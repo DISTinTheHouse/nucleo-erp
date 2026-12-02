@@ -683,6 +683,14 @@ class RecepcionRetrieveSerializer(
     )
     # ``puede_cancelar`` (``_PuedeCancelarRecepcionMixin``): el retrieve y la respuesta
     # de ``cancelar/`` (#1541); el listado no lo lleva.
+    # #1600: id del encuadre RFID con el que se recibió (#1441), ``null`` sin encuadre.
+    encuadre_rfid = serializers.SerializerMethodField()
+
+    def get_encuadre_rfid(self, obj) -> int | None:
+        # El viewset lo anota en la consulta del detalle; sin anotación, una consulta.
+        if hasattr(obj, "encuadre_rfid_id"):
+            return obj.encuadre_rfid_id
+        return obj.rfid_encuadres.order_by("id").values_list("pk", flat=True).first()
 
     class Meta:
         model = Recepcion
@@ -695,6 +703,7 @@ class RecepcionRetrieveSerializer(
             "salida_maquila_folio",
             "salida_maquila_origen",
             "salida_maquila_origen_folio",
+            "encuadre_rfid",
             "folio",
             "remision",
             "factura_referencia",

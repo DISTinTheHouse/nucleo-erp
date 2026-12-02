@@ -1904,6 +1904,10 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
             # permiso de cancelar ya es ``false`` y no hace falta anotar.
             if puede_cancelar_recepciones(user):
                 qs = anotar_bloqueos_cancelacion(qs)
+            # #1600: el encuadre RFID con el que se recibió (#1441), en la misma consulta.
+            qs = qs.annotate(encuadre_rfid_id=Subquery(
+                RecepcionRFIDEncuadre.objects.filter(recepcion=OuterRef("pk")).order_by("id").values("pk")[:1]
+            ))
 
         # Sin empresa ya no hay filas: los filtros de abajo no se leen ni dan 400 (#511).
         if not getattr(user, "empresa", None):
@@ -2091,7 +2095,9 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
 
     def _ligar_encuadre_rfid(self, encuadre_id, recepcion, empresa):
         """#1441: liga el encuadre RFID con el que se recibe. Debe ser de la empresa,
-        estar ACEPTADO, sin recepción y ser de la misma OC/OP. Bajo lock del encuadre."""
+        estar ACEPTADO, sin recepción, ser de la misma OC/OP y del mismo almacén (#1598).
+        Bajo lock del encuadre. Corre dentro de la transacción del alta: un rechazo no
+        deja la recepción ni consume el folio."""
         encuadre = (
             RecepcionRFIDEncuadre.objects.select_for_update()
             .filter(pk=encuadre_id, empresa=empresa).first()
@@ -2106,6 +2112,9 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
             (encuadre.op_id or None) != (recepcion.op_id or None)
         ):
             raise _error_detalle({"encuadre_rfid": "El encuadre es de otra orden."})
+        if encuadre.almacen_id != recepcion.almacen_id:
+            # #1598: las piezas se contaron en el almacén del encuadre.
+            raise _error_detalle({"encuadre_rfid": "El encuadre es de otro almacén."})
         encuadre.recepcion = recepcion
         encuadre.save(update_fields=["recepcion", "updated_at"])
 
@@ -2778,6 +2787,10 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                 if header.get("salida_maquila"):
                     sm = self._sm_recibible(header["salida_maquila"], empresa, orden_compra_id)
                     if sm.op_id is None:  # OB/OR: sin inventario, solo se cierra
+                        if header.get("encuadre_rfid"):
+                            # #1599: antes se ignoraba en silencio (aun con un id inexistente).
+                            raise _error_detalle({"encuadre_rfid": (
+                                "Un encuadre RFID es de una OC u OP; no aplica a una SM de bordado o reflejante.")})
                         return self._recibir_sm_servicio(request, sm, header, serie_codigo, detalle_raw)
                     if orden_produccion_id and int(orden_produccion_id) != sm.op_id:
                         raise _error_detalle({"salida_maquila": "La SM no es de esa orden de producción."})
