@@ -9430,7 +9430,7 @@ class SalidaMaquilaOrigenServicioTests(SalidaMaquilaReglasTests):
         self.assertEqual(client.get(self.URL).status_code, 403)
         lector = Usuario.objects.create(username="sm-lee", email="lee@acme-sm.test", empresa=self.empresa)
         lector.sucursales.add(self.sucursal)
-        _conceder_permisos(lector, self.empresa, ["R-PRODUCCION-OP"])
+        _conceder_permisos(lector, self.empresa, ["R-PRODUCCION-OB"])  # SM de OR: lectura de bordado
         client.force_authenticate(user=lector)
         fila = client.get(self.URL).json()[0]
         self.assertNotIn("total", fila)
@@ -10757,3 +10757,77 @@ class PreOrdenResurtidoErroresDeRenglonTests(TestCase):
         resp = self._post(lineas=[])
         self.assertEqual(resp.status_code, 400, resp.content)
         self.assertEqual(resp.json(), {"lineas": ["Indica al menos un SKU."]})
+
+
+class SalidaMaquilaPermisoBordadoTests(SalidaMaquilaOrigenServicioTests):
+    """Almacén de bordados (R/C-PRODUCCION-OB, sin O.P. ni departamento Producción):
+    ve, genera y cancela SM de OB y OR, nunca de OP. Al crear desde OB, el
+    centro de confección queda como proveedor de la OB; el PATCH de la OB no lo cambia."""
+
+    def _bordados(self, *codigos):
+        u = Usuario.objects.create(username=f"bord-{len(codigos)}", email=f"bord-{len(codigos)}@acme-sm.test",
+                                   empresa=self.empresa, sucursal_default=self.sucursal)
+        u.sucursales.add(self.sucursal)
+        _conceder_permisos(u, self.empresa, list(codigos))
+        c = APIClient()
+        c.force_authenticate(user=u)
+        return c
+
+    def _otro_maquilero(self):
+        m = self.maquilero
+        return m.__class__.objects.create(
+            empresa=self.empresa, codigo="MAQ2", nombre="Maquila Dos", es_maquilero=True, moneda=m.moneda,
+            sat_regimen_fiscal=m.sat_regimen_fiscal, sat_forma_pago=m.sat_forma_pago,
+            sat_metodo_pago=m.sat_metodo_pago,
+        )
+
+    def test_bordados_genera_ve_y_cancela_sm_de_ob_y_or(self):
+        c = self._bordados("R-PRODUCCION-OB", "C-PRODUCCION-OB")
+        ob = c.post(self.URL, {"ob": self.ob.pk, "detalles": [
+            {"ob_detalle": self.ob_det.pk, "cantidad": "2", "precio_unitario": "5"}]}, format="json")
+        self.assertEqual(ob.status_code, 201, ob.data)
+        orr = c.post(self.URL, self._or(), format="json")
+        self.assertEqual(orr.status_code, 201, orr.data)
+        self.assertEqual(self._post().status_code, 201)  # SM de OP (admin)
+        filas = c.get(self.URL).json()
+        self.assertEqual(sorted(f["origen"] for f in filas), ["OB", "OR"])
+        sm_op = SalidaMaquila.objects.get(op=self.op)
+        self.assertEqual(c.get(f"{self.URL}{sm_op.pk}/").status_code, 404)
+        resp = c.post(f"{self.URL}{orr.data['id']}/cancelar/", {"motivo": "Prueba de cancelación"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+
+    def test_bordados_no_genera_ni_cancela_sm_de_op(self):
+        c = self._bordados("R-PRODUCCION-OB", "C-PRODUCCION-OB")
+        self.assertEqual(c.post(self.URL, {"op": self.op.pk}, format="json").status_code, 403)
+
+    def test_solo_lectura_ob_no_genera(self):
+        c = self._bordados("R-PRODUCCION-OB")
+        self.assertEqual(c.post(self.URL, self._or(), format="json").status_code, 403)
+        self.assertEqual(c.get(self.URL).status_code, 200)
+
+    def test_solo_op_no_ve_sm_de_servicio(self):
+        self.assertEqual(self._alta(self._or()).status_code, 201)
+        self.assertEqual(self._post().status_code, 201)
+        filas = self._bordados("R-PRODUCCION-OP").get(self.URL).json()
+        self.assertEqual([f["origen"] for f in filas], ["OP"])
+
+    def test_sm_de_ob_fija_el_proveedor(self):
+        otro = self._otro_maquilero()
+        resp = self._bordados("R-PRODUCCION-OB", "C-PRODUCCION-OB").post(self.URL, {
+            "ob": self.ob.pk, "centro_confeccion": otro.pk,
+            "detalles": [{"ob_detalle": self.ob_det.pk, "cantidad": "1", "precio_unitario": "5"}]}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.ob.refresh_from_db()
+        self.assertEqual(self.ob.proveedor_id, otro.pk)
+
+    def test_patch_de_ob_no_cambia_el_proveedor(self):
+        otro = self._otro_maquilero()
+        client = APIClient()
+        client.force_authenticate(user=self.usuario)
+        url = f"/api/v1/produccion/orden-bordado/{self.ob.pk}/"
+        resp = client.patch(url, {"proveedor": otro.pk}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertIn("proveedor", resp.data)
+        self.assertEqual(client.patch(url, {"proveedor": self.maquilero.pk}, format="json").status_code, 200)
+        self.ob.refresh_from_db()
+        self.assertEqual(self.ob.proveedor_id, self.maquilero.pk)

@@ -1242,6 +1242,14 @@ class OrdenBordadoSerializer(CanceladoPorNombreMixin, serializers.ModelSerialize
             raise serializers.ValidationError({"estatus_bordado": "La orden está cancelada: ya no se edita."})
         if attrs.get("estatus_bordado") == cancelado:
             raise serializers.ValidationError({"estatus_bordado": "Para cancelar usa POST {id}/cancelar/ con motivo."})
+        # El centro de confección de una OB existente solo cambia con una SM real:
+        # el PATCH ya no lo mueve. Mandar el mismo valor (formulario completo) pasa.
+        if self.instance is not None and "proveedor" in attrs and (
+            getattr(attrs["proveedor"], "pk", None) != self.instance.proveedor_id
+        ):
+            raise serializers.ValidationError({
+                "proveedor": "El centro de confección se fija al crear una salida a maquila (SM) desde la OB."
+            })
         # --- Cross-tenant: proveedor vs empresa de la OB ---------------------
         proveedor = attrs.get("proveedor", None)
         if proveedor is not None:
