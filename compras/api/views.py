@@ -274,6 +274,10 @@ PARAMETROS_LISTADO_ENCUADRES_RFID = [
     OpenApiParameter("tipo_origen", OpenApiTypes.STR, enum=["OC", "OP"], description="OC u OP."),
     *(p for p in PARAMETROS_LISTADO_RECEPCIONES if p.name in {"proveedor", "sucursal", "almacen", "orden_compra"}),
     OpenApiParameter("op", OpenApiTypes.INT, description="Id de la OP de origen."),
+    OpenApiParameter("sin_recepcion", OpenApiTypes.BOOL, description=(
+        "EC-1026: `true` solo los que no están ligados a una recepción; `false` solo los ligados. "
+        "Otro valor → 400."
+    )),
     *(p for p in PARAMETROS_LISTADO_COMPRAS if p.name in {"fecha_desde", "fecha_hasta"}),
 ]
 PARAMETROS_KPIS_RECEPCIONES = [
@@ -4392,6 +4396,8 @@ class RecepcionRFIDEncuadreViewSet(viewsets.ModelViewSet):
     MOTIVO_REPETIDO_EN_TANDA = "repetido_en_tanda"
     MOTIVO_REPETIDO_EN_ENCUADRE = "repetido_en_encuadre"
     MOTIVO_EN_OTRO_ENCUADRE = "en_otro_encuadre"
+    # Las que responden el encuadre con ``recepcion_folio``/``recepcion_estatus``.
+    ACCIONES_CON_RECEPCION = frozenset({"list", "retrieve", "aceptar", "cancelar"})
 
     def initial(self, request, *args, **kwargs):
         super().initial(request, *args, **kwargs)
@@ -4405,6 +4411,10 @@ class RecepcionRFIDEncuadreViewSet(viewsets.ModelViewSet):
         qs = self.queryset.select_related(
             "orden_compra", "op", "almacen", "proveedor", "sucursal", "usuario", "aceptado_por", "cancelado_por",
         )
+        # ``recepcion_folio``/``recepcion_estatus`` (EC-1026) en el mismo JOIN, solo
+        # donde se serializan: ``lecturas/`` (una por pieza) y ``resumen/`` no lo pagan.
+        if self.action in self.ACCIONES_CON_RECEPCION:
+            qs = qs.select_related("recepcion")
         # Solo el detalle anida ``lecturas[]`` (y no con ``?sin_lecturas=1``, EC-998).
         if self.action == "retrieve" and not self._sin_lecturas():
             qs = qs.prefetch_related(prefetch_lecturas_rfid())
@@ -4435,6 +4445,10 @@ class RecepcionRFIDEncuadreViewSet(viewsets.ModelViewSet):
             valor = entero_param(request, nombre)
             if valor is not None:
                 qs = qs.filter(**{f"{nombre}_id": valor})
+        # EC-1026: los que aún se pueden ligar a una recepción (o solo los ligados).
+        sin_recepcion = booleano_param(request, "sin_recepcion", None)
+        if sin_recepcion is not None:
+            qs = qs.filter(recepcion__isnull=sin_recepcion)
         # Día local del encuadre, como el listado de recepciones.
         fecha_desde, fecha_hasta = rango_fechas(request)
         if fecha_desde:

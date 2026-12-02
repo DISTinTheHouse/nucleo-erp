@@ -4383,7 +4383,7 @@ class RecepcionRFIDEncuadreResumenYLecturasTests(_EncuadresRFIDFixture, TestCase
     CONSULTAS_RESUMEN = 5
     CABECERA = {
         "id", "tipo_origen", "orden_compra", "orden_compra_folio", "op", "op_folio",
-        "recepcion", "empresa", "sucursal", "proveedor", "proveedor_nombre",
+        "recepcion", "recepcion_folio", "recepcion_estatus", "empresa", "sucursal", "proveedor", "proveedor_nombre",
         "almacen", "almacen_nombre", "usuario", "usuario_nombre", "serie_codigo", "fecha_recepcion",
         "remision", "factura_referencia", "observaciones", "estatus", "estatus_label",
         "activo", "created_at", "updated_at",
@@ -4804,6 +4804,333 @@ class RecepcionRFIDEncuadreListadoTests(_EncuadresRFIDFixture, TestCase):
         self.assertEqual(self._api().get(self.URL_ENCUADRES, {"limit": 10, "search": "Proveedor"}).json()["count"], 3)
         self.assertEqual(self._ids({"search": "Proveedor"}, clave="b"), [self.e_b.pk])
         self.assertEqual(self._ids({"estatus": "PENDIENTE", "limit": 10}, clave="b"), [self.e_b.pk])
+
+
+class RecepcionRFIDEncuadreSinRecepcionTests(_EncuadresRFIDFixture, TestCase):
+    """EC-1026: ``?sin_recepcion=`` en el listado de encuadres y la recepción ligada
+    (``recepcion_folio``/``recepcion_estatus``) en listado, detalle y cabecera."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        # e_oc_una queda ligado a una recepción En calidad de su OC.
+        oc2 = cls.e_oc_una.orden_compra
+        cls.recepcion = cls._recibir(
+            "a", oc2.ordencompradetalle_set.get(), 1, orden_compra=oc2,
+            estatus=Recepcion.EstatusRecepcion.EN_CALIDAD,
+        ).recepcion
+        RecepcionRFIDEncuadre.objects.filter(pk=cls.e_oc_una.pk).update(recepcion=cls.recepcion)
+        cls.libres_a = [i for i in cls.ids_a if i != cls.e_oc_una.pk]
+
+    def _get(self, params=None, clave="a"):
+        resp = self._api(clave).get(self.URL_ENCUADRES, params or {})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        data = resp.json()
+        return data["results"] if isinstance(data, dict) else data
+
+    def _ids(self, params=None, clave="a"):
+        return [e["id"] for e in self._get(params, clave)]
+
+    def test_sin_recepcion_true_false_y_sin_parametro(self):
+        self.assertEqual(self._ids(), self.ids_a)
+        self.assertEqual(self._ids({"sin_recepcion": ""}), self.ids_a)
+        for valor in ("true", "1", "TRUE"):
+            with self.subTest(valor=valor):
+                self.assertEqual(self._ids({"sin_recepcion": valor}), self.libres_a)
+        for valor in ("false", "0"):
+            with self.subTest(valor=valor):
+                self.assertEqual(self._ids({"sin_recepcion": valor}), [self.e_oc_una.pk])
+
+    def test_sin_recepcion_invalido_es_400(self):
+        for valor in ("si", "2", "null"):
+            with self.subTest(valor=valor):
+                resp = self._api().get(self.URL_ENCUADRES, {"sin_recepcion": valor})
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(resp.json(), {"sin_recepcion": "Debe ser true o false."})  # plano, como `estatus`
+
+    def test_se_combina_con_los_demas_filtros_y_la_paginacion(self):
+        """El caso de Nueva Recepción (EC-985): aceptados, de la OC y el almacén, sin ligar."""
+        RecepcionRFIDEncuadre.objects.filter(pk__in=self.ids_a).update(estatus="ACEPTADO")
+        oc2 = self.e_oc_una.orden_compra_id
+        almacen = self.t["a"]["almacen"].pk
+        base = {"estatus": "ACEPTADO", "orden_compra": oc2, "almacen": almacen}
+        self.assertEqual(self._ids({**base, "sin_recepcion": "true"}), [])
+        self.assertEqual(self._ids({**base, "sin_recepcion": "false"}), [self.e_oc_una.pk])
+        libre = self._encuadre("a", orden_compra=self.e_oc_una.orden_compra)
+        RecepcionRFIDEncuadre.objects.filter(pk=libre.pk).update(estatus="ACEPTADO")
+        self.assertEqual(self._ids({**base, "sin_recepcion": "true"}), [libre.pk])
+        pagina = self._api().get(self.URL_ENCUADRES, {"sin_recepcion": "true", "limit": 2}).json()
+        self.assertEqual((pagina["count"], len(pagina["results"])), (4, 2))
+        self.assertEqual(self._ids({"sin_recepcion": "true", "orden_compra": self.oc1.pk}),
+                         [self.e_oc_vacio.pk, self.e_oc_varias.pk])
+
+    def test_no_cruza_empresas(self):
+        self.assertNotIn(self.e_b.pk, self._ids({"sin_recepcion": "true"}))
+        self.assertEqual(self._ids({"sin_recepcion": "true"}, clave="b"), [self.e_b.pk])
+        self.assertEqual(self._ids({"sin_recepcion": "false"}, clave="b"), [])
+
+    def test_recepcion_folio_y_estatus_en_listado_detalle_y_cabecera(self):
+        api = self._api()
+        filas = {e["id"]: e for e in self._get()}
+        ligado = (self.recepcion.pk, self.recepcion.folio, Recepcion.EstatusRecepcion.EN_CALIDAD)
+        campos = ("recepcion", "recepcion_folio", "recepcion_estatus")
+        self.assertEqual(tuple(filas[self.e_oc_una.pk][c] for c in campos), ligado)
+        self.assertEqual(tuple(filas[self.e_oc_vacio.pk][c] for c in campos), (None, None, None))
+        for url in (f"{self.URL_ENCUADRES}{self.e_oc_una.pk}/", f"{self.URL_ENCUADRES}{self.e_oc_una.pk}/?sin_lecturas=1"):
+            with self.subTest(url=url):
+                self.assertEqual(tuple(api.get(url).json()[c] for c in campos), ligado)
+        detalle = api.get(f"{self.URL_ENCUADRES}{self.e_oc_vacio.pk}/").json()
+        self.assertEqual(tuple(detalle[c] for c in campos), (None, None, None))
+        # Cabecera de aceptar/ (EC-998): también los trae.
+        cabecera = api.post(f"{self.URL_ENCUADRES}{self.e_oc_vacio.pk}/aceptar/").json()
+        self.assertEqual(tuple(cabecera[c] for c in campos), (None, None, None))
+        # El estatus sigue el de la recepción.
+        Recepcion.objects.filter(pk=self.recepcion.pk).update(estatus=Recepcion.EstatusRecepcion.CERRADA)
+        self.assertEqual(api.get(f"{self.URL_ENCUADRES}{self.e_oc_una.pk}/").json()["recepcion_estatus"],
+                         Recepcion.EstatusRecepcion.CERRADA)
+
+    def _ligar_nuevo(self, origen):
+        """Encuadre nuevo de una OC u OP propia, ligado a su propia recepción."""
+        if origen == "oc":
+            orden, (renglon,) = self._oc("a", [5])
+            encuadre = self._encuadre("a", orden_compra=orden)
+            recepcion = self._recibir("a", renglon, 1, orden_compra=orden).recepcion
+        else:
+            orden, (renglon,) = self._op("a", [5])
+            encuadre = self._encuadre("a", op=orden)
+            recepcion = self._recibir("a", renglon, 1, op=orden).recepcion
+        RecepcionRFIDEncuadre.objects.filter(pk=encuadre.pk).update(recepcion=recepcion)
+
+    def _consultas(self, params=None):
+        with CaptureQueriesContext(connection) as capturadas:
+            resp = self._api().get(self.URL_ENCUADRES, params or {})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return len(capturadas), len(resp.json())
+
+    def test_listado_no_crece_en_consultas_con_recepciones_ligadas(self):
+        """Las páginas comparadas mezclan OC y OP (el resumen consulta cada lado
+        por separado), así que el número es el mismo con y sin filtro; y no crece
+        al ligar más encuadres: un N+1 de ``recepcion_folio``/``recepcion_estatus``
+        sumaría una consulta por fila ligada."""
+        self._ligar_nuevo("op")  # ligados: e_oc_una (OC) + uno de OP
+        base, filas = self._consultas()
+        self.assertEqual(filas, 5)
+        self.assertEqual(self._consultas({"sin_recepcion": "false"}), (base, 2))
+        self.assertEqual(self._consultas({"sin_recepcion": "true"}), (base, 3))  # e_oc_* y e_op_una
+        for origen in ("oc", "op", "oc", "op"):
+            self._ligar_nuevo(origen)
+        self.assertEqual(self._consultas({"sin_recepcion": "false"}), (base, 6))
+        self.assertEqual(self._consultas(), (base, 9))
+
+    JOIN_RECEPCION = '"recepcion_rfid_encuadre"."recepcion_id" = "recepciones"."id"'
+
+    def _joins_a_recepcion(self, metodo, url, data=None):
+        with CaptureQueriesContext(connection) as capturadas:
+            resp = getattr(self._api(), metodo)(url, data, format="json") if data else getattr(self._api(), metodo)(url)
+        self.assertLess(resp.status_code, 300, resp.content)
+        return [q["sql"] for q in capturadas if self.JOIN_RECEPCION in q["sql"]]
+
+    def test_escaneo_y_resumen_no_unen_recepciones(self):
+        """``lecturas/`` corre una vez por pieza: no paga el JOIN de la recepción
+        ligada; las que la responden, sí (en sus consultas de siempre, sin viajes extra)."""
+        # Ligado y Pendiente a propósito: con ``recepcion_id`` el JOIN se notaría.
+        RecepcionRFIDEncuadre.objects.filter(pk=self.e_oc_varias.pk).update(recepcion=self.recepcion)
+        url = f"{self.URL_ENCUADRES}{self.e_oc_varias.pk}/"
+        sin_join = {
+            "POST lecturas/ (codigo_tag)": ("post", f"{url}lecturas/", {"codigo_tag": "PLA-a-CH"}),
+            "GET lecturas/": ("get", f"{url}lecturas/", None),
+            "GET resumen/": ("get", f"{url}resumen/", None),
+        }
+        for nombre, (metodo, ruta, data) in sin_join.items():
+            with self.subTest(accion=nombre):
+                self.assertEqual(self._joins_a_recepcion(metodo, ruta, data), [])
+        con_join = {"GET listado": ("get", self.URL_ENCUADRES, None), "GET detalle": ("get", url, None),
+                    "POST aceptar/": ("post", f"{url}aceptar/", None)}
+        for nombre, (metodo, ruta, data) in con_join.items():
+            with self.subTest(accion=nombre):
+                self.assertTrue(self._joins_a_recepcion(metodo, ruta, data))  # aceptar/: get_object y el bloqueo
+
+
+class RecepcionEncuadreRFIDLigaTests(TestCase):
+    """#1441 / EC-1026: ``recepcion.encuadre_rfid`` en ``POST recepciones/onboarding/``.
+    Liga el encuadre aceptado de la misma OC/OP y la empresa; cualquier rechazo es
+    400 ``{"encuadre_rfid": [...]}`` sin crear la recepción. Cancelar la recepción
+    libera el encuadre para ligarlo de nuevo."""
+
+    NO_ENCONTRADO = "Encuadre RFID no encontrado."
+    NO_ACEPTADO = "Solo se recibe con un encuadre aceptado."
+    YA_LIGADO = "El encuadre ya está ligado a otra recepción."
+    OTRA_ORDEN = "El encuadre es de otra orden."
+
+    # Misma OC (100 y 5 piezas), OP (10 y 3), serie RC y usuario con permisos de recepciones.
+    # El classmethod sin ligar (``__dict__``), para que ``cls`` sea esta clase.
+    _setup_onboarding = RecepcionOnboardingRenglonesTests.__dict__["setUpTestData"]
+    _huella = RecepcionOnboardingRenglonesTests._huella
+
+    @classmethod
+    def setUpTestData(cls):
+        cls._setup_onboarding()
+        cls.admin = Usuario.objects.create(
+            username="adm@ec1026.test", email="adm@ec1026.test", empresa=cls.empresa, is_admin_empresa=True,
+        )
+        cls.empresa_b = Empresa.objects.create(codigo="ec1026-b", razon_social="EC1026 B SA")
+        sucursal_b = Sucursal.objects.create(empresa=cls.empresa_b, codigo="E26", nombre="EC1026 B")
+        cls.otra = {
+            "empresa": cls.empresa_b, "sucursal": sucursal_b,
+            "almacen": Almacen.objects.create(empresa=cls.empresa_b, sucursal=sucursal_b, codigo="B26", nombre="B26"),
+            "usuario": Usuario.objects.create(username="u@ec1026-b.test", email="u@ec1026-b.test", empresa=cls.empresa_b),
+        }
+
+    def _encuadre(self, orden_compra=None, op=None, estatus=RecepcionRFIDEncuadre.Estatus.ACEPTADO, tenant=None):
+        t = tenant or {"empresa": self.empresa, "sucursal": self.sucursal, "almacen": self.almacen, "usuario": self.usuario}
+        return RecepcionRFIDEncuadre.objects.create(
+            tipo_origen="OC" if orden_compra else "OP", orden_compra=orden_compra, op=op, estatus=estatus,
+            fecha_recepcion=timezone.now(), **t,
+        )
+
+    def _post(self, origen, encuadre_id, cantidad="1"):
+        client = APIClient()
+        client.force_authenticate(user=self.usuario)
+        if origen == "oc":
+            encabezado = {"orden_compra": self.oc.pk}
+            detalle = {"orden_compra_detalle": self.oc_detalle.pk, "cantidad_recibida": cantidad}
+        else:
+            encabezado = {"orden_produccion": self.op.pk}
+            detalle = {"orden_produccion_detalle": self.op_detalle.pk, "cantidad_recibida": cantidad}
+        encabezado.update({"almacen": self.almacen.pk, "serie_codigo": "RC", "encuadre_rfid": encuadre_id})
+        return client.post(RECEPCION_ONBOARDING_URL, {"recepcion": encabezado, "detalle": [detalle]}, format="json")
+
+    def _recibir_ok(self, origen, encuadre):
+        resp = self._post(origen, encuadre.pk)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        recepcion = Recepcion.objects.get(pk=resp.json()["recepcion"]["id"])
+        encuadre.refresh_from_db()
+        self.assertEqual(encuadre.recepcion_id, recepcion.pk)
+        return recepcion
+
+    def _assert_rechazo(self, origen, encuadre_id, mensaje):
+        antes = self._huella()
+        ligado_antes = (
+            RecepcionRFIDEncuadre.objects.filter(pk=encuadre_id).values_list("recepcion_id", flat=True).first()
+        )
+        resp = self._post(origen, encuadre_id)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"encuadre_rfid": [mensaje]})
+        # Ni recepción, ni renglones, ni folio, ni estatus de la OC/OP; el encuadre, igual.
+        self.assertEqual(self._huella(), antes)
+        self.assertEqual(
+            RecepcionRFIDEncuadre.objects.filter(pk=encuadre_id).values_list("recepcion_id", flat=True).first(),
+            ligado_antes,
+        )
+
+    def _cancelar(self, recepcion):
+        client = APIClient()
+        client.force_authenticate(user=self.admin)
+        return client.post(f"{RECEPCIONES_URL}{recepcion.pk}/cancelar/", {"motivo": "Captura duplicada"}, format="json")
+
+    # --- liga correcta ------------------------------------------------------------
+
+    def test_liga_encuadre_de_oc(self):
+        encuadre = self._encuadre(orden_compra=self.oc)
+        recepcion = self._recibir_ok("oc", encuadre)
+        self.assertEqual(recepcion.estatus, Recepcion.EstatusRecepcion.EN_CALIDAD)
+        self.assertEqual(encuadre.estatus, RecepcionRFIDEncuadre.Estatus.ACEPTADO)
+
+    def test_liga_encuadre_de_op(self):
+        encuadre = self._encuadre(op=self.op)
+        recepcion = self._recibir_ok("op", encuadre)
+        self.assertEqual(recepcion.op_id, self.op.pk)
+
+    def test_sin_encuadre_rfid_no_liga_nada(self):
+        encuadre = self._encuadre(orden_compra=self.oc)
+        resp = self._post("oc", None)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        encuadre.refresh_from_db()
+        self.assertIsNone(encuadre.recepcion_id)
+
+    def test_el_listado_y_detalle_muestran_la_recepcion_ligada(self):
+        encuadre = self._encuadre(orden_compra=self.oc)
+        recepcion = self._recibir_ok("oc", encuadre)
+        client = APIClient()
+        client.force_authenticate(user=self.usuario)
+        url = "/api/v1/compras/recepcion-rfid-encuadres/"
+        fila = client.get(url, {"sin_recepcion": "false"}).json()[0]
+        detalle = client.get(f"{url}{encuadre.pk}/").json()
+        for data in (fila, detalle):
+            self.assertEqual(
+                (data["recepcion"], data["recepcion_folio"], data["recepcion_estatus"]),
+                (recepcion.pk, recepcion.folio, Recepcion.EstatusRecepcion.EN_CALIDAD),
+            )
+        self.assertEqual(client.get(url, {"sin_recepcion": "true"}).json(), [])
+
+    # --- los cuatro 400 -------------------------------------------------------------
+
+    def test_no_encontrado(self):
+        self._assert_rechazo("oc", 999_999_999, self.NO_ENCONTRADO)
+
+    def test_no_aceptado(self):
+        E = RecepcionRFIDEncuadre.Estatus
+        for estatus in (E.PENDIENTE, E.CANCELADO):
+            with self.subTest(estatus=estatus):
+                self._assert_rechazo("oc", self._encuadre(orden_compra=self.oc, estatus=estatus).pk, self.NO_ACEPTADO)
+
+    def test_ya_ligado(self):
+        encuadre = self._encuadre(orden_compra=self.oc)
+        self._recibir_ok("oc", encuadre)
+        self._assert_rechazo("oc", encuadre.pk, self.YA_LIGADO)
+
+    def test_de_otra_orden(self):
+        otra_oc = OrdenCompra.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, proveedor=self.oc.proveedor, moneda=self.oc.moneda,
+            usuario=self.usuario, fecha_oc=timezone.localdate(), estatus=OrdenCompra.EstatusOrdenCompra.AUTORIZADA,
+        )
+        casos = {
+            "OC distinta": ("oc", self._encuadre(orden_compra=otra_oc)),
+            "encuadre de OP, recepción de OC": ("oc", self._encuadre(op=self.op)),
+            "encuadre de OC, recepción de OP": ("op", self._encuadre(orden_compra=self.oc)),
+        }
+        for caso, (origen, encuadre) in casos.items():
+            with self.subTest(caso=caso):
+                self._assert_rechazo(origen, encuadre.pk, self.OTRA_ORDEN)
+
+    def test_encuadre_de_otra_empresa_no_se_liga(self):
+        # Misma OC: solo el alcance por empresa lo rechaza, igual que uno inexistente.
+        ajeno = self._encuadre(orden_compra=self.oc, tenant=self.otra)
+        self._assert_rechazo("oc", ajeno.pk, self.NO_ENCONTRADO)
+        client = APIClient()
+        client.force_authenticate(user=self.usuario)
+        url = "/api/v1/compras/recepcion-rfid-encuadres/"
+        self.assertNotIn(ajeno.pk, [e["id"] for e in client.get(url, {"sin_recepcion": "true"}).json()])
+        self.assertEqual(client.get(f"{url}{ajeno.pk}/").status_code, 404)
+
+    # --- dos recepciones, un encuadre ----------------------------------------------
+
+    def test_segunda_recepcion_con_el_mismo_encuadre_es_ya_ligado(self):
+        encuadre = self._encuadre(op=self.op)
+        primera = self._recibir_ok("op", encuadre)
+        self._assert_rechazo("op", encuadre.pk, self.YA_LIGADO)
+        encuadre.refresh_from_db()
+        self.assertEqual(encuadre.recepcion_id, primera.pk)
+
+    # --- cancelar libera ------------------------------------------------------------
+
+    def test_cancelar_la_recepcion_libera_el_encuadre_y_se_vuelve_a_ligar(self):
+        for origen in ("oc", "op"):
+            with self.subTest(origen=origen):
+                encuadre = self._encuadre(**({"orden_compra": self.oc} if origen == "oc" else {"op": self.op}))
+                recepcion = self._recibir_ok(origen, encuadre)
+                resp = self._cancelar(recepcion)
+                self.assertEqual(resp.status_code, 200, resp.content)
+                encuadre.refresh_from_db()
+                self.assertEqual(
+                    (encuadre.recepcion_id, encuadre.estatus), (None, RecepcionRFIDEncuadre.Estatus.ACEPTADO),
+                )
+                evento = AuditoriaEvento.objects.get(
+                    modulo="compras", accion="CANCELAR", tabla=Recepcion._meta.db_table, id_registro=str(recepcion.pk),
+                )
+                self.assertEqual(evento.despues_json["encuadres_rfid_liberados"], [encuadre.pk])
+                nueva = self._recibir_ok(origen, encuadre)
+                self.assertNotEqual(nueva.pk, recepcion.pk)
 
 
 class RecepcionRetrieveOrigenTallaTests(TestCase):
