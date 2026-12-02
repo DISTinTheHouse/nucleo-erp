@@ -60,6 +60,7 @@ from rest_framework.viewsets import GenericViewSet
 
 from inventarios.models import MovimientoInventarioDetalle
 from nucleo.listados import OrdenamientoNullsAlFinal
+from nucleo.selectores import q_param
 from ventas.models import Pedido, PedidoDetalleTalla
 from wms.api.pickings_listado import _valores_param
 from wms.models import DespachoDetalle, Picking, PickingDetalle, PackingDetalle
@@ -303,8 +304,8 @@ def filtrar(request, qs):
         valor = _id_param(params, nombre)
         if valor is not None:
             qs = qs.filter(**{f"{nombre}_id": valor})
-    if params.get("q"):
-        q = params["q"].strip()
+    q = q_param(request)
+    if q:
         qs = qs.filter(Q(folio__icontains=q) | Q(cliente_nombre__icontains=q))
     destinos = _valores_param(request, "destino", frozenset(DESTINOS), "Destino inexistente.")
     if destinos is not None:

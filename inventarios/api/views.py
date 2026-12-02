@@ -36,6 +36,7 @@ from auditoria.models import AuditoriaEvento
 from nucleo.models import Sucursal
 from ventas.models import Pedido
 from nucleo.kpis import entero_param
+from nucleo.selectores import q_param
 from nucleo.listados import PaginacionOpcionalLimitOffset
 from . import auxiliar as auxiliar_mod
 from . import existencias_por_almacen as por_almacen_mod
@@ -1328,7 +1329,7 @@ class SkuMuestraViewSet(viewsets.ViewSet):
     LIMITE = 10
 
     def list(self, request):
-        texto = (request.query_params.get("search") or "").strip()
+        texto = q_param(request, "search")
         if not texto:
             return Response([])
         user = request.user

@@ -38,12 +38,13 @@ class PaginacionSelector(PaginacionOpcionalLimitOffset):
 TOPE_IDS_SELECTOR = PaginacionSelector.max_limit
 
 
-def q_param(request):
-    """``?q=`` sin espacios alrededor; ausente o vacío → ``""``. Un byte NUL es 400:
-    PostgreSQL no lo acepta en un texto y la consulta terminaba en 500 (EC-987)."""
-    q = (request.query_params.get("q") or "").strip()
+def q_param(request, nombre="q"):
+    """``?q=`` (u otro texto de búsqueda, ``nombre``) sin espacios alrededor; ausente o
+    vacío → ``""``. Un byte NUL es 400 con la clave ``nombre``: PostgreSQL no lo acepta
+    en un texto y la consulta terminaba en 500 (EC-987, #1577)."""
+    q = (request.query_params.get(nombre) or "").strip()
     if "\x00" in q:
-        raise ValidationError({"q": "No se permiten caracteres nulos."})
+        raise ValidationError({nombre: "No se permiten caracteres nulos."})
     return q
 
 
