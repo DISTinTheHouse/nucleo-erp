@@ -1008,7 +1008,11 @@ class PolizaSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin, Cre
         # Los fija el servidor: la póliza nace en Borrador y cambia de estatus solo con
         # ``contabilizar/`` (que exige el cuadre) y ``cancelar/``; origen y reversa los
         # pone el motor, y ``usuario_creacion`` es quien la da de alta (#892, #896).
-        read_only_fields = ("estatus", "origen_tipo", "origen_id", "poliza_reversa_de", "usuario_creacion")
+        # #1573: el folio lo asigna el servidor (``generate_poliza_folio``), único por empresa.
+        read_only_fields = (
+            "estatus", "origen_tipo", "origen_id", "poliza_reversa_de", "usuario_creacion",
+            "folio", "folio_consecutivo",
+        )
 
     def get_validators(self):
         # Sin el validador que DRF deriva de ``uq_poliza_empresa_origen``: sus campos ya no

@@ -141,7 +141,7 @@ from finanzas.scope import (
     sucursales_de_cxps,
     sucursales_visibles,
 )
-from finanzas.utils.folios import generate_factura_folio
+from finanzas.utils.folios import generate_factura_folio, generate_poliza_folio
 from nucleo.kpis import entero_estricto, vacio
 from nucleo.models import Moneda, Sucursal
 
@@ -1604,7 +1604,11 @@ class PolizaViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         cc = serializer.validated_data.get("centro_costo")
         _validate_fk_empresa(user, cc, "centro_costo", empresa)
         detalles_data = serializer.validated_data.pop("poliza_detalles", [])
-        poliza = serializer.save(empresa=empresa, usuario_creacion=user)
+        # #1573: el alta manual también toma folio de la serie de la empresa; antes
+        # quedaba en ``NULL`` o con el que mandara el cliente, aunque se repitiera.
+        folio, consecutivo = generate_poliza_folio(empresa.pk, suc.pk)
+        poliza = serializer.save(
+            empresa=empresa, usuario_creacion=user, folio=folio, folio_consecutivo=consecutivo)
         for detalle_data in detalles_data:
             for field_name in (
                 "cuenta_contable",

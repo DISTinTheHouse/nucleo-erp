@@ -285,6 +285,9 @@ class Poliza(CancelacionFinanzasMixin, models.Model):
                 condition=models.Q(poliza_reversa_de__isnull=False),
                 name="uq_poliza_reversa_de",
             ),
+            # #1573: el folio identifica la póliza dentro de su empresa (como
+            # ``uq_cobro_empresa_folio``). Sin folio (``NULL``) no choca.
+            models.UniqueConstraint(fields=("empresa", "folio"), name="uq_poliza_empresa_folio"),
         ]
 
     def __str__(self):

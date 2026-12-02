@@ -6653,6 +6653,103 @@ class PolizaCimientosTests(FinanzasBase):
         _, consec_b = generate_poliza_folio(self.b["empresa"], self.b["sucursal"])
         self.assertEqual((consec_a, consec_b), (1, 1))
 
+    # --- Folio único por empresa (#1573) -----------------------------------
+
+    def _otra_sucursal(self):
+        return Sucursal.objects.create(empresa=self.a["empresa"], codigo="S73", nombre="Sucursal 1573")
+
+    def test_las_sucursales_de_la_empresa_comparten_el_consecutivo(self):
+        from nucleo.models import SerieFolio
+        from finanzas.utils.folios import generate_poliza_folio
+
+        empresa, sucursal, otra = self.a["empresa"], self.a["sucursal"], self._otra_sucursal()
+        folios = [generate_poliza_folio(empresa, suc)[0] for suc in (sucursal, otra, sucursal, otra)]
+        self.assertEqual(folios, ["POL-000001", "POL-000002", "POL-000003", "POL-000004"])
+        self.assertEqual(
+            SerieFolio.objects.filter(empresa=empresa, tipo_documento__iexact="poliza").count(), 1)
+
+    def test_usa_la_serie_activa_mas_antigua_de_la_empresa(self):
+        from nucleo.models import SerieFolio
+        from finanzas.utils.folios import generate_poliza_folio
+
+        otra = self._otra_sucursal()
+        SerieFolio.objects.create(
+            empresa=self.a["empresa"], sucursal=otra, tipo_documento="Poliza", serie="POL", folio_actual=5)
+        SerieFolio.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], tipo_documento="Poliza", serie="POL",
+            folio_actual=9)
+        self.assertEqual(generate_poliza_folio(self.a["empresa"], self.a["sucursal"]), ("POL-000006", 6))
+
+    def test_salta_los_folios_que_ya_usa_otra_poliza_de_la_empresa(self):
+        from nucleo.models import SerieFolio
+        from finanzas.utils.folios import generate_poliza_folio
+
+        for folio in ("POL-000001", "POL-000002"):
+            self._poliza(self.a["empresa"], self.a["sucursal"], folio=folio)
+        # Otra empresa con el mismo folio no cuenta.
+        self._poliza(self.b["empresa"], self.b["sucursal"], folio="POL-000003")
+        self.assertEqual(generate_poliza_folio(self.a["empresa"], self._otra_sucursal()), ("POL-000003", 3))
+        self.assertEqual(
+            SerieFolio.objects.get(empresa=self.a["empresa"], tipo_documento__iexact="poliza").folio_actual, 3)
+
+    def test_la_base_rechaza_un_folio_repetido_en_la_empresa(self):
+        self._poliza(self.a["empresa"], self.a["sucursal"], folio="POL-000001")
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                self._poliza(self.a["empresa"], self._otra_sucursal(), folio="POL-000001")
+        # Otra empresa sí puede tenerlo, y sin folio no choca.
+        self._poliza(self.b["empresa"], self.b["sucursal"], folio="POL-000001")
+        self._poliza(self.a["empresa"], self.a["sucursal"])
+        self._poliza(self.a["empresa"], self.a["sucursal"])
+
+    def test_el_alta_manual_asigna_el_folio_y_no_acepta_el_del_cliente(self):
+        client = self._client(self.a["usuario"])
+        datos = {"sucursal": self.a["sucursal"].pk, "concepto": "Manual", "folio": "MIO-1", "folio_consecutivo": 99}
+        primera = client.post(POLIZAS_URL, datos, format="json")
+        segunda = client.post(POLIZAS_URL, {**datos, "sucursal": self._otra_sucursal().pk}, format="json")
+        self.assertEqual((primera.status_code, segunda.status_code), (201, 201), (primera.data, segunda.data))
+        self.assertEqual(
+            [(r.data["folio"], r.data["folio_consecutivo"]) for r in (primera, segunda)],
+            [("POL-000001", 1), ("POL-000002", 2)],
+        )
+        resp = client.patch(f"{POLIZAS_URL}{primera.data['id']}/", {"folio": "POL-000002"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(Poliza.objects.get(pk=primera.data["id"]).folio, "POL-000001")
+
+    def test_migracion_deja_los_folios_listos_para_la_restriccion(self):
+        import importlib
+
+        from django.apps import apps as global_apps
+        from nucleo.models import SerieFolio
+
+        migracion = importlib.import_module("finanzas.migrations.0057_poliza_folio_unico_por_empresa")
+        with connection.cursor() as cursor:
+            cursor.execute("ALTER TABLE polizas DROP CONSTRAINT uq_poliza_empresa_folio")
+        otra = self._otra_sucursal()
+        primera, segunda, tercera = (
+            self._poliza(self.a["empresa"], suc, folio="POL-000001") for suc in (self.a["sucursal"], otra, otra)
+        )
+        ajena = self._poliza(self.b["empresa"], self.b["sucursal"], folio="POL-000001")
+        principal = SerieFolio.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], tipo_documento="Poliza", serie="POL",
+            folio_actual=3)
+        SerieFolio.objects.create(
+            empresa=self.a["empresa"], sucursal=otra, tipo_documento="POLIZA", serie="POL", folio_actual=7)
+
+        migracion.folios_unicos_por_empresa(global_apps, None)
+
+        folios = dict(Poliza.objects.values_list("pk", "folio"))
+        self.assertEqual(
+            [folios[p.pk] for p in (primera, segunda, tercera, ajena)],
+            ["POL-000001", f"POL-000001-{segunda.pk}", f"POL-000001-{tercera.pk}", "POL-000001"],
+        )
+        principal.refresh_from_db()
+        self.assertEqual(principal.folio_actual, 7)
+        with connection.cursor() as cursor:
+            # Las FK de Django son diferidas: sin esto Postgres no deja alterar la tabla.
+            cursor.execute("SET CONSTRAINTS ALL IMMEDIATE")
+            cursor.execute("ALTER TABLE polizas ADD CONSTRAINT uq_poliza_empresa_folio UNIQUE (empresa_id, folio)")
+
     def test_consumir_siguiente_folio_sigue_devolviendo_solo_el_folio(self):
         """El shim que ya usaban Factura, OC y producción no cambia de forma."""
         from finanzas.utils.folios import generate_factura_folio
@@ -8144,8 +8241,10 @@ class F1MotorDePolizasTests(MotorPolizasBase):
 
     def test_costo_fijo_de_consultas_por_poliza(self):
         self._generar()  # abre la serie de folios
-        # 18 fijas: +3 desde la bitácora de documentos (SAVEPOINT, INSERT del alta, RELEASE).
-        with self.assertNumQueries(18):
+        # 16 fijas: +3 desde la bitácora de documentos (SAVEPOINT, INSERT del alta, RELEASE);
+        # el folio por empresa (#1573) bloquea la serie una vez, revisa que el folio esté libre
+        # y lo consume, sin el SAVEPOINT ni el segundo ``resolve`` de antes (-2).
+        with self.assertNumQueries(16):
             self._generar(origen_id=self.factura.pk + 1000)
 
     # -- contrapóliza ------------------------------------------------------
