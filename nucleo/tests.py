@@ -2907,3 +2907,40 @@ class RunnerParaleloTests(SimpleTestCase):
         resultado.startTest(self)
         resultado.addFailure(self, self._exc_info(exc))
         pickle.dumps([evento_enviable(e) for e in resultado.events])
+
+
+class TextoDeBusquedaConByteNuloTests(TestCase):
+    """#1577: ``?q=``/``?search=`` con un byte nulo es ``400 {<parámetro>: ...}`` y no
+    500 (``q_param``): PostgreSQL no acepta NUL en un texto."""
+
+    URLS = (
+        ("/api/v1/search/", "q"),
+        ("/api/v1/ventas/cotizaciones/", "q"),
+        ("/api/v1/ventas/pedidos/", "q"),
+        ("/api/v1/ventas/oportunidades/", "q"),
+        ("/api/v1/ventas/stock-digital/", "q"),
+        ("/api/v1/seguridad/permisos/", "q"),
+        ("/api/v1/nucleo/sat/prod-serv/", "q"),
+        ("/api/v1/nucleo/sat/unidades/", "q"),
+        ("/api/v1/wms/surtido-pedidos/", "q"),
+        ("/api/v1/wms/etiquetas-rfid/buscar/", "q"),
+        ("/api/v1/wms/etiquetas-rfid/onboarding/", "q"),
+        ("/api/v1/inventarios/skus-muestra/", "search"),
+    )
+
+    @classmethod
+    def setUpTestData(cls):
+        empresa = Empresa.objects.create(codigo="q1577", razon_social="Q1577 SA")
+        cls.usuario = Usuario.objects.create(
+            username="q1577", email="q1577@q1577.test", empresa=empresa, is_superuser=True,
+        )
+
+    def test_byte_nulo_es_400(self):
+        client = APIClient()
+        client.force_authenticate(user=self.usuario)
+        for url, nombre in self.URLS:
+            with self.subTest(url=url):
+                self.assertEqual(client.get(url, {nombre: "abc"}).status_code, 200)
+                resp = client.get(url, {nombre: "a\x00b"})
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(resp.json(), {nombre: "No se permiten caracteres nulos."})

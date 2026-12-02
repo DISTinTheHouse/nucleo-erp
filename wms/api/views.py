@@ -68,7 +68,7 @@ from nucleo.permisos import (
     permisos_de_la_peticion,
 )
 from nucleo.scope import empresa_ids_lectura, sucursales_permitidas_q
-from nucleo.selectores import PaginacionSelector
+from nucleo.selectores import PaginacionSelector, q_param
 from wms.api.lectores_rfid import lectores_visibles
 from wms.api import despachos_listado, etiquetas_rfid_listado, packings_listado, pickings_listado, selectores
 from wms.scope import documentos_wms_visibles
@@ -951,7 +951,7 @@ class EtiquetaRFIDViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, Gene
 
         user = request.user
         empresa = getattr(user, "empresa", None)
-        q = (request.query_params.get("q") or "").strip()
+        q = q_param(request)
 
         empty = {"q": q, "resultados": []}
         if empresa is None:
@@ -1076,7 +1076,7 @@ class EtiquetaRFIDViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, Gene
             # Antes que el buscador y fuera del ``try`` de abajo: una ``cantidad``
             # inválida responde 400 con su motivo, como el POST (EC-989).
             cantidad = self._cantidad_query(request)
-            q = (request.query_params.get("q") or "").strip()
+            q = q_param(request)
             variante_id = request.query_params.get("variante") or request.query_params.get("variante_id")
             producto_id = request.query_params.get("producto") or request.query_params.get("producto_id")
             rfid_mode_raw = request.query_params.get("rfid_mode", "true")

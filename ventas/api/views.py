@@ -127,6 +127,7 @@ from nucleo.permisos import CODIGOS_COTIZACIONES, CODIGOS_PEDIDO_NEUTRO, Lectura
 from rest_framework.permissions import IsAuthenticated
 from nucleo.importes import quitar_montos
 from nucleo.scope import exigir_empresa_activa
+from nucleo.selectores import q_param
 from wms.models import Estado as EstadoWms, Picking, PickingDetalle
 
 logger = logging.getLogger(__name__)
@@ -3386,7 +3387,7 @@ class PedidoViewSet(viewsets.ModelViewSet):
         # ``?q=`` busca en folio, OC y los datos del cliente congelados en el pedido
         # (EC-757): todo en la tabla ``pedidos``, sin JOIN, con los índices trigram
         # de nombre y razón social. ``?folio=`` sigue buscando solo el folio.
-        q = (self.request.query_params.get("q") or "").strip()
+        q = q_param(self.request)
         if q:
             qs = qs.filter(reduce(operator.or_, (Q(**{f"{c}__icontains": q}) for c in self.CAMPOS_BUSQUEDA)))
         folio = (self.request.query_params.get("folio") or "").strip()

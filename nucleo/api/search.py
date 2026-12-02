@@ -100,6 +100,7 @@ from finanzas.api.views import _aplicar_scope_empresa as _aplicar_scope_empresa_
 from finanzas.scope import por_sucursal as por_sucursal_finanzas
 from finanzas.models import Factura
 from nucleo.permisos import PermisosEfectivos, permisos_efectivos
+from nucleo.selectores import q_param
 from nucleo.utils import entero_acotado
 from produccion.scope import (
     ordenes_bordado_base,
@@ -751,7 +752,7 @@ class BusquedaGlobalAPIView(APIView):
         responses=OpenApiTypes.OBJECT,
     )
     def get(self, request):
-        q = (request.query_params.get("q") or "").strip()
+        q = q_param(request)
         limite = entero_acotado(
             request.query_params.get("limit"),
             por_defecto=LIMITE_POR_DEFECTO,
