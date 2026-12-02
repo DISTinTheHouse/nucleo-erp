@@ -394,7 +394,13 @@ class PickingViewSet(_ReleerAltaMixin, mixins.RetrieveModelMixin, mixins.ListMod
         _exigir_codigo(request, CODIGO_WMS_PACKING_ALTA)
         return selectores.pickings(self)
 
-    @extend_schema(methods=["GET"], parameters=[_parametro_vista_detalle("pedido", "los catálogos del paso 1")])
+    @extend_schema(methods=["GET"], parameters=[
+        _parametro_vista_detalle("pedido", "los catálogos del paso 1"),
+        OpenApiParameter("programacion_destino", OpenApiTypes.STR, enum=Picking.ProgramacionDestino.values, description=(
+            "BORDADO, REFLEJANTE o CORTE_MANGA: `picking_detalle` trae sólo las tallas que llevan ese "
+            "servicio. EMBARQUE, APARTADO o sin el parámetro: todas."
+        )),
+    ])
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
         _exigir_codigo(request, CODIGO_WMS_PICKING_ALTA)
@@ -409,6 +415,7 @@ class PickingViewSet(_ReleerAltaMixin, mixins.RetrieveModelMixin, mixins.ListMod
                 almacen_destino_id=almacen_destino_id,
                 limite_pedidos=request.query_params.get("pedidos_limit"),
                 vista_detalle=_vista_detalle(request),
+                programacion_destino=request.query_params.get("programacion_destino"),
             )
             return Response(payload)
 

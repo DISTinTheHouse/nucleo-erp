@@ -6293,6 +6293,12 @@ Por cada línea/talla se exponen tres booleanos + su JSON config:
 | `requiere_bordado`     | La prenda del pedido incluye bordado. | Mostrar indicador visual (badge/ícono). |
 | `requiere_reflejante`  | La prenda incluye reflejante.         | Mostrar indicador visual.               |
 | `requiere_corte_manga` | La prenda requiere corte de manga.    | Mostrar indicador visual.               |
+| `servicios`            | Lista de los servicios que lleva: `BORDADO`, `REFLEJANTE`, `CORTE_MANGA` (vacía si ninguno). | Etiquetas en la tabla. |
+
+**Surtido por servicio (`programacion_destino`)**
+
+- `GET onboarding/?pedido=…&programacion_destino=BORDADO|REFLEJANTE|CORTE_MANGA`: `picking_detalle` trae sólo las tallas que llevan ese servicio. Una talla con varios servicios aparece en cada uno. `EMBARQUE`, `APARTADO` o sin el parámetro: todas, como antes. Otro valor: `400 {"programacion_destino"}`.
+- `POST /wms/pickings/` (y `onboarding/`) con `programacion_destino` BORDADO/REFLEJANTE/CORTE_MANGA: una talla que no lleva ese servicio → `400 {"picking_detalle"}` y no se crea nada.
 
 > Las órdenes de trabajo **no se generan automáticamente** en el POST de creación del picking. Si la prenda requiere bordado/reflejante/corte, se genera su orden correspondiente usando **los endpoints del módulo Producción** (ej: `POST /api/v1/produccion/orden-bordado/onboarding/`).
 
