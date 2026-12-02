@@ -4001,6 +4001,7 @@ Cada CxC trae `factura_cfdi_cancelado`, `factura_cfdi_cancelacion_solicitada`, `
 #### Facturas proveedor
 
 - `proveedor`, `proveedor_id`
+- `responsable`
 - `estatus`
 - `folio`
 - `moneda`, `moneda_id`
@@ -4020,6 +4021,7 @@ Cada CxC trae `factura_cfdi_cancelado`, `factura_cfdi_cancelacion_solicitada`, `
 #### Cuentas por pagar
 
 - `proveedor`, `proveedor_id`
+- `responsable`
 - `estatus`
 - `saldo_pendiente`
 - `vencidas`
