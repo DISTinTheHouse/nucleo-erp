@@ -179,6 +179,8 @@ def cancelar_despacho(despacho, request, motivo):
     )
     reintegro = _reintegrar_salida(despacho, salida, request.user) if salida else []
     _marcar(despacho, "estado", Despacho.Estado.CANCELADO, request.user, motivo)
+    from wms.services.despacho_service import actualizar_estado_envio
+    actualizar_estado_envio(Packing.objects.get(pk=packing.pk))
     _auditar(request, packing.empresa_id, "despachos", despacho,
              {"estado": Despacho.Estado.ACTIVO, "packing": packing.folio},
              {"estado": despacho.estado, "packing": packing.folio, "motivo": motivo,

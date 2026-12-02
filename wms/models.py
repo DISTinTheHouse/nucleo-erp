@@ -285,6 +285,16 @@ class PickingDetalle(models.Model):
         return str(self.id)
 
 class Packing(CancelacionMixin):
+    class EstadoPacking(models.TextChoices):
+        """Los de ``Estado`` más los del envío: PENDIENTE al crearlo, ENVIADO_PARCIAL /
+        ENVIADO según sus renglones vivos en despachos activos (``despacho_service``)."""
+        PENDIENTE = "PENDIENTE", "Pendiente"
+        EN_PROCESO = "EN_PROCESO", "En proceso"
+        COMPLETADO = "COMPLETADO", "Completado"
+        ENVIADO_PARCIAL = "ENVIADO_PARCIAL", "Enviado parcial"
+        ENVIADO = "ENVIADO", "Enviado"
+        CANCELADO = "CANCELADO", "Cancelado"
+
     folio = models.CharField(max_length=50)
     empresa = models.ForeignKey("nucleo.Empresa", on_delete=models.CASCADE, related_name="packings")
     sucursal = models.ForeignKey("nucleo.Sucursal", on_delete=models.CASCADE, related_name="packings")
@@ -292,7 +302,7 @@ class Packing(CancelacionMixin):
     pedido = models.ForeignKey("ventas.Pedido", on_delete=models.CASCADE, related_name="packings")
     picking = models.ForeignKey(Picking, on_delete=models.CASCADE, related_name="packings")
     operador = models.ForeignKey("usuarios.Usuario", on_delete=models.CASCADE, related_name="packings_operadores")
-    estado = models.CharField(max_length=50, choices=Estado.choices, default=Estado.PENDIENTE)
+    estado = models.CharField(max_length=50, choices=EstadoPacking.choices, default=EstadoPacking.PENDIENTE)
 
     numero_cajas = models.PositiveIntegerField(default=0)
     peso_total = models.DecimalField(max_digits=18, decimal_places=3, default=0)
