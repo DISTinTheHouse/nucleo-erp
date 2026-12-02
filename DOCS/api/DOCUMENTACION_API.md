@@ -4816,6 +4816,7 @@ Toda cancelación pide `motivo` y guarda en la orden `motivo_cancelacion`, `fech
 - Cada usuario lista solo las SM de los orígenes que puede leer; la de otro origen da `404`. Sin el permiso de creación, la respuesta es `403`.
 - `total`, `precio_unitario` e `importe` siguen requiriendo `R-PRODUCCION-COSTOS`.
 - Una SM creada desde una OB guarda su `centro_confeccion` como `proveedor` de esa OB.
+- Al cancelar una SM de OB, el `proveedor` de la OB queda con el `centro_confeccion` de su SM más reciente no cancelada; si no queda ninguna, `null` (bordado interno).
 - El `PATCH`/`PUT` de `orden-bordado/{id}/` responde `400 {"proveedor": [...]}` si cambia `proveedor`. Mandar el mismo valor pasa.
 
 ### Salida a maquila — `POST /api/v1/produccion/salidas-maquila/{id}/cancelar/`
