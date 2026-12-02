@@ -2,6 +2,7 @@ from django.db.models import Q
 from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
+from nucleo.selectores import q_param
 from ..models import Rol, Permiso
 from .serializers import RolSerializer, RolPermisosSerializer, PermisoSerializer
 
@@ -71,7 +72,7 @@ class PermisoViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         qs = super().get_queryset()
-        q = self.request.query_params.get('q')
+        q = q_param(self.request)
         modulo = self.request.query_params.get('modulo')
         if modulo:
             qs = qs.filter(modulo__iexact=modulo)

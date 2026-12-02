@@ -29,6 +29,7 @@ from ventas.api.views import FILTER_BACKENDS_SIN_ORDERING
 from ventas.models import Cotizacion, Oportunidad, OportunidadSeguimiento, Pedido
 from ventas.scope import cotizaciones_visibles, oportunidades_base, oportunidades_visibles
 from nucleo.permisos import CODIGOS_OPORTUNIDADES, LecturaPorCodigo
+from nucleo.selectores import q_param
 from rest_framework.permissions import IsAuthenticated
 
 ESTATUS_BORRADOR = 1
@@ -326,7 +327,7 @@ class OportunidadViewSet(viewsets.ModelViewSet):
             qs = qs.filter(cliente_id=_entero(params, "cliente"))
         if _entero(params, "vendedor") is not None:
             qs = qs.filter(vendedor_id=_entero(params, "vendedor"))
-        buscar = (params.get("q") or "").strip()
+        buscar = q_param(self.request)
         if buscar:
             # Nombre y razón social del cliente solo cuentan si el usuario ve a ese cliente
             # (EC-902), como en el buscador global: si no, buscar delataría al cliente oculto.

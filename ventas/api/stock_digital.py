@@ -35,6 +35,7 @@ from catalogo.models import ProductoVariante
 from nucleo.kpis import entero_estricto, entero_param
 from nucleo.models import Sucursal
 from nucleo.permisos import CODIGOS_STOCK_DIGITAL, LecturaPorCodigo
+from nucleo.selectores import q_param
 from ventas.services import stock_digital as servicio
 
 #: Lo que se vende y lo único que piden los pedidos.
@@ -124,7 +125,7 @@ class StockDigitalViewSet(GenericViewSet):
             valor = entero_param(self.request, nombre, positivo=True)
             if valor:
                 qs = qs.filter(**{campo: valor})
-        q = (self.request.query_params.get("q") or "").strip()
+        q = q_param(self.request)
         if q:
             qs = qs.filter(Q(sku__icontains=q) | Q(nombre__icontains=q) | Q(producto__nombre__icontains=q))
         return qs

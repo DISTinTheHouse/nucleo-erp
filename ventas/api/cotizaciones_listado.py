@@ -27,6 +27,7 @@ from rest_framework.exceptions import ValidationError
 from nucleo.kpis import entero_param, rango_fechas
 from nucleo.listados import OrdenamientoEstableFilter, estatus_param
 from nucleo.opciones_filtros import clave_orden
+from nucleo.selectores import q_param
 from terceros.models import Cliente
 from ventas.models import Cotizacion
 
@@ -126,7 +127,7 @@ def filtrar(request, qs):
     if fecha_hasta:
         qs = qs.filter(created_at__lt=inicio_del_dia(fecha_hasta + timedelta(days=1)))
 
-    q = (request.query_params.get("q") or "").strip()
+    q = q_param(request)
     if q:
         q_filter = (
             Q(oc__icontains=q)

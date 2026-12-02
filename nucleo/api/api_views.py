@@ -24,6 +24,7 @@ from .serializers import (
 from drf_spectacular.utils import extend_schema
 from seguridad.api.api_views import IsSuperUserOrReadOnly
 from ..scope import empresas_activas
+from ..selectores import q_param
 
 # --- VIEWSETS (Movidios desde views.py para limpiar arquitectura) ---
 
@@ -192,7 +193,7 @@ class SatClaveProdServViewSet(viewsets.ReadOnlyModelViewSet):
     
     def get_queryset(self):
         qs = super().get_queryset()
-        q = self.request.query_params.get('q', None)
+        q = q_param(self.request)
         if q:
             qs = qs.filter(models.Q(codigo__icontains=q) | models.Q(descripcion__icontains=q))
         return qs
@@ -208,7 +209,7 @@ class SatClaveUnidadViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         qs = super().get_queryset()
-        q = self.request.query_params.get('q', None)
+        q = q_param(self.request)
         if q:
             qs = qs.filter(models.Q(codigo__icontains=q) | models.Q(descripcion__icontains=q))
         return qs
