@@ -42,6 +42,19 @@ from wms.utils.decimales import normalizar_decimal
 from wms.utils.folios import generate_folio
 
 
+# Programación de servicio → flag de la talla del pedido que la lleva. EMBARQUE y
+# APARTADO no filtran: van todas las tallas.
+FLAG_POR_SERVICIO = {
+    Picking.ProgramacionDestino.BORDADO: "lleva_bordado",
+    Picking.ProgramacionDestino.REFLEJANTE: "lleva_reflejante",
+    Picking.ProgramacionDestino.CORTE_MANGA: "lleva_corte_manga",
+}
+
+
+def servicios_de_talla(talla):
+    return [servicio for servicio, flag in FLAG_POR_SERVICIO.items() if getattr(talla, flag, False)]
+
+
 class PickingService:
     """Facade público del módulo de picking (WMS).
 
@@ -96,9 +109,16 @@ class PickingService:
         almacen_destino_id=None,
         limite_pedidos=None,
         vista_detalle=False,
+        programacion_destino=None,
     ):
         """``vista_detalle`` (``?vista=detalle``, EC-987) con ``pedido_id``: sólo el
-        paso 2, sin los catálogos del paso 1. Sin pedido no cambia nada."""
+        paso 2, sin los catálogos del paso 1. Sin pedido no cambia nada.
+
+        ``programacion_destino`` BORDADO/REFLEJANTE/CORTE_MANGA: ``picking_detalle``
+        trae sólo las tallas que llevan ese servicio; EMBARQUE/APARTADO, todas."""
+        programacion_destino = (programacion_destino or "").strip() or None
+        if programacion_destino and programacion_destino not in Picking.ProgramacionDestino.values:
+            raise ValidationError({"programacion_destino": "Destino inexistente."})
         pedido_id = parse_pk_estricto(pedido_id, "pedido")
         solo_detalle = vista_detalle and pedido_id is not None
         limite_pedidos = min(
@@ -199,10 +219,13 @@ class PickingService:
             almacen_origen = sugerir_origen(pedido, almacen_destino)
             payload["almacen_origen"] = serializar_almacen(almacen_origen)
 
+        tallas_qs = PedidoDetalleTalla.objects.filter(pedido_detalle__pedido=pedido)
+        if programacion_destino in FLAG_POR_SERVICIO:
+            tallas_qs = tallas_qs.filter(**{FLAG_POR_SERVICIO[programacion_destino]: True})
         tallas = list(
             # Las muestras se surten por su SKU de muestra (existencia propia en
             # ``Existencia.variante_produccion``); ``build_snapshots`` lo resuelve.
-            PedidoDetalleTalla.objects.filter(pedido_detalle__pedido=pedido)
+            tallas_qs
             .select_related(
                 "talla",
                 "pedido_detalle__producto",
@@ -275,6 +298,7 @@ class PickingService:
                     "requiere_bordado": requiere_bordado,
                     "requiere_reflejante": requiere_reflejante,
                     "requiere_corte_manga": requiere_corte_manga,
+                    "servicios": servicios_de_talla(talla),
                     "bordado_config": getattr(talla, "bordado_config", None),
                     "reflejante_config": getattr(talla, "reflejante_config", None),
                     "corte_manga_config": getattr(talla, "corte_manga_config", None),
@@ -353,6 +377,17 @@ class PickingService:
         requested_items = resolve_requested_items(
             pedido, requested_rows, almacen_origen=almacen
         )
+        flag = FLAG_POR_SERVICIO.get(data.get("programacion_destino"))
+        sin_servicio = sorted(
+            item["talla"].pk for item in requested_items if flag and not getattr(item["talla"], flag)
+        )
+        if sin_servicio:
+            raise ValidationError({
+                "picking_detalle": (
+                    f"Las tallas {sin_servicio} no llevan {data['programacion_destino']}; "
+                    "no se pueden surtir a esa programación."
+                )
+            })
 
         # 3. Folio picking
         folio = generate_folio(pedido.empresa, pedido.sucursal, "Picking", unico_en=Picking)

@@ -8997,3 +8997,97 @@ class FolioUnicoPorEmpresaTests(_SurtidoPorEmpacarTestCase):
         with connection.cursor() as cursor:
             cursor.execute("SET CONSTRAINTS ALL IMMEDIATE")
             cursor.execute("ALTER TABLE picking ADD CONSTRAINT uq_picking_empresa_folio UNIQUE (empresa_id, folio)")
+
+
+class OnboardingPickingPorServicioTests(TestCase):
+    """``?programacion_destino=`` del onboarding filtra las tallas por servicio y el
+    alta con ese destino rechaza una talla que no lo lleva."""
+
+    URL = "/api/v1/wms/pickings/onboarding/"
+
+    @classmethod
+    def setUpTestData(cls):
+        from catalogo.models import Talla
+        from ventas.models import PedidoDetalleTalla
+
+        PickingGeneraTransferenciaTests.setUpTestData.__func__(cls)
+        detalle = cls.talla_row.pedido_detalle
+        cls.bordado = PedidoDetalleTalla.objects.create(
+            pedido_detalle=detalle, talla=Talla.objects.create(nombre="L"), cantidad=4, lleva_bordado=True
+        )
+        cls.bordado_reflejante = PedidoDetalleTalla.objects.create(
+            pedido_detalle=detalle, talla=Talla.objects.create(nombre="XL"), cantidad=4,
+            lleva_bordado=True, lleva_reflejante=True,
+        )
+
+    def setUp(self):
+        self.api = APIClient()
+        self.api.force_authenticate(self.usuario)
+
+    def _tallas(self, destino=None):
+        url = f"{self.URL}?pedido={self.pedido.pk}&almacen_origen={self.origen.pk}"
+        if destino is not None:
+            url += f"&programacion_destino={destino}"
+        resp = self.api.get(url)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return {r["pedido_detalle_talla"]: r["servicios"] for r in resp.json()["picking_detalle"]}
+
+    def test_filtra_por_servicio_y_expone_servicios(self):
+        todas = {
+            self.talla_row.pk: [],
+            self.bordado.pk: ["BORDADO"],
+            self.bordado_reflejante.pk: ["BORDADO", "REFLEJANTE"],
+        }
+        self.assertEqual(self._tallas(), todas)
+        self.assertEqual(self._tallas("EMBARQUE"), todas)
+        self.assertEqual(self._tallas("APARTADO"), todas)
+        self.assertEqual(set(self._tallas("BORDADO")), {self.bordado.pk, self.bordado_reflejante.pk})
+        self.assertEqual(set(self._tallas("REFLEJANTE")), {self.bordado_reflejante.pk})
+        self.assertEqual(self._tallas("CORTE_MANGA"), {})
+
+    def test_destino_inexistente_es_400(self):
+        resp = self.api.get(f"{self.URL}?pedido={self.pedido.pk}&programacion_destino=OTRO")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("programacion_destino", resp.json())
+
+    def test_filtrar_no_suma_consultas(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        base = f"{self.URL}?pedido={self.pedido.pk}&almacen_origen={self.origen.pk}&vista=detalle"
+        with CaptureQueriesContext(connection) as sin_filtro:
+            self.api.get(base)
+        with CaptureQueriesContext(connection) as con_filtro:
+            self.api.get(f"{base}&programacion_destino=BORDADO")
+        self.assertEqual(len(con_filtro), len(sin_filtro))
+
+    def _alta(self, talla, destino):
+        cuerpo = {
+            "pedido": self.pedido.pk, "operador": self.usuario.pk, "almacen": self.origen.pk,
+            "almacen_destino": self.destino.pk, "programacion_destino": destino,
+            "picking_detalle": [{"pedido_detalle_talla": talla.pk, "cantidad_asignada": "1"}],
+        }
+        return self.api.post("/api/v1/wms/pickings/", cuerpo, format="json")
+
+    def test_alta_rechaza_talla_sin_el_servicio(self):
+        for talla, destino in (
+            (self.talla_row, "BORDADO"),
+            (self.bordado, "REFLEJANTE"),
+            (self.bordado_reflejante, "CORTE_MANGA"),
+        ):
+            resp = self._alta(talla, destino)
+            self.assertEqual(resp.status_code, 400, resp.content)
+            self.assertIn("picking_detalle", resp.json())
+        from wms.models import Picking
+
+        self.assertFalse(Picking.objects.filter(pedido=self.pedido).exists())
+
+    def test_alta_acepta_talla_con_el_servicio_o_destino_sin_filtro(self):
+        for talla, destino in (
+            (self.bordado, "BORDADO"),
+            (self.bordado_reflejante, "REFLEJANTE"),
+            (self.talla_row, "EMBARQUE"),
+            (self.talla_row, "APARTADO"),
+        ):
+            resp = self._alta(talla, destino)
+            self.assertEqual(resp.status_code, 201, resp.content)
