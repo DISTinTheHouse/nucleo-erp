@@ -8433,3 +8433,106 @@ class OnboardingRecepcionesEC987Tests(TestCase):
             for n in range(3):
                 self._op(f"MAS-{vuelta}-{n}", 2, 3)
                 self._op_recibida(f"REC-{vuelta}-{n}")
+
+    # ── #1577: ``q`` con byte nulo ────────────────────────────────────
+    def test_q_con_byte_nulo_es_400(self):
+        for url in self.URLS:
+            for params in ({"q": "a\x00b"}, {"q": "a\x00b", "vista": "lista"}):
+                with self.subTest(url=url, vista=params.get("vista")):
+                    resp = self.client.get(url, params)
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(resp.json(), {"q": "No se permiten caracteres nulos."})
+            with self.subTest(url=url, q="a"):
+                self._get(url, q="a")
+
+    # ── #1578: una sola orden por id ──────────────────────────────────
+    def test_orden_produccion_id_trae_solo_esa_op_y_sus_sm(self):
+        # ``q=OP-894-1`` también encontraría ``OP-894-10``: el id sí aísla la orden.
+        _, (renglon_otra,) = self._op("OP-894-10", 4)
+        sm = self._sm("SM-1578-A", (self.op_detalle, 1))
+        self._sm("SM-1578-B", (renglon_otra, 1))
+        for url in self.URLS:
+            with self.subTest(url=url):
+                completa = self._get(url)
+                self.assertEqual(len(completa["busqueda"]["ordenes_produccion"]), 2)
+                fila = next(f for f in completa["busqueda"]["ordenes_produccion"] if f["id"] == self.op.pk)
+
+                datos = self._get(url, orden_produccion_id=self.op.pk)
+                self.assertEqual(datos["busqueda"]["ordenes_produccion"], [fila])
+                self.assertTrue(fila["detalle"])
+                self.assertEqual(self._ids(datos, "ordenes_compra"), [])
+                self.assertEqual(self._ids(datos, "salidas_maquila"), [sm.pk])
+                self.assertEqual(datos["catalogos"], completa["catalogos"])
+
+                ligera = self._get(url, orden_produccion_id=self.op.pk, vista="lista")
+                fila.pop("detalle")
+                self.assertEqual(ligera["busqueda"]["ordenes_produccion"], [fila])
+                self.assertEqual((ligera["busqueda"]["ordenes_compra"], ligera["busqueda"]["salidas_maquila"]),
+                                 ([], []))
+
+    def test_orden_compra_id_no_trae_op_ni_sm(self):
+        self._sm("SM-1578-A", (self.op_detalle, 1))
+        for url in self.URLS:
+            with self.subTest(url=url):
+                datos = self._get(url, orden_compra_id=self.oc.pk)
+                busqueda = datos["busqueda"]
+                self.assertEqual(self._ids(datos, "ordenes_compra"), [self.oc.pk])
+                self.assertTrue(busqueda["ordenes_compra"][0]["detalle"])
+                self.assertEqual((busqueda["ordenes_produccion"], busqueda["salidas_maquila"]), ([], []))
+                self.assertEqual(
+                    (busqueda["ordenes_produccion_truncado"], busqueda["salidas_maquila_truncado"]), (False, False))
+
+    def test_los_dos_ids_traen_cada_orden(self):
+        for url in self.URLS:
+            with self.subTest(url=url):
+                datos = self._get(url, orden_compra_id=self.oc.pk, orden_produccion_id=self.op.pk)
+                self.assertEqual((self._ids(datos, "ordenes_compra"), self._ids(datos)), ([self.oc.pk], [self.op.pk]))
+
+    def test_orden_produccion_id_invalido_es_400_y_vacio_se_ignora(self):
+        for url in self.URLS:
+            for valor in ("abc", "1.5", "0", "-1"):
+                with self.subTest(url=url, valor=valor):
+                    resp = self.client.get(url, {"orden_produccion_id": valor})
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(resp.json(), {"orden_produccion_id": "Debe ser un id numérico mayor a 0."})
+            with self.subTest(url=url, caso="vacío"):
+                self.assertEqual(self._get(url, orden_produccion_id=""), self._get(url))
+
+    def test_orden_produccion_id_conserva_alcance_y_pendiente(self):
+        from produccion.models import OrdenProduccion, OrdenProduccionDetalle
+
+        otra = Empresa.objects.create(codigo="ec1578", razon_social="Otra 1578 SA")
+        ajena = OrdenProduccion.objects.create(
+            empresa=otra, sucursal=Sucursal.objects.create(empresa=otra, codigo="O78", nombre="Otra 1578"),
+            folio_op="OP-AJENA-1578",
+        )
+        OrdenProduccionDetalle.objects.create(
+            op=ajena, cantidad=5, producto_variante=self.op_detalle.producto_variante,
+            unidad=self.op_detalle.unidad, bom=self.op_detalle.bom,
+        )
+        recibida = self._op_recibida("OP-REC-1578")
+        for url in self.URLS:
+            for op in (ajena, recibida):
+                with self.subTest(url=url, op=op.folio_op):
+                    self.assertEqual(self._ids(self._get(url, orden_produccion_id=op.pk)), [])
+
+    def test_consultas_con_id_no_crecen(self):
+        def consultas(url, **params):
+            self.client.force_authenticate(user=Usuario.objects.get(pk=self.usuario.pk))
+            with CaptureQueriesContext(connection) as ctx:
+                self._get(url, **params)
+            return len(ctx)
+
+        self._sm("SM-1578-A", (self.op_detalle, 1))
+        medidas = []
+        for vuelta in range(2):
+            medidas.append([
+                (consultas(url, orden_compra_id=self.oc.pk), consultas(url, orden_produccion_id=self.op.pk))
+                for url in self.URLS
+            ])
+            for n in range(3):
+                _, (renglon,) = self._op(f"MAS-1578-{vuelta}-{n}", 2)
+                self._sm(f"SM-1578-{vuelta}-{n}", (renglon, 1))
+        self.assertEqual(medidas[0], medidas[1])
+        # Con una OC no se consultan OP ni SM: menos que el onboarding completo (14).
+        self.assertLess(medidas[0][0][0], 14)
