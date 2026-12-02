@@ -3061,14 +3061,24 @@ class Defecto12BorradoSinLineasHuerfanas(FinanzasBase):
         self.assertEqual(PolizaDetalle.objects.count(), 0)
         self._asserta_sin_polizas_huerfanas()
 
-    def test_borrar_poliza_cancelada_elimina_sus_lineas(self):
+    def test_borrar_poliza_cancelada_se_rechaza_y_la_conserva(self):
+        """#1562: solo se borra un Borrador; la Cancelada queda visible con sus datos."""
+        from auditoria.models import AuditoriaEvento
+
         poliza = self._poliza_con_lineas(Poliza.PolizaStatus.CANCELADA.value)
+        Poliza.objects.filter(pk=poliza.pk).update(motivo_cancelacion="Captura duplicada")
+        client = self._client(self.a["usuario"])
 
-        resp = self._client(self.a["usuario"]).delete(f"{POLIZAS_URL}{poliza.pk}/")
+        resp = client.delete(f"{POLIZAS_URL}{poliza.pk}/")
 
-        self.assertEqual(resp.status_code, 204)
-        self.assertEqual(PolizaDetalle.objects.count(), 0)
-        self._asserta_sin_polizas_huerfanas()
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(
+            resp.data, ["Solo se puede eliminar una póliza en Borrador; la cancelada se conserva con su motivo."])
+        self.assertEqual(poliza.poliza_detalles.count(), 2)
+        detalle = client.get(f"{POLIZAS_URL}{poliza.pk}/")
+        self.assertEqual(detalle.status_code, 200, detalle.data)
+        self.assertEqual(detalle.data["motivo_cancelacion"], "Captura duplicada")
+        self.assertFalse(AuditoriaEvento.objects.filter(accion="BAJA", tabla="polizas").exists())
 
     def test_borrar_poliza_fuera_de_la_api_tambien_elimina_sus_lineas(self):
         # El admin y los borrados en cascada (empresa, sucursal, centro de costo,

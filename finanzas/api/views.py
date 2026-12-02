@@ -1644,8 +1644,14 @@ class PolizaViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         _exigir_de_la_empresa_del_usuario(user, instance.empresa_id)
         with transaction.atomic():
             # #1560: decide con la fila bloqueada; otra petición pudo contabilizarla.
-            if PolizaService.bloquear(instance).estatus == Poliza.PolizaStatus.CONTABILIZADA:
+            estatus = PolizaService.bloquear(instance).estatus
+            if estatus == Poliza.PolizaStatus.CONTABILIZADA:
                 raise ValidationError("No se puede eliminar una póliza contabilizada. Cancelela primero.")
+            # #1562: como facturas y facturas de proveedor, solo se borra un Borrador. Una
+            # Cancelada se conserva con su motivo, fecha y usuario de cancelación.
+            if estatus != Poliza.PolizaStatus.BORRADOR:
+                raise ValidationError(
+                    "Solo se puede eliminar una póliza en Borrador; la cancelada se conserva con su motivo.")
             canc.auditar_baja(instance, self.request)
             instance.delete()
 
