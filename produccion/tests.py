@@ -10831,3 +10831,24 @@ class SalidaMaquilaPermisoBordadoTests(SalidaMaquilaOrigenServicioTests):
         self.assertEqual(client.patch(url, {"proveedor": self.maquilero.pk}, format="json").status_code, 200)
         self.ob.refresh_from_db()
         self.assertEqual(self.ob.proveedor_id, self.maquilero.pk)
+
+    def test_cancelar_sm_de_ob_regresa_el_proveedor(self):
+        OrdenesBordado.objects.filter(pk=self.ob.pk).update(proveedor=None)
+        otro = self._otro_maquilero()
+        c = self._bordados("R-PRODUCCION-OB", "C-PRODUCCION-OB")
+
+        def alta(maquilero):
+            r = c.post(self.URL, {"ob": self.ob.pk, "centro_confeccion": maquilero.pk, "detalles": [
+                {"ob_detalle": self.ob_det.pk, "cantidad": "1", "precio_unitario": "5"}]}, format="json")
+            self.assertEqual(r.status_code, 201, r.data)
+            return r.data["id"]
+
+        def cancelar(pk):
+            r = c.post(f"{self.URL}{pk}/cancelar/", {"motivo": "Prueba de cancelación"}, format="json")
+            self.assertEqual(r.status_code, 200, r.data)
+            self.ob.refresh_from_db()
+            return self.ob.proveedor_id
+
+        primera, segunda = alta(self.maquilero), alta(otro)
+        self.assertEqual(cancelar(segunda), self.maquilero.pk)  # la más reciente vigente
+        self.assertIsNone(cancelar(primera))  # sin SM vigentes: bordado interno

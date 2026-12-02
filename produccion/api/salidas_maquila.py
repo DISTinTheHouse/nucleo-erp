@@ -14,7 +14,8 @@
   para ver y ``C-PRODUCCION-OB`` (o el gate de producción) para generar/cancelar.
   Cada quien ve solo las SM de los orígenes que puede leer.
 - Al crear una SM desde una OB, su ``centro_confeccion`` queda como ``proveedor``
-  de la OB (el ``PATCH`` de la OB ya no lo cambia).
+  de la OB (el ``PATCH`` de la OB ya no lo cambia). Al cancelarla, vuelve al de la
+  SM más reciente no cancelada de esa OB, o a ``None`` (bordado interno).
 - Costos: ``total``, ``precio_unitario`` e ``importe`` solo
   con ``R-PRODUCCION-COSTOS`` (#1211).
 - Detalle: ``recepciones`` (RC de WMS) y ``facturas_proveedor`` (maquila en CxP);
@@ -344,6 +345,20 @@ def _exigir_por_origen(request, es_op):
     _exigir_produccion(request.user)
 
 
+def _recalcular_proveedor_ob(ob_id):
+    """Al cancelar una SM de OB, el proveedor de la OB vuelve al centro de la SM
+    más reciente no cancelada; sin ninguna, ``None`` (bordado interno)."""
+    ob = OrdenesBordado.objects.select_for_update().get(pk=ob_id)
+    vigente = (
+        SalidaMaquila.objects.filter(ob_id=ob_id, activo=True)
+        .exclude(estatus=SalidaMaquila.Estatus.CANCELADA)
+        .order_by("-id").values_list("centro_confeccion_id", flat=True).first()
+    )
+    if ob.proveedor_id != vigente:
+        ob.proveedor_id = vigente
+        ob.save(update_fields=["proveedor"])
+
+
 class SalidaMaquilaViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.CreateModelMixin,
                            GenericViewSet):
     serializer_class = SalidaMaquilaSerializer
@@ -552,6 +567,8 @@ class SalidaMaquilaViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mix
                 sm.fecha_recepcion = timezone.now()
                 campos.append("fecha_recepcion")
             sm.save(update_fields=campos)
+            if nuevo == SalidaMaquila.Estatus.CANCELADA and sm.ob_id is not None:
+                _recalcular_proveedor_ob(sm.ob_id)
         return Response(SalidaMaquilaSerializer(sm, context=self.get_serializer_context()).data)
 
     @action(detail=True, methods=["post"], url_path="cerrar")
