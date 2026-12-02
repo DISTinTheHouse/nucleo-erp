@@ -9361,10 +9361,18 @@ class VentasOrderingServidorTests(TestCase):
 
         # Mismo generador que ``/api/schema/`` (y que el test de esquema de finanzas).
         schema = SchemaGenerator().get_schema(request=None, public=True)
-        for url in (COTIZACIONES_URL, MESA_CONTROL_URL, PEDIDOS_URL):
+
+        def parametros(url):
+            return {p["name"] for p in schema["paths"][url]["get"].get("parameters", [])}
+
+        # Pedidos busca con ``?q=`` y con ``?search=`` (``search_fields``, #948).
+        self.assertLessEqual({"ordering", "search", "limit", "offset"}, parametros(PEDIDOS_URL))
+        # Cotizaciones y Mesa de Control buscan sólo con ``?q=`` (sin ``search_fields``):
+        # ``search`` no tendría efecto y no se publica (#1587, #1596).
+        for url in (COTIZACIONES_URL, MESA_CONTROL_URL):
             with self.subTest(url=url):
-                parametros = {p["name"] for p in schema["paths"][url]["get"].get("parameters", [])}
-                self.assertLessEqual({"ordering", "search", "limit", "offset"}, parametros)
+                self.assertLessEqual({"ordering", "q", "limit", "offset"}, parametros(url))
+                self.assertNotIn("search", parametros(url))
 
 
 class PedidoListadoPiezasVendedorTests(TestCase):
