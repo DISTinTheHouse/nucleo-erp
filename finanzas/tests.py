@@ -8267,6 +8267,28 @@ class PolizaListadoEC1006Tests(FinanzasBase):
         self.assertFalse([q for q in muchas.captured_queries if q["sql"].lstrip().startswith('SELECT "poliza_detalle"')])
 
 
+    # -- #1575 ----------------------------------------------------------------
+
+    def test_lectura_incluye_nombre_y_codigo_de_sucursal_sin_consultas_por_fila(self):
+        poliza = self._poliza(2)
+        suc = self.a["sucursal"]
+        detalle = self.client_a.get(f"{POLIZAS_URL}{poliza.pk}/").data
+        self.assertEqual((detalle["sucursal_nombre"], detalle["sucursal_codigo"]), (suc.nombre, suc.codigo))
+        for params in ({}, {"ligero": "1"}):
+            with self.subTest(params):
+                fila = self.client_a.get(POLIZAS_URL, params).data[0]
+                self.assertEqual((fila["sucursal_nombre"], fila["sucursal_codigo"]), (suc.nombre, suc.codigo))
+
+        def consultas():
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(self.client_a.get(POLIZAS_URL).status_code, 200)
+            return len(ctx)
+
+        pocas = consultas()
+        for _ in range(5):
+            self._poliza(2)
+        self.assertEqual(pocas, consultas())
+
 class F2PolizaDeFacturaTests(MotorPolizasBase):
     """La factura de venta contabiliza con el motor: Clientes / Ventas / IVA."""
 
@@ -14712,7 +14734,8 @@ class ResponsableProveedorEC1014Tests(RelacionesEnListadosBase):
 class PolizaOrigenEC1014Tests(RelacionesEnListadosBase):
     """``origen_folio`` y ``usuario_creacion_nombre`` en pólizas."""
 
-    NUEVOS = {"usuario_creacion_nombre", "origen_folio"}
+    # #1575: ``sucursal_nombre``/``sucursal_codigo``, de solo lectura como los otros dos.
+    NUEVOS = {"usuario_creacion_nombre", "origen_folio", "sucursal_nombre", "sucursal_codigo"}
     TABLAS = {
         "Factura": "facturas", "FacturaProveedor": "facturas_proveedor", "NotaCredito": "notas_creditos",
         "Cobro": "cobros", "Pago": "pagos", "MovimientoBancario": "movimientos_bancarios",
@@ -14855,7 +14878,8 @@ class PolizaOrigenEC1014Tests(RelacionesEnListadosBase):
         self.assertEqual(set(self._fila(POLIZAS_URL, poliza.pk)), base | self.NUEVOS)
         self.assertEqual(set(self.client_a.get(url).data), base | self.NUEVOS)
         resp = self.client_a.patch(
-            url, {"concepto": "ok", "origen_folio": "x", "usuario_creacion_nombre": "x"}, format="json")
+            url, {"concepto": "ok", "origen_folio": "x", "usuario_creacion_nombre": "x", "sucursal_nombre": "x"},
+            format="json")
         self.assertEqual(resp.status_code, 200, resp.data)
         self.assertEqual(set(resp.data), base)
         self._assert_origen(poliza, "F-300")
