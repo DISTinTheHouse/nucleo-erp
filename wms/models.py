@@ -267,7 +267,10 @@ class Packing(CancelacionMixin):
 
     numero_cajas = models.PositiveIntegerField(default=0)
     peso_total = models.DecimalField(max_digits=18, decimal_places=3, default=0)
-    volumen_total = models.DecimalField(max_digits=18, decimal_places=3, default=0)
+    # m³ (#1499). Con cajas, Σ ``PackingCaja.volumen`` (cm³) / 1 000 000; con 6 decimales
+    # una caja de 10×10×4 cm (0.0004 m³) no se redondea a cero.
+    volumen_total = models.DecimalField(
+        max_digits=18, decimal_places=6, default=0, help_text="Volumen total en m³.")
 
     observaciones = models.TextField(blank=True, null=True)
     fecha_inicio = models.DateTimeField(blank=True, null=True)
@@ -288,7 +291,8 @@ class Packing(CancelacionMixin):
 class PackingCaja(models.Model):
     """Caja física de un packing: ``numero`` 1..N, peso en kg y medidas en cm.
 
-    ``volumen`` (cm³) se calcula al guardar cuando vienen las tres medidas.
+    ``volumen`` (cm³) se calcula al guardar cuando vienen las tres medidas. El
+    ``volumen_total`` del packing va en m³ (#1499).
     """
 
     packing = models.ForeignKey(Packing, on_delete=models.CASCADE, related_name="packing_cajas")

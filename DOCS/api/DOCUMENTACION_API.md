@@ -6682,8 +6682,8 @@ GET /api/v1/wms/surtido-pedidos/?estatus=todos&completo=1&etapa=DESPACHADO
 **Campos opcionales**
 
 - `numero_cajas`
-- `peso_total`
-- `volumen_total`
+- `peso_total` (kg)
+- `volumen_total` (**m³**, hasta 6 decimales; #1499)
 - `fecha_inicio`
 - `fecha_fin`
 - `observaciones`
@@ -6766,7 +6766,7 @@ GET /api/v1/wms/surtido-pedidos/?estatus=todos&completo=1&etapa=DESPACHADO
 ]}
 ```
 
-- El backend crea las cajas (`PackingCaja`) y un renglón de `packing_detalle` por cada `contenido`, con su `caja`. Calcula `numero_cajas`, `peso_total` (kg, suma de cajas) y `volumen_total` (cm³, suma de `largo×ancho×alto` de las cajas con medidas); lo que mande el cliente en esos campos se ignora.
+- El backend crea las cajas (`PackingCaja`) y un renglón de `packing_detalle` por cada `contenido`, con su `caja`. Calcula `numero_cajas`, `peso_total` (kg, suma de cajas) y `volumen_total` (**m³**: suma de `largo×ancho×alto` de las cajas con medidas, en cm³, entre 1 000 000, con 6 decimales; #1499); lo que mande el cliente en esos campos se ignora. El `volumen` de cada caja sigue en cm³.
 - `largo`/`ancho`/`alto` (cm) son opcionales; `volumen` queda `null` si falta alguna.
 - 400 con mensaje en `cajas`: por cada `picking_detalle` enviado, la suma en todas las cajas debe ser **igual** a lo surtido pendiente de empacar; cada caja con al menos una pieza (`contenido` no vacío) y `peso > 0`; números consecutivos desde 1 sin repetir; no se puede mandar `cajas` y `packing_detalle` a la vez.
 - El formato anterior (`packing_detalle` con `cantidad_empacada`, sin cajas) sigue funcionando; esos renglones quedan con `caja`/`caja_numero` en `null`.

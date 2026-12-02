@@ -20,6 +20,15 @@ from wms.services.picking_pipeline.context import parse_pk_estricto
 ALMACEN_APARTADOS = "APARTADOS"
 
 
+CM3_POR_M3 = Decimal("1000000")
+
+
+def volumen_total_m3(cajas):
+    """Σ del ``volumen`` (cm³) de las cajas con medidas, en m³ con 6 decimales (#1499)."""
+    total_cm3 = sum((c.volumen or Decimal("0") for c in cajas), Decimal("0"))
+    return (total_cm3 / CM3_POR_M3).quantize(Decimal("0.000001"))
+
+
 def _almacen_actual(picking):
     """``almacen_actual``/``almacen_actual_nombre``: dónde están hoy las prendas del
     picking (``Picking.almacen_actual``), de donde sale el packing y el despacho (#1287).
@@ -491,7 +500,8 @@ class PackingService:
                 cajas_obj.append(obj)
             data["numero_cajas"] = len(cajas_obj)
             data["peso_total"] = peso_total
-            data["volumen_total"] = sum((c.volumen or Decimal("0") for c in cajas_obj), Decimal("0"))
+            # #1499: ``volumen_total`` en m³; el de cada caja va en cm³.
+            data["volumen_total"] = volumen_total_m3(cajas_obj)
         else:
             resolved_rows = PackingService._resolve_requested_rows(picking, packing_detalle)
             cajas_obj = []

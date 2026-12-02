@@ -8653,3 +8653,61 @@ class AltaPickingPermisoEC987Tests(_OnboardingsEC987Fixture):
         for url in (self.PICKINGS, f"{self.PICKINGS}{self.picking.pk}/", f"{self.PICKINGS}kpis/"):
             with self.subTest(url=url):
                 self.assertEqual(api.get(url).status_code, 200)
+
+
+class PackingVolumenM3Tests(_SurtidoPorEmpacarTestCase):
+    """#1499: ``volumen_total`` del packing siempre en m³ (6 decimales); las cajas, en cm³."""
+
+    def _caja(self, numero, linea, cantidad, medidas=None):
+        largo, ancho, alto = medidas or (None, None, None)
+        return {
+            "numero": numero, "peso": "1.000", "largo": largo, "ancho": ancho, "alto": alto,
+            "contenido": [{"picking_detalle": linea.pk, "cantidad": str(cantidad)}],
+        }
+
+    def test_con_cajas_el_volumen_total_va_en_m3(self):
+        from wms.models import PackingCaja
+
+        resp = self.api.post("/api/v1/wms/packings/", {
+            "picking": self.picking.pk, "volumen_total": "99",
+            "cajas": [
+                self._caja(1, self.linea_m, 4, ("40", "30", "30")),
+                self._caja(2, self.linea_g, 1, ("10", "10", "4")),
+                self._caja(3, self.linea_g, 1),  # sin medidas: no suma
+            ],
+        }, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(resp.json()["volumen_total"], "0.036400")
+        volumenes = dict(PackingCaja.objects.filter(packing_id=resp.json()["id"]).values_list("numero", "volumen"))
+        self.assertEqual(volumenes, {1: Decimal("36000.000"), 2: Decimal("400.000"), 3: None})
+
+    def test_captura_libre_se_guarda_en_m3_tal_cual(self):
+        resp = self.api.post("/api/v1/wms/packings/", {
+            "picking": self.picking.pk, "volumen_total": "0.0004",
+            "packing_detalle": [{"picking_detalle": self.linea_m.pk, "cantidad_empacada": "1"}],
+        }, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(resp.json()["volumen_total"], "0.000400")
+
+    def test_migracion_pasa_a_m3_los_packings_con_cajas(self):
+        import importlib
+
+        from django.apps import apps as global_apps
+        from wms.models import Packing, PackingCaja
+
+        migracion = importlib.import_module("wms.migrations.0038_packing_volumen_m3")
+        con_cajas = self.api.post("/api/v1/wms/packings/", {
+            "picking": self.picking.pk,
+            "cajas": [self._caja(1, self.linea_m, 4, ("40", "30", "30")), self._caja(2, self.linea_g, 2)],
+        }, format="json").json()["id"]
+        Packing.objects.filter(pk=con_cajas).update(volumen_total=Decimal("36000"))  # como lo dejaba el código anterior
+        libre = Packing.objects.create(
+            folio="PA-LIBRE", empresa=self.empresa, sucursal=self.sucursal, pedido=self.pedido, picking=self.picking,
+            operador=self.usuario, usuario=self.usuario, volumen_total=Decimal("0.850"),
+        )
+        self.assertTrue(PackingCaja.objects.filter(packing_id=con_cajas).exists())
+
+        migracion.volumen_de_cajas_a_m3(global_apps, None)
+
+        self.assertEqual(Packing.objects.get(pk=con_cajas).volumen_total, Decimal("0.036"))
+        self.assertEqual(Packing.objects.get(pk=libre.pk).volumen_total, Decimal("0.850"))
