@@ -61,6 +61,7 @@ from nucleo.listados import (
     filtrar_listado_compras,
     recortar,
 )
+from nucleo.selectores import q_param
 from compras.api import inspecciones_listado, recepciones_listado
 from compras.api.serializers import (
     direccion_sucursal,
@@ -152,6 +153,17 @@ TOPE_SM_ONBOARDING = 200
 PARAM_VISTA_ONBOARDING = OpenApiParameter("vista", OpenApiTypes.STR, enum=["lista"], description=(
     "`lista`: las mismas OC y OP sin `detalle`, y `salidas_maquila` vacía. Otro valor se ignora."
 ))
+# #1578: una orden por id. Cada uno acota su lista; el otro ausente la deja vacía.
+PARAMS_ORDEN_ONBOARDING = [
+    OpenApiParameter("orden_compra_id", OpenApiTypes.INT, description=(
+        "Solo esa OC, si es recibible. Sin `orden_produccion_id`, `ordenes_produccion` y "
+        "`salidas_maquila` vienen vacías. No es un entero mayor a 0: 400."
+    )),
+    OpenApiParameter("orden_produccion_id", OpenApiTypes.INT, description=(
+        "Solo esa OP, si tiene algo por recibir, y sus SM. Sin `orden_compra_id`, "
+        "`ordenes_compra` viene vacía. No es un entero mayor a 0: 400."
+    )),
+]
 
 
 def _error_detalle(errores):
@@ -2427,8 +2439,13 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
         if not empresa:
             raise _error_detalle({"empresa": "El usuario no tiene empresa asignada."})
 
-        oc_q = (request.query_params.get("q") or "").strip()
+        oc_q = q_param(request)  # un byte NUL es 400, no 500 (#1577)
         almacen_id = parse_pk_estricto(request.query_params.get("almacen_id"), "almacen_id")
+        # Una orden por id (#1578): acota su lista y deja vacía la otra (con las SM, salvo
+        # las de esa OP), para cargar el detalle de la elegida sin arrastrar el de las demás.
+        orden_compra_id = entero_param(request, "orden_compra_id", positivo=True)
+        orden_produccion_id = entero_param(request, "orden_produccion_id", positivo=True)
+        por_id = orden_compra_id is not None or orden_produccion_id is not None
 
         ordenes_qs = (
             OrdenCompra.objects.filter(
@@ -2447,12 +2464,10 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
             if tipo_compra not in OrdenCompra.TipoCompra.values:
                 raise _error_detalle({"tipo_compra": "Valor inválido. Usa MP (OC) o PT (O)."})
             ordenes_qs = ordenes_qs.filter(tipo_compra=tipo_compra)
-        orden_compra_id = request.query_params.get("orden_compra_id")
-        if orden_compra_id not in (None, ""):
-            try:
-                ordenes_qs = ordenes_qs.filter(pk=int(orden_compra_id))
-            except (TypeError, ValueError):
-                raise _error_detalle({"orden_compra_id": "Debe ser un entero."})
+        if orden_compra_id is not None:
+            ordenes_qs = ordenes_qs.filter(pk=orden_compra_id)
+        elif por_id:
+            ordenes_qs = ordenes_qs.none()
         if oc_q:
             ordenes_qs = ordenes_qs.filter(
                 Q(folio__icontains=oc_q)
@@ -2548,6 +2563,10 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
             .select_related("pedido", "sucursal")
             .order_by("-fecha_inicio", "-op_id")
         )
+        if orden_produccion_id is not None:
+            op_qs = op_qs.filter(pk=orden_produccion_id)
+        elif por_id:
+            op_qs = op_qs.none()
         op_qs_sin_q = op_qs
         if oc_q:
             # ``Exists`` y no un join a los renglones con ``distinct()``: el join repetía la
@@ -2565,7 +2584,10 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
 
         ordenes_produccion = []
         ops_limitadas, ops_truncado = recortar(op_qs, TOPE_ORDENES_ONBOARDING)
-        salidas_maquila, salidas_truncado = ([], False) if solo_lista else _sm_pendientes(request)
+        salidas_maquila, salidas_truncado = (
+            ([], False) if solo_lista or (por_id and orden_produccion_id is None)
+            else _sm_pendientes(request, op_id=orden_produccion_id)
+        )
         # #1543: la OP de cada SM devuelta viene siempre, aunque pase del tope o de ``q``;
         # el front abre la SM con los renglones de su OP.
         faltantes = {sm["op_id"] for sm in salidas_maquila if sm["op_id"]} - {op.pk for op in ops_limitadas}
@@ -2718,7 +2740,7 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
             },
         }
 
-    @extend_schema(methods=["GET"], parameters=[PARAM_VISTA_ONBOARDING])
+    @extend_schema(methods=["GET"], parameters=[PARAM_VISTA_ONBOARDING, *PARAMS_ORDEN_ONBOARDING])
     @action(detail=False, methods=["get", "post"], url_path="onboarding")
     def onboarding(self, request):
         user = request.user
@@ -4495,7 +4517,7 @@ class RecepcionRFIDEncuadreViewSet(viewsets.ModelViewSet):
         bloquea su lado NULL-able."""
         return generics.get_object_or_404(self.get_queryset().select_for_update(of=("self",)), pk=encuadre.pk)
 
-    @extend_schema(parameters=[PARAM_VISTA_ONBOARDING])
+    @extend_schema(parameters=[PARAM_VISTA_ONBOARDING, *PARAMS_ORDEN_ONBOARDING])
     @action(detail=False, methods=["get"])
     def onboarding(self, request):
         # Mismos candidatos que recibir normalmente, más almacenes: reusa
@@ -4921,9 +4943,9 @@ def _dec2(valor):
     return f"{Decimal(str(valor or 0)).quantize(Decimal('0.01'))}"
 
 
-def _sm_pendientes(request):
+def _sm_pendientes(request, op_id=None):
     """``(filas, ¿quedaron más?)``: SM Enviadas (por recibir) del alcance del usuario,
-    hasta ``TOPE_SM_ONBOARDING``. Una consulta.
+    hasta ``TOPE_SM_ONBOARDING``. Una consulta. Con ``op_id``, solo las de esa OP (#1578).
 
     - Las de OP solo si la OP sigue en estatus recibible (#1236).
     - ``piezas_pendientes``: piezas de la SM menos lo ya recibido con ella (parciales, #1232).
@@ -4933,9 +4955,13 @@ def _sm_pendientes(request):
     from produccion.api.serializers import PERMISO_COSTOS_PRODUCCION
     from produccion.scope import ordenes_produccion_visibles
 
+    candidatas = ordenes_produccion_visibles(
+        SalidaMaquila.objects.filter(activo=True, estatus=SalidaMaquila.Estatus.ENVIADA), request.user,
+    )
+    if op_id is not None:
+        candidatas = candidatas.filter(op_id=op_id)
     sms, truncado = recortar(
-        ordenes_produccion_visibles(SalidaMaquila.objects.filter(activo=True, estatus=SalidaMaquila.Estatus.ENVIADA),
-                                    request.user)
+        candidatas
         .filter(Q(op__isnull=True) | Q(op__estatus_op__in=ESTATUS_OP_RECIBIBLES, op__activo=True))
         .select_related("op", "ob", "orden_r", "centro_confeccion")
         .annotate(piezas_recibidas=recibido_sm_subquery(OuterRef("pk")))

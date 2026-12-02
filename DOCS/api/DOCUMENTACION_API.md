@@ -2994,9 +2994,11 @@ Seguimiento **informativo** de la OC: la fecha en que compras supo que llegó la
 - **Endpoint**: `GET /api/v1/compras/recepciones/onboarding/`
 - **Sin empresa** (superusuario incluido): `400 {"empresa": "El usuario no tiene empresa asignada."}` en `GET` y `POST`, igual que `ordenes/onboarding/` (#862, #875).
 - **Query Params (opcionales)**:
-  - `orden_compra_id`: si se envía, `busqueda.ordenes_compra[]` trae solo esa orden (si es recibible); no es entero → `400`.
+  - `orden_compra_id`: si se envía, `busqueda.ordenes_compra[]` trae solo esa orden (si es recibible).
+  - `orden_produccion_id` (#1578): si se envía, `busqueda.ordenes_produccion[]` trae solo esa OP (si tiene algo por recibir) y `salidas_maquila[]` solo las suyas.
+  - **Una orden por id (#1578)**: con uno solo de los dos, la otra lista viene vacía (con `orden_compra_id`, también `salidas_maquila`) y sin consultarla, para cargar el detalle de la orden elegida sin el de las demás. Con los dos, cada uno acota su lista. Un valor que no es entero mayor a 0 → `400 {"<parámetro>": "..."}`; vacío cuenta como ausente.
   - `tipo_compra`: `MP` (folio OC) o `PT` (folio O, producto terminado). Omitirlo devuelve ambas; otro valor es `400`. En `GET /recepciones/{id}/` no aplica.
-  - `q`: busca OC y OP (no SM), antes del tope.
+  - `q`: busca OC y OP (no SM), antes del tope. Un byte nulo → `400 {"q": "No se permiten caracteres nulos."}` (#1577).
   - `almacen_id`: sus ubicaciones. Un valor no numérico o `<= 0` es `400 {"almacen_id": "Debe ser un id numérico mayor a 0."}` (EC-987).
   - `vista=lista` (EC-987): las mismas OC y OP, sin `detalle`, y `salidas_maquila: []` sin consultarlas. Sirve para elegir la orden. Nueva Recepción usa la vista completa. Otro valor se ignora.
 - **Topes (EC-987)**: hasta 50 OC, 50 OP y 200 SM. `busqueda.ordenes_compra_truncado`, `ordenes_produccion_truncado` y `salidas_maquila_truncado` son `true` si quedaron filas fuera. Con `vista=lista`, el de SM siempre es `false`.
