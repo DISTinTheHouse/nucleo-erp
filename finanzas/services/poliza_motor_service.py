@@ -41,7 +41,14 @@ class PolizaMotorService:
         Regresa ``None`` si la empresa no contabiliza (interruptor apagado o
         documento anterior a la fecha de inicio). Si el documento ya tiene
         póliza, regresa esa.
+
+        Sin ``origen_tipo`` u ``origen_id`` falla (#1574): la póliza nacería sin
+        origen (``origen_folio`` nulo, fuera del rastro del documento y de
+        ``uq_poliza_empresa_origen``), y la búsqueda de la existente con ``NULL``
+        devolvería cualquier póliza manual de la empresa.
         """
+        if not origen_tipo or origen_id in (None, ""):
+            raise ValueError("El motor de pólizas requiere origen_tipo y origen_id.")
         if not PlanContableService.contabilizacion_activa(empresa_id, fecha=fecha):
             return None
         existente = _origen(origen_tipo, origen_id, empresa_id)

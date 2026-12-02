@@ -8069,6 +8069,20 @@ class F1MotorDePolizasTests(MotorPolizasBase):
         self.assertEqual(cuentas, [self.clientes.pk, self.ventas.pk, self.iva.pk])
         self.assertEqual(poliza.poliza_detalles.first().factura_id, self.factura.pk)
 
+    def test_sin_origen_falla_y_no_toma_una_poliza_manual(self):
+        """#1574: sin ``origen_tipo``/``origen_id`` no nace una póliza automática sin origen,
+        ni se devuelve una manual (``NULL``) como si fuera la del documento."""
+        manual = Poliza.objects.create(empresa=self.empresa, sucursal=self.sucursal, concepto="Manual")
+        for origen_tipo, origen_id in ((None, self.factura.pk), ("", self.factura.pk), ("Factura", None)):
+            with self.subTest(origen_tipo=origen_tipo, origen_id=origen_id):
+                with self.assertRaisesMessage(ValueError, "requiere origen_tipo y origen_id"):
+                    PolizaMotorService.generar(
+                        empresa_id=self.empresa.pk, sucursal_id=self.sucursal.pk, origen_tipo=origen_tipo,
+                        origen_id=origen_id, fecha=date(2026, 3, 1), tipo=Poliza.PolizaTipo.INGRESO,
+                        concepto="Factura de prueba", lineas=self._lineas(), usuario=self.a["usuario"],
+                    )
+        self.assertEqual(list(Poliza.objects.values_list("pk", flat=True)), [manual.pk])
+
     def test_no_genera_renglones_en_ceros(self):
         poliza = self._generar(lineas=self._lineas("100.00", "100.00", "0.00"))
 
