@@ -13,7 +13,7 @@ from unittest.mock import patch
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
 from django.db.transaction import TransactionManagementError
-from django.test import TestCase
+from django.test import TestCase, TransactionTestCase
 from rest_framework.exceptions import ValidationError
 from rest_framework.test import APIClient
 
@@ -8818,3 +8818,79 @@ class PackingVolumenM3Tests(_SurtidoPorEmpacarTestCase):
 
         self.assertEqual(Packing.objects.get(pk=con_cajas).volumen_total, Decimal("0.036"))
         self.assertEqual(Packing.objects.get(pk=libre.pk).volumen_total, Decimal("0.850"))
+
+
+class LecturasRFIDOrdenDeConfirmacionTests(TransactionTestCase):
+    """#1468 (1): las lecturas de una empresa toman ``id`` y se confirman en el mismo orden
+    (candado consultivo por empresa en ``scans/receive/``). Antes, un lote con ``id``
+    menores podía confirmarse después que otro y el feed por cursor (``id > N``), que ya
+    había avanzado, se lo saltaba."""
+
+    RECEIVE_URL = "/api/v1/wms/etiquetas-rfid/scans/receive/"
+
+    def setUp(self):
+        self.empresa = Empresa.objects.create(codigo="rfid-1468", razon_social="Empresa 1468")
+        sucursal = Sucursal.objects.create(empresa=self.empresa, codigo="S1468", nombre="S1468")
+        self.lector = LectorRFID.objects.create(empresa=self.empresa, sucursal=sucursal, nombre="FX 1468")
+        otra = Empresa.objects.create(codigo="rfid-1468-b", razon_social="Otra 1468")
+        self.lector_otra = LectorRFID.objects.create(
+            empresa=otra, sucursal=Sucursal.objects.create(empresa=otra, codigo="O1468", nombre="O1468"),
+            nombre="FX otra 1468",
+        )
+
+    def _carrera(self, lector_del_segundo):
+        """Un primer lote de la empresa toma el candado, inserta y no confirma; el segundo
+        llega por ``scans/receive/``. Regresa (¿el segundo esperó?, id del primero, id del
+        segundo)."""
+        import threading
+
+        from django.db import connection
+        from django.test import Client
+        from wms.services.rfid_scan_service import candado_lecturas_de_empresa
+
+        tomado, soltar, resultado = threading.Event(), threading.Event(), {}
+
+        def primer_lote():
+            try:
+                with transaction.atomic():
+                    candado_lecturas_de_empresa(self.empresa.pk)
+                    resultado["a"] = RfidScan.objects.create(
+                        empresa=self.empresa, lector=self.lector, epc="A" * 24).pk
+                    tomado.set()
+                    soltar.wait(10)
+            finally:
+                connection.close()
+
+        def segundo_lote():
+            try:
+                resultado["status"] = Client().post(
+                    self.RECEIVE_URL, data=json.dumps([{"epcId": "B" * 24}]), content_type="application/json",
+                    HTTP_X_RFID_TOKEN=lector_del_segundo.token,
+                ).status_code
+            finally:
+                connection.close()
+
+        a = threading.Thread(target=primer_lote)
+        a.start()
+        self.assertTrue(tomado.wait(10))
+        b = threading.Thread(target=segundo_lote)
+        b.start()
+        b.join(1)
+        espero = b.is_alive()
+        visible_antes = RfidScan.objects.filter(epc="B" * 24).exists()
+        soltar.set()
+        a.join(10)
+        b.join(10)
+        self.assertEqual(resultado["status"], 200)
+        return espero, visible_antes, resultado["a"], RfidScan.objects.get(epc="B" * 24).pk
+
+    def test_el_segundo_lote_espera_y_queda_despues_del_primero(self):
+        espero, visible_antes, id_a, id_b = self._carrera(self.lector)
+        self.assertTrue(espero)
+        self.assertFalse(visible_antes)
+        self.assertGreater(id_b, id_a)
+
+    def test_otra_empresa_no_espera(self):
+        espero, visible_antes, _, _ = self._carrera(self.lector_otra)
+        self.assertFalse(espero)
+        self.assertTrue(visible_antes)

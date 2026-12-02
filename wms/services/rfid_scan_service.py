@@ -9,7 +9,7 @@ import math
 from datetime import timedelta
 
 from django.core.cache import cache
-from django.db import connection
+from django.db import connection, transaction
 from django.db.models import F, Q, Subquery
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
@@ -109,6 +109,23 @@ def marcar_leidas(detalle_ids, cuando=None):
         leida_at=cuando or timezone.now(),
         updated_at=timezone.now(),
     )
+
+
+# #1468: espacio del candado consultivo de las lecturas de una empresa.
+CANDADO_LECTURAS_RFID = 1468
+
+
+def candado_lecturas_de_empresa(empresa_id):
+    """Candado consultivo de transacción por empresa (#1468). Quien inserta lecturas de
+    la empresa lo toma antes del ``INSERT`` y lo suelta al confirmar: los lotes toman
+    ``id`` y se confirman en el mismo orden, así el feed por cursor (``id > N``) no se
+    salta un lote con ``id`` menores que se confirmó después que otro. Requiere una
+    transacción abierta."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT pg_advisory_xact_lock(%s, %s)",
+            [CANDADO_LECTURAS_RFID, int(empresa_id or 0) % 2147483647],
+        )
 
 
 def ligar_lecturas_previas(impresion):
@@ -958,8 +975,12 @@ def recibir_lecturas(request, lector):
                 if detalle is not None:
                     scan.etiqueta_id = detalle.pk
                     scan.empresa_id = detalle.empresa_id_
-            RfidScan.objects.bulk_create(tags_to_create, batch_size=200)
-            _registrar_ultimas(lector, tags_to_create, ahora)
+            # #1468: dos lectores de la misma empresa en paralelo se forman aquí unos ms;
+            # el lote se confirma antes de que el siguiente tome sus ``id``.
+            with transaction.atomic():
+                candado_lecturas_de_empresa(lector.empresa_id)
+                RfidScan.objects.bulk_create(tags_to_create, batch_size=200)
+                _registrar_ultimas(lector, tags_to_create, ahora)
             marcar_leidas({d.pk for d in match.values()})
             purgar_lecturas_viejas()
             debug_payload["etiquetas_ligadas"] = len(match)
