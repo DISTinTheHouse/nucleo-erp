@@ -2729,3 +2729,115 @@ class LecturaPorCodigoMetodosTests(SimpleTestCase):
         self.assertFalse(self._permite("GET", **vista))
         self.assertFalse(self._permite("HEAD", **vista))
         self.assertTrue(self._permite("GET", acciones_sin_codigo=("kpis",), **vista))
+
+
+class TokensCifradosTests(TestCase):
+    """#850: tokens OAuth/Open Banking cifrados en reposo con ``TextoCifradoField``."""
+
+    @classmethod
+    def setUpTestData(cls):
+        from usuarios.models import Usuario
+
+        cls.usuario = Usuario.objects.create(username="cifrado@850.test", email="cifrado@850.test")
+
+    def _integracion(self, **tokens):
+        from ia.models import CloudIntegration
+
+        return CloudIntegration.objects.create(user=self.usuario, provider="google_drive", **tokens)
+
+    def _crudo(self, obj, campo):
+        with connection.cursor() as cursor:
+            cursor.execute(f'SELECT "{campo}" FROM "{obj._meta.db_table}" WHERE id = %s', [obj.pk])
+            return cursor.fetchone()[0]
+
+    def _escribir_crudo(self, obj, campo, valor):
+        with connection.cursor() as cursor:
+            cursor.execute(f'UPDATE "{obj._meta.db_table}" SET "{campo}" = %s WHERE id = %s', [valor, obj.pk])
+
+    def _leer(self, obj):
+        return type(obj).objects.get(pk=obj.pk)
+
+    def test_se_guarda_cifrado_y_se_lee_en_claro(self):
+        integ = self._integracion(access_token="ya29.secreto", refresh_token="1//refresco")
+        for campo, claro in (("access_token", "ya29.secreto"), ("refresh_token", "1//refresco")):
+            with self.subTest(campo=campo):
+                crudo = self._crudo(integ, campo)
+                self.assertTrue(crudo.startswith("fernet:"), crudo)
+                self.assertNotIn(claro, crudo)
+        leida = self._leer(integ)
+        self.assertEqual((leida.access_token, leida.refresh_token), ("ya29.secreto", "1//refresco"))
+        # La renovación guarda con ``update_fields``: también cifra.
+        leida.access_token = "ya29.nuevo"
+        leida.save(update_fields=["access_token"])
+        self.assertTrue(self._crudo(integ, "access_token").startswith("fernet:"))
+        self.assertEqual(self._leer(integ).access_token, "ya29.nuevo")
+
+    def test_vacio_no_se_cifra_y_se_puede_filtrar(self):
+        from ia.models import CloudIntegration
+
+        integ = self._integracion(access_token="ya29.secreto", refresh_token="")
+        self.assertEqual(self._crudo(integ, "refresh_token"), "")
+        self.assertTrue(CloudIntegration.objects.filter(pk=integ.pk, refresh_token="").exists())
+
+    def test_texto_plano_anterior_se_lee_y_se_cifra_al_guardar(self):
+        integ = self._integracion()
+        self._escribir_crudo(integ, "access_token", "ya29.viejo")
+        leida = self._leer(integ)
+        self.assertEqual(leida.access_token, "ya29.viejo")
+        leida.save()
+        self.assertTrue(self._crudo(integ, "access_token").startswith("fernet:"))
+        self.assertEqual(self._leer(integ).access_token, "ya29.viejo")
+
+    def test_ilegible_se_lee_vacio_sin_exponer_el_valor(self):
+        from cryptography.fernet import Fernet
+
+        integ = self._integracion(access_token="ya29.secreto")
+        ajeno = "fernet:" + Fernet(Fernet.generate_key()).encrypt(b"ya29.otro").decode()
+        self._escribir_crudo(integ, "access_token", ajeno)
+        with self.assertLogs("nucleo.cifrado", level="WARNING") as logs:
+            self.assertEqual(self._leer(integ).access_token, "")
+        self.assertNotIn("ya29", "".join(logs.output))
+
+    def test_rotacion_con_el_comando(self):
+        from io import StringIO
+
+        from cryptography.fernet import Fernet
+        from django.core.management import call_command
+
+        integ = self._integracion(access_token="ya29.secreto")
+        self._escribir_crudo(integ, "refresh_token", "1//en-claro")
+        nueva = Fernet.generate_key().decode()
+        with override_settings(FIELD_ENCRYPTION_KEYS=nueva):
+            # La clave derivada de SECRET_KEY sigue abriendo lo anterior.
+            self.assertEqual(self._leer(integ).access_token, "ya29.secreto")
+            call_command("cifrar_tokens", stdout=StringIO())
+            for campo, claro in (("access_token", "ya29.secreto"), ("refresh_token", "1//en-claro")):
+                with self.subTest(campo=campo):
+                    crudo = self._crudo(integ, campo)
+                    self.assertEqual(Fernet(nueva).decrypt(crudo[len("fernet:"):].encode()).decode(), claro)
+
+    def test_el_comando_no_pisa_un_ilegible_y_revierte_con_descifrar(self):
+        from io import StringIO
+
+        from cryptography.fernet import Fernet
+        from django.core.management import call_command
+
+        integ = self._integracion(access_token="ya29.secreto")
+        ajeno = "fernet:" + Fernet(Fernet.generate_key()).encrypt(b"x").decode()
+        self._escribir_crudo(integ, "refresh_token", ajeno)
+        salida = StringIO()
+        call_command("cifrar_tokens", "--descifrar", stdout=salida)
+        self.assertEqual(self._crudo(integ, "access_token"), "ya29.secreto")
+        self.assertEqual(self._crudo(integ, "refresh_token"), ajeno)
+        self.assertIn("1 ilegibles", salida.getvalue())
+
+    def test_los_tokens_de_cuenta_bancaria_y_de_google_usan_el_campo_cifrado(self):
+        from finanzas.models import CuentaBancaria
+        from ia.models import CloudIntegration
+        from nucleo.cifrado import TextoCifradoField
+
+        for modelo, campos in ((CloudIntegration, ("access_token", "refresh_token")),
+                               (CuentaBancaria, ("token", "refresh_token"))):
+            for campo in campos:
+                with self.subTest(modelo=modelo.__name__, campo=campo):
+                    self.assertIsInstance(modelo._meta.get_field(campo), TextoCifradoField)

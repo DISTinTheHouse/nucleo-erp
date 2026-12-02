@@ -203,6 +203,9 @@ OPENAI_MODEL = config('OPENAI_MODEL', default='gpt-4o-mini')
 GOOGLE_DRIVE_CLIENT_ID = config('GOOGLE_DRIVE_CLIENT_ID', default='')
 GOOGLE_DRIVE_CLIENT_SECRET = config('GOOGLE_DRIVE_CLIENT_SECRET', default='')
 GOOGLE_DRIVE_REDIRECT_URI = config('GOOGLE_DRIVE_REDIRECT_URI', default='')
+# #850: claves Fernet separadas por comas para los tokens cifrados en la base (la primera
+# cifra). Opcional: sin ella se usa una clave derivada de SECRET_KEY. Ver nucleo/cifrado.py.
+FIELD_ENCRYPTION_KEYS = config('FIELD_ENCRYPTION_KEYS', default='')
 
 USE_REMOTE_DB = config('USE_REMOTE_DB', default=(IS_VERCEL or ENVIRONMENT.lower() == 'production'), cast=bool)
 

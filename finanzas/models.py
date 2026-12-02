@@ -5,6 +5,7 @@ from django.contrib.postgres.indexes import OpClass
 from django.core.exceptions import ValidationError
 from django.db import models
 from django.db.models.functions import Coalesce, Upper
+from nucleo.cifrado import TextoCifradoField
 from nucleo.indices import IndexSoloPostgres
 from django.utils import timezone
 from nucleo.models import StatusLifecycleModel
@@ -546,8 +547,9 @@ class CuentaBancaria(models.Model):
 
     # proximamente Open Banking ---
     api_provider = models.CharField(max_length=50, null=True, blank=True)
-    token = models.CharField(max_length=255, null=True, blank=True)
-    refresh_token = models.CharField(max_length=255, null=True, blank=True)
+    # #850: cifrados en reposo (``nucleo.cifrado``); la API y el admin no los exponen.
+    token = TextoCifradoField(null=True, blank=True)
+    refresh_token = TextoCifradoField(null=True, blank=True)
     ultima_sincronizacion = models.DateTimeField(null=True, blank=True)
     # ---
 

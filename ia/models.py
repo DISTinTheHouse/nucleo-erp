@@ -1,6 +1,8 @@
 from django.conf import settings
 from django.db import models
 
+from nucleo.cifrado import TextoCifradoField
+
 
 class CloudIntegration(models.Model):
     PROVIDER_GOOGLE_DRIVE = "google_drive"
@@ -18,8 +20,9 @@ class CloudIntegration(models.Model):
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="cloud_integrations")
     provider = models.CharField(max_length=30, choices=PROVIDER_CHOICES)
     account_email = models.EmailField(max_length=254, blank=True)
-    access_token = models.TextField(blank=True)
-    refresh_token = models.TextField(blank=True)
+    # #850: cifrados en reposo (``nucleo.cifrado``); se leen en claro.
+    access_token = TextoCifradoField(blank=True)
+    refresh_token = TextoCifradoField(blank=True)
     token_expires_at = models.DateTimeField(null=True, blank=True)
     metadata = models.JSONField(default=dict, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
