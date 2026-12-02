@@ -935,7 +935,8 @@ class DespachoSerializer(_CanceladoPorNombreMixin, serializers.ModelSerializer):
         source="envio.transportista.nombre", read_only=True, default=None
     )
     tipo_envio_display = serializers.CharField(source="get_tipo_envio_display", read_only=True, default=None)
-    paqueteria_display = serializers.CharField(source="get_paqueteria_display", read_only=True, default=None)
+    paqueteria_display = serializers.SerializerMethodField()
+    guias = serializers.SerializerMethodField()
     chofer_nombre = serializers.SerializerMethodField()
     fecha_creacion = serializers.DateTimeField(source="created_at", read_only=True, allow_null=True)
     usuario_nombre = serializers.SerializerMethodField()
@@ -952,6 +953,23 @@ class DespachoSerializer(_CanceladoPorNombreMixin, serializers.ModelSerializer):
 
     def get_chofer_nombre(self, obj):
         return nombre_chofer(obj.chofer) if obj.chofer_id else None
+
+    @extend_schema_field({"type": "string", "nullable": True})
+    def get_paqueteria_display(self, obj):
+        """Con OTRA, el nombre capturado en ``paqueteria_otra`` (si lo hay)."""
+        if obj.paqueteria == Despacho.Paqueteria.OTRA and obj.paqueteria_otra:
+            return obj.paqueteria_otra
+        return obj.get_paqueteria_display() if obj.paqueteria else None
+
+    @extend_schema_field({"type": "array", "items": {"type": "object", "properties": {
+        "caja": {"type": "integer"}, "caja_numero": {"type": "integer"}, "guia": {"type": "string"}}}})
+    def get_guias(self, obj):
+        """Guía por caja, ordenadas por número. La vista la anota (``guias_json``) en
+        la misma consulta; sin anotación (otros usos del serializer), la lee."""
+        if hasattr(obj, "guias_json"):
+            return obj.guias_json or []
+        return [{"caja": g.caja_id, "caja_numero": g.caja.numero, "guia": g.guia}
+                for g in obj.guias.select_related("caja").order_by("caja__numero")]
 
     class Meta:
         model = Despacho
@@ -971,13 +989,20 @@ class DespachoListSerializer(DespachoSerializer):
         fields = [
             "id", "estado", "packing_folio", "fecha_entrega", "fecha_creacion", "usuario_nombre",
             "pedido", "pedido_folio", "cliente_nombre", "tipo_envio", "paqueteria_display", "guia",
-            "chofer_nombre", "piezas", "lineas", "cajas",
+            "guias", "chofer_nombre", "piezas", "lineas", "cajas",
         ]
 
 
 class DespachoCreateSerializer(serializers.ModelSerializer):
     class DespachoCreateDetalleInputSerializer(serializers.Serializer):
         packing_detalle = serializers.IntegerField(min_value=1)
+
+    class DespachoGuiaInputSerializer(serializers.Serializer):
+        caja = serializers.IntegerField(min_value=1)
+        guia = serializers.CharField(max_length=100)
+
+    paqueteria_otra = serializers.CharField(max_length=60, required=False, allow_blank=True, default="")
+    guias = DespachoGuiaInputSerializer(many=True, required=False)
 
     envio = serializers.PrimaryKeyRelatedField(
         queryset=Envio.objects.all(),
@@ -1001,8 +1026,25 @@ class DespachoCreateSerializer(serializers.ModelSerializer):
         if tipo == Despacho.TipoEnvio.PAQUETERIA:
             if not attrs.get("paqueteria"):
                 errores["paqueteria"] = "Obligatoria si el envío es por paquetería."
-            if not (attrs.get("guia") or "").strip():
-                errores["guia"] = "Obligatoria si el envío es por paquetería."
+            if not (attrs.get("guia") or "").strip() and not attrs.get("guias"):
+                errores["guia"] = "Obligatoria si el envío es por paquetería (o una por caja en guias)."
+            otra = (attrs.get("paqueteria_otra") or "").strip()
+            if attrs.get("paqueteria") == Despacho.Paqueteria.OTRA:
+                if not otra:
+                    errores["paqueteria_otra"] = "Indica el nombre de la paquetería."
+                attrs["paqueteria_otra"] = otra
+            else:
+                attrs["paqueteria_otra"] = ""
+            guias = attrs.get("guias") or []
+            textos = [g["guia"].strip() for g in guias]
+            if any(not t for t in textos):
+                errores["guias"] = "Cada caja lleva su guía."
+            elif len({g["caja"] for g in guias}) != len(guias):
+                errores["guias"] = "Una caja aparece dos veces."
+            elif len(set(textos)) != len(textos):
+                errores["guias"] = "Las guías no se repiten entre cajas."
+            for g, t in zip(guias, textos):
+                g["guia"] = t
             attrs["chofer"] = None
         else:
             chofer = attrs.get("chofer")
@@ -1012,6 +1054,9 @@ class DespachoCreateSerializer(serializers.ModelSerializer):
             elif user is not None and chofer.empresa_id != getattr(user, "empresa_id", None):
                 errores["chofer"] = "El chofer no pertenece a tu empresa."
             attrs["paqueteria"] = ""
+            attrs["paqueteria_otra"] = ""
+            if attrs.get("guias"):
+                errores["guias"] = "Solo para envíos por paquetería."
         if errores:
             raise serializers.ValidationError(errores)
         return attrs
@@ -1024,8 +1069,10 @@ class DespachoCreateSerializer(serializers.ModelSerializer):
             "guia",
             "tipo_envio",
             "paqueteria",
+            "paqueteria_otra",
             "chofer",
             "despacho_detalle",
+            "guias",
         ]
 
 

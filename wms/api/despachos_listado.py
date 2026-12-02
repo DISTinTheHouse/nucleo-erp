@@ -7,9 +7,10 @@ el listado: en el detalle, ``cancelar/`` o ``entregar/`` un parámetro suelto da
 sobre un despacho visible. ``estado`` y ``entregado`` siguen en la vista.
 """
 
-from django.contrib.postgres.aggregates import ArrayAgg
+from django.contrib.postgres.aggregates import ArrayAgg, JSONBAgg
 from django.db.models import (
     BooleanField, Case, CharField, Count, DateField, DecimalField, ExpressionWrapper, F, Func, IntegerField,
+    JSONField,
     OuterRef, Q, Subquery, Sum, Value, When,
 )
 from django.db.models.functions import Coalesce, Concat, JSONObject, NullIf, Trunc
@@ -22,7 +23,7 @@ from nucleo.listados import (
 )
 from nucleo.opciones_filtros import clave_orden, mes_param, opciones_meses
 from wms.api.pickings_listado import _valores_param
-from wms.models import Despacho, DespachoDetalle, PackingDetalle
+from wms.models import Despacho, DespachoDetalle, DespachoGuia, PackingDetalle
 
 ACCION_FILTROS = "filtros"
 
@@ -102,6 +103,17 @@ PIEZAS = _por_despacho(
 LINEAS = _por_despacho(Count("id"), IntegerField())
 # ``caja_numero`` distintos; los renglones sin caja no cuentan.
 CAJAS = _por_despacho(Count("packing_detalle__caja__numero", distinct=True), IntegerField())
+
+# Guías por caja en la misma consulta del listado: un arreglo JSON por despacho.
+GUIAS = Subquery(
+    DespachoGuia.objects.filter(despacho=OuterRef("pk"))
+    .values("despacho")
+    .annotate(j=JSONBAgg(
+        JSONObject(caja="caja_id", caja_numero="caja__numero", guia="guia"), order_by="caja__numero",
+    ))
+    .values("j")[:1],
+    output_field=JSONField(),
+)
 
 # --- Búsqueda y orden ------------------------------------------------------------
 
@@ -219,7 +231,7 @@ def ligero(qs):
         .select_related(None)
         .select_related("packing__pedido__cliente", "chofer", "usuario")
         .only(
-            "estado", "fecha_entrega", "created_at", "tipo_envio", "paqueteria", "guia",
+            "estado", "fecha_entrega", "created_at", "tipo_envio", "paqueteria", "paqueteria_otra", "guia",
             "packing", "chofer", "usuario",
             "packing__folio", "packing__pedido",
             "packing__pedido__folio", "packing__pedido__cliente", "packing__pedido__cliente__nombre",
