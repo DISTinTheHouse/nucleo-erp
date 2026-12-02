@@ -15113,6 +15113,92 @@ class FiltroResponsableEC1021Tests(ResponsableProveedorBase):
                 self._assert_consultas_constantes(f"{url}?{query}", lambda: self._cxp(oc=self._oc(ana)))
 
 
+class FiltroUsuarioCreacionPolizaEC1021Tests(RelacionesEnListadosBase):
+    """``?usuario_creacion=`` en pólizas (ligero o no): quien la dio de alta, el mismo
+    usuario de ``usuario_creacion_nombre``."""
+
+    LISTADOS = ({}, {"ligero": "1"})
+
+    def _poliza(self, usuario=None, empresa=None, **extra):
+        empresa = empresa or self.empresa
+        sucursal = self.sucursal if empresa == self.empresa else self.b["sucursal"]
+        return Poliza.objects.create(
+            empresa=empresa, sucursal=sucursal, folio=f"POL-EC1021-{self._n()}", usuario_creacion=usuario, **extra)
+
+    def _ids(self, client=None, **params):
+        resp = (client or self.client_a).get(POLIZAS_URL, params)
+        self.assertEqual(resp.status_code, 200, resp.data)
+        return sorted(f["id"] for f in self._filas(resp.data))
+
+    def test_paridad_con_usuario_creacion_nombre(self):
+        ana, luis, ivo = self._usuario("Ana", "Ruiz"), self._usuario("Luis"), self._usuario("Ivo")
+        polizas = [self._poliza(ana), self._poliza(ana), self._poliza(luis), self._poliza()]
+        nombres = {ana.pk: "Ana Ruiz", luis.pk: "Luis", ivo.pk: None}
+        for extra in self.LISTADOS:
+            for usuario in (ana, luis, ivo):
+                with self.subTest(extra=extra, usuario=usuario.first_name):
+                    resp = self.client_a.get(POLIZAS_URL, {"usuario_creacion": usuario.pk, **extra})
+                    self.assertEqual(resp.status_code, 200, resp.data)
+                    filas = self._filas(resp.data)
+                    self.assertEqual(
+                        sorted(f["id"] for f in filas),
+                        sorted(p.pk for p in polizas if p.usuario_creacion_id == usuario.pk))
+                    self.assertLessEqual({f["usuario_creacion_nombre"] for f in filas}, {nombres[usuario.pk]})
+
+    def test_sin_coincidencias_es_lista_vacia(self):
+        self._poliza(self._usuario())
+        for extra in self.LISTADOS:
+            for valor in (self._usuario().pk, 0, 2**63 - 1):
+                with self.subTest(extra=extra, valor=valor):
+                    self.assertEqual(self._ids(usuario_creacion=valor, **extra), [])
+
+    def test_usuario_de_otra_empresa_no_revela_sus_polizas(self):
+        de_b = self._usuario("Bea", empresa=self.b["empresa"])
+        poliza_b = self._poliza(de_b, empresa=self.b["empresa"])
+        client_b = self._client(self.b["usuario"])
+        ana = self._usuario("Ana")
+        self._poliza(ana)
+        for extra in self.LISTADOS:
+            with self.subTest(extra=extra):
+                self.assertEqual(self._ids(usuario_creacion=de_b.pk, **extra), [])
+                self.assertEqual(self._ids(client_b, usuario_creacion=de_b.pk, **extra), [poliza_b.pk])
+                self.assertEqual(self._ids(client_b, usuario_creacion=ana.pk, **extra), [])
+
+    def test_se_combina_con_los_demas_filtros(self):
+        ana = self._usuario("Ana")
+        poliza = self._poliza(ana, tipo=Poliza.PolizaTipo.INGRESO)
+        self._poliza(ana, tipo=Poliza.PolizaTipo.DIARIO)
+        for extra in self.LISTADOS:
+            with self.subTest(extra=extra):
+                self.assertEqual(self._ids(usuario_creacion=ana.pk, tipo="Ingreso", **extra), [poliza.pk])
+
+    def test_invalido_es_400_tambien_sin_empresa(self):
+        sin_empresa = Usuario.objects.create(
+            username="ec1021-pol@x.test", email="ec1021-pol@x.test", is_superuser=True)
+        for client in (self.client_a, self._client(sin_empresa)):
+            for extra in self.LISTADOS:
+                for valor in ("abc", "1.5", "-1", "٣", "9" * 20):
+                    with self.subTest(extra=extra, valor=valor):
+                        resp = client.get(POLIZAS_URL, {"usuario_creacion": valor, **extra})
+                        self.assertEqual(resp.status_code, 400, resp.data)
+                        self.assertEqual(resp.json(), {"usuario_creacion": "Debe ser un entero válido."})
+
+    def test_vacio_no_filtra_y_el_detalle_lo_ignora(self):
+        polizas = sorted(p.pk for p in (self._poliza(self._usuario()), self._poliza()))
+        for vacio in ("", " "):
+            self.assertEqual(self._ids(usuario_creacion=vacio), polizas)
+        for valor in ("999999999", "abc"):
+            resp = self.client_a.get(f"{POLIZAS_URL}{polizas[0]}/", {"usuario_creacion": valor})
+            self.assertEqual(resp.status_code, 200, resp.data)
+
+    def test_consultas_constantes_con_el_filtro(self):
+        ana = self._usuario("Ana")
+        for extra in self.LISTADOS:
+            query = "&".join(f"{k}={v}" for k, v in {"usuario_creacion": ana.pk, **extra}.items())
+            with self.subTest(extra=extra):
+                self._assert_consultas_constantes(f"{POLIZAS_URL}?{query}", lambda: self._poliza(ana))
+
+
 class BanxicoTipoCambioTests(SimpleTestCase):
     """EC-585: FIX publicado en el DOF (SF60653), el último hasta un día antes."""
 

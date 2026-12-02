@@ -1563,11 +1563,18 @@ class PolizaViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
             # EC-971: ``cancelado_por_nombre``; EC-1014: ``usuario_creacion_nombre``.
             qs = qs.select_related("cancelado_por", "usuario_creacion", "sucursal")
         qp = self.request.query_params
+        # EC-1021: quien dio de alta la póliza (``usuario_creacion_nombre``). Como
+        # ``?vendedor=``, solo en el listado (ligero o no) y validado antes de mirar la empresa.
+        usuario_creacion_id = (
+            entero_estricto(qp.get("usuario_creacion"), "usuario_creacion") if self.action == "list" else None
+        )
         qs = _aplicar_filtros_fecha(qs, qp, fecha_campo="fecha")
         empresa = getattr(user, "empresa", None)
         if not empresa:
             return qs.none()
         qs = qs.filter(empresa=empresa)
+        if usuario_creacion_id is not None:
+            qs = qs.filter(usuario_creacion_id=usuario_creacion_id)
         tipo = (qp.get("tipo") or "").strip()
         estatus = (qp.get("estatus") or "").strip()
         folio = (qp.get("folio") or "").strip()
