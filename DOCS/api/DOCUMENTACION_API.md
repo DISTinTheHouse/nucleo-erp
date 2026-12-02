@@ -3964,6 +3964,14 @@ si la cuenta es de otra empresa, está de baja o es de agrupación.
 
 Estos `400` también llegan a un usuario sin empresa. Salvo el de `vendedor`, también se validan en el detalle.
 
+**Responsable y usuario de creación (EC-1021).** Aplica a cuentas por pagar y facturas de proveedor (`responsable`) y a pólizas (`usuario_creacion`):
+
+- `responsable={id}` en `cuentas-por-pagar/` y `facturas-proveedor/` (también con `?ligero=1`): devuelve las filas cuyo campo `responsable` es ese id, con la misma regla del campo (ver "Campos de relaciones en los listados de Finanzas"). Una factura de una SM no sale aunque su OC sea de ese usuario; tampoco una sin OC o con OC de otra empresa. En cuentas por pagar, si la factura de proveedor es de otra empresa la CxP no sale, porque su `responsable` es `null`.
+- `usuario_creacion={id}` en `polizas/` (también con `?ligero=1`): devuelve las pólizas que dio de alta ese usuario, el mismo de `usuario_creacion_nombre`.
+- Solo filtran el listado; el detalle los ignora y no los valida. No hay un valor para filtrar las filas sin responsable o sin usuario.
+- Si no hay coincidencias, responde `200 []`, exista o no el usuario y sea de la empresa que sea: nunca se ven filas de otra empresa.
+- Inválido → `400 {"responsable": "Debe ser un entero válido."}` o `400 {"usuario_creacion": "Debe ser un entero válido."}`, también para un usuario sin empresa. Vacíos o con solo espacios no filtran.
+
 #### Facturas
 
 - `cliente`, `cliente_id`
@@ -3993,6 +4001,7 @@ Cada CxC trae `factura_cfdi_cancelado`, `factura_cfdi_cancelacion_solicitada`, `
 #### Facturas proveedor
 
 - `proveedor`, `proveedor_id`
+- `responsable`
 - `estatus`
 - `folio`
 - `moneda`, `moneda_id`
@@ -4012,6 +4021,7 @@ Cada CxC trae `factura_cfdi_cancelado`, `factura_cfdi_cancelacion_solicitada`, `
 #### Cuentas por pagar
 
 - `proveedor`, `proveedor_id`
+- `responsable`
 - `estatus`
 - `saldo_pendiente`
 - `vencidas`
@@ -4723,7 +4733,7 @@ Sin consultas extra por fila: sale de un `EXISTS` en la misma consulta del lista
 | `polizas/` | `usuario_creacion_nombre`, `origen_folio` | listado y detalle (no en `contabilizar/` ni `cancelar/`) | `usuario_creacion_nombre`, sin usuario. `origen_folio`, con la regla de abajo |
 
 - **Importes:** `subtotal` e `impuestos` van como están guardados en la factura. Con descuento, `subtotal + impuestos` no da `total`.
-- **`responsable`:** es el `usuario` de la OC de la factura, es decir, quien la creó o la editó por última vez. Es `null` si la factura es de una SM (aunque tenga OC), no tiene OC o la OC es de otra empresa. No depende de la empresa activa del usuario.
+- **`responsable`:** es el `usuario` de la OC de la factura, es decir, quien la creó o la editó por última vez. Es `null` si la factura es de una SM (aunque tenga OC), no tiene OC o la OC es de otra empresa. No depende de la empresa activa del usuario. Se filtra con `?responsable=` (EC-1021).
 - **Nombres:** `vendedor_nombre`, `responsable_nombre` y `usuario_creacion_nombre` son el nombre completo o, si no tiene, el correo.
 - **`origen_folio`:** es el `folio` de `Factura`, `FacturaProveedor`, `NotaCredito` y `Cobro`; la `referencia_operacion` de `Pago`, y la `referencia` de `MovimientoBancario`. Es `null` en pólizas manuales, si el valor está vacío, el tipo es desconocido, o el documento ya no existe o es de otra empresa. Nunca es el id. La contrapóliza automática trae el de la póliza original. Se calcula al leer, con una consulta por tipo presente en la respuesta.
 

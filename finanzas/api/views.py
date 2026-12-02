@@ -127,6 +127,7 @@ from finanzas.services.factura_cancelacion_service import FacturaCancelacionServ
 from finanzas.services.factura_inventario_service import FacturaInventarioService
 from finanzas.services.factura_emision_service import FacturaEmisionService
 from finanzas.services.factura_timbrado_service import PENDIENTE_CFDI, FacturaTimbradoService
+from finanzas.services.factura_proveedor_responsable import filtrar_por_responsable
 from finanzas.services.factura_vendedor import anotar_vendedor, filtrar_por_vendedor
 from finanzas.services.factura_poliza_service import FacturaPolizaService
 from finanzas.services.factura_proveedor_poliza_service import FacturaProveedorPolizaService
@@ -1562,11 +1563,18 @@ class PolizaViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
             # EC-971: ``cancelado_por_nombre``; EC-1014: ``usuario_creacion_nombre``.
             qs = qs.select_related("cancelado_por", "usuario_creacion", "sucursal")
         qp = self.request.query_params
+        # EC-1021: quien dio de alta la póliza (``usuario_creacion_nombre``). Como
+        # ``?vendedor=``, solo en el listado (ligero o no) y validado antes de mirar la empresa.
+        usuario_creacion_id = (
+            entero_estricto(qp.get("usuario_creacion"), "usuario_creacion") if self.action == "list" else None
+        )
         qs = _aplicar_filtros_fecha(qs, qp, fecha_campo="fecha")
         empresa = getattr(user, "empresa", None)
         if not empresa:
             return qs.none()
         qs = qs.filter(empresa=empresa)
+        if usuario_creacion_id is not None:
+            qs = qs.filter(usuario_creacion_id=usuario_creacion_id)
         tipo = (qp.get("tipo") or "").strip()
         estatus = (qp.get("estatus") or "").strip()
         folio = (qp.get("folio") or "").strip()
@@ -1767,11 +1775,16 @@ class FacturaProveedorViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
             # EC-1014: ``oc__usuario`` para ``responsable``.
             qs = qs.select_related("cancelado_por", "oc__usuario")
         qp = self.request.query_params
+        # EC-1021: como ``?vendedor=``, solo en el listado (ligero o no) y validado antes
+        # de mirar la empresa: un valor inválido es 400 también para un usuario sin empresa.
+        responsable_id = entero_estricto(qp.get("responsable"), "responsable") if self.action == "list" else None
         qs = _aplicar_filtros_fecha(qs, qp, fecha_campo="fecha_emision")
         empresa = getattr(user, "empresa", None)
         if not empresa:
             return qs.none()
         qs = qs.filter(empresa=empresa)
+        if responsable_id is not None:
+            qs = filtrar_por_responsable(qs, responsable_id)
         proveedor = self.id_filtro("proveedor")
         estatus = (qp.get("estatus") or "").strip()
         folio = (qp.get("folio") or "").strip()
@@ -2134,11 +2147,21 @@ class CuentaPorPagarViewSet(FinanzasBaseViewSet):
     def get_queryset(self):
         user = self.request.user
         qp = self.request.query_params
+        # EC-1021: como ``?vendedor=`` en CxC, solo en el listado y validado antes de mirar
+        # la empresa.
+        responsable_id = entero_estricto(qp.get("responsable"), "responsable") if self.action == "list" else None
         qs = _aplicar_filtros_fecha(super().get_queryset(), qp, fecha_campo="fecha_emision")
         empresa = getattr(user, "empresa", None)
         if not empresa:
             return qs.none()
         qs = qs.filter(empresa=empresa)
+        if responsable_id is not None:
+            # Con factura de otra empresa el listado deja ``responsable`` en null
+            # (``CuentaPorPagarLecturaSerializer.factura_del_responsable``): sin este
+            # candado, el filtro devolvería la fila y revelaría al responsable.
+            qs = filtrar_por_responsable(
+                qs.filter(factura_proveedor__empresa=empresa), responsable_id, prefijo="factura_proveedor__",
+            )
         if self.action in ("list", "retrieve"):
             # EC-974: ``tiene_pagos`` con la misma regla que ``perform_destroy``.
             qs = CuentaPorPagarService.annotate_has_linked_payments(qs)

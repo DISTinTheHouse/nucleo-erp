@@ -14516,11 +14516,8 @@ class FiltrosInvalidosEC1016Tests(VendedorEnListadosBase):
                     self.assertEqual([f["id"] for f in filas], esperado)
 
 
-class ResponsableProveedorEC1014Tests(RelacionesEnListadosBase):
-    """``responsable`` en CxP y facturas de proveedor, e importes de la factura en CxP."""
-
-    NUEVOS_FP = {"responsable", "responsable_nombre"}
-    NUEVOS_CXP = NUEVOS_FP | {"subtotal", "impuestos"}
+class ResponsableProveedorBase(RelacionesEnListadosBase):
+    """CxP con su factura de proveedor, con o sin OC/SM (EC-1014, EC-1021)."""
 
     def setUp(self):
         super().setUp()
@@ -14553,6 +14550,13 @@ class ResponsableProveedorEC1014Tests(RelacionesEnListadosBase):
         return CuentaPorPagar.objects.create(
             empresa=self.empresa, proveedor=self.proveedor, factura_proveedor=fp, total=fp.total, saldo=fp.total,
         )
+
+
+class ResponsableProveedorEC1014Tests(ResponsableProveedorBase):
+    """``responsable`` en CxP y facturas de proveedor, e importes de la factura en CxP."""
+
+    NUEVOS_FP = {"responsable", "responsable_nombre"}
+    NUEVOS_CXP = NUEVOS_FP | {"subtotal", "impuestos"}
 
     def _assert_responsable(self, cxp, usuario, nombre, client=None):
         """El mismo en el listado y el detalle de los dos endpoints."""
@@ -14924,6 +14928,275 @@ class PolizaOrigenEC1014Tests(RelacionesEnListadosBase):
                     t for t, tabla in self.TABLAS.items() if any(f'FROM "{tabla}"' in q["sql"] for q in ctx)
                 }
                 self.assertEqual(consultadas, set(list(self.TABLAS)[:presentes]))
+
+
+class FiltroResponsableEC1021Tests(ResponsableProveedorBase):
+    """``?responsable=`` en CxP y facturas de proveedor (ligero o no): devuelve exactamente
+    las filas cuyo ``responsable`` serializado es ese id."""
+
+    # (url, params extra): la factura de proveedor en sus dos modos de listado.
+    LISTADOS = (
+        (CUENTAS_POR_PAGAR_URL, {}), (FACTURAS_PROVEEDOR_URL, {}), (FACTURAS_PROVEEDOR_URL, {"ligero": "1"}),
+    )
+
+    def setUp(self):
+        super().setUp()
+        # Solo las facturas de cada prueba: la que deja ``_crear_oc_recepcion_y_factura_proveedor``
+        # no tiene CxP y descuadraría la comparación entre los dos listados.
+        FacturaProveedor.objects.filter(empresa=self.empresa).delete()
+
+    def _pk(self, url, cxp):
+        return cxp.pk if url == CUENTAS_POR_PAGAR_URL else cxp.factura_proveedor_id
+
+    def _listar(self, url, client=None, **params):
+        resp = (client or self.client_a).get(url, params)
+        self.assertEqual(resp.status_code, 200, resp.data)
+        return self._filas(resp.data)
+
+    def _ids(self, url, client=None, **params):
+        return sorted(f["id"] for f in self._listar(url, client, **params))
+
+    def _de_empresa_b(self, usuario):
+        """CxP de la empresa B, con factura y OC de B cuyo usuario es ``usuario``."""
+        b = self.b
+        proveedor, _, _, _, recepcion, _, _ = self._crear_oc_recepcion_y_factura_proveedor(
+            b["empresa"], b["sucursal"], b["usuario"])
+        oc = OrdenCompra.objects.create(
+            empresa=b["empresa"], sucursal=b["sucursal"], proveedor=proveedor, moneda=self.moneda,
+            usuario=usuario, fecha_oc=date.today(),
+        )
+        fp = FacturaProveedor.objects.create(
+            empresa=b["empresa"], sucursal=b["sucursal"], proveedor=proveedor, oc=oc, recepcion=recepcion,
+            moneda=self.moneda, total=Decimal("1.00"),
+        )
+        return CuentaPorPagar.objects.create(
+            empresa=b["empresa"], proveedor=proveedor, factura_proveedor=fp, total=fp.total, saldo=fp.total)
+
+    def test_paridad_con_el_responsable_serializado(self):
+        ana, luis, ivo = (self._usuario(n) for n in ("Ana", "Luis", "Ivo"))
+        otra = self.b["empresa"]
+        factura_ajena = self._cxp(oc=self._oc(ana, empresa=otra))
+        FacturaProveedor.objects.filter(pk=factura_ajena.factura_proveedor_id).update(empresa=otra)
+        casos = {
+            "OC normal": (self._cxp(oc=self._oc(ana)), ana),
+            "otra OC del mismo usuario": (self._cxp(oc=self._oc(ana)), ana),
+            "OC de otro usuario": (self._cxp(oc=self._oc(luis)), luis),
+            "maquila con OC": (self._cxp(salida_maquila=self._sm(), oc=self._oc(ana)), None),
+            "maquila sin OC": (self._cxp(salida_maquila=self._sm()), None),
+            "sin OC ni SM": (self._cxp(), None),
+            "OC de otra empresa": (self._cxp(oc=self._oc(ana, empresa=otra)), None),
+            # Solo CxP: su factura no sale en el listado de facturas de la empresa A.
+            "CxP con factura de otra empresa": (factura_ajena, None),
+        }
+        for url, extra in self.LISTADOS:
+            esperado = {
+                self._pk(url, cxp): (u.pk if u else None) for cxp, u in casos.values()
+                if url == CUENTAS_POR_PAGAR_URL or cxp is not factura_ajena
+            }
+            serializado = {f["id"]: f["responsable"] for f in self._listar(url, **extra)}
+            self.assertEqual(serializado, esperado)
+            for usuario in (ana, luis, ivo):
+                with self.subTest(url=url, extra=extra, usuario=usuario.first_name):
+                    filas = self._listar(url, responsable=usuario.pk, **extra)
+                    self.assertCountEqual(
+                        [f["id"] for f in filas], [pk for pk, r in serializado.items() if r == usuario.pk])
+                    self.assertLessEqual({f["responsable"] for f in filas}, {usuario.pk})
+
+    def test_coincide_y_sin_coincidencias_es_lista_vacia(self):
+        ana, luis = self._usuario("Ana"), self._usuario("Luis")
+        cxp = self._cxp(oc=self._oc(ana))
+        self._cxp(oc=self._oc(luis))
+        for url, extra in self.LISTADOS:
+            with self.subTest(url=url, extra=extra):
+                self.assertEqual(self._ids(url, responsable=ana.pk, **extra), [self._pk(url, cxp)])
+                sin_filas = self._usuario("Eva")
+                for valor in (sin_filas.pk, 0, 2**63 - 1):
+                    self.assertEqual(self._ids(url, responsable=valor, **extra), [])
+
+    def test_maquila_con_oc_del_usuario_no_coincide(self):
+        ana = self._usuario("Ana")
+        self._cxp(salida_maquila=self._sm(), oc=self._oc(ana))
+        for url, extra in self.LISTADOS:
+            with self.subTest(url=url, extra=extra):
+                self.assertEqual(self._ids(url, responsable=ana.pk, **extra), [])
+
+    def test_oc_de_otra_empresa_no_coincide(self):
+        ana = self._usuario("Ana")
+        self._cxp(oc=self._oc(ana, empresa=self.b["empresa"]))
+        for url, extra in self.LISTADOS:
+            with self.subTest(url=url, extra=extra):
+                self.assertEqual(self._ids(url, responsable=ana.pk, **extra), [])
+
+    def test_cxp_con_factura_de_otra_empresa_no_revela_al_responsable(self):
+        ana = self._usuario("Ana")
+        cxp = self._cxp(oc=self._oc(ana, empresa=self.b["empresa"]))
+        FacturaProveedor.objects.filter(pk=cxp.factura_proveedor_id).update(empresa=self.b["empresa"])
+        self.assertEqual(self._ids(CUENTAS_POR_PAGAR_URL, responsable=ana.pk), [])
+
+    def test_usuario_de_otra_empresa_no_revela_sus_filas(self):
+        de_b = self._usuario("Bea", empresa=self.b["empresa"])
+        cxp_b = self._de_empresa_b(de_b)
+        client_b = self._client(self.b["usuario"])
+        for url, extra in self.LISTADOS:
+            with self.subTest(url=url, extra=extra):
+                # Desde A, el usuario de B no trae nada, aunque B sí tenga filas suyas.
+                self.assertEqual(self._ids(url, responsable=de_b.pk, **extra), [])
+                self.assertEqual(self._ids(url, client_b, responsable=de_b.pk, **extra), [self._pk(url, cxp_b)])
+        # Y desde B, un responsable de A tampoco revela las filas de A.
+        ana = self._usuario("Ana")
+        self._cxp(oc=self._oc(ana))
+        for url, extra in self.LISTADOS:
+            with self.subTest(url=url, extra=extra, desde="B"):
+                self.assertEqual(self._ids(url, client_b, responsable=ana.pk, **extra), [])
+
+    def test_responsable_que_cambio_de_empresa_activa_se_sigue_encontrando(self):
+        ana = self._usuario("Ana")
+        cxp = self._cxp(oc=self._oc(ana))
+        Usuario.objects.filter(pk=ana.pk).update(empresa=self.b["empresa"])
+        for url, extra in self.LISTADOS:
+            with self.subTest(url=url, extra=extra):
+                self.assertEqual(self._ids(url, responsable=ana.pk, **extra), [self._pk(url, cxp)])
+
+    def test_ligero_conserva_num_partidas(self):
+        ana = self._usuario("Ana")
+        fp = self._cxp(oc=self._oc(ana)).factura_proveedor
+        FacturaProveedorDetalle.objects.create(
+            factura_proveedor=fp, cantidad=1, precio_unitario=Decimal("10.00"),
+            subtotal=Decimal("10.00"), total=Decimal("10.00"),
+        )
+        filas = self._listar(FACTURAS_PROVEEDOR_URL, responsable=ana.pk, ligero="1")
+        self.assertEqual([(f["id"], f["num_partidas"]) for f in filas], [(fp.pk, 1)])
+        self.assertNotIn("factura_proveedor_detalles", filas[0])
+
+    def test_se_combina_con_los_demas_filtros(self):
+        ana = self._usuario("Ana")
+        cxp = self._cxp(oc=self._oc(ana), folio="EC1021-SI")
+        self._cxp(oc=self._oc(ana), folio="EC1021-NO")
+        for url, extra in self.LISTADOS:
+            with self.subTest(url=url, extra=extra):
+                self.assertEqual(
+                    self._ids(url, responsable=ana.pk, folio="EC1021-SI", **extra), [self._pk(url, cxp)])
+
+    def test_invalido_es_400_tambien_sin_empresa(self):
+        sin_empresa = Usuario.objects.create(
+            username="ec1021-sin@x.test", email="ec1021-sin@x.test", is_superuser=True)
+        clientes = {"con empresa": self.client_a, "sin empresa": self._client(sin_empresa)}
+        for usuario, client in clientes.items():
+            for url, extra in self.LISTADOS:
+                for valor in ("abc", "1.5", "-1", "+1", "٣", "9" * 20, str(2**63)):
+                    with self.subTest(usuario=usuario, url=url, extra=extra, valor=valor):
+                        resp = client.get(url, {"responsable": valor, **extra})
+                        self.assertEqual(resp.status_code, 400, resp.data)
+                        self.assertEqual(resp.json(), {"responsable": "Debe ser un entero válido."})
+
+    def test_vacio_no_filtra(self):
+        cxp, otra = self._cxp(oc=self._oc(self._usuario())), self._cxp()
+        for url, extra in self.LISTADOS:
+            for vacio in ("", " "):
+                with self.subTest(url=url, extra=extra, vacio=repr(vacio)):
+                    self.assertEqual(
+                        self._ids(url, responsable=vacio, **extra), sorted([self._pk(url, cxp), self._pk(url, otra)]))
+
+    def test_el_detalle_ignora_el_filtro(self):
+        cxp = self._cxp(oc=self._oc(self._usuario()))
+        for url in (CUENTAS_POR_PAGAR_URL, FACTURAS_PROVEEDOR_URL):
+            for valor in ("999999999", "abc"):
+                with self.subTest(url=url, valor=valor):
+                    resp = self.client_a.get(f"{url}{self._pk(url, cxp)}/", {"responsable": valor})
+                    self.assertEqual(resp.status_code, 200, resp.data)
+
+    def test_consultas_constantes_con_el_filtro(self):
+        ana = self._usuario("Ana")
+        for url, extra in self.LISTADOS:
+            query = "&".join(f"{k}={v}" for k, v in {"responsable": ana.pk, **extra}.items())
+            with self.subTest(url=url, extra=extra):
+                self._assert_consultas_constantes(f"{url}?{query}", lambda: self._cxp(oc=self._oc(ana)))
+
+
+class FiltroUsuarioCreacionPolizaEC1021Tests(RelacionesEnListadosBase):
+    """``?usuario_creacion=`` en pólizas (ligero o no): quien la dio de alta, el mismo
+    usuario de ``usuario_creacion_nombre``."""
+
+    LISTADOS = ({}, {"ligero": "1"})
+
+    def _poliza(self, usuario=None, empresa=None, **extra):
+        empresa = empresa or self.empresa
+        sucursal = self.sucursal if empresa == self.empresa else self.b["sucursal"]
+        return Poliza.objects.create(
+            empresa=empresa, sucursal=sucursal, folio=f"POL-EC1021-{self._n()}", usuario_creacion=usuario, **extra)
+
+    def _ids(self, client=None, **params):
+        resp = (client or self.client_a).get(POLIZAS_URL, params)
+        self.assertEqual(resp.status_code, 200, resp.data)
+        return sorted(f["id"] for f in self._filas(resp.data))
+
+    def test_paridad_con_usuario_creacion_nombre(self):
+        ana, luis, ivo = self._usuario("Ana", "Ruiz"), self._usuario("Luis"), self._usuario("Ivo")
+        polizas = [self._poliza(ana), self._poliza(ana), self._poliza(luis), self._poliza()]
+        nombres = {ana.pk: "Ana Ruiz", luis.pk: "Luis", ivo.pk: None}
+        for extra in self.LISTADOS:
+            for usuario in (ana, luis, ivo):
+                with self.subTest(extra=extra, usuario=usuario.first_name):
+                    resp = self.client_a.get(POLIZAS_URL, {"usuario_creacion": usuario.pk, **extra})
+                    self.assertEqual(resp.status_code, 200, resp.data)
+                    filas = self._filas(resp.data)
+                    self.assertEqual(
+                        sorted(f["id"] for f in filas),
+                        sorted(p.pk for p in polizas if p.usuario_creacion_id == usuario.pk))
+                    self.assertLessEqual({f["usuario_creacion_nombre"] for f in filas}, {nombres[usuario.pk]})
+
+    def test_sin_coincidencias_es_lista_vacia(self):
+        self._poliza(self._usuario())
+        for extra in self.LISTADOS:
+            for valor in (self._usuario().pk, 0, 2**63 - 1):
+                with self.subTest(extra=extra, valor=valor):
+                    self.assertEqual(self._ids(usuario_creacion=valor, **extra), [])
+
+    def test_usuario_de_otra_empresa_no_revela_sus_polizas(self):
+        de_b = self._usuario("Bea", empresa=self.b["empresa"])
+        poliza_b = self._poliza(de_b, empresa=self.b["empresa"])
+        client_b = self._client(self.b["usuario"])
+        ana = self._usuario("Ana")
+        self._poliza(ana)
+        for extra in self.LISTADOS:
+            with self.subTest(extra=extra):
+                self.assertEqual(self._ids(usuario_creacion=de_b.pk, **extra), [])
+                self.assertEqual(self._ids(client_b, usuario_creacion=de_b.pk, **extra), [poliza_b.pk])
+                self.assertEqual(self._ids(client_b, usuario_creacion=ana.pk, **extra), [])
+
+    def test_se_combina_con_los_demas_filtros(self):
+        ana = self._usuario("Ana")
+        poliza = self._poliza(ana, tipo=Poliza.PolizaTipo.INGRESO)
+        self._poliza(ana, tipo=Poliza.PolizaTipo.DIARIO)
+        for extra in self.LISTADOS:
+            with self.subTest(extra=extra):
+                self.assertEqual(self._ids(usuario_creacion=ana.pk, tipo="Ingreso", **extra), [poliza.pk])
+
+    def test_invalido_es_400_tambien_sin_empresa(self):
+        sin_empresa = Usuario.objects.create(
+            username="ec1021-pol@x.test", email="ec1021-pol@x.test", is_superuser=True)
+        for client in (self.client_a, self._client(sin_empresa)):
+            for extra in self.LISTADOS:
+                for valor in ("abc", "1.5", "-1", "٣", "9" * 20):
+                    with self.subTest(extra=extra, valor=valor):
+                        resp = client.get(POLIZAS_URL, {"usuario_creacion": valor, **extra})
+                        self.assertEqual(resp.status_code, 400, resp.data)
+                        self.assertEqual(resp.json(), {"usuario_creacion": "Debe ser un entero válido."})
+
+    def test_vacio_no_filtra_y_el_detalle_lo_ignora(self):
+        polizas = sorted(p.pk for p in (self._poliza(self._usuario()), self._poliza()))
+        for vacio in ("", " "):
+            self.assertEqual(self._ids(usuario_creacion=vacio), polizas)
+        for valor in ("999999999", "abc"):
+            resp = self.client_a.get(f"{POLIZAS_URL}{polizas[0]}/", {"usuario_creacion": valor})
+            self.assertEqual(resp.status_code, 200, resp.data)
+
+    def test_consultas_constantes_con_el_filtro(self):
+        ana = self._usuario("Ana")
+        for extra in self.LISTADOS:
+            query = "&".join(f"{k}={v}" for k, v in {"usuario_creacion": ana.pk, **extra}.items())
+            with self.subTest(extra=extra):
+                self._assert_consultas_constantes(f"{POLIZAS_URL}?{query}", lambda: self._poliza(ana))
 
 
 class BanxicoTipoCambioTests(SimpleTestCase):
