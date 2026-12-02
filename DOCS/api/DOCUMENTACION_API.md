@@ -3956,6 +3956,12 @@ si la cuenta es de otra empresa, está de baja o es de agrupación.
 - Fecha mal formada o inexistente → `400 {"fecha_inicio": "Usa el formato AAAA-MM-DD."}`, o con la clave `fecha_fin`. La clave es esa aunque se use el alias.
 - Rango invertido → `400 {"fecha_fin": "No puede ser anterior a fecha_inicio."}` (antes, lista vacía).
 
+**Estatus (#1586, #1591, #1595).** Aplica a cuentas por cobrar, facturas, pólizas, facturas de proveedor, cuentas por pagar, cobros, pagos, movimientos bancarios, conciliaciones bancarias y notas de crédito:
+
+- `estatus`: uno o varios separados por coma (`?estatus=Pendiente,Parcial`), como en OC y recepciones (EC-782). Cada valor con la mayúscula exacta del catálogo del documento (`Pendiente`, no `pendiente`). Vacío o con solo espacios no filtra.
+- Un valor fuera del catálogo → `400 {"estatus": "Estatus inexistente. Usa Pendiente, Parcial, Pagada, Cancelada."}` (el mensaje lista los del documento). Antes respondía `200` con lista vacía.
+- Catálogos: CxC y CxP `Pendiente`, `Parcial`, `Pagada`, `Cancelada`; facturas y notas de crédito `Borrador`, `Emitida`, `Cancelada`; pólizas `Borrador`, `Contabilizada`, `Cancelada`; facturas de proveedor `Borrador`, `Registrada`, `Cancelada`; cobros y pagos `Borrador`, `Aplicado`, `Cancelado`; movimientos bancarios `Pendiente`, `Conciliado`, `Cancelado`; conciliaciones `Borrador`, `Cerrada`, `Cancelada`.
+
 **Vendedor y cliente (EC-1016).** Aplica a facturas, cuentas por cobrar y notas de crédito:
 
 - `vendedor={id}`: devuelve las filas cuyo campo `vendedor` es ese id, con la regla de `GET /facturas/`. Solo filtra el listado (en facturas, también `onboarding/` sin `?pedido=`); el detalle lo ignora.

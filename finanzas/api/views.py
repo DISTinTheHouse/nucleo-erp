@@ -189,6 +189,21 @@ def _exigir_rango(fecha_inicio, fecha_fin):
         raise ValidationError({"fecha_fin": "No puede ser anterior a fecha_inicio."})
 
 
+def _estatus_param(qp, modelo):
+    """``?estatus=`` de los listados de finanzas (#1586, #1591, #1595): uno o varios
+    separados por coma (como OC y recepciones, EC-782), cada uno del catálogo del modelo
+    con su mayúscula exacta (``Pendiente``). Ausente o vacío → ``None`` (no filtra); un
+    valor fuera del catálogo → 400: antes respondía 200 vacío, igual que "no hay nada"."""
+    valor = (qp.get("estatus") or "").strip()
+    if not valor:
+        return None
+    validos = [clave for clave, _ in modelo._meta.get_field("estatus").choices]
+    lista = [parte.strip() for parte in valor.split(",") if parte.strip()]
+    if not lista or any(v not in validos for v in lista):
+        raise ValidationError({"estatus": f"Estatus inexistente. Usa {', '.join(validos)}."})
+    return lista
+
+
 def _cliente_param(qp):
     """Id de ``?cliente=`` o, si va vacío, de ``?cliente_id=``; los dos vacíos → ``None``;
     inválido → 400 con la clave ``cliente`` (EC-1016)."""
@@ -672,7 +687,7 @@ class CuentaPorCobrarViewSet(FinanzasBaseViewSet):
             # candado, el filtro devolvería la fila y revelaría al vendedor.
             qs = filtrar_por_vendedor(qs.filter(factura__empresa=empresa), vendedor_id, prefijo='factura__')
 
-        estatus = (qp.get('estatus') or '').strip()
+        estatus = _estatus_param(qp, CuentaPorCobrar)
         saldo_pendiente = qp.get('saldo_pendiente')
         vencidas = qp.get('vencidas')
         folio = (qp.get('folio') or "").strip()
@@ -682,7 +697,7 @@ class CuentaPorCobrarViewSet(FinanzasBaseViewSet):
         if cliente_id is not None:
             qs = qs.filter(cliente_id=cliente_id)
         if estatus:
-            qs = qs.filter(estatus=estatus)
+            qs = qs.filter(estatus__in=estatus)
         if _bool_param(saldo_pendiente, "saldo_pendiente"):
             qs = qs.filter(saldo__gt=0).exclude(estatus=CuentaPorCobrar.EstatusCxC.CANCELADA)
         if _bool_param(vencidas, "vencidas"):
@@ -782,7 +797,7 @@ class FacturaViewSet(FinanzasBaseViewSet):
         if vendedor_id is not None:  # EC-1016
             qs = filtrar_por_vendedor(qs, vendedor_id)
         cliente_id = _cliente_param(qp)
-        estatus = (qp.get('estatus') or '').strip()
+        estatus = _estatus_param(qp, Factura)
         folio = (qp.get('folio') or '').strip()
         moneda = self.id_filtro("moneda")
         pedido = self.id_filtro("pedido")
@@ -790,7 +805,7 @@ class FacturaViewSet(FinanzasBaseViewSet):
         if cliente_id is not None:
             qs = qs.filter(cliente_id=cliente_id)
         if estatus:
-            qs = qs.filter(estatus=estatus)
+            qs = qs.filter(estatus__in=estatus)
         if folio:
             qs = qs.filter(folio__icontains=folio)
         if moneda:
@@ -1576,14 +1591,14 @@ class PolizaViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         if usuario_creacion_id is not None:
             qs = qs.filter(usuario_creacion_id=usuario_creacion_id)
         tipo = (qp.get("tipo") or "").strip()
-        estatus = (qp.get("estatus") or "").strip()
+        estatus = _estatus_param(qp, Poliza)
         folio = (qp.get("folio") or "").strip()
         sucursal = self.id_filtro("sucursal")
         centro_costo = self.id_filtro("centro_costo")
         if tipo:
             qs = qs.filter(tipo=tipo)
         if estatus:
-            qs = qs.filter(estatus=estatus)
+            qs = qs.filter(estatus__in=estatus)
         if folio:
             qs = qs.filter(folio__icontains=folio)
         if sucursal:
@@ -1796,7 +1811,7 @@ class FacturaProveedorViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         if responsable_id is not None:
             qs = filtrar_por_responsable(qs, responsable_id)
         proveedor = self.id_filtro("proveedor")
-        estatus = (qp.get("estatus") or "").strip()
+        estatus = _estatus_param(qp, FacturaProveedor)
         folio = (qp.get("folio") or "").strip()
         moneda = self.id_filtro("moneda")
         oc = self.id_filtro("oc")
@@ -1807,7 +1822,7 @@ class FacturaProveedorViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         if proveedor:
             qs = qs.filter(proveedor_id=proveedor)
         if estatus:
-            qs = qs.filter(estatus=estatus)
+            qs = qs.filter(estatus__in=estatus)
         if folio:
             qs = qs.filter(folio__icontains=folio)
         if moneda:
@@ -2182,7 +2197,7 @@ class CuentaPorPagarViewSet(FinanzasBaseViewSet):
                 "proveedor", "factura_proveedor__moneda", "factura_proveedor__oc__usuario", "cancelado_por",
             ).defer("factura_proveedor__pdf_adjunto")
         proveedor = self.id_filtro("proveedor")
-        estatus = (qp.get("estatus") or "").strip()
+        estatus = _estatus_param(qp, CuentaPorPagar)
         saldo_pendiente = qp.get("saldo_pendiente")
         vencidas = qp.get("vencidas")
         folio = (qp.get("folio") or "").strip()
@@ -2191,7 +2206,7 @@ class CuentaPorPagarViewSet(FinanzasBaseViewSet):
         if proveedor:
             qs = qs.filter(proveedor_id=proveedor)
         if estatus:
-            qs = qs.filter(estatus=estatus)
+            qs = qs.filter(estatus__in=estatus)
         if _bool_param(saldo_pendiente, "saldo_pendiente"):
             # Una CxP cancelada conserva su saldo: no es pendiente (#1521, como CxC).
             qs = qs.filter(saldo__gt=0).exclude(estatus=CuentaPorPagar.EstatusCxP.CANCELADA)
@@ -2402,7 +2417,7 @@ class CobroViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         qp = self.request.query_params
         cliente = self.id_filtro("cliente")
         metodo_pago = (qp.get("metodo_pago") or "").strip()
-        estatus = (qp.get("estatus") or "").strip()
+        estatus = _estatus_param(qp, Cobro)
         cuenta_bancaria = self.id_filtro("cuenta_bancaria")
         referencia = (qp.get("referencia_operacion") or qp.get("referencia") or "").strip()
         if cliente:
@@ -2410,7 +2425,7 @@ class CobroViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         if metodo_pago:
             qs = qs.filter(metodo_pago=metodo_pago)
         if estatus:
-            qs = qs.filter(estatus=estatus)
+            qs = qs.filter(estatus__in=estatus)
         if cuenta_bancaria:
             qs = qs.filter(cuenta_bancaria_id=cuenta_bancaria)
         # #1555: se validaban pero no filtraban. Sucursal del cobro (dentro del alcance
@@ -2692,7 +2707,7 @@ class PagoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
             )
         proveedor = self.id_filtro("proveedor")
         metodo_pago = (qp.get("metodo_pago") or "").strip()
-        estatus = (qp.get("estatus") or "").strip()
+        estatus = _estatus_param(qp, Pago)
         cuenta_bancaria = self.id_filtro("cuenta_bancaria")
         referencia = (qp.get("referencia_operacion") or qp.get("referencia") or "").strip()
         if proveedor:
@@ -2700,7 +2715,7 @@ class PagoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         if metodo_pago:
             qs = qs.filter(metodo_pago=metodo_pago)
         if estatus:
-            qs = qs.filter(estatus=estatus)
+            qs = qs.filter(estatus__in=estatus)
         if cuenta_bancaria:
             qs = qs.filter(cuenta_bancaria_id=cuenta_bancaria)
         if referencia:
@@ -2807,7 +2822,7 @@ class MovimientoBancarioViewSet(FinanzasBaseViewSet):
         qs = qs.filter(cuenta_bancaria__empresa=empresa).select_related("cuenta_bancaria", "cancelado_por")
         cuenta_bancaria = self.id_filtro("cuenta_bancaria")
         tipo_movimiento = (qp.get("tipo_movimiento") or "").strip()
-        estatus = (qp.get("estatus") or "").strip()
+        estatus = _estatus_param(qp, MovimientoBancario)
         origen = (qp.get("origen") or "").strip()
         concepto = (qp.get("concepto") or "").strip()
         referencia = (qp.get("referencia") or "").strip()
@@ -2818,7 +2833,7 @@ class MovimientoBancarioViewSet(FinanzasBaseViewSet):
         if tipo_movimiento:
             qs = qs.filter(tipo_movimiento=tipo_movimiento)
         if estatus:
-            qs = qs.filter(estatus=estatus)
+            qs = qs.filter(estatus__in=estatus)
         if origen:
             qs = qs.filter(origen=origen)
         if concepto:
@@ -2910,11 +2925,11 @@ class ConciliacionBancariaViewSet(FinanzasBaseViewSet):
             "cuenta_bancaria", "cancelado_por"
         )
         cuenta_bancaria = self.id_filtro("cuenta_bancaria")
-        estatus = (qp.get("estatus") or "").strip()
+        estatus = _estatus_param(qp, ConciliacionBancaria)
         if cuenta_bancaria:
             qs = qs.filter(cuenta_bancaria_id=cuenta_bancaria)
         if estatus:
-            qs = qs.filter(estatus=estatus)
+            qs = qs.filter(estatus__in=estatus)
         # #1581: una fecha del periodo en NULL es un extremo abierto; antes la comparación
         # con NULL sacaba la conciliación del listado en cuanto se filtraba por fechas.
         if fi:
@@ -3095,14 +3110,14 @@ class NotaCreditoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
                     ),
                 )
             )
-        estatus = (qp.get("estatus") or "").strip()
+        estatus = _estatus_param(qp, NotaCredito)
         folio = (qp.get("folio") or "").strip()
         factura = self.id_filtro("factura")
         motivo = (qp.get("motivo") or "").strip()
         if cliente_id is not None:
             qs = qs.filter(cliente_id=cliente_id)
         if estatus:
-            qs = qs.filter(estatus=estatus)
+            qs = qs.filter(estatus__in=estatus)
         if folio:
             qs = qs.filter(folio__icontains=folio)
         if factura:

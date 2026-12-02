@@ -5691,6 +5691,62 @@ class ConciliacionSaldoLibrosTests(FinanzasBase):
                 self.assertEqual(mb.estatus, antes)
 
 
+class EstatusDeListadosFinanzasTests(FinanzasBase):
+    """#1586, #1591, #1595: ``?estatus=`` de los listados de finanzas se valida contra el
+    catálogo del modelo (400 si no existe; antes 200 vacío) y admite varios separados por
+    coma, como OC y recepciones (EC-782)."""
+
+    BASE = "/api/v1/finanzas/"
+    LISTADOS = {
+        "cuentas-por-cobrar/": ("Pendiente", "Parcial", "Pagada", "Cancelada"),
+        "facturas/": ("Borrador", "Emitida", "Cancelada"),
+        "polizas/": ("Borrador", "Contabilizada", "Cancelada"),
+        "facturas-proveedor/": ("Borrador", "Registrada", "Cancelada"),
+        "cuentas-por-pagar/": ("Pendiente", "Parcial", "Pagada", "Cancelada"),
+        "cobros/": ("Borrador", "Aplicado", "Cancelado"),
+        "pagos/": ("Borrador", "Aplicado", "Cancelado"),
+        "movimientos-bancarios/": ("Pendiente", "Conciliado", "Cancelado"),
+        "conciliaciones-bancarias/": ("Borrador", "Cerrada", "Cancelada"),
+        "notas-credito/": ("Borrador", "Emitida", "Cancelada"),
+    }
+
+    def test_estatus_inexistente_es_400_en_cada_listado(self):
+        client = self._client(self.a["usuario"])
+        for ruta, validos in self.LISTADOS.items():
+            mensaje = f"Estatus inexistente. Usa {', '.join(validos)}."
+            for valor in ("Nope", validos[0].lower(), f"{validos[0]},Nope", ","):
+                with self.subTest(ruta=ruta, valor=valor):
+                    resp = client.get(f"{self.BASE}{ruta}", {"estatus": valor})
+                    self.assertEqual(resp.status_code, 400, resp.content[:300])
+                    self.assertEqual(resp.json(), {"estatus": mensaje})
+            for valor in ("", "  ", validos[0], ",".join(validos[:2]), f" {validos[0]} , {validos[1]} "):
+                with self.subTest(ruta=ruta, valor=valor):
+                    self.assertEqual(client.get(f"{self.BASE}{ruta}", {"estatus": valor}).status_code, 200)
+
+    def test_filtra_uno_o_varios_estatus(self):
+        empresa, cliente = self.a["empresa"], self.a["cliente"]
+
+        def cxc_con_estatus(estatus):
+            factura = Factura.objects.create(
+                empresa=empresa, sucursal=self.a["sucursal"], cliente=cliente, moneda=self.moneda)
+            return CuentaPorCobrar.objects.create(
+                empresa=empresa, cliente=cliente, factura=factura, total=Decimal("10.00"),
+                saldo=Decimal("10.00"), estatus=estatus)
+
+        cxc = {estatus: cxc_con_estatus(estatus) for estatus in ("Pendiente", "Parcial", "Pagada")}
+        client = self._client(self.a["usuario"])
+
+        def ids(valor):
+            resp = client.get(f"{self.BASE}cuentas-por-cobrar/", {"estatus": valor})
+            self.assertEqual(resp.status_code, 200, resp.content[:300])
+            filas = resp.data["results"] if isinstance(resp.data, dict) else resp.data
+            return {fila["id"] for fila in filas}
+
+        self.assertEqual(ids("Parcial"), {cxc["Parcial"].pk})
+        self.assertEqual(ids("Pendiente,Pagada"), {cxc["Pendiente"].pk, cxc["Pagada"].pk})
+        self.assertEqual(ids(""), set(c.pk for c in cxc.values()))
+
+
 class ConciliacionFiltroFechasTests(FinanzasBase):
     """#1580: fechas del filtro validadas (400); #1581: una fecha NULL del periodo es extremo abierto."""
 
