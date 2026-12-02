@@ -3795,6 +3795,12 @@ class TransferenciaPickingBackfillTests(TestCase):
         self.assertEqual(self._plan(), ({}, [tr.pk]))
 
     def test_mismo_folio_en_dos_sucursales_elige_la_de_la_tr(self):
+        # Dato legado: el backfill (0021) corrió antes de ``uq_picking_empresa_folio``
+        # (#1245, 0040), cuando dos sucursales podían repetir folio.
+        from django.db import connection
+
+        with connection.cursor() as cursor:
+            cursor.execute("ALTER TABLE picking DROP CONSTRAINT uq_picking_empresa_folio")
         tr = self._tr("Traspaso del picking PK-1", segundos=0, sucursal=self.sucursal2)
         self._picking("PK-1", segundos=1)
         propio = self._picking("PK-1", sucursal=self.sucursal2, segundos=1)
@@ -8894,3 +8900,88 @@ class LecturasRFIDOrdenDeConfirmacionTests(TransactionTestCase):
         espero, visible_antes, _, _ = self._carrera(self.lector_otra)
         self.assertFalse(espero)
         self.assertTrue(visible_antes)
+
+
+class FolioUnicoPorEmpresaTests(_SurtidoPorEmpacarTestCase):
+    """#1245: folio de picking y de TR único por empresa. Otra sucursal con la misma serie
+    ya no repite ``...-000001``: el generador salta los folios ocupados de la empresa."""
+
+    def _otra_sucursal_con_series(self):
+        from nucleo.models import SerieFolio
+
+        otra = Sucursal.objects.create(empresa=self.empresa, codigo="NTE", nombre="Norte")
+        for tipo, prefijo in (("Picking", "PK"), ("Transferencia", "TR")):
+            SerieFolio.objects.create(
+                empresa=self.empresa, sucursal=otra, tipo_documento=tipo, serie="A", prefijo=prefijo,
+            )
+        return otra
+
+    def test_otra_sucursal_con_la_misma_serie_no_repite_el_folio(self):
+        from wms.models import Picking, Transferencia
+        from wms.utils.folios import generate_folio
+
+        self.assertEqual(self.picking.folio, "PK-A-000001")
+        self.assertEqual(self.picking.transferencia.folio, "TR-A-000001")
+        otra = self._otra_sucursal_con_series()
+        with transaction.atomic():
+            self.assertEqual(generate_folio(self.empresa, otra, "Picking", unico_en=Picking), "PK-A-000002")
+            self.assertEqual(
+                generate_folio(self.empresa, otra, "Transferencia", unico_en=Transferencia), "TR-A-000002")
+        # Sin ``unico_en`` (packing), como antes.
+        from nucleo.models import SerieFolio
+
+        SerieFolio.objects.create(
+            empresa=self.empresa, sucursal=otra, tipo_documento="Packing", serie="A", prefijo="PA")
+        self.assertEqual(generate_folio(self.empresa, otra, "Packing"), "PA-A-000001")
+
+    def test_otra_empresa_puede_repetir_el_folio(self):
+        from nucleo.models import SerieFolio
+        from wms.models import Picking
+        from wms.utils.folios import generate_folio
+
+        ajena = _documentos_wms("245")
+        SerieFolio.objects.create(
+            empresa=ajena["empresa"], sucursal=ajena["sucursal"], tipo_documento="Picking", serie="A", prefijo="PK")
+        with transaction.atomic():
+            folio = generate_folio(ajena["empresa"], ajena["sucursal"], "Picking", unico_en=Picking)
+        # El ``PK-A-000001`` de esta empresa no le estorba a la otra.
+        self.assertEqual(folio, self.picking.folio)
+        Picking.objects.filter(pk=ajena["picking"].pk).update(folio=folio)
+
+    def test_la_base_rechaza_un_folio_repetido_en_la_empresa(self):
+        from wms.models import Picking, Transferencia
+
+        otro = Picking.objects.create(
+            folio="PK-OTRO", empresa=self.empresa, sucursal=self.sucursal, pedido=self.pedido,
+            operador=self.usuario, almacen=self.origen, usuario=self.usuario,
+        )
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            Picking.objects.filter(pk=otro.pk).update(folio=self.picking.folio)
+        tr = self.picking.transferencia
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            Transferencia.objects.create(
+                empresa=self.empresa, sucursal=self.sucursal, folio=tr.folio, usuario=self.usuario,
+                almacen_origen=self.origen, almacen_destino=self.destino,
+            )
+
+    def test_migracion_deja_los_folios_listos_para_la_restriccion(self):
+        import importlib
+
+        from django.apps import apps as global_apps
+        from django.db import connection
+        from wms.models import Picking
+
+        migracion = importlib.import_module("wms.migrations.0040_folio_unico_por_empresa")
+        with connection.cursor() as cursor:
+            cursor.execute("SET CONSTRAINTS ALL IMMEDIATE")
+            cursor.execute("ALTER TABLE picking DROP CONSTRAINT uq_picking_empresa_folio")
+        repetido = Picking.objects.create(
+            folio=self.picking.folio, empresa=self.empresa, sucursal=self.sucursal, pedido=self.pedido,
+            operador=self.usuario, almacen=self.origen, usuario=self.usuario,
+        )
+        migracion.folios_unicos_por_empresa(global_apps, None)
+        self.assertEqual(Picking.objects.get(pk=self.picking.pk).folio, "PK-A-000001")
+        self.assertEqual(Picking.objects.get(pk=repetido.pk).folio, f"PK-A-000001-{repetido.pk}")
+        with connection.cursor() as cursor:
+            cursor.execute("SET CONSTRAINTS ALL IMMEDIATE")
+            cursor.execute("ALTER TABLE picking ADD CONSTRAINT uq_picking_empresa_folio UNIQUE (empresa_id, folio)")

@@ -191,6 +191,11 @@ class Picking(CancelacionMixin):
                 name="picking_folio_upper_trgm",
             ),
         ]
+        # #1245: el folio identifica el picking dentro de su empresa (como cobros y
+        # pólizas); ``generate_folio(..., unico_en=Picking)`` salta los ocupados.
+        constraints = [
+            models.UniqueConstraint(fields=["empresa", "folio"], name="uq_picking_empresa_folio"),
+        ]
 
     def __str__(self):
         return self.folio
@@ -563,6 +568,10 @@ class Transferencia(CancelacionMixin):
         db_table = "transferencias"
         verbose_name = "Transferencia"
         verbose_name_plural = "Transferencias"
+        # #1245: único por empresa, como el picking.
+        constraints = [
+            models.UniqueConstraint(fields=["empresa", "folio"], name="uq_transferencia_empresa_folio"),
+        ]
 
     def __str__(self):
         return str(self.id)
