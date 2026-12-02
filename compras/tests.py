@@ -8433,3 +8433,89 @@ class OnboardingRecepcionesEC987Tests(TestCase):
             for n in range(3):
                 self._op(f"MAS-{vuelta}-{n}", 2, 3)
                 self._op_recibida(f"REC-{vuelta}-{n}")
+
+    # ── q con byte nulo (#1577) ───────────────────────────────────────
+    def test_q_con_byte_nulo_es_400(self):
+        for url in self.URLS:
+            for params in ({}, {"vista": "lista"}):
+                with self.subTest(url=url, **params):
+                    resp = self.client.get(url, {"q": "a\x00b", **params})
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(resp.json(), {"q": "No se permiten caracteres nulos."})
+
+    # ── una orden por id (#1578) ──────────────────────────────────────
+    def test_orden_produccion_id_trae_solo_esa_op_y_sus_sm(self):
+        otra, (renglon,) = self._op("OTRA-1578", 5)
+        sm_otra = self._sm("SM-OTRA-1578", (renglon, 2))
+        sm_propia = self._sm("SM-PROPIA-1578", (self.op_detalle, 1))
+        for url in self.URLS:
+            for op, sm in ((self.op, sm_propia), (otra, sm_otra)):
+                with self.subTest(url=url, op=op.folio_op):
+                    datos = self._get(url, orden_produccion_id=op.pk)
+                    self.assertEqual(self._ids(datos), [op.pk])
+                    self.assertTrue(datos["busqueda"]["ordenes_produccion"][0]["detalle"])
+                    self.assertEqual(self._ids(datos, "salidas_maquila"), [sm.pk])
+                    self.assertEqual(self._ids(datos, "ordenes_compra"), [])
+                    ligera = self._get(url, orden_produccion_id=op.pk, vista="lista")
+                    self.assertEqual(self._ids(ligera), [op.pk])
+                    self.assertNotIn("detalle", ligera["busqueda"]["ordenes_produccion"][0])
+                    self.assertEqual(ligera["busqueda"]["salidas_maquila"], [])
+
+    def test_orden_compra_id_no_trae_op_ni_sm(self):
+        self._sm("SM-1578", (self.op_detalle, 1))
+        for url in self.URLS:
+            with self.subTest(url=url):
+                datos = self._get(url, orden_compra_id=self.oc.pk)
+                self.assertEqual(self._ids(datos, "ordenes_compra"), [self.oc.pk])
+                self.assertTrue(datos["busqueda"]["ordenes_compra"][0]["detalle"])
+                for lista in ("ordenes_produccion", "salidas_maquila"):
+                    self.assertEqual(datos["busqueda"][lista], [])
+                    self.assertIs(datos["busqueda"][f"{lista}_truncado"], False)
+                # Los dos: cada uno acota su lista.
+                ambos = self._get(url, orden_compra_id=self.oc.pk, orden_produccion_id=self.op.pk)
+                self.assertEqual(
+                    (self._ids(ambos, "ordenes_compra"), self._ids(ambos), len(ambos["busqueda"]["salidas_maquila"])),
+                    ([self.oc.pk], [self.op.pk], 1),
+                )
+
+    def test_orden_por_id_respeta_lo_recibible_y_el_alcance(self):
+        recibida = self._op_recibida("RECIBIDA-1578")
+        otra = Empresa.objects.create(codigo="ec1578-o", razon_social="Otra 1578 SA")
+        ajeno = Usuario.objects.create(
+            username="ec1578-y", email="ec1578-y@ec1578.test", empresa=otra, is_superuser=True,
+        )
+        for url in self.URLS:
+            with self.subTest(url=url, caso="sin nada por recibir"):
+                self.assertEqual(self._ids(self._get(url, orden_produccion_id=recibida.pk)), [])
+            with self.subTest(url=url, caso="no existe"):
+                self.assertEqual(self._ids(self._get(url, orden_produccion_id=999999999)), [])
+            with self.subTest(url=url, caso="otra empresa"):
+                self.client.force_authenticate(user=ajeno)
+                datos = self._get(url, orden_produccion_id=self.op.pk, orden_compra_id=self.oc.pk)
+                self.assertEqual((self._ids(datos), self._ids(datos, "ordenes_compra")), ([], []))
+                self.client.force_authenticate(user=self.usuario)
+
+    def test_orden_por_id_invalido_es_400(self):
+        for url in self.URLS:
+            for nombre in ("orden_compra_id", "orden_produccion_id"):
+                for valor in ("x", "1.5", "0", "-1"):
+                    with self.subTest(url=url, nombre=nombre, valor=valor):
+                        resp = self.client.get(url, {nombre: valor})
+                        self.assertEqual(resp.status_code, 400, resp.content)
+                        self.assertEqual(list(resp.json()), [nombre])
+                with self.subTest(url=url, nombre=nombre, caso="vacío"):
+                    self.assertEqual(self._get(url, **{nombre: ""}), self._get(url))
+
+    def test_consultas_con_orden_por_id(self):
+        def consultas(url, **params):
+            self.client.force_authenticate(user=Usuario.objects.get(pk=self.usuario.pk))
+            with CaptureQueriesContext(connection) as ctx:
+                self._get(url, **params)
+            return len(ctx)
+
+        self._sm("SM-1578", (self.op_detalle, 1))
+        for url in self.URLS:
+            with self.subTest(url=url):
+                completa = consultas(url)
+                self.assertLess(consultas(url, orden_compra_id=self.oc.pk), completa)
+                self.assertLessEqual(consultas(url, orden_produccion_id=self.op.pk), completa)
