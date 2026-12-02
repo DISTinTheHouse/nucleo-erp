@@ -370,6 +370,27 @@ class Recepcion(models.Model):
     def __str__(self):
         return str(self.id)
 
+class RecepcionFactura(models.Model):
+    """Folio de factura del proveedor de una recepción: una entrega puede venir en
+    varias facturas. Solo el folio; la factura en CxP se sigue capturando en finanzas.
+    ``Recepcion.factura_referencia`` conserva el primero (compatibilidad y búsqueda)."""
+
+    recepcion = models.ForeignKey(Recepcion, on_delete=models.CASCADE, related_name="facturas")
+    folio = models.CharField(max_length=50)
+
+    class Meta:
+        db_table = "recepcion_facturas"
+        verbose_name = "Factura de recepción"
+        verbose_name_plural = "Facturas de recepción"
+        ordering = ["id"]
+        constraints = [
+            models.UniqueConstraint(fields=["recepcion", "folio"], name="recepcion_factura_folio_unico"),
+        ]
+
+    def __str__(self):
+        return f"{self.recepcion_id}: {self.folio}"
+
+
 class RecepcionDetalle(models.Model):
     recepcion = models.ForeignKey(Recepcion, on_delete=models.CASCADE)
     orden_compra_detalle = models.ForeignKey(OrdenCompraDetalle, on_delete=models.CASCADE, null=True, blank=True)
