@@ -767,8 +767,8 @@ class RecepcionOnboardingSerializer(serializers.Serializer):
     def validate_detalle(self, detalle):
         # EC-894: sin renglones, o con uno en cantidad <= 0, no hay recepción.
         # Se valida aquí, antes de consumir folio, crear la recepción o cambiar
-        # el estatus de la OC/OP. El error va plano (``{"detalle": ["..."]}``)
-        # y numera el renglón desde 1, igual que los demás de la vista.
+        # el estatus de la OC/OP. Sin renglones el error es del campo
+        # (``{"detalle": ["..."]}``); el de un renglón, por su índice (#1590).
         # Excepción: una SM de OB/OR sin renglones recibe todo lo pendiente;
         # la vista lo distingue y la de OP sigue exigiéndolos.
         if not detalle and not (self.initial_data.get("recepcion") or {}).get("salida_maquila"):
@@ -779,9 +779,11 @@ class RecepcionOnboardingSerializer(serializers.Serializer):
             if item["cantidad_recibida"] <= 0:
                 origen = item.get("orden_compra_detalle") and f"orden_compra_detalle {item['orden_compra_detalle']}" or (
                     item.get("orden_produccion_detalle") and f"orden_produccion_detalle {item['orden_produccion_detalle']}")
-                raise serializers.ValidationError(  # #1188: con referencia estable
+                # #1590: con la forma de DRF 3.18 (``{"<idx>": {"cantidad_recibida": [...]}}``);
+                # el mensaje conserva la referencia estable (#1188).
+                raise serializers.ValidationError({idx: {"cantidad_recibida": [
                     f"El renglón #{idx + 1}{f' ({origen})' if origen else ''} debe tener cantidad_recibida > 0."
-                )
+                ]}})
         return detalle
 
 

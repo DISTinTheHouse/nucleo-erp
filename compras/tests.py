@@ -547,10 +547,18 @@ class RecepcionOnboardingRenglonesTests(TestCase):
         self.assertEqual(resp.status_code, 400, resp.content)
         body = resp.json()
         self.assertEqual(body, cuerpo)
-        # El frontend (useCreateReceipt.ts) toma ``Object.values(body).flat()[0]``
-        # como mensaje: tiene que salir un string, nunca un dict anidado.
-        primero = [m for v in body.values() for m in (v if isinstance(v, list) else [v])][0]
-        self.assertIsInstance(primero, str)
+
+        # #1590: forma de DRF 3.18. Los errores de un renglón van por su índice
+        # (``{"detalle": {"<i>": {"<campo>": [...]}}}``) y todo mensaje es una lista de strings.
+        def hojas(valor):
+            if isinstance(valor, dict):
+                for v in valor.values():
+                    yield from hojas(v)
+            else:
+                yield valor
+
+        for hoja in hojas(body):
+            self.assertTrue(isinstance(hoja, list) and all(isinstance(m, str) for m in hoja), body)
         self.assertEqual(self._huella(), antes)
 
     # --- detalle vacío ----------------------------------------------------------
@@ -567,7 +575,8 @@ class RecepcionOnboardingRenglonesTests(TestCase):
             for cantidad in ("0", "-1", "0.0000"):
                 with self.subTest(origen=origen, cantidad=cantidad):
                     self._assert_400_sin_escrituras(
-                        origen, [self._renglon(origen, cantidad)], {"detalle": [self._msg_cantidad(origen, 1)]},
+                        origen, [self._renglon(origen, cantidad)],
+                        {"detalle": {"0": {"cantidad_recibida": [self._msg_cantidad(origen, 1)]}}},
                     )
 
     def test_segundo_renglon_en_cero_es_400_sin_escrituras(self):
@@ -576,7 +585,7 @@ class RecepcionOnboardingRenglonesTests(TestCase):
                 self._assert_400_sin_escrituras(
                     origen,
                     [self._renglon(origen, "1"), self._renglon(origen, "0", segundo=True)],
-                    {"detalle": [self._msg_cantidad(origen, 2)]},
+                    {"detalle": {"1": {"cantidad_recibida": [self._msg_cantidad(origen, 2)]}}},
                 )
 
     def test_cantidad_minima_representable_se_acepta(self):
@@ -591,7 +600,8 @@ class RecepcionOnboardingRenglonesTests(TestCase):
         for origen, cantidad in casos.items():
             with self.subTest(origen=origen):
                 self._assert_400_sin_escrituras(
-                    origen, [self._renglon(origen, cantidad)], {"detalle": [self._msg_excede(origen, 1)]},
+                    origen, [self._renglon(origen, cantidad)],
+                    {"detalle": {"0": {"cantidad_recibida": [self._msg_excede(origen, 1)]}}},
                 )
 
     def test_segundo_renglon_excede_lo_pendiente_es_400_sin_escrituras(self):
@@ -603,7 +613,7 @@ class RecepcionOnboardingRenglonesTests(TestCase):
                 self._assert_400_sin_escrituras(
                     origen,
                     [self._renglon(origen, "1"), self._renglon(origen, cantidad, segundo=True)],
-                    {"detalle": [self._msg_excede(origen, 2)]},
+                    {"detalle": {"1": {"cantidad_recibida": [self._msg_excede(origen, 2)]}}},
                 )
 
     # --- regresión: recepción válida ----------------------------------------------

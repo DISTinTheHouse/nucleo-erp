@@ -25,6 +25,7 @@ from seguridad.role_identity import (
 )
 
 from nucleo.kpis import TOPE_DRILL_DOWN, entero_param, rango_fechas, validar_parametros
+from nucleo.errores import errores_por_renglon
 from nucleo.listados import nombre_para_mostrar_usuario
 from nucleo.permisos import (
     CODIGOS_PRODUCCION_CM,
@@ -3735,8 +3736,10 @@ class PreOrdenProduccionViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin
         if fecha and fecha < timezone.localdate():
             errores["fecha_compromiso"] = "La fecha compromiso no puede ser pasada."
         lineas_in = d.get("lineas") or d.get("tallas") or []
+        # La llave del error es la que mandó el cliente (``tallas`` es alias de ``lineas``).
+        campo_lineas = "tallas" if not d.get("lineas") and d.get("tallas") else "lineas"
         if not isinstance(lineas_in, list) or not lineas_in:
-            errores["lineas"] = "Indica al menos un SKU."
+            errores[campo_lineas] = ["Indica al menos un SKU."]
         if errores:
             raise ValidationError(errores)
         variantes, errs = self._resolver_variantes(empresa, lineas_in)
@@ -3774,7 +3777,8 @@ class PreOrdenProduccionViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin
             if not errs[i]:
                 lineas.append((v, cant, tipo))
         if any(errs):
-            raise ValidationError({"lineas": errs})
+            # #1590: solo los renglones con error, por su índice, como DRF 3.18.
+            raise ValidationError({campo_lineas: errores_por_renglon(errs)})
         pedidos = []
         pedidos_in = d.get("pedidos") or []
         if pedidos_in:
