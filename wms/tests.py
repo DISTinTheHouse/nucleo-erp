@@ -3500,10 +3500,34 @@ class SurtidoPedidosPestanasEC988Tests(TestCase):
                 sucursales = [nombre[x["sucursal_id"]] for x in self._lista(ordering=orden, **params)["results"]]
                 self.assertEqual(sucursales, sorted(sucursales, reverse=al_reves), (params, orden))
                 self.assertEqual(len(set(sucursales)), 2, (params, orden))
-        # Fuera de la lista (una cifra anotada): se ignora, queda ``-id``.
-        ids = self._ids(estatus="todos", ordering="pedidas")
+        # Fuera de la lista: se ignora, queda ``-id``.
+        ids = self._ids(estatus="todos", ordering="salidas_manuales")
         self.assertEqual(ids, sorted(ids, reverse=True))
         self.assertEqual(self._ids(estatus="todos"), sorted(ids, reverse=True))
+
+    def test_ordering_por_cifras_de_avance_y_porcentajes(self):
+        """#1486: ascendente y descendente, en las dos pestañas, con desempate por ``id`` y
+        el mismo valor que trae cada fila (los ``pct_*`` en SQL coinciden con la respuesta)."""
+        for params in ({"estatus": "todos"}, {"por_surtir": 1}, {"estatus": "todos", "completo": 1}):
+            for campo in ("pedidas", "surtidas", "comprometidas", "empacadas", "despachadas",
+                          "pct_surtido", "pct_empacado", "pct_despachado"):
+                for signo in ("", "-"):
+                    with self.subTest(params=params, ordering=f"{signo}{campo}"):
+                        filas = self._lista(ordering=f"{signo}{campo}", **params)["results"]
+                        claves = [(Decimal(str(f[campo])), f["id"]) for f in filas]
+                        self.assertEqual(claves, sorted(claves, reverse=bool(signo)))
+        # Con valores distintos de verdad: despachado 100 %, en proceso 50 % surtido.
+        ids = self._ids(estatus="todos", ordering="-pct_despachado")
+        self.assertEqual(ids[0], self.despachado.pk)
+        ids = self._ids(por_surtir=1, ordering="-pct_surtido")
+        self.assertEqual(ids[0], self.en_proceso.pk)
+
+    def test_ordering_por_cifras_no_agrega_consultas(self):
+        for params in ({"estatus": "todos"}, {"por_surtir": 1}):
+            esperadas = 2 if "estatus" in params else 4
+            for ordering in ("-pct_despachado", "comprometidas", "-sucursal__nombre"):
+                with self.assertNumQueries(esperadas, msg=f"{params} {ordering}"):
+                    self.api.get(SURTIDO_URL, {**params, "ordering": ordering, "page_size": 50})
 
     # --- filtros/ y resumen/ --------------------------------------------------
 

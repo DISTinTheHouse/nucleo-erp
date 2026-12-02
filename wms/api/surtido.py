@@ -33,7 +33,8 @@ EC-988 (pestañas "Por surtir" y "Surtidos" de Pedidos WMS en modo servidor):
 - ``?completo=1``: surtido completo, ``pedidas > 0`` y ``comprometidas = 0``.
 - ``?destino=`` (alguna programación a ese destino), ``?etapa=`` (la de
   ``_etapa``, en SQL), uno o varios separados por coma; ``?cliente=<id>``.
-- ``?ordering=`` sobre ``CAMPOS_ORDEN`` (desempate por ``id``); sin él, ``-id``.
+- ``?ordering=`` sobre ``CAMPOS_ORDEN`` (desempate por ``id``); sin él, ``-id``. Desde
+  #1486 incluye ``sucursal__nombre``, las cifras de avance y los ``pct_*``.
 - ``filtros/``: clientes y sucursales del conjunto (``estatus``, ``por_surtir``,
   ``completo``, ``pendientes``), sin los demás filtros.
 - ``resumen/``: ``por_surtir`` y ``surtidos`` (los números de las pestañas), sin
@@ -46,7 +47,7 @@ from collections import defaultdict
 from django.db.models import (
     BooleanField, Case, CharField, Count, DecimalField, Exists, F, OuterRef, Q, Subquery, Sum, Value, When,
 )
-from django.db.models.functions import Cast, Coalesce, Greatest
+from django.db.models.functions import Cast, Coalesce, Greatest, Round
 from django.db.models.lookups import Exact, GreaterThan
 from django.utils import timezone
 from drf_spectacular.types import OpenApiTypes
@@ -59,7 +60,7 @@ from rest_framework.response import Response
 from rest_framework.viewsets import GenericViewSet
 
 from inventarios.models import MovimientoInventarioDetalle
-from nucleo.listados import OrdenamientoNullsAlFinal
+from nucleo.listados import OrdenamientoPorColumnas
 from ventas.models import Pedido, PedidoDetalleTalla
 from wms.api.pickings_listado import _valores_param
 from wms.models import DespachoDetalle, Picking, PickingDetalle, PackingDetalle
@@ -249,9 +250,37 @@ def completo_sql(pedidas, comprometidas):
 
 DESTINOS = tuple(Picking.ProgramacionDestino.values)
 
-# ``?ordering=``: columnas simples del pedido, nunca cifras anotadas (EC-988).
-# ``sucursal__nombre`` (#1486) es un JOIN por FK, en las dos pestañas.
-CAMPOS_ORDEN = ("id", "folio", "cliente_nombre", "created_at", "fecha_confirmacion", "sucursal__nombre")
+def _pct_sql(campo):
+    """``_pct`` en SQL (#1486): ``campo`` como % de ``pedidas`` con 2 decimales; 0 si no
+    hay nada pedido, igual que la respuesta."""
+    return Case(
+        When(pedidas__gt=0, then=Round(F(campo) * Value(Decimal("100")) / F("pedidas"), 2)),
+        default=CERO,
+        output_field=NUM,
+    )
+
+
+# ``?ordering=`` (EC-988): columnas del pedido y, desde #1486, ``sucursal__nombre`` (JOIN
+# por FK, en las dos pestañas), las cifras de avance (ya anotadas por ``anotar_avance``)
+# y los porcentajes, que se anotan solo cuando el orden los pide. Ordenar por una cifra
+# evalúa sus subconsultas en todo el conjunto filtrado, no solo en la página.
+CAMPOS_AVANCE = ("pedidas", "surtidas", "comprometidas", "empacadas", "despachadas")
+PCT_SQL = {
+    "pct_surtido": _pct_sql("surtidas"),
+    "pct_empacado": _pct_sql("empacadas"),
+    "pct_despachado": _pct_sql("despachadas"),
+}
+CAMPOS_ORDEN = (
+    "id", "folio", "cliente_nombre", "created_at", "fecha_confirmacion", "sucursal__nombre",
+    *CAMPOS_AVANCE, *PCT_SQL,
+)
+
+
+class OrdenamientoSurtido(OrdenamientoPorColumnas):
+    """Lista blanca de ``CAMPOS_ORDEN``, ``NULLS LAST`` y desempate por ``id``; anota los
+    ``pct_*`` solo si se piden (#1486)."""
+
+    anotaciones = PCT_SQL
 
 _CAMPOS_FILA = ("id", "folio", "cliente_nombre", "sucursal_id", "estatus", "fecha_confirmacion",
                 "created_at", "empresa_id")
@@ -421,7 +450,7 @@ class SurtidoPedidoViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, Gen
     pagination_class = _Pagina
     # Sólo ``?ordering=`` con lista blanca (EC-988); los NULL (folio, fecha de
     # confirmación) al final. Sin él, el orden de ``get_queryset`` (``-id``).
-    filter_backends = [OrdenamientoNullsAlFinal]
+    filter_backends = [OrdenamientoSurtido]
     ordering_fields = list(CAMPOS_ORDEN)
 
     def _por_surtir(self):
