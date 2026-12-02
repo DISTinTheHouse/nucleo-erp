@@ -79,13 +79,18 @@ def pedido_de_la_factura(factura):
     return pedido
 
 
-def q_factura_del_pedido(prefijo=""):
+def q_factura_del_pedido(prefijo="", *, empresa_id=None):
     """``Q`` de la regla de ``pedido_de_la_factura`` para filtrar querysets: la
     factura es de su pedido solo si comparten empresa (#1203). ``prefijo`` es la
     ruta hasta la factura (``""`` sobre ``Factura``, ``"factura__"`` sobre
     ``FacturaDetalle``/``CuentaPorCobrar``). Única definición de la regla en
-    consultas (EC-916): ``facturas_del_pedido`` y la trazabilidad la usan."""
-    return Q(**{f"{prefijo}empresa_id": F(f"{prefijo}pedido__empresa_id")})
+    consultas (EC-916): ``facturas_del_pedido`` y la trazabilidad la usan.
+
+    ``empresa_id`` (#1258): la del pedido, cuando quien llama ya filtra por ese
+    pedido y la conoce. Se compara con el valor en lugar de un JOIN a ``pedidos``:
+    mismo resultado y menos tiempo de planificación."""
+    empresa = F(f"{prefijo}pedido__empresa_id") if empresa_id is None else empresa_id
+    return Q(**{f"{prefijo}empresa_id": empresa})
 
 
 def facturas_del_pedido(pedido):
@@ -95,7 +100,7 @@ def facturas_del_pedido(pedido):
     suya. Sin filtros de ``activo`` ni de estatus: eso lo decide quien llama."""
     from finanzas.models import Factura
 
-    return Factura.objects.filter(q_factura_del_pedido(), pedido_id=pedido.pk)
+    return Factura.objects.filter(q_factura_del_pedido(empresa_id=pedido.empresa_id), pedido_id=pedido.pk)
 
 
 def receptor_fiscal(pedido, cliente):
