@@ -8,13 +8,14 @@ suelto no cambia nada.
 
 from decimal import Decimal
 
-from django.db.models import Count, DecimalField, IntegerField, OuterRef, Subquery, Sum, Value
-from django.db.models.functions import Coalesce
+from django.contrib.postgres.aggregates import JSONBAgg
+from django.db.models import Count, DecimalField, IntegerField, JSONField, OuterRef, Subquery, Sum, Value
+from django.db.models.functions import Coalesce, JSONObject
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter
 
 from nucleo.listados import BusquedaSoloListadoFilter, OrdenamientoPorColumnas, nombre_para_mostrar_sql
-from wms.models import Estado, Packing, PackingDetalle
+from wms.models import Despacho, Estado, Packing, PackingDetalle
 
 ACCION_KPIS = "kpis"
 
@@ -80,6 +81,21 @@ def _por_packing(renglones, expr, output_field):
     )
 
 
+def _despachos_activos():
+    """``[{id, guia, guias}]`` de los despachos activos del packing, en la misma
+    consulta del listado (las guías por caja, anidadas con su propia subconsulta)."""
+    from wms.api.despachos_listado import GUIAS
+
+    return Subquery(
+        Despacho.objects.filter(packing=OuterRef("pk"), estado=Despacho.Estado.ACTIVO)
+        .annotate(guias_json=Coalesce(GUIAS, Value([], output_field=JSONField())))
+        .values("packing")
+        .annotate(j=JSONBAgg(JSONObject(id="id", guia="guia", guias="guias_json"), order_by="id"))
+        .values("j")[:1],
+        output_field=JSONField(),
+    )
+
+
 def ligero(qs):
     """Consulta de ``?vista=lista``: sin precargas del detalle, sólo las columnas que lee
     ``PackingListSerializer`` y ``piezas`` (Σ ``cantidad_empacada`` de todos los
@@ -99,7 +115,7 @@ def ligero(qs):
         .annotate(piezas=_por_packing(
             PackingDetalle.objects.all(), Sum("cantidad_empacada"),
             DecimalField(max_digits=18, decimal_places=4),
-        ))
+        ), despachos_json=_despachos_activos())
     )
 
 

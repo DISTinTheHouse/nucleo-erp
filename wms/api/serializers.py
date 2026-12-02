@@ -778,11 +778,18 @@ class PackingListSerializer(PackingSerializer):
     ``packings_listado.ligero``."""
 
     piezas = serializers.DecimalField(max_digits=18, decimal_places=4, read_only=True, coerce_to_string=False)
+    despachos = serializers.SerializerMethodField()
+
+    @extend_schema_field({"type": "array", "items": {"type": "object", "properties": {
+        "id": {"type": "integer"}, "guia": {"type": "string"}, "guias": {"type": "array"}}}})
+    def get_despachos(self, obj):
+        """Envíos activos del embarque, anotados por ``packings_listado.ligero``."""
+        return getattr(obj, "despachos_json", None) or []
 
     class Meta(PackingSerializer.Meta):
         fields = [
             "id", "folio", "picking_folio", "pedido", "pedido_folio", "pedido_vinculado", "estado",
-            "numero_cajas", "peso_total", "piezas", "operador_nombre", "created_at",
+            "numero_cajas", "peso_total", "piezas", "operador_nombre", "created_at", "despachos",
         ]
 
 

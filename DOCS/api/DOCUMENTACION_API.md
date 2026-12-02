@@ -6582,6 +6582,17 @@ GET /api/v1/wms/surtido-pedidos/?estatus=todos&completo=1&etapa=DESPACHADO
 
 ## 📦 WMS - Packing
 
+### Estado del embarque (packing) según el envío
+
+- **Al crear el packing:** `PENDIENTE`.
+- **Al registrar un envío** (`POST /wms/despachos/`):
+  - `ENVIADO_PARCIAL` si quedan renglones vivos sin enviar.
+  - `ENVIADO` si ya salieron todos.
+- **Al cancelar un envío:** el estado se recalcula con lo que siga en despachos activos; si ya no queda nada enviado, vuelve a `PENDIENTE`.
+- **Packing cancelado:** no cambia.
+- **Embarques existentes:** la migración `wms 0042` los recalcula con la misma regla.
+- **`GET /wms/packings/?vista=lista`:** cada fila trae `despachos: [{id, guia, guias: [{caja, caja_numero, guia}]}]` con los envíos activos, ordenados por id (`[]` si no hay). Va en la misma consulta. El despacho no tiene folio propio, así que se identifica por `id`.
+
 ### 1) Onboarding de Packing
 
 - **Endpoint**: `GET /api/v1/wms/packings/onboarding/`

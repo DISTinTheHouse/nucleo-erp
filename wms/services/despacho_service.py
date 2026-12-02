@@ -2,7 +2,7 @@ from collections import defaultdict
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import Exists, OuterRef, Sum
+from django.db.models import Count, Exists, OuterRef, Q, Sum
 from rest_framework.exceptions import ValidationError
 
 from logistica.models import Envio
@@ -26,6 +26,30 @@ PACKING_DETALLE_NO_MUESTRA_Q = linea_no_muestra_q("picking_detalle__pedido_detal
 def _piezas(cantidad):
     """``Decimal`` de piezas sin ceros de relleno (``188.0000`` -> ``188``)."""
     return f"{cantidad.normalize():f}"
+
+
+def actualizar_estado_envio(packing):
+    """Estado del packing según lo enviado: sus renglones vivos en despachos activos.
+    Todos → ENVIADO; algunos → ENVIADO_PARCIAL; ninguno → PENDIENTE. Un packing
+    cancelado no se toca. Una consulta de conteo y, si cambia, un ``UPDATE``."""
+    if packing.estado == Packing.EstadoPacking.CANCELADO:
+        return
+    enviado = DespachoDetalle.objects.filter(
+        packing_detalle=OuterRef("pk"), despacho__estado=Despacho.Estado.ACTIVO
+    )
+    cuenta = (
+        PackingDetalle.objects.filter(packing_id=packing.pk).exclude(estado="CANCELADO")
+        .aggregate(vivos=Count("id"), enviados=Count("id", filter=Q(Exists(enviado))))
+    )
+    if cuenta["enviados"] == 0:
+        nuevo = Packing.EstadoPacking.PENDIENTE
+    elif cuenta["enviados"] == cuenta["vivos"]:
+        nuevo = Packing.EstadoPacking.ENVIADO
+    else:
+        nuevo = Packing.EstadoPacking.ENVIADO_PARCIAL
+    if packing.estado != nuevo:
+        packing.estado = nuevo
+        Packing.objects.filter(pk=packing.pk).update(estado=nuevo)
 
 
 class DespachoService:
@@ -451,6 +475,7 @@ class DespachoService:
                 [DespachoGuia(despacho=despacho, caja_id=g["caja"], guia=g["guia"]) for g in guias]
             )
         DespachoService._registrar_salida(despacho, packing, resolved_rows, user)
+        actualizar_estado_envio(packing)
         return despacho
 
     @staticmethod

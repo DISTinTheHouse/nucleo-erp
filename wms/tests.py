@@ -7058,7 +7058,7 @@ class PackingsListadoEC986Tests(_ListadoWmsEC986Mixin, TestCase):
     URL = "/api/v1/wms/packings/"
     CAMPOS = [
         "id", "folio", "picking_folio", "pedido", "pedido_folio", "pedido_vinculado", "estado",
-        "numero_cajas", "peso_total", "piezas", "operador_nombre", "created_at",
+        "numero_cajas", "peso_total", "piezas", "operador_nombre", "created_at", "despachos",
     ]
     # La fila completa y el detalle, en su orden: el contrato sin ``vista``.
     CAMPOS_COMPLETOS = [
@@ -7145,6 +7145,7 @@ class PackingsListadoEC986Tests(_ListadoWmsEC986Mixin, TestCase):
             piezas = sum((Decimal(x["cantidad_empacada"]) for x in completa["packing_detalle"]), Decimal("0"))
             # También las de un packing cancelado, como la exportación del front.
             self.assertEqual(Decimal(str(fila.pop("piezas"))), piezas)
+            fila.pop("despachos")  # solo en la fila ligera (envíos activos con sus guías)
             self.assertEqual(fila, {campo: completa[campo] for campo in fila})
 
     def test_el_detalle_ignora_los_parametros_del_listado(self):
@@ -9163,3 +9164,48 @@ class DespachoPaqueteriaOtraYGuiasPorCajaTests(_SurtidoPorEmpacarTestCase):
         resp = self._alta(guia="G-UNA")
         self.assertEqual(resp.status_code, 201, resp.content)
         self.assertEqual((resp.json()["guia"], resp.json()["guias"]), ("G-UNA", []))
+
+
+class PackingEstadoPorEnvioTests(DespachoPaqueteriaOtraYGuiasPorCajaTests):
+    """El estado del embarque lo mueve el envío: PENDIENTE → ENVIADO_PARCIAL → ENVIADO,
+    y al cancelar regresa según lo que siga enviado. El listado trae ``despachos``."""
+
+    def _estado(self):
+        from wms.models import Packing
+        return Packing.objects.get(pk=self.packing["id"]).estado
+
+    def _enviar(self, detalle, guia):
+        resp = self.api.post(self.URL, {
+            "packing": self.packing["id"], "tipo_envio": "PAQUETERIA", "paqueteria": "ESTAFETA", "guia": guia,
+            "despacho_detalle": [{"packing_detalle": detalle["id"]}]}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        return resp.json()["id"]
+
+    def _cancelar(self, pk):
+        resp = self.api.post(f"{self.URL}{pk}/cancelar/", {"motivo": "Prueba de cancelación"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+
+    def test_estado_sigue_al_envio(self):
+        self.assertEqual(self._estado(), "PENDIENTE")
+        uno, dos = self.packing["packing_detalle"]
+        primero = self._enviar(uno, "G-1")
+        self.assertEqual(self._estado(), "ENVIADO_PARCIAL")
+        segundo = self._enviar(dos, "G-2")
+        self.assertEqual(self._estado(), "ENVIADO")
+        fila = self.api.get("/api/v1/wms/packings/?vista=lista").json()[0]
+        self.assertEqual(fila["estado"], "ENVIADO")
+        self.assertEqual(fila["despachos"], [{"id": primero, "guia": "G-1", "guias": []},
+                                             {"id": segundo, "guia": "G-2", "guias": []}])
+        self._cancelar(segundo)
+        self.assertEqual(self._estado(), "ENVIADO_PARCIAL")
+        self._cancelar(primero)
+        self.assertEqual(self._estado(), "PENDIENTE")
+        self.assertEqual(self.api.get("/api/v1/wms/packings/?vista=lista").json()[0]["despachos"], [])
+
+    def test_despachos_con_guias_por_caja(self):
+        resp = self._alta(guias=[{"caja": self.caja1.pk, "guia": "G-A"}, {"caja": self.caja2.pk, "guia": "G-B"}])
+        self.assertEqual(resp.status_code, 201, resp.content)
+        fila = self.api.get("/api/v1/wms/packings/?vista=lista").json()[0]
+        self.assertEqual(fila["despachos"][0]["guias"], [
+            {"caja": self.caja1.pk, "caja_numero": 1, "guia": "G-A"},
+            {"caja": self.caja2.pk, "caja_numero": 2, "guia": "G-B"}])
