@@ -14734,7 +14734,8 @@ class ResponsableProveedorEC1014Tests(RelacionesEnListadosBase):
 class PolizaOrigenEC1014Tests(RelacionesEnListadosBase):
     """``origen_folio`` y ``usuario_creacion_nombre`` en pólizas."""
 
-    NUEVOS = {"usuario_creacion_nombre", "origen_folio"}
+    # #1575: ``sucursal_nombre``/``sucursal_codigo``, de solo lectura como los otros dos.
+    NUEVOS = {"usuario_creacion_nombre", "origen_folio", "sucursal_nombre", "sucursal_codigo"}
     TABLAS = {
         "Factura": "facturas", "FacturaProveedor": "facturas_proveedor", "NotaCredito": "notas_creditos",
         "Cobro": "cobros", "Pago": "pagos", "MovimientoBancario": "movimientos_bancarios",
@@ -14877,7 +14878,8 @@ class PolizaOrigenEC1014Tests(RelacionesEnListadosBase):
         self.assertEqual(set(self._fila(POLIZAS_URL, poliza.pk)), base | self.NUEVOS)
         self.assertEqual(set(self.client_a.get(url).data), base | self.NUEVOS)
         resp = self.client_a.patch(
-            url, {"concepto": "ok", "origen_folio": "x", "usuario_creacion_nombre": "x"}, format="json")
+            url, {"concepto": "ok", "origen_folio": "x", "usuario_creacion_nombre": "x", "sucursal_nombre": "x"},
+            format="json")
         self.assertEqual(resp.status_code, 200, resp.data)
         self.assertEqual(set(resp.data), base)
         self._assert_origen(poliza, "F-300")
