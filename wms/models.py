@@ -403,6 +403,8 @@ class Despacho(CancelacionMixin):
     # Obligatorio en el alta (serializer); nulo en despachos anteriores.
     tipo_envio = models.CharField(max_length=12, choices=TipoEnvio.choices, null=True, blank=True)
     paqueteria = models.CharField(max_length=15, choices=Paqueteria.choices, blank=True, default="")
+    # Nombre real cuando ``paqueteria`` es OTRA (p. ej. "Tres Guerras"); vacío en las demás.
+    paqueteria_otra = models.CharField(max_length=60, blank=True, default="")
     chofer = models.ForeignKey(
         "hr.Empleado", on_delete=models.PROTECT, related_name="despachos", null=True, blank=True
     )
@@ -436,6 +438,26 @@ class Despacho(CancelacionMixin):
     @property
     def sucursal_id(self):
         return self.packing.sucursal_id if self.packing_id else None
+
+class DespachoGuia(models.Model):
+    """Guía de rastreo de cada caja del embarque (envío por paquetería con varias cajas)."""
+
+    despacho = models.ForeignKey(Despacho, on_delete=models.CASCADE, related_name="guias")
+    caja = models.ForeignKey(PackingCaja, on_delete=models.PROTECT, related_name="guias_despacho")
+    guia = models.CharField(max_length=100)
+
+    class Meta:
+        db_table = "despacho_guias"
+        verbose_name = "Guía de despacho"
+        verbose_name_plural = "Guías de despacho"
+        ordering = ["caja__numero"]
+        constraints = [
+            models.UniqueConstraint(fields=["despacho", "caja"], name="despacho_guia_caja_unica"),
+        ]
+
+    def __str__(self):
+        return f"{self.despacho_id}-{self.caja_id}: {self.guia}"
+
 
 class DespachoDetalle(models.Model):
     despacho = models.ForeignKey(

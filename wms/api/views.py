@@ -736,6 +736,8 @@ class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveMo
             # resuelve por la fecha de alta del ``Packing`` del que cuelga (ya
             # viene en el ``select_related``, así que no añade consultas).
             .order_by("-packing__created_at", "-id")
+            # Guías por caja como JSON en la misma consulta (listado y detalle).
+            .annotate(guias_json=despachos_listado.GUIAS)
         )
         if _vista_lista(self):
             qs = despachos_listado.ligero(qs)

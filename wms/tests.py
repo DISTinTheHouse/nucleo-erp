@@ -7299,16 +7299,17 @@ class DespachosListadoEC986Tests(_ListadoWmsEC986Mixin, TestCase):
     URL = "/api/v1/wms/despachos/"
     CAMPOS = [
         "id", "estado", "packing_folio", "fecha_entrega", "fecha_creacion", "usuario_nombre", "pedido",
-        "pedido_folio", "cliente_nombre", "tipo_envio", "paqueteria_display", "guia", "chofer_nombre",
+        "pedido_folio", "cliente_nombre", "tipo_envio", "paqueteria_display", "guia", "guias", "chofer_nombre",
         "piezas", "lineas", "cajas",
     ]
     # La fila completa y el detalle, en su orden: el contrato sin ``vista``.
     CAMPOS_COMPLETOS = [
         "id", "cancelado_por_nombre", "despacho_detalle", "packing_folio", "packing_estado", "pedido",
         "pedido_folio", "cliente", "cliente_nombre", "sucursal", "sucursal_nombre", "envio_transportista",
-        "envio_transportista_nombre", "tipo_envio_display", "paqueteria_display", "chofer_nombre",
+        "envio_transportista_nombre", "tipo_envio_display", "paqueteria_display", "guias", "chofer_nombre",
         "fecha_creacion", "usuario_nombre", "entregado_por_nombre", "motivo_cancelacion",
-        "fecha_cancelacion", "guia", "estado", "tipo_envio", "paqueteria", "fecha_entrega", "recibio",
+        "fecha_cancelacion", "guia", "estado", "tipo_envio", "paqueteria", "paqueteria_otra", "fecha_entrega",
+        "recibio",
         "created_at", "cancelado_por", "packing", "envio", "chofer", "entregado_por", "usuario",
     ]
 
@@ -9091,3 +9092,74 @@ class OnboardingPickingPorServicioTests(TestCase):
         ):
             resp = self._alta(talla, destino)
             self.assertEqual(resp.status_code, 201, resp.content)
+
+
+class DespachoPaqueteriaOtraYGuiasPorCajaTests(_SurtidoPorEmpacarTestCase):
+    """``paqueteria_otra`` (nombre real con OTRA) y ``guias`` (una por caja del embarque)."""
+
+    URL = "/api/v1/wms/despachos/"
+
+    def setUp(self):
+        super().setUp()
+        resp = self.api.post("/api/v1/wms/packings/", {"picking": self.picking.pk, "cajas": [
+            {"numero": 1, "peso": "1", "contenido": [{"picking_detalle": self.linea_m.pk, "cantidad": "4"}]},
+            {"numero": 2, "peso": "1", "contenido": [{"picking_detalle": self.linea_g.pk, "cantidad": "2"}]},
+        ]}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.packing = resp.json()
+        from wms.models import PackingCaja
+        self.caja1, self.caja2 = PackingCaja.objects.filter(packing_id=self.packing["id"]).order_by("numero")
+
+    def _body(self, **extra):
+        return {"packing": self.packing["id"], "tipo_envio": "PAQUETERIA", "paqueteria": "ESTAFETA",
+                "despacho_detalle": [{"packing_detalle": d["id"]} for d in self.packing["packing_detalle"]],
+                **extra}
+
+    def _alta(self, **extra):
+        return self.api.post(self.URL, self._body(**extra), format="json")
+
+    def test_otra_guarda_el_nombre_y_es_obligatorio(self):
+        resp = self._alta(paqueteria="OTRA", guia="G-1")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("paqueteria_otra", resp.json())
+        resp = self._alta(paqueteria="OTRA", paqueteria_otra="  Tres Guerras ", guia="G-1")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(resp.json()["paqueteria_display"], "Tres Guerras")
+        self.assertEqual(resp.json()["paqueteria_otra"], "Tres Guerras")
+        fila = self.api.get(self.URL + "?vista=lista").json()[0]
+        self.assertEqual(fila["paqueteria_display"], "Tres Guerras")
+
+    def test_otra_se_ignora_con_otra_paqueteria(self):
+        resp = self._alta(paqueteria_otra="Tres Guerras", guia="G-1")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual((resp.json()["paqueteria_display"], resp.json()["paqueteria_otra"]), ("Estafeta", ""))
+
+    def test_guia_por_caja(self):
+        resp = self._alta(guias=[{"caja": self.caja2.pk, "guia": "G-B"}, {"caja": self.caja1.pk, "guia": "G-A"}])
+        self.assertEqual(resp.status_code, 201, resp.content)
+        esperado = [{"caja": self.caja1.pk, "caja_numero": 1, "guia": "G-A"},
+                    {"caja": self.caja2.pk, "caja_numero": 2, "guia": "G-B"}]
+        self.assertEqual(resp.json()["guias"], esperado)
+        self.assertEqual(self.api.get(self.URL + "?vista=lista").json()[0]["guias"], esperado)
+        self.assertEqual(self.api.get(f"{self.URL}{resp.json()['id']}/").json()["guias"], esperado)
+
+    def test_guias_incompletas_repetidas_o_ajenas_rechazan(self):
+        casos = {
+            "falta una caja": [{"caja": self.caja1.pk, "guia": "G-A"}],
+            "caja repetida": [{"caja": self.caja1.pk, "guia": "G-A"}, {"caja": self.caja1.pk, "guia": "G-B"}],
+            "guía repetida": [{"caja": self.caja1.pk, "guia": "G-A"}, {"caja": self.caja2.pk, "guia": "G-A"}],
+            "guía vacía": [{"caja": self.caja1.pk, "guia": "G-A"}, {"caja": self.caja2.pk, "guia": " "}],
+            "caja ajena": [{"caja": self.caja1.pk, "guia": "G-A"}, {"caja": self.caja2.pk + 999, "guia": "G-B"}],
+        }
+        from wms.models import Despacho
+        for nombre, guias in casos.items():
+            with self.subTest(nombre):
+                resp = self._alta(guias=guias)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIn("guias", resp.json())
+        self.assertFalse(Despacho.objects.exists())
+
+    def test_sin_guias_sigue_con_guia_unica(self):
+        resp = self._alta(guia="G-UNA")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual((resp.json()["guia"], resp.json()["guias"]), ("G-UNA", []))

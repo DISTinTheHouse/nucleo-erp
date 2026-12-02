@@ -7027,6 +7027,18 @@ Fila de `vista=lista` (mismos nombres y valores que el detalle, más `piezas`):
   - que la línea no haya sido despachada antes
 - Si todo es válido, el backend crea `despacho` y sus renglones `despacho_detalle`.
 
+**Paquetería "Otra" y guía por caja**
+
+- `paqueteria_otra` (texto, máx. 60): nombre real de la paquetería.
+  - Es obligatorio cuando `paqueteria = "OTRA"`; si falta, la respuesta es `400 {"paqueteria_otra": [...]}`.
+  - Con cualquier otra paquetería se ignora y se guarda vacío.
+  - `paqueteria_display` regresa ese nombre en lugar de "Otra".
+- `guias` (opcional, solo paquetería): `[{"caja": <id de PackingCaja>, "guia": "..."}]`.
+  - Lleva una guía por cada caja del embarque, sin cajas de más ni de menos, sin repetir caja ni guía y sin guías vacías. Si no se cumple, la respuesta es `400 {"guias": [...]}`.
+  - Con `guias`, `guia` deja de ser obligatoria. Si no viene, `guia` toma la primera de la lista para la columna del listado y la búsqueda.
+  - Sin `guias`, el envío sigue con una sola `guia`, como antes (una caja o entrega local).
+- Respuesta, detalle y `?vista=lista` traen `guias: [{caja, caja_numero, guia}]` ordenadas por número de caja (`[]` si no hay). Van anotadas en la misma consulta, sin viajes extra a la BD.
+
 **Body con envío**
 
 ```json

@@ -9,7 +9,7 @@ from logistica.models import Envio
 from hr.models import Empleado
 from ventas.models import Pedido, PedidoDetalleTalla
 from ventas.services.sku_produccion_service import TALLAS_DE_LINEA_NO_MUESTRA_Q, linea_no_muestra_q
-from wms.models import Despacho, DespachoDetalle, Packing, PackingDetalle, PickingDetalle
+from wms.models import Despacho, DespachoDetalle, DespachoGuia, Packing, PackingDetalle, PickingDetalle
 from inventarios.models import Existencia, MovimientoInventario, MovimientoInventarioDetalle, TipoMovimiento
 from inventarios.services import costeo
 from wms.scope import documentos_wms_visibles
@@ -388,6 +388,8 @@ class DespachoService:
         guia = (data.pop("guia", "") or "").strip()
         tipo_envio = data.pop("tipo_envio", None)
         paqueteria = data.pop("paqueteria", "") or ""
+        paqueteria_otra = data.pop("paqueteria_otra", "") or ""
+        guias = data.pop("guias", None) or []
         chofer = data.pop("chofer", None)
 
         # Tenencia antes de bloquear nada; después, el orden de bloqueo común a
@@ -412,6 +414,18 @@ class DespachoService:
 
         DespachoService._validate_context(packing, envio, user)
         resolved_rows = DespachoService._resolve_requested_rows(packing, despacho_detalle)
+        if guias:
+            # Una guía por cada caja del embarque: ni de más ni de menos.
+            cajas = {r.caja_id for r in resolved_rows if r.caja_id}
+            pedidas = {g["caja"] for g in guias}
+            if pedidas != cajas:
+                raise ValidationError({"guias": (
+                    "Captura una guía por cada caja del embarque "
+                    f"({len(cajas)} caja{'s' if len(cajas) != 1 else ''}); "
+                    f"llegaron {len(pedidas)}" + (" con cajas que no son del embarque." if pedidas - cajas else ".")
+                )})
+            if not guia:
+                guia = guias[0]["guia"]  # la columna ``guia`` del listado y la búsqueda
 
         despacho = Despacho.objects.create(
             packing=packing,
@@ -419,6 +433,7 @@ class DespachoService:
             guia=guia,
             tipo_envio=tipo_envio,
             paqueteria=paqueteria,
+            paqueteria_otra=paqueteria_otra,
             chofer=chofer,
             usuario=user,
         )
@@ -431,6 +446,10 @@ class DespachoService:
                 for row in resolved_rows
             ]
         )
+        if guias:
+            DespachoGuia.objects.bulk_create(
+                [DespachoGuia(despacho=despacho, caja_id=g["caja"], guia=g["guia"]) for g in guias]
+            )
         DespachoService._registrar_salida(despacho, packing, resolved_rows, user)
         return despacho
 
