@@ -2841,3 +2841,69 @@ class TokensCifradosTests(TestCase):
             for campo in campos:
                 with self.subTest(modelo=modelo.__name__, campo=campo):
                     self.assertIsInstance(modelo._meta.get_field(campo), TextoCifradoField)
+
+
+class RunnerParaleloTests(SimpleTestCase):
+    """#1410: con ``--parallel`` una falla que no se puede serializar se envía como texto
+    (``ERP/test_runner.py``) en vez de abortar la corrida con ``MaybeEncodingError``."""
+
+    @staticmethod
+    def _exc_info(exc):
+        import sys
+
+        try:
+            raise exc
+        except BaseException:
+            return sys.exc_info()
+
+    def test_falla_no_serializable_se_envia_como_texto(self):
+        import pickle
+        from unittest.mock import MagicMock
+
+        from ERP.test_runner import evento_enviable
+
+        def interna():
+            return None
+
+        for exc, tipo, adjunto in ((AssertionError("con función local"), AssertionError, interna),
+                                   (RuntimeError("con mock"), Exception, MagicMock())):
+            with self.subTest(tipo=type(exc).__name__):
+                exc.adjunto = adjunto
+                enviable = evento_enviable(("addFailure", 3, self._exc_info(exc)))
+                pickle.dumps(enviable)
+                nombre, indice, (clase, valor, tb) = enviable
+                self.assertEqual((nombre, indice, clase, tb), ("addFailure", 3, tipo, None))
+                self.assertIn(str(exc), str(valor))
+                self.assertIn(type(exc).__name__, str(valor))
+
+    def test_evento_serializable_no_cambia(self):
+        from ERP.test_runner import evento_enviable
+
+        evento = ("addFailure", 0, self._exc_info(AssertionError("normal")))
+        self.assertIs(evento_enviable(evento), evento)
+        self.assertEqual(evento_enviable(("addSuccess", 1)), ("addSuccess", 1))
+
+    def test_subtest_no_serializable(self):
+        from ERP.test_runner import evento_enviable
+
+        no_serializable = lambda: None  # noqa: E731
+        err = self._exc_info(AssertionError("1 != 2"))
+        nombre, indice, (clase, valor, _) = evento_enviable(("addSubTest", 5, no_serializable, err))
+        self.assertEqual((nombre, indice, clase), ("addError", 5, AssertionError))
+        self.assertIn("1 != 2", str(valor))
+        self.assertIsNone(evento_enviable(("addSubTest", 5, no_serializable, None)))
+
+    def test_el_resultado_remoto_no_relanza_y_el_runner_entrega_eventos_enviables(self):
+        import pickle
+
+        from ERP.test_runner import ResultadoRemoto, evento_enviable
+
+        def interna():
+            return None
+
+        exc = AssertionError("falla")
+        exc.adjunto = interna
+        resultado = ResultadoRemoto()
+        resultado.startTest(self)
+        resultado.addFailure(self, self._exc_info(exc))
+        pickle.dumps([evento_enviable(e) for e in resultado.events])
