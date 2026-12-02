@@ -710,9 +710,11 @@ class NominaDetallesApiTests(NominaBase):
                 resp = self._patch(self.nomina, {"detalles": [_linea(), incompleta]})
 
                 self.assertEqual(resp.status_code, 400, resp.content)
+                # DRF 3.18 (``LIST_SERIALIZER_ERRORS_AS_DICT``): solo las líneas con error,
+                # por índice; en el JSON las llaves son texto.
                 errores = resp.json()["detalles"]
-                self.assertEqual(errores[0], {})
-                self.assertEqual(list(errores[1]), [campo])
+                self.assertEqual(set(errores), {"1"}, errores)  # la primera línea es válida
+                self.assertEqual(list(errores["1"]), [campo])
                 self._assert_lineas_intactas()
 
     def test_patch_con_lineas_completas_reemplaza_todas(self):
@@ -743,7 +745,7 @@ class NominaDetallesApiTests(NominaBase):
         resp = self._put(self.nomina, self._payload(detalles=[incompleta]))
 
         self.assertEqual(resp.status_code, 400, resp.content)
-        self.assertEqual(list(resp.json()["detalles"][0]), ["monto"])
+        self.assertEqual(list(resp.json()["detalles"]["0"]), ["monto"])
         self._assert_lineas_intactas()
 
     def test_patch_con_monto_negativo_sigue_rechazandose(self):
