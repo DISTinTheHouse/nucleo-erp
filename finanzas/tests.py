@@ -6689,9 +6689,11 @@ class PolizaCicloEC1006Tests(FinanzasBase):
                     ],
                 }, format="json")
                 self.assertEqual(resp.status_code, 400, resp.data)
-                errores = resp.data["poliza_detalles"]
-                self.assertEqual(errores[0], {})  # la primera línea es válida
-                self.assertTrue(set(errores[1]) & {"cargo", "abono"}, errores)
+                # DRF 3.18 (``LIST_SERIALIZER_ERRORS_AS_DICT``): solo las líneas con error,
+                # por índice; en el JSON que recibe el frontend las llaves son texto.
+                errores = resp.json()["poliza_detalles"]
+                self.assertEqual(set(errores), {"1"}, errores)  # la primera línea es válida
+                self.assertTrue(set(errores["1"]) & {"cargo", "abono"}, errores)
         self.assertFalse(Poliza.objects.exists())
 
     def test_alta_con_lineas_validas_sigue_respondiendo_201(self):

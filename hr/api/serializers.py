@@ -178,6 +178,20 @@ class ContratoSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerializ
         # IncidenciaSerializer; sigue presente en la respuesta.
         read_only_fields = ('creado_por',)
 
+    def get_validators(self):
+        # DRF 3.18 deriva un ``UniqueTogetherValidator`` de la constraint condicional
+        # ``uq_contrato_vigente_por_empleado``; corre antes de ``validate`` y respondía
+        # ``non_field_errors``. ``validate`` ya aplica la regla con los valores finales
+        # y la pone en ``estado``, que es el contrato del API.
+        return [
+            v for v in super().get_validators()
+            if not (
+                isinstance(v, UniqueTogetherValidator)
+                and tuple(v.fields) == ('empleado',)
+                and v.condition is not None
+            )
+        ]
+
     def validate(self, data):
         if Contrato.vigente_con_empleado_inactivo(
             self._final(data, 'empleado'),
