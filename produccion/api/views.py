@@ -25,6 +25,7 @@ from seguridad.role_identity import (
 )
 
 from nucleo.kpis import TOPE_DRILL_DOWN, entero_param, rango_fechas, validar_parametros
+from nucleo.errores import errores_por_renglon
 from nucleo.listados import nombre_para_mostrar_usuario
 from nucleo.permisos import (
     CODIGOS_PRODUCCION_CM,
@@ -71,7 +72,8 @@ from produccion.models import (
     OrdenCorteMangaDetalle
 )
 
-from drf_spectacular.utils import OpenApiResponse, extend_schema
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema, extend_schema_view
 
 from produccion.api.serializers import (
     anotar_pre_orden,
@@ -2975,6 +2977,13 @@ def _avance_por_talla_especial(pedido, tallas):
     return out
 
 
+@extend_schema_view(list=extend_schema(parameters=[
+    # Los lee ``get_queryset`` a mano: sin ``search_fields`` el filtro global ya no
+    # publica ``search`` (#1587), así que se declaran aquí.
+    OpenApiParameter("search", OpenApiTypes.STR, description="Contiene, en el SKU o el nombre."),
+    OpenApiParameter("pedido", OpenApiTypes.INT, description="Variantes de los renglones de ese pedido."),
+    OpenApiParameter("tiene_bom", OpenApiTypes.BOOL, description="`true`/`false`: con o sin BOM activo."),
+]))
 class VarianteProduccionViewSet(mixins.ListModelMixin, GenericViewSet):
     """``GET /produccion/variantes-produccion/``: variantes de producción activas
     de la empresa del usuario (superusuario incluido, como el resto de OP/BOM),
@@ -3727,8 +3736,10 @@ class PreOrdenProduccionViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin
         if fecha and fecha < timezone.localdate():
             errores["fecha_compromiso"] = "La fecha compromiso no puede ser pasada."
         lineas_in = d.get("lineas") or d.get("tallas") or []
+        # La llave del error es la que mandó el cliente (``tallas`` es alias de ``lineas``).
+        campo_lineas = "tallas" if not d.get("lineas") and d.get("tallas") else "lineas"
         if not isinstance(lineas_in, list) or not lineas_in:
-            errores["lineas"] = "Indica al menos un SKU."
+            errores[campo_lineas] = ["Indica al menos un SKU."]
         if errores:
             raise ValidationError(errores)
         variantes, errs = self._resolver_variantes(empresa, lineas_in)
@@ -3766,7 +3777,8 @@ class PreOrdenProduccionViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin
             if not errs[i]:
                 lineas.append((v, cant, tipo))
         if any(errs):
-            raise ValidationError({"lineas": errs})
+            # #1590: solo los renglones con error, por su índice, como DRF 3.18.
+            raise ValidationError({campo_lineas: errores_por_renglon(errs)})
         pedidos = []
         pedidos_in = d.get("pedidos") or []
         if pedidos_in:

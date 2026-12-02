@@ -38,6 +38,7 @@ from catalogo.models import Color, ProductoVariante, VarianteProductoProduccion
 from inventarios.models import Ubicacion
 from produccion.services.common import config_como_dict, revisar_empresa
 from nucleo.listados import nombre_para_mostrar_usuario
+from nucleo.errores import errores_por_renglon
 
 
 def nombre_cancelado_por(orden):
@@ -316,7 +317,8 @@ class BomDetalleSerializer(serializers.ModelSerializer):
 
 
 def validar_sin_duplicados(detalles):
-    """Un material una sola vez por BOM (y variante): error por renglón."""
+    """Un material una sola vez por BOM (y variante): error por renglón, con la forma de
+    DRF 3.18 (``{"<i>": {"componente": [...]}}``, #1589)."""
     vistos, errores = {}, [{} for _ in detalles]
     for i, d in enumerate(detalles):
         comp = d.get("componente")
@@ -328,7 +330,7 @@ def validar_sin_duplicados(detalles):
         else:
             vistos[clave] = i
     if any(errores):
-        raise serializers.ValidationError(errores)
+        raise serializers.ValidationError(errores_por_renglon(errores))
     return detalles
 
 class BomBulkItemSerializer(serializers.Serializer):
@@ -858,7 +860,8 @@ class OrdenProduccionSerializer(_FechasPedidoListadoMixin, CanceladoPorNombreMix
                 for renglon in attrs.get('orden_produccion_detalle', [])
             ]
             if any(sueltos):
-                raise serializers.ValidationError({'orden_produccion_detalle': sueltos})
+                # #1589: con la forma de DRF 3.18, como cuando falla un campo del renglón.
+                raise serializers.ValidationError({'orden_produccion_detalle': errores_por_renglon(sueltos)})
         if pedido is not None:
             # Pedidos de la OP tras este request: los del body o, sin
             # ``pedidos_ids``, los ya ligados (consulta solo si hace falta).
@@ -890,7 +893,7 @@ class OrdenProduccionSerializer(_FechasPedidoListadoMixin, CanceladoPorNombreMix
                 for renglon in renglones
             ]
             if any(errores_renglones):
-                errores['orden_produccion_detalle'] = errores_renglones
+                errores['orden_produccion_detalle'] = errores_por_renglon(errores_renglones)
             if (
                 cambian_pedidos
                 and self.instance.orden_produccion_detalle

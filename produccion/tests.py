@@ -6514,6 +6514,16 @@ class BomDetalleTenantTests(_BomTenantBase, TestCase):
         self.assertFalse(ListaMaterialBom.objects.exists())
         self.assertFalse(BomDetalle.objects.exists())
 
+    def test_material_repetido_con_la_forma_de_drf(self):
+        """#1589: el renglón repetido por su índice (DRF 3.18), no una lista posicional."""
+        body = self._body_bom(materia_prima_detalle=[self._insumo(), self._insumo()])
+        resp = self._client().post(self.URL_BOM, body, format="json")
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"materia_prima_detalle": {"1": {"componente": [
+            "Material repetido (renglón 1); junta las cantidades en un solo renglón."]}}})
+        self.assertFalse(ListaMaterialBom.objects.exists())
+
     def test_bom_create_rechaza_variante_produccion_ajena_en_el_insumo(self):
         body = self._body_bom(
             materia_prima_detalle=[self._insumo(variante_produccion=self.variante_produccion_ajena.pk)]
@@ -6962,9 +6972,15 @@ class OrdenProduccionDetalleTenantTests(_BomTenantBase, TestCase):
         return body
 
     def _error_linea(self, resp, campo):
+        # #1589: forma de DRF 3.18, solo los renglones con error por su índice (entero en
+        # ``resp.data``, ``"0"`` en el JSON), igual en las validaciones de DRF y en las manuales.
         self.assertEqual(resp.status_code, 400, resp.data)
-        self.assertIn(campo, resp.data["orden_produccion_detalle"][0])
-        return resp.data["orden_produccion_detalle"][0][campo]
+        errores = resp.data["orden_produccion_detalle"]
+        self.assertIsInstance(errores, dict)
+        self.assertEqual(list(errores), [0])
+        (renglon,) = errores.values()
+        self.assertIn(campo, renglon)
+        return renglon[campo]
 
     def _sin_efectos(self):
         self.assertFalse(OrdenProduccion.objects.exists())
@@ -10701,3 +10717,43 @@ class OnboardingReglasTests(TestCase):
                 self.assertIn("excede lo programado", str(resp.json()))
                 resp = self._post(url, pedido, [{"pedido_detalle_talla_id": g.pk, "cantidad": disponible}])
                 self.assertEqual(resp.status_code, 201, resp.content)
+
+
+
+class PreOrdenResurtidoErroresDeRenglonTests(TestCase):
+    """#1590: el alta de resurtido (``POST pre-ordenes/``) emite los errores de sus
+    renglones con la forma de DRF 3.18, con la llave que mandó el cliente (``lineas`` o
+    su alias ``tallas``); la lista vacía es un error del campo (lista de mensajes)."""
+
+    URL = "/api/v1/produccion/pre-ordenes/"
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="res1590", razon_social="Resurtido 1590 SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="R90", nombre="Resurtido 1590")
+        cls.usuario = Usuario.objects.create(
+            username="res1590@example.com", email="res1590@example.com", empresa=cls.empresa,
+            is_admin_empresa=True,
+        )
+
+    def _post(self, **cuerpo):
+        client = APIClient()
+        client.force_authenticate(self.usuario)
+        datos = {"sucursal": self.sucursal.pk,
+                 "fecha_compromiso": (timezone.localdate() + timedelta(days=7)).isoformat(), **cuerpo}
+        return client.post(self.URL, datos, format="json")
+
+    def test_renglones_con_error_por_indice(self):
+        resp = self._post(lineas=[{"sku": "NO-1590", "cantidad": 1}, {"sku": "NO-1590-B", "cantidad": 0}])
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"lineas": {
+            "0": {"sku": ["SKU no encontrado."]},
+            "1": {"sku": ["SKU no encontrado."], "cantidad": ["La cantidad debe ser mayor a 0."]},
+        }})
+
+    def test_alias_tallas_y_lista_vacia(self):
+        resp = self._post(tallas=[{"sku": "NO-1590", "cantidad": 1}])
+        self.assertEqual(resp.json(), {"tallas": {"0": {"sku": ["SKU no encontrado."]}}})
+        resp = self._post(lineas=[])
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"lineas": ["Indica al menos un SKU."]})

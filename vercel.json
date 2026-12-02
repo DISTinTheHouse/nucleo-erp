@@ -3,6 +3,11 @@
     "regions": [
         "pdx1"
     ],
+    "git": {
+        "deploymentEnabled": {
+            "main": false
+        }
+    },
     "builds": [
         {
             "src": "ERP/wsgi.py",

@@ -538,7 +538,8 @@ class OperacionInventarioScopeTenantTests(TestCase):
             for item, campo in (
                 ({"producto": self.b["producto"].pk}, "items"),
                 ({"producto_variante": self.b["variante"].pk}, "items"),
-                ({"producto": self.a["producto"].pk, "ubicacion": self.b["ubicacion"].pk}, "ubicacion"),
+                # #1590: la ubicación es del renglón: ``{"items": {"0": {"ubicacion": [...]}}}``.
+                ({"producto": self.a["producto"].pk, "ubicacion": self.b["ubicacion"].pk}, "items"),
             ):
                 for tipo in ("entrada", "ajuste"):
                     resp = self._post(user, tipo, self.a["almacen"], [{**item, "cantidad": "1"}])
@@ -555,7 +556,42 @@ class OperacionInventarioScopeTenantTests(TestCase):
             ],
         )
         self._assert_rechazo_sin_escrituras(resp, "items")
-        self.assertIn("Item #2", resp.json()["items"])
+        # #1590: solo el renglón que falla, por su índice (desde 0), como DRF 3.18.
+        self.assertEqual(resp.json()["items"], {"1": {"producto": [
+            "Item #2: producto no pertenece a la empresa del almacén."]}})
+        self.assertEqual(self._huella(), antes)
+
+    def test_errores_de_renglon_con_la_forma_de_drf(self):
+        """#1590: los errores de un renglón van ``{"items": {"<i>": {"<campo>": [...]}}}``;
+        los de la lista completa, como lista de mensajes. Con el alias ``detalle``, la llave
+        del error es ``detalle``."""
+        admin, almacen, producto = self.a["admin"], self.a["almacen"], self.a["producto"].pk
+        bueno = {"producto": producto, "cantidad": "1"}
+        casos = [
+            ("entrada", [bueno, {"producto": producto, "cantidad": "x"}],
+             {"items": {"1": {"cantidad": ["Item #2: cantidad inválida."]}}}),
+            ("entrada", [bueno, {"cantidad": "1"}],
+             {"items": {"1": {"non_field_errors": [
+                 "Item #2: producto, producto_variante o variante_produccion es requerido."]}}}),
+            ("entrada", [{"producto": producto, "cantidad": "1", "ubicacion": self.b["ubicacion"].pk}],
+             {"items": {"0": {"ubicacion": ["Ubicación inválida para el almacén."]}}}),
+            ("salida", [bueno, {"producto": producto, "cantidad": "0"}],
+             {"items": {"1": {"cantidad": ["cantidad debe ser > 0 para entradas/salidas."]}}}),
+            ("ajuste", [{"producto": producto, "cantidad": "-1"}],
+             {"items": {"0": {"cantidad": ["En ajuste, cantidad debe ser >= 0 (cantidad final)."]}}}),
+            ("entrada", [], {"items": ["items debe ser una lista no vacía."]}),
+        ]
+        antes = self._huella()
+        for tipo, items, esperado in casos:
+            with self.subTest(tipo=tipo, items=items):
+                resp = self._post(admin, tipo, almacen, items)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(resp.json(), esperado)
+        client = APIClient()
+        client.force_authenticate(admin)
+        resp = client.post(f"{OPERACIONES_URL}entrada/", {
+            "almacen": almacen.pk, "detalle": [{"producto": producto, "cantidad": "x"}]}, format="json")
+        self.assertEqual(resp.json(), {"detalle": {"0": {"cantidad": ["Item #1: cantidad inválida."]}}})
         self.assertEqual(self._huella(), antes)
 
     # --- empresa/sucursal salen del almacén; el body no las puede contradecir ----

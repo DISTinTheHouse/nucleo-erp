@@ -57,6 +57,13 @@ class BusquedaSoloListadoFilter(SearchFilter):
             return None
         return super().get_search_fields(view, request)
 
+    def get_schema_operation_parameters(self, view):
+        """Sin ``search_fields`` el filtro no busca nada: no se publica ``search`` en el
+        OpenAPI (#1587, #1596; antes salía en vistas donde no tenía efecto, #839, #1501)."""
+        if not getattr(view, "search_fields", None):
+            return []
+        return super().get_schema_operation_parameters(view)
+
 
 class PaginacionOpcionalLimitOffset(LimitOffsetPagination):
     """Sin ``?limit=`` regresa la lista completa, como antes; con él,

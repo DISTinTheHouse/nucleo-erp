@@ -5691,6 +5691,103 @@ class ConciliacionSaldoLibrosTests(FinanzasBase):
                 self.assertEqual(mb.estatus, antes)
 
 
+class EstatusDeListadosFinanzasTests(FinanzasBase):
+    """#1586, #1591, #1595: ``?estatus=`` de los listados de finanzas se valida contra el
+    catálogo del modelo (400 si no existe; antes 200 vacío) y admite varios separados por
+    coma, como OC y recepciones (EC-782)."""
+
+    BASE = "/api/v1/finanzas/"
+    LISTADOS = {
+        "cuentas-por-cobrar/": ("Pendiente", "Parcial", "Pagada", "Cancelada"),
+        "facturas/": ("Borrador", "Emitida", "Cancelada"),
+        "polizas/": ("Borrador", "Contabilizada", "Cancelada"),
+        "facturas-proveedor/": ("Borrador", "Registrada", "Cancelada"),
+        "cuentas-por-pagar/": ("Pendiente", "Parcial", "Pagada", "Cancelada"),
+        "cobros/": ("Borrador", "Aplicado", "Cancelado"),
+        "pagos/": ("Borrador", "Aplicado", "Cancelado"),
+        "movimientos-bancarios/": ("Pendiente", "Conciliado", "Cancelado"),
+        "conciliaciones-bancarias/": ("Borrador", "Cerrada", "Cancelada"),
+        "notas-credito/": ("Borrador", "Emitida", "Cancelada"),
+    }
+
+    def test_estatus_inexistente_es_400_en_cada_listado(self):
+        client = self._client(self.a["usuario"])
+        for ruta, validos in self.LISTADOS.items():
+            mensaje = f"Estatus inexistente. Usa {', '.join(validos)}."
+            for valor in ("Nope", validos[0].lower(), f"{validos[0]},Nope", ","):
+                with self.subTest(ruta=ruta, valor=valor):
+                    resp = client.get(f"{self.BASE}{ruta}", {"estatus": valor})
+                    self.assertEqual(resp.status_code, 400, resp.content[:300])
+                    self.assertEqual(resp.json(), {"estatus": mensaje})
+            for valor in ("", "  ", validos[0], ",".join(validos[:2]), f" {validos[0]} , {validos[1]} "):
+                with self.subTest(ruta=ruta, valor=valor):
+                    self.assertEqual(client.get(f"{self.BASE}{ruta}", {"estatus": valor}).status_code, 200)
+
+    def test_filtra_uno_o_varios_estatus(self):
+        empresa, cliente = self.a["empresa"], self.a["cliente"]
+
+        def cxc_con_estatus(estatus):
+            factura = Factura.objects.create(
+                empresa=empresa, sucursal=self.a["sucursal"], cliente=cliente, moneda=self.moneda)
+            return CuentaPorCobrar.objects.create(
+                empresa=empresa, cliente=cliente, factura=factura, total=Decimal("10.00"),
+                saldo=Decimal("10.00"), estatus=estatus)
+
+        cxc = {estatus: cxc_con_estatus(estatus) for estatus in ("Pendiente", "Parcial", "Pagada")}
+        client = self._client(self.a["usuario"])
+
+        def ids(valor):
+            resp = client.get(f"{self.BASE}cuentas-por-cobrar/", {"estatus": valor})
+            self.assertEqual(resp.status_code, 200, resp.content[:300])
+            filas = resp.data["results"] if isinstance(resp.data, dict) else resp.data
+            return {fila["id"] for fila in filas}
+
+        self.assertEqual(ids("Parcial"), {cxc["Parcial"].pk})
+        self.assertEqual(ids("Pendiente,Pagada"), {cxc["Pendiente"].pk, cxc["Pagada"].pk})
+        self.assertEqual(ids(""), set(c.pk for c in cxc.values()))
+
+
+class OpenApiFiltrosFinanzasTests(TestCase):
+    """#1587, #1596: el OpenAPI publica los filtros que ``cuentas-por-cobrar/`` y
+    ``facturas-proveedor/`` leen a mano, y ya no publica ``search`` donde no tiene efecto
+    (vistas sin ``search_fields``); una vista que lo lee a mano lo declara."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        import contextlib
+        import io
+
+        from drf_spectacular.generators import SchemaGenerator
+
+        # Las advertencias del generador (de otras vistas) van a stderr: no se mezclan con la corrida.
+        with contextlib.redirect_stderr(io.StringIO()):
+            cls.schema = SchemaGenerator().get_schema(request=None, public=True)
+
+    def _parametros(self, ruta):
+        return {p["name"] for p in self.schema["paths"][ruta]["get"].get("parameters", [])}
+
+    def test_filtros_de_cxc_y_facturas_de_proveedor(self):
+        casos = {
+            "/api/v1/finanzas/cuentas-por-cobrar/": {
+                "fecha_inicio", "fecha_fin", "cliente", "vendedor", "estatus", "saldo_pendiente", "vencidas",
+                "cobrable", "folio", "moneda", "factura", "ordering",
+            },
+            "/api/v1/finanzas/facturas-proveedor/": {
+                "ligero", "responsable", "proveedor", "moneda", "oc", "recepcion", "salida_maquila", "estatus",
+                "folio", "fecha_inicio", "fecha_fin", "ordering",
+            },
+        }
+        for ruta, esperados in casos.items():
+            with self.subTest(ruta=ruta):
+                self.assertEqual(self._parametros(ruta), esperados)
+
+    def test_search_solo_donde_busca(self):
+        self.assertNotIn("search", self._parametros("/api/v1/finanzas/facturas/"))
+        self.assertIn("search", self._parametros("/api/v1/produccion/variantes-produccion/"))
+        self.assertIn("search", self._parametros("/api/v1/terceros/clientes/"))
+
+
 class ConciliacionFiltroFechasTests(FinanzasBase):
     """#1580: fechas del filtro validadas (400); #1581: una fecha NULL del periodo es extremo abierto."""
 
@@ -14111,7 +14208,8 @@ class VendedorFacturasYCxcEC1014Tests(VendedorEnListadosBase):
     """Una sola regla de vendedor para ``facturas/`` y ``cuentas-por-cobrar/``, y los
     importes y el UUID de la factura en el listado de CxC."""
 
-    NUEVOS = {"subtotal", "impuestos", "factura_cfdi_uuid", "vendedor", "vendedor_nombre"}
+    # #1585: ``descuento`` también, con la misma regla de la factura de otra empresa.
+    NUEVOS = {"subtotal", "descuento", "impuestos", "factura_cfdi_uuid", "vendedor", "vendedor_nombre"}
 
     def _assert_vendedor(self, cxc, vendedor, nombre):
         """El mismo vendedor en los dos listados."""
@@ -14211,6 +14309,9 @@ class VendedorFacturasYCxcEC1014Tests(VendedorEnListadosBase):
         con_uuid = self._cxc(cfdi_uuid=uuid, descuento=Decimal("10.00"), total=Decimal("106.00"))
         fila = self._fila(CXC_URL, con_uuid.pk)
         self.assertEqual((fila["subtotal"], fila["impuestos"], fila["total"]), ("100.00", "16.00", "106.00"))
+        # #1585: con ``descuento`` la fila cuadra: 100.00 - 10.00 + 16.00 = 106.00.
+        self.assertEqual(fila["descuento"], "10.00")
+        self.assertEqual(self._fila(CXC_URL, self._cxc().pk)["descuento"], "0.00")
         self.assertEqual(fila["factura_cfdi_uuid"], uuid)
         self.assertIsNone(self._fila(CXC_URL, self._cxc().pk)["factura_cfdi_uuid"])
 
@@ -14221,7 +14322,7 @@ class VendedorFacturasYCxcEC1014Tests(VendedorEnListadosBase):
         fila = self._fila(CXC_URL, cxc.pk)
         self.assertEqual((fila["subtotal"], fila["impuestos"], fila["vendedor"]), ("100.00", "16.00", ana.pk))
 
-    def test_factura_de_otra_empresa_deja_null_los_cinco_campos(self):
+    def test_factura_de_otra_empresa_deja_null_los_campos_de_la_factura(self):
         cxc = self._cxc(cotizacion_de=self._usuario("Ana", "Ruiz"), cfdi_uuid="uuid-ajeno",
                         cliente=self._cliente(self._usuario("Luis", "Paz")))
         Factura.objects.filter(pk=cxc.factura_id).update(empresa=self.b["empresa"])

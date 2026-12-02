@@ -17,6 +17,7 @@ from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.renderers import BaseRenderer, JSONRenderer
 from rest_framework.response import Response
+from rest_framework.settings import api_settings
 
 from inventarios.services import costeo
 from inventarios.services import reportes_exportacion as exportacion_mod
@@ -882,17 +883,28 @@ class OperacionInventarioViewSet(viewsets.ViewSet):
             raise ValidationError({"pedido": "Pedido no encontrado."})
         return pedido
 
+    @staticmethod
+    def _error_item(campo, idx, subcampo, mensaje):
+        """#1590: error de un renglón con la forma de DRF 3.18,
+        ``{campo: {"<idx>": {subcampo: ["msg"]}}}`` (índice desde 0, como el del payload).
+        ``subcampo`` es ``non_field_errors`` cuando el error es de la combinación."""
+        return ValidationError({campo: {idx: {subcampo: [mensaje]}}})
+
     def _get_items(self, request, almacen):
         items = request.data.get("items") or request.data.get("detalle") or []
+        # La llave del error es la que mandó el cliente (``detalle`` es alias de ``items``).
+        campo = self._campo_items = "detalle" if not request.data.get("items") and request.data.get("detalle") else "items"
         if not isinstance(items, list) or not items:
-            raise ValidationError({"items": "items debe ser una lista no vacía."})
+            raise ValidationError({campo: [f"{campo} debe ser una lista no vacía."]})
+        error = self._error_item
+        GENERAL = api_settings.NON_FIELD_ERRORS_KEY
         normalized = []
         producto_ids = set()
         producto_variante_ids = set()
         muestra_ids, muestra_skus = set(), set()
         for idx, it in enumerate(items):
             if not isinstance(it, dict):
-                raise ValidationError({"items": f"Item #{idx+1} inválido."})
+                raise error(campo, idx, GENERAL, f"Item #{idx+1} inválido.")
             producto_id = self._to_int(it.get("producto") or it.get("producto_id"))
             pv_id = self._to_int(it.get("producto_variante") or it.get("producto_variante_id"))
             # SKU de muestra (``VarianteProductoProduccion``): por id o por SKU.
@@ -900,16 +912,12 @@ class OperacionInventarioViewSet(viewsets.ViewSet):
             sku_muestra = (it.get("sku_muestra") or "").strip() or None
             es_muestra = bool(vp_id or sku_muestra)
             if es_muestra and (producto_id or pv_id):
-                raise ValidationError(
-                    {"items": f"Item #{idx+1}: un SKU de muestra no lleva producto ni producto_variante."}
-                )
+                raise error(campo, idx, GENERAL, f"Item #{idx+1}: un SKU de muestra no lleva producto ni producto_variante.")
             if not producto_id and not pv_id and not es_muestra:
-                raise ValidationError(
-                    {"items": f"Item #{idx+1}: producto, producto_variante o variante_produccion es requerido."}
-                )
+                raise error(campo, idx, GENERAL, f"Item #{idx+1}: producto, producto_variante o variante_produccion es requerido.")
             qty = self._to_decimal(it.get("cantidad"))
             if qty is None:
-                raise ValidationError({"items": f"Item #{idx+1}: cantidad inválida."})
+                raise error(campo, idx, "cantidad", f"Item #{idx+1}: cantidad inválida.")
             ubicacion_id = self._to_int(it.get("ubicacion") or it.get("ubicacion_id"))
             lote_id = self._to_int(it.get("lote") or it.get("lote_id"))
             serie_id = self._to_int(it.get("serie") or it.get("serie_id"))
@@ -976,48 +984,38 @@ class OperacionInventarioViewSet(viewsets.ViewSet):
                     else muestras_por_sku.get(item["sku_muestra"])
                 )
                 if not muestra:
-                    raise ValidationError({"items": f"Item #{idx+1}: SKU de muestra no encontrado."})
+                    raise error(campo, idx, "variante_produccion" if item["variante_produccion_id"] else "sku_muestra",
+                                f"Item #{idx+1}: SKU de muestra no encontrado.")
                 item["variante_produccion_id"] = muestra.pk
                 item["ubicacion"] = None
                 if item["ubicacion_id"]:
                     item["ubicacion"] = ubicaciones.get(item["ubicacion_id"])
                     if not item["ubicacion"]:
-                        raise ValidationError({"ubicacion": "Ubicación inválida para el almacén."})
+                        raise error(campo, idx, "ubicacion", "Ubicación inválida para el almacén.")
                 continue
 
             if variante_id:
                 variante = variantes.get(variante_id)
                 if not variante:
-                    raise ValidationError(
-                        {"items": f"Item #{idx+1}: producto_variante no encontrado."}
-                    )
+                    raise error(campo, idx, "producto_variante", f"Item #{idx+1}: producto_variante no encontrado.")
                 if producto_id and variante.producto_id != producto_id:
-                    raise ValidationError(
-                        {
-                            "items": (
-                                f"Item #{idx+1}: producto y producto_variante no coinciden."
-                            )
-                        }
-                    )
+                    raise error(campo, idx, GENERAL, f"Item #{idx+1}: producto y producto_variante no coinciden.")
                 # Aislamiento multi-tenant, para TODOS (superusuario incluido).
                 if variante.empresa_id != almacen.empresa_id:
-                    raise ValidationError(
-                        {"items": f"Item #{idx+1}: producto_variante no pertenece a la empresa del almacén."}
-                    )
+                    raise error(campo, idx, "producto_variante",
+                                f"Item #{idx+1}: producto_variante no pertenece a la empresa del almacén.")
                 item["producto_id"] = variante.producto_id
 
             if not item["producto_id"] or item["producto_id"] not in productos:
-                raise ValidationError({"items": f"Item #{idx+1}: producto no encontrado."})
+                raise error(campo, idx, "producto", f"Item #{idx+1}: producto no encontrado.")
             if productos[item["producto_id"]].empresa_id != almacen.empresa_id:
-                raise ValidationError(
-                    {"items": f"Item #{idx+1}: producto no pertenece a la empresa del almacén."}
-                )
+                raise error(campo, idx, "producto", f"Item #{idx+1}: producto no pertenece a la empresa del almacén.")
 
             item["ubicacion"] = None
             if item["ubicacion_id"]:
                 item["ubicacion"] = ubicaciones.get(item["ubicacion_id"])
                 if not item["ubicacion"]:
-                    raise ValidationError({"ubicacion": "Ubicación inválida para el almacén."})
+                    raise error(campo, idx, "ubicacion", "Ubicación inválida para el almacén.")
         return normalized
 
     def _validar_empresa_sucursal_del_body(self, request, almacen):
@@ -1115,13 +1113,15 @@ class OperacionInventarioViewSet(viewsets.ViewSet):
         pedido = self._get_pedido(request, almacen)
 
         if tipo in {"ENTRADA", "SALIDA"}:
-            for it in items:
+            for idx, it in enumerate(items):
                 if it["cantidad"] <= 0:
-                    raise ValidationError({"items": "cantidad debe ser > 0 para entradas/salidas."})
+                    raise self._error_item(self._campo_items, idx, "cantidad",
+                                           "cantidad debe ser > 0 para entradas/salidas.")
         elif tipo == "AJUSTE":
-            for it in items:
+            for idx, it in enumerate(items):
                 if it["cantidad"] < 0:
-                    raise ValidationError({"items": "En ajuste, cantidad debe ser >= 0 (cantidad final)."})
+                    raise self._error_item(self._campo_items, idx, "cantidad",
+                                           "En ajuste, cantidad debe ser >= 0 (cantidad final).")
 
         user = request.user
         results = []
