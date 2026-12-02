@@ -18,7 +18,8 @@ flowchart TD
     end
 
     CI -->|solo en PR: termina aquí| DONE_PR["✅ status check en el PR"]
-    CI -->|solo en push a main| MIG
+    CI -->|solo en push a main| VIG["job: vigente\n¿el commit sigue siendo la cabeza de main?"]
+    VIG -->|sí| MIG
 
     subgraph MIG["job: migrate_production (needs: ci)"]
         M1["Valida SUPABASE_DATABASE_URL:\nrechaza pooler Session (5432)"]
@@ -53,7 +54,12 @@ contra Supabase real"]
     end
 ```
 
-`concurrency: {group: production, cancel-in-progress: false}` — si dos push a `main` llegan cerca uno del otro, el segundo **espera en cola**, no cancela al primero. Evita que dos `migrate`/`deploy` corran a la vez contra la misma Supabase.
+`concurrency` — push a `main` y mantenimiento comparten el grupo `production` (`cancel-in-progress: false`): si dos push a `main` llegan cerca uno del otro, el segundo **espera en cola**, no cancela al primero. Evita que dos `migrate`/`deploy` corran a la vez contra la misma Supabase. Cada PR usa su propio grupo (`ci-pr-<número>`, un push nuevo cancela el `ci` anterior del mismo PR). Antes los PR compartían `production`, y como GitHub deja un solo run pendiente por grupo, el `ci` de un PR podía reemplazar a un push a `main` que esperaba turno (#1594).
+
+**Un solo camino a producción (#1594).** Producción solo se despliega desde este workflow:
+
+- `vercel.json` trae `"git": {"deploymentEnabled": {"main": false}}`: la integración Git de Vercel ya no despliega `main` (sigue creando previews de las ramas de PR). Antes también desplegaba `main` por su cuenta, sin esperar a `migrate_production`, y el 2026-12-02 un webhook retrasado de un push anterior (`e1073912`) desplegó a producción 38 min después del merge de #1588 y la regresó a código viejo.
+- Job `vigente` (después de `ci`, solo en push a `main`): si el commit del run ya no es la cabeza de `main` (un run retrasado), `migrate_production`, `deploy_production` y `post_deploy_production` no corren. Despliega el run del commit más reciente. Si la consulta a la API falla, el job falla (no se salta en silencio).
 
 ---
 

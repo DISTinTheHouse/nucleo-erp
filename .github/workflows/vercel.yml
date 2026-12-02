@@ -25,9 +25,12 @@ on:
         required: true
         default: "0005"
 
+# Producción (push a main y mantenimiento) en una sola cola; cada PR en la suya (#1594).
+# Con un solo grupo, el ``ci`` de un PR esperaba detrás de producción y, como GitHub deja
+# un solo run pendiente por grupo, uno podía reemplazar (cancelar) al otro.
 concurrency:
-  group: production
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || 'production' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   ci:
@@ -50,9 +53,32 @@ jobs:
           python manage.py check
           python manage.py makemigrations --dry-run --check
 
-  migrate_production:
+  # #1594: un run retrasado (webhook o Actions con demora) de un commit que ya no es la
+  # cabeza de main no migra ni despliega: regresaría producción a código viejo después del
+  # despliegue del commit nuevo. El run del commit más reciente es el que despliega.
+  vigente:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [ci]
+    runs-on: ubuntu-latest
+    outputs:
+      es_cabeza: ${{ steps.cabeza.outputs.es_cabeza }}
+    steps:
+      - name: ¿El commit sigue siendo la cabeza de main?
+        id: cabeza
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cabeza=$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq .sha)
+          if [ "$cabeza" = "$GITHUB_SHA" ]; then
+            echo "es_cabeza=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "es_cabeza=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::main ya está en $cabeza; este run ($GITHUB_SHA) no migra ni despliega."
+          fi
+
+  migrate_production:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.vigente.outputs.es_cabeza == 'true'
+    needs: [ci, vigente]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
