@@ -68,9 +68,16 @@ PARAMETROS_FILTRO_OPENAPI = (
     OpenApiParameter("fecha_desde", OpenApiTypes.DATE, description="Alta del picking desde (AAAA-MM-DD)."),
     OpenApiParameter("fecha_hasta", OpenApiTypes.DATE, description="Alta del picking hasta (AAAA-MM-DD), inclusive."),
 )
-PARAMETRO_RESUMEN_OPENAPI = OpenApiParameter("resumen", OpenApiTypes.BOOL, description=(
-    "`1`/`true`/`si`: cada picking sin `picking_detalle` ni `ordenes_trabajo` (#1149). "
-    "Sin él, el listado anida los renglones como el detalle."
+# #1288: ``?vista=lista`` es el nombre canónico de la lista ligera (el que usa el front);
+# ``?resumen=1`` queda como alias obsoleto y no tiene relación con ``resumen/``.
+PARAMETRO_VISTA_OPENAPI = OpenApiParameter("vista", OpenApiTypes.STR, enum=["lista"], description=(
+    "`lista`: cada picking sin `picking_detalle` ni `ordenes_trabajo` (#1149, #1284), con "
+    "`piezas`, `estado_empaque` y las demás columnas de la tabla. Sin él, el listado anida los "
+    "renglones como el detalle. Otro valor se ignora."
+))
+PARAMETRO_RESUMEN_OPENAPI = OpenApiParameter("resumen", OpenApiTypes.BOOL, deprecated=True, description=(
+    "Obsoleto (#1288): alias de `vista=lista`. No confundir con `GET pickings/resumen/` "
+    "(indicadores del listado)."
 ))
 
 
@@ -91,8 +98,13 @@ def _valores_param(request, nombre, validos, mensaje):
 
 
 def filtrar(request, qs):
-    """``?estado=`` y ``?prioridad=`` (uno o varios, separados por coma). Inválidos → 400.
-    ``?search=`` lo aplica ``BusquedaPickingsFilter`` con los ``search_fields`` de la vista.
+    """Filtros del listado, de ``kpis/`` y de ``resumen/`` (``ACCIONES_FILTRADAS``): los de
+    la tabla del front (``estado``, ``programacion_destino``, ``estado_empaque``,
+    ``cliente``, ``operador``, ``fecha_desde``/``fecha_hasta`` y
+    ``pedido_fecha_entrega_desde``/``_hasta``, #1284) y, como API para otros clientes,
+    ``prioridad`` y ``almacen_actual`` (#1288). Valores separados por coma donde aplica;
+    inválidos → 400. ``?search=`` lo aplica ``BusquedaPickingsFilter`` con los
+    ``search_fields`` de la vista.
 
     Anota antes ``piezas``/``productos``/``tallas``/``estado_empaque`` (``anotar``): los
     usan filtros, orden, la vista de lista y el ``resumen``."""

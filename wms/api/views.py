@@ -194,6 +194,7 @@ class TransferenciaViewSet(
 
 @extend_schema_view(
     list=extend_schema(parameters=[
+        pickings_listado.PARAMETRO_VISTA_OPENAPI,
         pickings_listado.PARAMETRO_RESUMEN_OPENAPI,
         *pickings_listado.PARAMETROS_FILTRO_OPENAPI,
         pickings_listado.PARAMETRO_ORDERING_OPENAPI,
@@ -201,11 +202,13 @@ class TransferenciaViewSet(
 )
 class PickingViewSet(_ReleerAltaMixin, mixins.RetrieveModelMixin, mixins.ListModelMixin, GenericViewSet):
     """#1149: ``?limit=&offset=`` pagina (sin ``limit``, la lista completa como
-    antes) y ``?resumen=1`` regresa el listado sin renglones anidados.
+    antes) y ``?vista=lista`` regresa el listado sin renglones anidados.
 
-    EC-921 (modo servidor del listado): ``?estado=``, ``?prioridad=``, ``?search=`` y
-    ``?ordering=`` (``wms/api/pickings_listado.py``), y ``kpis/`` con los mismos
-    filtros. Sin parámetros, la misma respuesta de siempre.
+    Contrato del listado (#1284, consolidado en #1288; ``wms/api/pickings_listado.py``):
+    ``?vista=lista`` (lista ligera; ``?resumen=1`` es su alias obsoleto), los filtros de
+    ``pickings_listado.filtrar`` y ``?search=``/``?ordering=``, y ``resumen/`` (tarjetas)
+    y ``filtros/`` (catálogos) con los mismos filtros. ``kpis/`` (EC-921) queda obsoleto:
+    las tarjetas son ``resumen/``. Sin parámetros, la misma respuesta de siempre.
 
     EC-987: el alta y su ``onboarding/`` (GET y POST) piden ``C-WMS-PICKING``, como
     ``trasladar/``; ``selector/``, ``C-WMS-PACKING``. El resto de las lecturas no pide
@@ -329,9 +332,11 @@ class PickingViewSet(_ReleerAltaMixin, mixins.RetrieveModelMixin, mixins.ListMod
         return PickingSerializer
 
     @extend_schema(
-        summary="KPIs del listado de pickings con sus filtros",
+        summary="KPIs del listado de pickings con sus filtros (obsoleto: usar resumen/)",
+        deprecated=True,
         description=(
-            "Mismos `estado`, `prioridad` y `search` que el listado, sin paginar ni ordenar "
+            "Obsoleto (#1288): las tarjetas del listado son `GET pickings/resumen/`. "
+            "Mismos filtros y `search` que el listado, sin paginar ni ordenar "
             "(`limit`, `offset` y `ordering` se ignoran). Respuesta: `generado_en`, `total` "
             "(= `count` del listado con los mismos filtros), `lineas_por_surtir` (suma de "
             "`total_lineas - total_lineas_completas`, cada picking acotado a >= 0) y "

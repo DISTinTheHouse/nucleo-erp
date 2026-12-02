@@ -6449,6 +6449,8 @@ Por cada línea/talla se exponen tres booleanos + su JSON config:
 - **Endpoint**: `GET /api/v1/wms/pickings/`
 - **Descripción**: devuelve los pickings visibles para la empresa y sucursales del usuario autenticado.
 - **Nota**: cada registro incluye `almacen_destino`, `almacen_destino_nombre`, `almacen_actual`, `almacen_actual_nombre` (dónde están hoy las prendas, ver Trasladar) y el nested `ordenes_trabajo[]` (vacío para pickings creados con el flujo tradicional; con valores cuando OT se vinculan manualmente por PickingOrdenTrabajo desde Producción).
+- **Contrato del listado (#1284, consolidado en #1288)**: `?vista=lista` es la lista ligera (sin `picking_detalle` ni `ordenes_trabajo`); `GET pickings/resumen/` las tarjetas (`por_empacar`, `surtidos_hoy`, `piezas_por_destino`) y `GET pickings/filtros/` los catálogos de clientes y operadores. Filtros (listado, `resumen/` y `kpis/`): `estado`, `programacion_destino`, `estado_empaque`, `cliente`, `operador`, `fecha_desde`/`fecha_hasta`, `pedido_fecha_entrega_desde`/`_hasta` y `search`; también `prioridad` y `almacen_actual`, que la tabla del ERP no usa pero siguen disponibles para otros clientes. `ordering` acepta la lista de `CAMPOS_ORDEN` (la tabla usa `created_at`, `pedido_fecha_entrega`, `piezas`, `estado_empaque`, con desempate por `id`).
+- **Obsoletos (#1288), siguen respondiendo igual**: `?resumen=1` (alias de `vista=lista`; no tiene relación con `resumen/`) y `GET pickings/kpis/` (EC-921: `total`, `lineas_por_surtir`, `por_prioridad`); el OpenAPI los marca `deprecated`. Usa `vista=lista` y `resumen/`.
 
 ### 4) Detalle de Picking
 
