@@ -8267,6 +8267,28 @@ class PolizaListadoEC1006Tests(FinanzasBase):
         self.assertFalse([q for q in muchas.captured_queries if q["sql"].lstrip().startswith('SELECT "poliza_detalle"')])
 
 
+    # -- #1575 ----------------------------------------------------------------
+
+    def test_lectura_incluye_nombre_y_codigo_de_sucursal_sin_consultas_por_fila(self):
+        poliza = self._poliza(2)
+        suc = self.a["sucursal"]
+        detalle = self.client_a.get(f"{POLIZAS_URL}{poliza.pk}/").data
+        self.assertEqual((detalle["sucursal_nombre"], detalle["sucursal_codigo"]), (suc.nombre, suc.codigo))
+        for params in ({}, {"ligero": "1"}):
+            with self.subTest(params):
+                fila = self.client_a.get(POLIZAS_URL, params).data[0]
+                self.assertEqual((fila["sucursal_nombre"], fila["sucursal_codigo"]), (suc.nombre, suc.codigo))
+
+        def consultas():
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(self.client_a.get(POLIZAS_URL).status_code, 200)
+            return len(ctx)
+
+        pocas = consultas()
+        for _ in range(5):
+            self._poliza(2)
+        self.assertEqual(pocas, consultas())
+
 class F2PolizaDeFacturaTests(MotorPolizasBase):
     """La factura de venta contabiliza con el motor: Clientes / Ventas / IVA."""
 

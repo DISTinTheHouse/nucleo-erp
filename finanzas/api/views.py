@@ -1560,7 +1560,7 @@ class PolizaViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
             qs = qs.prefetch_related(lineas)
         if self._es_lectura():
             # EC-971: ``cancelado_por_nombre``; EC-1014: ``usuario_creacion_nombre``.
-            qs = qs.select_related("cancelado_por", "usuario_creacion")
+            qs = qs.select_related("cancelado_por", "usuario_creacion", "sucursal")
         qp = self.request.query_params
         qs = _aplicar_filtros_fecha(qs, qp, fecha_campo="fecha")
         empresa = getattr(user, "empresa", None)

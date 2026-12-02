@@ -1742,6 +1742,9 @@ class PolizaLecturaSerializer(PolizaSerializer):
     # calcula al leer (``poliza_origen_service``).
     usuario_creacion_nombre = serializers.SerializerMethodField()
     origen_folio = serializers.SerializerMethodField()
+    # #1575: mismos nombres que Cobro/Pago; ``sucursal`` viene en ``select_related``.
+    sucursal_nombre = serializers.CharField(source="sucursal.nombre", read_only=True, default=None)
+    sucursal_codigo = serializers.CharField(source="sucursal.codigo", read_only=True, default=None)
 
     # El mapa del listado, que llena ``PolizaLecturaListSerializer``. En el detalle es
     # ``None`` y se busca solo el de esa póliza.
