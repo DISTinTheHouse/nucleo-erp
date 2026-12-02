@@ -52,6 +52,10 @@ DATABASES = {
     }
 }
 
+# #1410: con ``--parallel``, una falla que no se puede serializar se reporta en texto en
+# vez de abortar toda la corrida (``ERP/test_runner.py``).
+TEST_RUNNER = "ERP.test_runner.RunnerPruebas"
+
 # Hash rápido: crear usuarios en ``setUpTestData`` con PBKDF2 cuesta ~0.3 s cada uno.
 PASSWORD_HASHERS = ["django.contrib.auth.hashers.MD5PasswordHasher"]
 

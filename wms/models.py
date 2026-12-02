@@ -191,6 +191,11 @@ class Picking(CancelacionMixin):
                 name="picking_folio_upper_trgm",
             ),
         ]
+        # #1245: el folio identifica el picking dentro de su empresa (como cobros y
+        # pólizas); ``generate_folio(..., unico_en=Picking)`` salta los ocupados.
+        constraints = [
+            models.UniqueConstraint(fields=["empresa", "folio"], name="uq_picking_empresa_folio"),
+        ]
 
     def __str__(self):
         return self.folio
@@ -247,10 +252,34 @@ class PickingDetalle(models.Model):
 
     observaciones = models.TextField(blank=True, null=True)
 
+    # #1482: un renglón surtido a medias (o sin surtir) libera lo no surtido:
+    # ``cantidad_asignada`` baja a ``cantidad_surtida``. "Por surtir" lee lo asignado y
+    # "surtido completo" lo surtido; con ``asignada > surtida`` un pedido totalmente
+    # asignado no saldría en ninguna de las dos pestañas de Pedidos WMS.
+    ESTADOS_QUE_LIBERAN = (EstadoLinea.PARCIAL, EstadoLinea.FALTANTE)
+
     class Meta:
         db_table = "picking_detalle"
         verbose_name = "Picking Detalle"
         verbose_name_plural = "Picking Detalles"
+        constraints = [
+            models.CheckConstraint(
+                condition=~models.Q(estado__in=["PARCIAL", "FALTANTE"])
+                | models.Q(cantidad_asignada__lte=models.F("cantidad_surtida")),
+                name="ck_picking_detalle_parcial_libera_asignado",
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        if (
+            self.estado in self.ESTADOS_QUE_LIBERAN
+            and Decimal(str(self.cantidad_asignada or 0)) > Decimal(str(self.cantidad_surtida or 0))
+        ):
+            self.cantidad_asignada = self.cantidad_surtida
+            update_fields = kwargs.get("update_fields")
+            if update_fields is not None and "cantidad_asignada" not in update_fields:
+                kwargs["update_fields"] = [*update_fields, "cantidad_asignada"]
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return str(self.id)
@@ -267,7 +296,10 @@ class Packing(CancelacionMixin):
 
     numero_cajas = models.PositiveIntegerField(default=0)
     peso_total = models.DecimalField(max_digits=18, decimal_places=3, default=0)
-    volumen_total = models.DecimalField(max_digits=18, decimal_places=3, default=0)
+    # m³ (#1499). Con cajas, Σ ``PackingCaja.volumen`` (cm³) / 1 000 000; con 6 decimales
+    # una caja de 10×10×4 cm (0.0004 m³) no se redondea a cero.
+    volumen_total = models.DecimalField(
+        max_digits=18, decimal_places=6, default=0, help_text="Volumen total en m³.")
 
     observaciones = models.TextField(blank=True, null=True)
     fecha_inicio = models.DateTimeField(blank=True, null=True)
@@ -288,7 +320,8 @@ class Packing(CancelacionMixin):
 class PackingCaja(models.Model):
     """Caja física de un packing: ``numero`` 1..N, peso en kg y medidas en cm.
 
-    ``volumen`` (cm³) se calcula al guardar cuando vienen las tres medidas.
+    ``volumen`` (cm³) se calcula al guardar cuando vienen las tres medidas. El
+    ``volumen_total`` del packing va en m³ (#1499).
     """
 
     packing = models.ForeignKey(Packing, on_delete=models.CASCADE, related_name="packing_cajas")
@@ -535,6 +568,10 @@ class Transferencia(CancelacionMixin):
         db_table = "transferencias"
         verbose_name = "Transferencia"
         verbose_name_plural = "Transferencias"
+        # #1245: único por empresa, como el picking.
+        constraints = [
+            models.UniqueConstraint(fields=["empresa", "folio"], name="uq_transferencia_empresa_folio"),
+        ]
 
     def __str__(self):
         return str(self.id)

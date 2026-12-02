@@ -11,9 +11,9 @@ from decimal import Decimal
 from unittest.mock import patch
 
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connections, transaction
 from django.db.transaction import TransactionManagementError
-from django.test import TestCase
+from django.test import TestCase, TransactionTestCase
 from rest_framework.exceptions import ValidationError
 from rest_framework.test import APIClient
 
@@ -3500,10 +3500,88 @@ class SurtidoPedidosPestanasEC988Tests(TestCase):
                 sucursales = [nombre[x["sucursal_id"]] for x in self._lista(ordering=orden, **params)["results"]]
                 self.assertEqual(sucursales, sorted(sucursales, reverse=al_reves), (params, orden))
                 self.assertEqual(len(set(sucursales)), 2, (params, orden))
-        # Fuera de la lista (una cifra anotada): se ignora, queda ``-id``.
-        ids = self._ids(estatus="todos", ordering="pedidas")
+        # Fuera de la lista: se ignora, queda ``-id``.
+        ids = self._ids(estatus="todos", ordering="salidas_manuales")
         self.assertEqual(ids, sorted(ids, reverse=True))
         self.assertEqual(self._ids(estatus="todos"), sorted(ids, reverse=True))
+
+    def test_ordering_por_cifras_de_avance_y_porcentajes(self):
+        """#1486: ascendente y descendente, en las dos pestañas, con desempate por ``id`` y
+        el mismo valor que trae cada fila (los ``pct_*`` en SQL coinciden con la respuesta)."""
+        for params in ({"estatus": "todos"}, {"por_surtir": 1}, {"estatus": "todos", "completo": 1}):
+            for campo in ("pedidas", "surtidas", "comprometidas", "empacadas", "despachadas",
+                          "pct_surtido", "pct_empacado", "pct_despachado"):
+                for signo in ("", "-"):
+                    with self.subTest(params=params, ordering=f"{signo}{campo}"):
+                        filas = self._lista(ordering=f"{signo}{campo}", **params)["results"]
+                        claves = [(Decimal(str(f[campo])), f["id"]) for f in filas]
+                        self.assertEqual(claves, sorted(claves, reverse=bool(signo)))
+        # Con valores distintos de verdad: despachado 100 %, en proceso 50 % surtido.
+        ids = self._ids(estatus="todos", ordering="-pct_despachado")
+        self.assertEqual(ids[0], self.despachado.pk)
+        ids = self._ids(por_surtir=1, ordering="-pct_surtido")
+        self.assertEqual(ids[0], self.en_proceso.pk)
+
+    def test_surtido_parcial_no_saca_al_pedido_de_las_dos_pestanas(self):
+        """#1482: un pedido elegible (estatus 3, programado, no retenido, tallas surtibles)
+        con algo pedido está en "Por surtir" o en "surtido completo", nunca en ninguna:
+        un renglón PARCIAL/FALTANTE libera lo asignado que no se surtió."""
+        from wms.models import Picking, PickingDetalle
+
+        casos = {
+            "sin picking": None,
+            "surtido completo": ("SURTIDA", 2, 2),
+            "asignado a medias": ("SURTIDA", 1, 1),
+            "parcial": ("PARCIAL", 2, 1),
+            "faltante": ("FALTANTE", 2, 0),
+            "renglón cancelado": ("CANCELADA", 2, 2),
+        }
+        pedidos = {}
+        for n, (nombre, renglon) in enumerate(casos.items()):
+            pedido, talla = self._pedido(f"U-{n}")
+            pedidos[nombre] = pedido.pk
+            if renglon is None:
+                continue
+            estado, asignada, surtida = renglon
+            picking = Picking.objects.create(
+                folio=f"PK-U-{n}", empresa=self.empresa, sucursal=pedido.sucursal, pedido=pedido,
+                operador=self.usuario, almacen=self.almacen, usuario=self.usuario, estado="Completado",
+                programacion_destino="APARTADO",
+            )
+            linea = PickingDetalle.objects.create(
+                picking=picking, pedido_detalle=talla.pedido_detalle, pedido_detalle_talla=talla,
+                producto=self.producto, cantidad_solicitada=asignada, cantidad_asignada=asignada,
+                cantidad_surtida=surtida, estado=estado,
+            )
+            if estado in ("PARCIAL", "FALTANTE"):
+                linea.refresh_from_db()
+                self.assertEqual(linea.cantidad_asignada, linea.cantidad_surtida, nombre)
+        por_surtir = set(self._ids(por_surtir=1))
+        completos = set(self._ids(estatus="todos", completo=1))
+        for nombre, pk in pedidos.items():
+            with self.subTest(caso=nombre):
+                self.assertTrue((pk in por_surtir) != (pk in completos), (pk in por_surtir, pk in completos))
+        self.assertIn(pedidos["parcial"], por_surtir)
+        self.assertIn(pedidos["surtido completo"], completos)
+
+    def test_la_base_no_admite_un_parcial_con_asignado_sin_surtir(self):
+        from django.db import IntegrityError, transaction
+        from wms.models import PickingDetalle
+
+        linea = PickingDetalle.objects.filter(picking__pedido=self.en_proceso).get()
+        linea.estado, linea.cantidad_surtida = "PARCIAL", 0
+        linea.save(update_fields=["estado", "cantidad_surtida"])
+        linea.refresh_from_db()
+        self.assertEqual((linea.cantidad_asignada, linea.cantidad_surtida), (0, 0))
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            PickingDetalle.objects.filter(pk=linea.pk).update(cantidad_asignada=1)
+
+    def test_ordering_por_cifras_no_agrega_consultas(self):
+        for params in ({"estatus": "todos"}, {"por_surtir": 1}):
+            esperadas = 2 if "estatus" in params else 4
+            for ordering in ("-pct_despachado", "comprometidas", "-sucursal__nombre"):
+                with self.assertNumQueries(esperadas, msg=f"{params} {ordering}"):
+                    self.api.get(SURTIDO_URL, {**params, "ordering": ordering, "page_size": 50})
 
     # --- filtros/ y resumen/ --------------------------------------------------
 
@@ -3717,6 +3795,12 @@ class TransferenciaPickingBackfillTests(TestCase):
         self.assertEqual(self._plan(), ({}, [tr.pk]))
 
     def test_mismo_folio_en_dos_sucursales_elige_la_de_la_tr(self):
+        # Dato legado: el backfill (0021) corrió antes de ``uq_picking_empresa_folio``
+        # (#1245, 0040), cuando dos sucursales podían repetir folio.
+        from django.db import connection
+
+        with connection.cursor() as cursor:
+            cursor.execute("ALTER TABLE picking DROP CONSTRAINT uq_picking_empresa_folio")
         tr = self._tr("Traspaso del picking PK-1", segundos=0, sucursal=self.sucursal2)
         self._picking("PK-1", segundos=1)
         propio = self._picking("PK-1", sucursal=self.sucursal2, segundos=1)
@@ -6221,6 +6305,35 @@ class EtiquetasRFIDListadoDetalleEC989Tests(TestCase):
         self.assertIn("scans", api.get(f"{self.URL}scans/", {"limit": 1}).json())
 
 
+class EtiquetasRFIDAlta201LigeraTests(TestCase):
+    """#1488: los POST de impresión responden la fila ligera del listado, sin los EPC
+    creados ni ``zpl_enviado``; ambos siguen en el detalle."""
+
+    setUpTestData = EtiquetasRFIDListadoDetalleEC989Tests.__dict__["setUpTestData"]
+    URL, EPC, ZPL_VIEJO = (
+        EtiquetasRFIDListadoDetalleEC989Tests.URL, EtiquetasRFIDListadoDetalleEC989Tests.EPC,
+        EtiquetasRFIDListadoDetalleEC989Tests.ZPL_VIEJO,
+    )
+
+    def test_los_tres_post_responden_la_fila_del_listado(self):
+        api = APIClient()
+        api.force_authenticate(self.admin)
+        for accion in ("registrar-impresion/", "", "onboarding/"):
+            with self.subTest(accion=accion):
+                resp = api.post(f"{self.URL}{accion}", {
+                    "producto": self.producto.pk, "cantidad": 3, "status": "EXITO", "zpl_enviado": "^XA^XZ",
+                }, format="json")
+                self.assertEqual(resp.status_code, 201, resp.content)
+                datos = resp.json()
+                self.assertEqual(list(datos), EtiquetasRFIDListadoDetalleEC989Tests.CAMPOS_LISTA)
+                self.assertEqual((datos["cantidad"], datos["status"]), (3, "EXITO"))
+                fila = next(f for f in api.get(self.URL).json() if f["id"] == datos["id"])
+                self.assertEqual(datos, fila)
+                detalle = api.get(f"{self.URL}{datos['id']}/").json()
+                self.assertEqual(len(detalle["etiquetas"]), 3)
+                self.assertEqual(detalle["zpl_enviado"], "^XA^XZ")
+
+
 class EtiquetasRFIDListadoServidorEC989Tests(TestCase):
     """EC-989 (modo servidor del historial): ``?search=`` (folio, SKU, producto,
     variante), ``?status=`` y ``?ordering=`` en el listado, combinados con
@@ -8653,3 +8766,234 @@ class AltaPickingPermisoEC987Tests(_OnboardingsEC987Fixture):
         for url in (self.PICKINGS, f"{self.PICKINGS}{self.picking.pk}/", f"{self.PICKINGS}kpis/"):
             with self.subTest(url=url):
                 self.assertEqual(api.get(url).status_code, 200)
+
+
+class PackingVolumenM3Tests(_SurtidoPorEmpacarTestCase):
+    """#1499: ``volumen_total`` del packing siempre en m³ (6 decimales); las cajas, en cm³."""
+
+    def _caja(self, numero, linea, cantidad, medidas=None):
+        largo, ancho, alto = medidas or (None, None, None)
+        return {
+            "numero": numero, "peso": "1.000", "largo": largo, "ancho": ancho, "alto": alto,
+            "contenido": [{"picking_detalle": linea.pk, "cantidad": str(cantidad)}],
+        }
+
+    def test_con_cajas_el_volumen_total_va_en_m3(self):
+        from wms.models import PackingCaja
+
+        resp = self.api.post("/api/v1/wms/packings/", {
+            "picking": self.picking.pk, "volumen_total": "99",
+            "cajas": [
+                self._caja(1, self.linea_m, 4, ("40", "30", "30")),
+                self._caja(2, self.linea_g, 1, ("10", "10", "4")),
+                self._caja(3, self.linea_g, 1),  # sin medidas: no suma
+            ],
+        }, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(resp.json()["volumen_total"], "0.036400")
+        volumenes = dict(PackingCaja.objects.filter(packing_id=resp.json()["id"]).values_list("numero", "volumen"))
+        self.assertEqual(volumenes, {1: Decimal("36000.000"), 2: Decimal("400.000"), 3: None})
+
+    def test_captura_libre_se_guarda_en_m3_tal_cual(self):
+        resp = self.api.post("/api/v1/wms/packings/", {
+            "picking": self.picking.pk, "volumen_total": "0.0004",
+            "packing_detalle": [{"picking_detalle": self.linea_m.pk, "cantidad_empacada": "1"}],
+        }, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(resp.json()["volumen_total"], "0.000400")
+
+    def test_migracion_pasa_a_m3_los_packings_con_cajas(self):
+        import importlib
+
+        from django.apps import apps as global_apps
+        from wms.models import Packing, PackingCaja
+
+        migracion = importlib.import_module("wms.migrations.0038_packing_volumen_m3")
+        con_cajas = self.api.post("/api/v1/wms/packings/", {
+            "picking": self.picking.pk,
+            "cajas": [self._caja(1, self.linea_m, 4, ("40", "30", "30")), self._caja(2, self.linea_g, 2)],
+        }, format="json").json()["id"]
+        Packing.objects.filter(pk=con_cajas).update(volumen_total=Decimal("36000"))  # como lo dejaba el código anterior
+        libre = Packing.objects.create(
+            folio="PA-LIBRE", empresa=self.empresa, sucursal=self.sucursal, pedido=self.pedido, picking=self.picking,
+            operador=self.usuario, usuario=self.usuario, volumen_total=Decimal("0.850"),
+        )
+        self.assertTrue(PackingCaja.objects.filter(packing_id=con_cajas).exists())
+
+        migracion.volumen_de_cajas_a_m3(global_apps, None)
+
+        self.assertEqual(Packing.objects.get(pk=con_cajas).volumen_total, Decimal("0.036"))
+        self.assertEqual(Packing.objects.get(pk=libre.pk).volumen_total, Decimal("0.850"))
+
+
+class LecturasRFIDOrdenDeConfirmacionTests(TransactionTestCase):
+    """#1468 (1): las lecturas de una empresa toman ``id`` y se confirman en el mismo orden
+    (candado consultivo por empresa en ``scans/receive/``). Antes, un lote con ``id``
+    menores podía confirmarse después que otro y el feed por cursor (``id > N``), que ya
+    había avanzado, se lo saltaba."""
+
+    RECEIVE_URL = "/api/v1/wms/etiquetas-rfid/scans/receive/"
+    # Como las clases de concurrencia de compras: TransactionTestCase vacía las tablas al
+    # terminar. Con ``serialized_rollback`` el flush no vuelve a crear los content types
+    # (con otros ids, que chocaban con la recarga de la siguiente clase serializada) y
+    # ``_fixture_teardown`` repone el contenido inicial para ``--keepdb`` y las demás.
+    serialized_rollback = True
+
+    def _fixture_teardown(self):
+        super()._fixture_teardown()
+        for alias in self._databases_names(include_mirrors=False):
+            contenido = getattr(connections[alias], "_test_serialized_contents", None)
+            if contenido:
+                connections[alias].creation.deserialize_db_from_string(contenido)
+
+    def setUp(self):
+        self.empresa = Empresa.objects.create(codigo="rfid-1468", razon_social="Empresa 1468")
+        sucursal = Sucursal.objects.create(empresa=self.empresa, codigo="S1468", nombre="S1468")
+        self.lector = LectorRFID.objects.create(empresa=self.empresa, sucursal=sucursal, nombre="FX 1468")
+        otra = Empresa.objects.create(codigo="rfid-1468-b", razon_social="Otra 1468")
+        self.lector_otra = LectorRFID.objects.create(
+            empresa=otra, sucursal=Sucursal.objects.create(empresa=otra, codigo="O1468", nombre="O1468"),
+            nombre="FX otra 1468",
+        )
+
+    def _carrera(self, lector_del_segundo):
+        """Un primer lote de la empresa toma el candado, inserta y no confirma; el segundo
+        llega por ``scans/receive/``. Regresa (¿el segundo esperó?, id del primero, id del
+        segundo)."""
+        import threading
+
+        from django.db import connection
+        from django.test import Client
+        from wms.services.rfid_scan_service import candado_lecturas_de_empresa
+
+        tomado, soltar, resultado = threading.Event(), threading.Event(), {}
+
+        def primer_lote():
+            try:
+                with transaction.atomic():
+                    candado_lecturas_de_empresa(self.empresa.pk)
+                    resultado["a"] = RfidScan.objects.create(
+                        empresa=self.empresa, lector=self.lector, epc="A" * 24).pk
+                    tomado.set()
+                    soltar.wait(10)
+            finally:
+                connection.close()
+
+        def segundo_lote():
+            try:
+                resultado["status"] = Client().post(
+                    self.RECEIVE_URL, data=json.dumps([{"epcId": "B" * 24}]), content_type="application/json",
+                    HTTP_X_RFID_TOKEN=lector_del_segundo.token,
+                ).status_code
+            finally:
+                connection.close()
+
+        a = threading.Thread(target=primer_lote)
+        a.start()
+        self.assertTrue(tomado.wait(10))
+        b = threading.Thread(target=segundo_lote)
+        b.start()
+        b.join(1)
+        espero = b.is_alive()
+        visible_antes = RfidScan.objects.filter(epc="B" * 24).exists()
+        soltar.set()
+        a.join(10)
+        b.join(10)
+        self.assertEqual(resultado["status"], 200)
+        return espero, visible_antes, resultado["a"], RfidScan.objects.get(epc="B" * 24).pk
+
+    def test_el_segundo_lote_espera_y_queda_despues_del_primero(self):
+        espero, visible_antes, id_a, id_b = self._carrera(self.lector)
+        self.assertTrue(espero)
+        self.assertFalse(visible_antes)
+        self.assertGreater(id_b, id_a)
+
+    def test_otra_empresa_no_espera(self):
+        espero, visible_antes, _, _ = self._carrera(self.lector_otra)
+        self.assertFalse(espero)
+        self.assertTrue(visible_antes)
+
+
+class FolioUnicoPorEmpresaTests(_SurtidoPorEmpacarTestCase):
+    """#1245: folio de picking y de TR único por empresa. Otra sucursal con la misma serie
+    ya no repite ``...-000001``: el generador salta los folios ocupados de la empresa."""
+
+    def _otra_sucursal_con_series(self):
+        from nucleo.models import SerieFolio
+
+        otra = Sucursal.objects.create(empresa=self.empresa, codigo="NTE", nombre="Norte")
+        for tipo, prefijo in (("Picking", "PK"), ("Transferencia", "TR")):
+            SerieFolio.objects.create(
+                empresa=self.empresa, sucursal=otra, tipo_documento=tipo, serie="A", prefijo=prefijo,
+            )
+        return otra
+
+    def test_otra_sucursal_con_la_misma_serie_no_repite_el_folio(self):
+        from wms.models import Picking, Transferencia
+        from wms.utils.folios import generate_folio
+
+        self.assertEqual(self.picking.folio, "PK-A-000001")
+        self.assertEqual(self.picking.transferencia.folio, "TR-A-000001")
+        otra = self._otra_sucursal_con_series()
+        with transaction.atomic():
+            self.assertEqual(generate_folio(self.empresa, otra, "Picking", unico_en=Picking), "PK-A-000002")
+            self.assertEqual(
+                generate_folio(self.empresa, otra, "Transferencia", unico_en=Transferencia), "TR-A-000002")
+        # Sin ``unico_en`` (packing), como antes.
+        from nucleo.models import SerieFolio
+
+        SerieFolio.objects.create(
+            empresa=self.empresa, sucursal=otra, tipo_documento="Packing", serie="A", prefijo="PA")
+        self.assertEqual(generate_folio(self.empresa, otra, "Packing"), "PA-A-000001")
+
+    def test_otra_empresa_puede_repetir_el_folio(self):
+        from nucleo.models import SerieFolio
+        from wms.models import Picking
+        from wms.utils.folios import generate_folio
+
+        ajena = _documentos_wms("245")
+        SerieFolio.objects.create(
+            empresa=ajena["empresa"], sucursal=ajena["sucursal"], tipo_documento="Picking", serie="A", prefijo="PK")
+        with transaction.atomic():
+            folio = generate_folio(ajena["empresa"], ajena["sucursal"], "Picking", unico_en=Picking)
+        # El ``PK-A-000001`` de esta empresa no le estorba a la otra.
+        self.assertEqual(folio, self.picking.folio)
+        Picking.objects.filter(pk=ajena["picking"].pk).update(folio=folio)
+
+    def test_la_base_rechaza_un_folio_repetido_en_la_empresa(self):
+        from wms.models import Picking, Transferencia
+
+        otro = Picking.objects.create(
+            folio="PK-OTRO", empresa=self.empresa, sucursal=self.sucursal, pedido=self.pedido,
+            operador=self.usuario, almacen=self.origen, usuario=self.usuario,
+        )
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            Picking.objects.filter(pk=otro.pk).update(folio=self.picking.folio)
+        tr = self.picking.transferencia
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            Transferencia.objects.create(
+                empresa=self.empresa, sucursal=self.sucursal, folio=tr.folio, usuario=self.usuario,
+                almacen_origen=self.origen, almacen_destino=self.destino,
+            )
+
+    def test_migracion_deja_los_folios_listos_para_la_restriccion(self):
+        import importlib
+
+        from django.apps import apps as global_apps
+        from django.db import connection
+        from wms.models import Picking
+
+        migracion = importlib.import_module("wms.migrations.0040_folio_unico_por_empresa")
+        with connection.cursor() as cursor:
+            cursor.execute("SET CONSTRAINTS ALL IMMEDIATE")
+            cursor.execute("ALTER TABLE picking DROP CONSTRAINT uq_picking_empresa_folio")
+        repetido = Picking.objects.create(
+            folio=self.picking.folio, empresa=self.empresa, sucursal=self.sucursal, pedido=self.pedido,
+            operador=self.usuario, almacen=self.origen, usuario=self.usuario,
+        )
+        migracion.folios_unicos_por_empresa(global_apps, None)
+        self.assertEqual(Picking.objects.get(pk=self.picking.pk).folio, "PK-A-000001")
+        self.assertEqual(Picking.objects.get(pk=repetido.pk).folio, f"PK-A-000001-{repetido.pk}")
+        with connection.cursor() as cursor:
+            cursor.execute("SET CONSTRAINTS ALL IMMEDIATE")
+            cursor.execute("ALTER TABLE picking ADD CONSTRAINT uq_picking_empresa_folio UNIQUE (empresa_id, folio)")

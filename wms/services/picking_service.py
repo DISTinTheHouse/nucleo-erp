@@ -355,7 +355,7 @@ class PickingService:
         )
 
         # 3. Folio picking
-        folio = generate_folio(pedido.empresa, pedido.sucursal, "Picking")
+        folio = generate_folio(pedido.empresa, pedido.sucursal, "Picking", unico_en=Picking)
 
         # 4. Traspaso (folio TR): mueve las prendas del almacén origen al
         #    destino y deja el movimiento en el ledger de inventario.

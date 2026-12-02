@@ -3061,14 +3061,24 @@ class Defecto12BorradoSinLineasHuerfanas(FinanzasBase):
         self.assertEqual(PolizaDetalle.objects.count(), 0)
         self._asserta_sin_polizas_huerfanas()
 
-    def test_borrar_poliza_cancelada_elimina_sus_lineas(self):
+    def test_borrar_poliza_cancelada_se_rechaza_y_la_conserva(self):
+        """#1562: solo se borra un Borrador; la Cancelada queda visible con sus datos."""
+        from auditoria.models import AuditoriaEvento
+
         poliza = self._poliza_con_lineas(Poliza.PolizaStatus.CANCELADA.value)
+        Poliza.objects.filter(pk=poliza.pk).update(motivo_cancelacion="Captura duplicada")
+        client = self._client(self.a["usuario"])
 
-        resp = self._client(self.a["usuario"]).delete(f"{POLIZAS_URL}{poliza.pk}/")
+        resp = client.delete(f"{POLIZAS_URL}{poliza.pk}/")
 
-        self.assertEqual(resp.status_code, 204)
-        self.assertEqual(PolizaDetalle.objects.count(), 0)
-        self._asserta_sin_polizas_huerfanas()
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(
+            resp.data, ["Solo se puede eliminar una póliza en Borrador; la cancelada se conserva con su motivo."])
+        self.assertEqual(poliza.poliza_detalles.count(), 2)
+        detalle = client.get(f"{POLIZAS_URL}{poliza.pk}/")
+        self.assertEqual(detalle.status_code, 200, detalle.data)
+        self.assertEqual(detalle.data["motivo_cancelacion"], "Captura duplicada")
+        self.assertFalse(AuditoriaEvento.objects.filter(accion="BAJA", tabla="polizas").exists())
 
     def test_borrar_poliza_fuera_de_la_api_tambien_elimina_sus_lineas(self):
         # El admin y los borrados en cascada (empresa, sucursal, centro de costo,
@@ -5681,6 +5691,64 @@ class ConciliacionSaldoLibrosTests(FinanzasBase):
                 self.assertEqual(mb.estatus, antes)
 
 
+class ConciliacionFiltroFechasTests(FinanzasBase):
+    """#1580: fechas del filtro validadas (400); #1581: una fecha NULL del periodo es extremo abierto."""
+
+    URL = "/api/v1/finanzas/conciliaciones-bancarias/"
+
+    def setUp(self):
+        self.cuenta = self._crear_cuenta_bancaria(self.a["empresa"])
+        self.client_a = self._client(self.a["usuario"])
+
+    def _conciliacion(self, inicio, final):
+        return ConciliacionBancaria.objects.create(cuenta_bancaria=self.cuenta, fecha_inicio=inicio, fecha_final=final)
+
+    def _ids(self, **params):
+        resp = self.client_a.get(self.URL, params)
+        self.assertEqual(resp.status_code, 200, resp.data)
+        return {fila["id"] for fila in resp.data}
+
+    def test_fecha_mal_formada_es_400(self):
+        for nombre, clave in (("fecha_inicio", "fecha_inicio"), ("fecha_desde", "fecha_inicio"),
+                              ("fecha_fin", "fecha_fin"), ("fecha_hasta", "fecha_fin")):
+            for valor in ("2026-02-30", "x", "20260101"):
+                with self.subTest(nombre=nombre, valor=valor):
+                    resp = self.client_a.get(self.URL, {nombre: valor})
+                    self.assertEqual(resp.status_code, 400, resp.data)
+                    self.assertEqual(resp.json(), {clave: "Usa el formato AAAA-MM-DD."})
+
+    def test_rango_invertido_es_400(self):
+        resp = self.client_a.get(self.URL, {"fecha_inicio": "2026-03-01", "fecha_fin": "2026-01-01"})
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(resp.json(), {"fecha_fin": "No puede ser anterior a fecha_inicio."})
+        resp = self.client_a.get(self.URL, {"fecha_desde": "2026-03-01", "fecha_hasta": "2026-01-01"})
+        self.assertEqual(resp.status_code, 400, resp.data)
+
+    def test_traslape_y_alias_se_conservan(self):
+        enero = self._conciliacion(date(2026, 1, 1), date(2026, 1, 31))
+        febrero = self._conciliacion(date(2026, 2, 1), date(2026, 2, 28))
+        marzo = self._conciliacion(date(2026, 3, 1), date(2026, 3, 31))
+        self.assertEqual(self._ids(fecha_inicio="2026-01-15", fecha_fin="2026-02-10"), {enero.pk, febrero.pk})
+        self.assertEqual(self._ids(fecha_desde="2026-02-28", fecha_hasta="2026-03-01"), {febrero.pk, marzo.pk})
+        self.assertEqual(self._ids(fecha_inicio="2026-03-01", fecha_fin="2026-03-01"), {marzo.pk})
+        self.assertEqual(self._ids(), {enero.pk, febrero.pk, marzo.pk})
+
+    def test_fechas_nulas_son_extremo_abierto(self):
+        sin_final = self._conciliacion(date(2026, 1, 1), None)
+        sin_inicio = self._conciliacion(None, date(2026, 1, 31))
+        sin_fechas = self._conciliacion(None, None)
+        self.assertEqual(self._ids(fecha_inicio="2026-02-01"), {sin_final.pk, sin_fechas.pk})
+        self.assertEqual(self._ids(fecha_fin="2025-12-31"), {sin_inicio.pk, sin_fechas.pk})
+        self.assertEqual(
+            self._ids(fecha_inicio="2026-01-10", fecha_fin="2026-01-20"), {sin_final.pk, sin_inicio.pk, sin_fechas.pk})
+        self.assertEqual(self._ids(fecha_inicio="2026-02-01", fecha_fin="2026-02-28"), {sin_final.pk, sin_fechas.pk})
+
+    def test_otra_empresa_no_aparece_con_filtro(self):
+        ajena = ConciliacionBancaria.objects.create(
+            cuenta_bancaria=self._crear_cuenta_bancaria(self.b["empresa"]), fecha_inicio=None, fecha_final=None)
+        self.assertNotIn(ajena.pk, self._ids(fecha_inicio="2026-01-01"))
+
+
 class ConciliacionPrepararIdempotenteTests(FinanzasBase):
     """Preparar dos veces el mismo periodo reutiliza el borrador."""
 
@@ -6584,6 +6652,103 @@ class PolizaCimientosTests(FinanzasBase):
         _, consec_a = generate_poliza_folio(self.a["empresa"], self.a["sucursal"])
         _, consec_b = generate_poliza_folio(self.b["empresa"], self.b["sucursal"])
         self.assertEqual((consec_a, consec_b), (1, 1))
+
+    # --- Folio único por empresa (#1573) -----------------------------------
+
+    def _otra_sucursal(self):
+        return Sucursal.objects.create(empresa=self.a["empresa"], codigo="S73", nombre="Sucursal 1573")
+
+    def test_las_sucursales_de_la_empresa_comparten_el_consecutivo(self):
+        from nucleo.models import SerieFolio
+        from finanzas.utils.folios import generate_poliza_folio
+
+        empresa, sucursal, otra = self.a["empresa"], self.a["sucursal"], self._otra_sucursal()
+        folios = [generate_poliza_folio(empresa, suc)[0] for suc in (sucursal, otra, sucursal, otra)]
+        self.assertEqual(folios, ["POL-000001", "POL-000002", "POL-000003", "POL-000004"])
+        self.assertEqual(
+            SerieFolio.objects.filter(empresa=empresa, tipo_documento__iexact="poliza").count(), 1)
+
+    def test_usa_la_serie_activa_mas_antigua_de_la_empresa(self):
+        from nucleo.models import SerieFolio
+        from finanzas.utils.folios import generate_poliza_folio
+
+        otra = self._otra_sucursal()
+        SerieFolio.objects.create(
+            empresa=self.a["empresa"], sucursal=otra, tipo_documento="Poliza", serie="POL", folio_actual=5)
+        SerieFolio.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], tipo_documento="Poliza", serie="POL",
+            folio_actual=9)
+        self.assertEqual(generate_poliza_folio(self.a["empresa"], self.a["sucursal"]), ("POL-000006", 6))
+
+    def test_salta_los_folios_que_ya_usa_otra_poliza_de_la_empresa(self):
+        from nucleo.models import SerieFolio
+        from finanzas.utils.folios import generate_poliza_folio
+
+        for folio in ("POL-000001", "POL-000002"):
+            self._poliza(self.a["empresa"], self.a["sucursal"], folio=folio)
+        # Otra empresa con el mismo folio no cuenta.
+        self._poliza(self.b["empresa"], self.b["sucursal"], folio="POL-000003")
+        self.assertEqual(generate_poliza_folio(self.a["empresa"], self._otra_sucursal()), ("POL-000003", 3))
+        self.assertEqual(
+            SerieFolio.objects.get(empresa=self.a["empresa"], tipo_documento__iexact="poliza").folio_actual, 3)
+
+    def test_la_base_rechaza_un_folio_repetido_en_la_empresa(self):
+        self._poliza(self.a["empresa"], self.a["sucursal"], folio="POL-000001")
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                self._poliza(self.a["empresa"], self._otra_sucursal(), folio="POL-000001")
+        # Otra empresa sí puede tenerlo, y sin folio no choca.
+        self._poliza(self.b["empresa"], self.b["sucursal"], folio="POL-000001")
+        self._poliza(self.a["empresa"], self.a["sucursal"])
+        self._poliza(self.a["empresa"], self.a["sucursal"])
+
+    def test_el_alta_manual_asigna_el_folio_y_no_acepta_el_del_cliente(self):
+        client = self._client(self.a["usuario"])
+        datos = {"sucursal": self.a["sucursal"].pk, "concepto": "Manual", "folio": "MIO-1", "folio_consecutivo": 99}
+        primera = client.post(POLIZAS_URL, datos, format="json")
+        segunda = client.post(POLIZAS_URL, {**datos, "sucursal": self._otra_sucursal().pk}, format="json")
+        self.assertEqual((primera.status_code, segunda.status_code), (201, 201), (primera.data, segunda.data))
+        self.assertEqual(
+            [(r.data["folio"], r.data["folio_consecutivo"]) for r in (primera, segunda)],
+            [("POL-000001", 1), ("POL-000002", 2)],
+        )
+        resp = client.patch(f"{POLIZAS_URL}{primera.data['id']}/", {"folio": "POL-000002"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(Poliza.objects.get(pk=primera.data["id"]).folio, "POL-000001")
+
+    def test_migracion_deja_los_folios_listos_para_la_restriccion(self):
+        import importlib
+
+        from django.apps import apps as global_apps
+        from nucleo.models import SerieFolio
+
+        migracion = importlib.import_module("finanzas.migrations.0057_poliza_folio_unico_por_empresa")
+        with connection.cursor() as cursor:
+            cursor.execute("ALTER TABLE polizas DROP CONSTRAINT uq_poliza_empresa_folio")
+        otra = self._otra_sucursal()
+        primera, segunda, tercera = (
+            self._poliza(self.a["empresa"], suc, folio="POL-000001") for suc in (self.a["sucursal"], otra, otra)
+        )
+        ajena = self._poliza(self.b["empresa"], self.b["sucursal"], folio="POL-000001")
+        principal = SerieFolio.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], tipo_documento="Poliza", serie="POL",
+            folio_actual=3)
+        SerieFolio.objects.create(
+            empresa=self.a["empresa"], sucursal=otra, tipo_documento="POLIZA", serie="POL", folio_actual=7)
+
+        migracion.folios_unicos_por_empresa(global_apps, None)
+
+        folios = dict(Poliza.objects.values_list("pk", "folio"))
+        self.assertEqual(
+            [folios[p.pk] for p in (primera, segunda, tercera, ajena)],
+            ["POL-000001", f"POL-000001-{segunda.pk}", f"POL-000001-{tercera.pk}", "POL-000001"],
+        )
+        principal.refresh_from_db()
+        self.assertEqual(principal.folio_actual, 7)
+        with connection.cursor() as cursor:
+            # Las FK de Django son diferidas: sin esto Postgres no deja alterar la tabla.
+            cursor.execute("SET CONSTRAINTS ALL IMMEDIATE")
+            cursor.execute("ALTER TABLE polizas ADD CONSTRAINT uq_poliza_empresa_folio UNIQUE (empresa_id, folio)")
 
     def test_consumir_siguiente_folio_sigue_devolviendo_solo_el_folio(self):
         """El shim que ya usaban Factura, OC y producción no cambia de forma."""
@@ -8011,6 +8176,20 @@ class F1MotorDePolizasTests(MotorPolizasBase):
         self.assertEqual(cuentas, [self.clientes.pk, self.ventas.pk, self.iva.pk])
         self.assertEqual(poliza.poliza_detalles.first().factura_id, self.factura.pk)
 
+    def test_sin_origen_falla_y_no_toma_una_poliza_manual(self):
+        """#1574: sin ``origen_tipo``/``origen_id`` no nace una póliza automática sin origen,
+        ni se devuelve una manual (``NULL``) como si fuera la del documento."""
+        manual = Poliza.objects.create(empresa=self.empresa, sucursal=self.sucursal, concepto="Manual")
+        for origen_tipo, origen_id in ((None, self.factura.pk), ("", self.factura.pk), ("Factura", None)):
+            with self.subTest(origen_tipo=origen_tipo, origen_id=origen_id):
+                with self.assertRaisesMessage(ValueError, "requiere origen_tipo y origen_id"):
+                    PolizaMotorService.generar(
+                        empresa_id=self.empresa.pk, sucursal_id=self.sucursal.pk, origen_tipo=origen_tipo,
+                        origen_id=origen_id, fecha=date(2026, 3, 1), tipo=Poliza.PolizaTipo.INGRESO,
+                        concepto="Factura de prueba", lineas=self._lineas(), usuario=self.a["usuario"],
+                    )
+        self.assertEqual(list(Poliza.objects.values_list("pk", flat=True)), [manual.pk])
+
     def test_no_genera_renglones_en_ceros(self):
         poliza = self._generar(lineas=self._lineas("100.00", "100.00", "0.00"))
 
@@ -8062,8 +8241,10 @@ class F1MotorDePolizasTests(MotorPolizasBase):
 
     def test_costo_fijo_de_consultas_por_poliza(self):
         self._generar()  # abre la serie de folios
-        # 18 fijas: +3 desde la bitácora de documentos (SAVEPOINT, INSERT del alta, RELEASE).
-        with self.assertNumQueries(18):
+        # 16 fijas: +3 desde la bitácora de documentos (SAVEPOINT, INSERT del alta, RELEASE);
+        # el folio por empresa (#1573) bloquea la serie una vez, revisa que el folio esté libre
+        # y lo consume, sin el SAVEPOINT ni el segundo ``resolve`` de antes (-2).
+        with self.assertNumQueries(16):
             self._generar(origen_id=self.factura.pk + 1000)
 
     # -- contrapóliza ------------------------------------------------------

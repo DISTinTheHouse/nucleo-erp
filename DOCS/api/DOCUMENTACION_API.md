@@ -2249,11 +2249,12 @@ Cada documento que nació del pedido, para la pestaña "Documentos" del detalle.
 
   Una sola resolución de permisos por petición (`permisos_efectivos`); las claves de departamento solo se consultan si los códigos no abren facturas y cobros (#1259, #1310).
 - Número fijo de consultas, sin importar cuántos documentos tenga el pedido.
+- **`pre_ordenes[]` de un pedido omitido (#1437)**: si la pre-orden tiene OP y el pedido no quedó ligado a ella (no es su pedido principal ni está en `OrdenProduccionPedido`: `crear-op` omite los pedidos del resurtido cancelados, dados de baja o de otra sucursal), la fila sigue saliendo pero con `op_id`, `op_folio`, `op_estatus` y `op_estatus_display` en `null`, `omitido: true` y `motivo_omision` (`"cancelado"`, `"dado de baja"`, `"de otra sucursal"`, lo que guardó `crear-op`; `null` si se convirtió antes de EC-980). En las demás filas `omitido` es `false` y `motivo_omision` `null`. Sin consultas extra.
 - **Respuesta** (`200`), siempre con las 15 llaves; una lista vacía es "sin registros":
   ```json
   {
     "pre_ordenes": [{ "id": 3, "origen": "pedido", "estatus": "pendiente_validar", "op_id": null, "created_at": "...", "op_folio": null,
-                     "op_estatus": null, "op_estatus_display": null }],
+                     "op_estatus": null, "op_estatus_display": null, "omitido": false, "motivo_omision": null }],
     "salidas_maquila": [{ "id": 7, "folio": "SM-00007", "estatus": "ENVIADA", "fecha_envio": "2026-11-10", "fecha_recepcion": null,
                           "total_piezas": "120.00", "total": null, "centro_confeccion_nombre": "Maquila SA",
                           "op_folio": null, "ob_folio": "OB-00045", "or_folio": null }],
@@ -3946,11 +3947,12 @@ si la cuenta es de otra empresa, está de baja o es de agrupación.
 
 ### Query params realmente soportados
 
-**Fechas (EC-1016).** Aplica a facturas, cuentas por cobrar, notas de crédito, pólizas, facturas de proveedor, cuentas por pagar, cobros, pagos y movimientos bancarios:
+**Fechas (EC-1016).** Aplica a facturas, cuentas por cobrar, notas de crédito, pólizas, facturas de proveedor, cuentas por pagar, cobros, pagos, movimientos bancarios y conciliaciones bancarias (#1580):
 
 - `fecha_inicio` y `fecha_fin` (alias `fecha_desde` y `fecha_hasta`), solo en formato `AAAA-MM-DD` (`20260101` o `2026-W01-1` → `400`). Son opcionales e incluyen ambos extremos. Vacías o con solo espacios no filtran.
 - `fecha_inicio` y `fecha_fin` tienen prioridad sobre su alias. El alias solo se lee, y se valida, si el nombre principal va vacío o con solo espacios.
 - Filtran por `fecha_emision`, salvo en pólizas y movimientos bancarios (`fecha`), cobros (`fecha_cobro`) y pagos (`fecha_pago`).
+- En conciliaciones bancarias el rango se **traslapa** con el periodo de la conciliación: `fecha_final >= fecha_inicio` del filtro y `fecha_inicio <= fecha_fin` del filtro. Una fecha del periodo vacía (`null`) es un extremo abierto: la conciliación no desaparece al filtrar (#1581).
 - Fecha mal formada o inexistente → `400 {"fecha_inicio": "Usa el formato AAAA-MM-DD."}`, o con la clave `fecha_fin`. La clave es esa aunque se use el alias.
 - Rango invertido → `400 {"fecha_fin": "No puede ser anterior a fecha_inicio."}` (antes, lista vacía).
 
@@ -4235,7 +4237,8 @@ No mandes `pago` dentro de `pago_detalles`: mismo caso.
 #### Pólizas y conciliaciones bancarias
 
 - **Permiso:** toda escritura en `polizas/` y `conciliaciones-bancarias/` (`POST`, `PATCH`, `PUT`, `DELETE`, `cerrar/`, `cancelar/`, `preparar/`) exige `E-FIN-FACTURAS`; sin él → `403`. Excepción: `POST polizas/validar-cuadre/` sólo calcula: exige `R-CONTABILIDAD`, no `E-FIN-FACTURAS`.
-- **Pólizas, campos de solo lectura (#892, #896):** `estatus`, `origen_tipo`, `origen_id`, `poliza_reversa_de` y `usuario_creacion` se ignoran si llegan en `POST`/`PATCH`. La póliza nace en `Borrador` y su estatus cambia solo con `contabilizar/` (exige cuadre) y `cancelar/`; origen y reversa los pone el motor; `usuario_creacion` es quien la da de alta.
+- **Pólizas, campos de solo lectura (#892, #896, #1573):** `estatus`, `origen_tipo`, `origen_id`, `poliza_reversa_de`, `usuario_creacion`, `folio` y `folio_consecutivo` se ignoran si llegan en `POST`/`PATCH`. El folio lo asigna el servidor también en el alta manual: un consecutivo por empresa (todas sus sucursales comparten la serie de pólizas), único por empresa en la base (`uq_poliza_empresa_folio`). La póliza nace en `Borrador` y su estatus cambia solo con `contabilizar/` (exige cuadre) y `cancelar/`; origen y reversa los pone el motor; `usuario_creacion` es quien la da de alta.
+- **`DELETE polizas/{id}/` solo en `Borrador` (#1562)**, como facturas y facturas de proveedor: una `Contabilizada` → `400 ["No se puede eliminar una póliza contabilizada. Cancelela primero."]`; una `Cancelada` → `400 ["Solo se puede eliminar una póliza en Borrador; la cancelada se conserva con su motivo."]` y sigue visible con su motivo, fecha y usuario de cancelación.
 - **Filtros booleanos de finanzas (#899):** `activo`, `acepta_movimientos`, `saldo_pendiente`, `vencidas` y `notificado` aceptan `true/1/si/yes` y `false/0/no` (o vacío). Otro valor → `400 {"<campo>": "Debe ser true o false."}`.
 - **Facturas eliminadas (#857, #858):** `cancelar/` sobre una factura con `activo=false` → `400 {"estatus": "La factura está eliminada y no se puede cancelar."}`. Eliminar un Borrador regresa a existencia lo que su alta volvió a descontar (refacturación), igual que cancelarlo.
 - **Cancelar una conciliación `Cerrada`:** sus movimientos bancarios regresan a `Pendiente` (salvo los que estén en otra conciliación cerrada) y la conciliación queda `Cancelada`. Refresca la lista de movimientos después.
@@ -6317,7 +6320,7 @@ Por cada línea/talla se exponen tres booleanos + su JSON config:
 
 > El **movimiento de inventario** sí ocurre en este endpoint, vía la transferencia TR del paso 3; no se crean reservas. Las órdenes de producción quedan **fuera**: se generan desde el módulo Producción.
 >
-> Crear el picking es surtir: cada línea nace con `cantidad_surtida = cantidad_asignada` y estado `SURTIDA`. El picking queda `Completado` si cada línea cubre todo lo pendiente de su talla; si no, `Parcial`. Desde ese momento suben `total_asignado`, `total_surtido` y sus porcentajes en `header.tracker`, `cantidad_surtida_picking` por talla y `piezas_surtidas` del listado de pedidos. Empacar ya no cambia `cantidad_surtida`: solo registra lo empacado, con lo surtido como tope.
+> Crear el picking es surtir: cada línea nace con `cantidad_surtida = cantidad_asignada` y estado `SURTIDA`. Si una línea pasa a `PARCIAL` o `FALTANTE`, lo no surtido se libera: `cantidad_asignada` baja a `cantidad_surtida` (en `save()` y con un CHECK en la base, #1482), así el pedido vuelve a "Por surtir" en vez de salir de las dos pestañas de Pedidos WMS. El picking queda `Completado` si cada línea cubre todo lo pendiente de su talla; si no, `Parcial`. Desde ese momento suben `total_asignado`, `total_surtido` y sus porcentajes en `header.tracker`, `cantidad_surtida_picking` por talla y `piezas_surtidas` del listado de pedidos. Empacar ya no cambia `cantidad_surtida`: solo registra lo empacado, con lo surtido como tope.
 
 **Body**
 
@@ -6458,6 +6461,9 @@ Por cada línea/talla se exponen tres booleanos + su JSON config:
 - **Endpoint**: `GET /api/v1/wms/pickings/`
 - **Descripción**: devuelve los pickings visibles para la empresa y sucursales del usuario autenticado.
 - **Nota**: cada registro incluye `almacen_destino`, `almacen_destino_nombre`, `almacen_actual`, `almacen_actual_nombre` (dónde están hoy las prendas, ver Trasladar) y el nested `ordenes_trabajo[]` (vacío para pickings creados con el flujo tradicional; con valores cuando OT se vinculan manualmente por PickingOrdenTrabajo desde Producción).
+- **Folio (#1245)**: el de picking y el de su TR son únicos por empresa (`uq_picking_empresa_folio`, `uq_transferencia_empresa_folio`). Si otra sucursal de la empresa usa la misma serie, el alta salta los folios ya ocupados en vez de repetir `...-000001`.
+- **Contrato del listado (#1284, consolidado en #1288)**: `?vista=lista` es la lista ligera (sin `picking_detalle` ni `ordenes_trabajo`); `GET pickings/resumen/` las tarjetas (`por_empacar`, `surtidos_hoy`, `piezas_por_destino`) y `GET pickings/filtros/` los catálogos de clientes y operadores. Filtros (listado, `resumen/` y `kpis/`): `estado`, `programacion_destino`, `estado_empaque`, `cliente`, `operador`, `fecha_desde`/`fecha_hasta`, `pedido_fecha_entrega_desde`/`_hasta` y `search`; también `prioridad` y `almacen_actual`, que la tabla del ERP no usa pero siguen disponibles para otros clientes. `ordering` acepta la lista de `CAMPOS_ORDEN` (la tabla usa `created_at`, `pedido_fecha_entrega`, `piezas`, `estado_empaque`, con desempate por `id`).
+- **Obsoletos (#1288), siguen respondiendo igual**: `?resumen=1` (alias de `vista=lista`; no tiene relación con `resumen/`) y `GET pickings/kpis/` (EC-921: `total`, `lineas_por_surtir`, `por_prioridad`); el OpenAPI los marca `deprecated`. Usa `vista=lista` y `resumen/`.
 
 ### 4) Detalle de Picking
 
@@ -6510,7 +6516,7 @@ Las banderas (`por_surtir`, `completo`, `pendientes`) aceptan `1`, `true` o `si`
 | `cliente` | Id del cliente del pedido. No numérico → `400`. |
 | `destino` | `APARTADO`, `BORDADO`, `CORTE_MANGA`, `REFLEJANTE` o `EMBARQUE`, uno o varios separados por coma: pasa si **alguna** programación va a ese destino. Fuera de catálogo → `400`. |
 | `etapa` | `SIN_SURTIR`, `PARCIAL`, `SURTIDO` o `DESPACHADO`, una o varias separadas por coma, con la misma regla que la `etapa` de la fila. Fuera de catálogo → `400`. |
-| `ordering` | `id`, `folio`, `cliente_nombre`, `created_at`, `fecha_confirmacion` o `sucursal__nombre` (#1486, en las dos pestañas), `-` para descendente; desempate por `id` y los vacíos al final. Sin él (o con un campo fuera de la lista), `-id`. No se ordena por cifras. |
+| `ordering` | `id`, `folio`, `cliente_nombre`, `created_at`, `fecha_confirmacion`, `sucursal__nombre`, las cifras `pedidas`, `surtidas`, `comprometidas`, `empacadas`, `despachadas` y los porcentajes `pct_surtido`, `pct_empacado`, `pct_despachado` (#1486, en las dos pestañas; los `pct_*` se calculan en SQL igual que en la fila: 2 decimales, `0` sin nada pedido), `-` para descendente; desempate por `id` y los vacíos al final. Sin él (o con un campo fuera de la lista), `-id`. Ordenar por una cifra calcula sus subconsultas en todo el conjunto filtrado: con 3000 pedidos, ~150–200 ms por página contra ~25 ms por una columna; mismas consultas. |
 
 - **Con `por_surtir=1`**, cada fila trae además `sucursal_nombre` y `programaciones: [{destino, cantidad, comentarios, almacen_sugerido, surtido, pendiente}]`, la misma forma que `pedidos[]` del onboarding de picking.
 - **Consultas**: 2 por petición (`count` + página) sin importar el tamaño de página; 4 con `por_surtir=1` (almacenes sugeridos y surtido por programación de la página, en bloque).
@@ -6691,8 +6697,8 @@ GET /api/v1/wms/surtido-pedidos/?estatus=todos&completo=1&etapa=DESPACHADO
 **Campos opcionales**
 
 - `numero_cajas`
-- `peso_total`
-- `volumen_total`
+- `peso_total` (kg)
+- `volumen_total` (**m³**, hasta 6 decimales; #1499)
 - `fecha_inicio`
 - `fecha_fin`
 - `observaciones`
@@ -6775,7 +6781,7 @@ GET /api/v1/wms/surtido-pedidos/?estatus=todos&completo=1&etapa=DESPACHADO
 ]}
 ```
 
-- El backend crea las cajas (`PackingCaja`) y un renglón de `packing_detalle` por cada `contenido`, con su `caja`. Calcula `numero_cajas`, `peso_total` (kg, suma de cajas) y `volumen_total` (cm³, suma de `largo×ancho×alto` de las cajas con medidas); lo que mande el cliente en esos campos se ignora.
+- El backend crea las cajas (`PackingCaja`) y un renglón de `packing_detalle` por cada `contenido`, con su `caja`. Calcula `numero_cajas`, `peso_total` (kg, suma de cajas) y `volumen_total` (**m³**: suma de `largo×ancho×alto` de las cajas con medidas, en cm³, entre 1 000 000, con 6 decimales; #1499); lo que mande el cliente en esos campos se ignora. El `volumen` de cada caja sigue en cm³.
 - `largo`/`ancho`/`alto` (cm) son opcionales; `volumen` queda `null` si falta alguna.
 - 400 con mensaje en `cajas`: por cada `picking_detalle` enviado, la suma en todas las cajas debe ser **igual** a lo surtido pendiente de empacar; cada caja con al menos una pieza (`contenido` no vacío) y `peso > 0`; números consecutivos desde 1 sin repetir; no se puede mandar `cajas` y `packing_detalle` a la vez.
 - El formato anterior (`packing_detalle` con `cantidad_empacada`, sin cajas) sigue funcionando; esos renglones quedan con `caja`/`caja_numero` en `null`.
@@ -7378,7 +7384,7 @@ Campos opcionales avanzados (no necesarios para el flujo simple):
   **Si no lo mandas backend genera los EPCs automáticamente igual que el preview.**
 - Si el frontend envía `etiquetas` debe traer exactamente `cantidad` renglones.
 
-**Respuesta 201 de POST**: mismo shape que `GET /api/v1/wms/etiquetas-rfid/{id}/`.
+**Respuesta 201 de POST** (#1488): la fila ligera del listado (`GET /api/v1/wms/etiquetas-rfid/`), con los mismos campos y en el mismo orden, **sin `etiquetas` ni `zpl_enviado`** (con `cantidad` = 10 000 eran ~2.4 MB de EPC). Los EPC creados y el ZPL se piden a `GET /api/v1/wms/etiquetas-rfid/{id}/`.
 La impresión ya quedó registrada y se verá en `GET /api/v1/wms/etiquetas-rfid/` (`/wms/rfid-labels` del ERP).
 
 ---
@@ -7524,7 +7530,7 @@ La impresión ya quedó registrada y se verá en `GET /api/v1/wms/etiquetas-rfid
 - `zpl_enviado`, `observaciones`: opcionales.
 - `etiquetas[]`: opcional. Si lo envía el frontend, debe tener exactamente `cantidad` renglones y cada uno su `epc`. Si no lo envía, backend genera los EPCs automáticamente.
 
-**Respuesta 201**
+**Respuesta 201** (#1488): la fila ligera del listado, sin `etiquetas` ni `zpl_enviado` (siguen en `GET {id}/`).
 
 ```json
 {
@@ -7546,16 +7552,7 @@ La impresión ya quedó registrada y se verá en `GET /api/v1/wms/etiquetas-rfid
   "status": "EXITO",
   "observaciones": "Impreso desde Next.js vía Browser Print",
   "created_at": "2026-07-31T20:30:00Z",
-  "etiquetas": [
-    {
-      "id": 101,
-      "impresion": 42,
-      "epc": "E2806894FFFFFFFF0001ABCD",
-      "barcode_value": "1000700CH",
-      "serial": "0001",
-      "estado": "IMPRESO"
-    }
-  ]
+  "updated_at": "2026-07-31T20:30:00Z"
 }
 ```
 
@@ -7646,7 +7643,7 @@ No hay endpoint especial tipo onboarding. El modal consta de 3 partes:
   - `solo_match=1`: solo lecturas de etiquetas impresas por el ERP.
   - `unicos=1`: la última lectura de cada EPC (el FX repite el mismo tag cada pocos segundos); sin `lector`, entre los lectores que el usuario puede ver (un no admin, los de sus sucursales; EC-984).
   - `limite=N`: máximo de lecturas (1-200, default 50).
-  - `despues_de_id=N` (EC-982): cursor, solo lecturas con `id` mayor que `N` (entero ≥ 0; inválido → `400 {"despues_de_id"}`). Con `unicos=1`, la última lectura de cada EPC (por lector, de `RfidLecturaUltima`) sale solo si es posterior al cursor; se combina con `lector` y `solo_match`. **Con cursor el orden es por `id` ascendente** (lo más viejo primero, EC-984) y `limite` toma las primeras: si entre dos pollings llegan más de `limite` lecturas (una tarima frente a la antena), la respuesta trae las más viejas y el siguiente polling, con el `id` más alto devuelto como cursor, recoge las demás; con `unicos`, igual por el `id` de la última lectura de cada EPC (con cursor, la última por `id`, entre los lectores visibles para el usuario). **Límite del cursor por `id`**: puede perder una lectura que se confirma fuera de orden de `id` (dos `scans/receive/` simultáneos: el lote con `id` menor se confirma después de que el polling ya avanzó) o una que se liga más tarde a su empresa o etiqueta (`ligar_lecturas_previas`; también afecta a `solo_match`). Sin cursor, lo más nuevo primero, como siempre. Para ignorar lo leído antes de empezar una captura: al iniciarla toma el **`cursor`** de la respuesta (ver abajo) y en cada polling manda como `despues_de_id` el `cursor` de la respuesta anterior. (Tomar el `id` más alto de `scans`, o `0` si viene vacío, dejaba entrar lecturas viejas que se ligan después a una etiqueta cuando el feed venía vacío o filtrado por `solo_match`.) `receive` descarta la misma etiqueta del mismo lector durante 30 s, así que una pieza que ya estaba frente a la antena antes de empezar puede tardar hasta 30 s en reaparecer. Sin el parámetro, la misma respuesta de siempre.
+  - `despues_de_id=N` (EC-982): cursor, solo lecturas con `id` mayor que `N` (entero ≥ 0; inválido → `400 {"despues_de_id"}`). Con `unicos=1`, la última lectura de cada EPC (por lector, de `RfidLecturaUltima`) sale solo si es posterior al cursor; se combina con `lector` y `solo_match`. **Con cursor el orden es por `id` ascendente** (lo más viejo primero, EC-984) y `limite` toma las primeras: si entre dos pollings llegan más de `limite` lecturas (una tarima frente a la antena), la respuesta trae las más viejas y el siguiente polling, con el `id` más alto devuelto como cursor, recoge las demás; con `unicos`, igual por el `id` de la última lectura de cada EPC (con cursor, la última por `id`, entre los lectores visibles para el usuario). **Límite del cursor por `id`**: puede perder una lectura que se liga más tarde a su etiqueta (`ligar_lecturas_previas`, registro tardío de la impresión; afecta a `solo_match`). Las lecturas de una empresa ya no se confirman fuera de orden de `id`: `scans/receive/` toma un candado por empresa antes de insertar y lo suelta al confirmar, así dos lectores simultáneos se forman unos ms y el lote con `id` menor siempre se confirma primero (#1468). Sin cursor, lo más nuevo primero, como siempre. Para ignorar lo leído antes de empezar una captura: al iniciarla toma el **`cursor`** de la respuesta (ver abajo) y en cada polling manda como `despues_de_id` el `cursor` de la respuesta anterior. (Tomar el `id` más alto de `scans`, o `0` si viene vacío, dejaba entrar lecturas viejas que se ligan después a una etiqueta cuando el feed venía vacío o filtrado por `solo_match`.) `receive` descarta la misma etiqueta del mismo lector durante 30 s, así que una pieza que ya estaba frente a la antena antes de empezar puede tardar hasta 30 s en reaparecer. Sin el parámetro, la misma respuesta de siempre.
   - Respuesta `cursor` (EC-998, entero, junto a `scans` y `debug_get`, que no cambian): sin `despues_de_id`, el `id` más alto de **todas** las lecturas visibles para el usuario (mismo alcance que `scans`, con el filtro de `lector`, sin `solo_match` ni `unicos`; `0` si no hay ninguna). Se fija **antes** de leer `scans`, así una lectura que llegue en medio sale en el siguiente polling. Cuesta una consulta más para admin y superusuario y hasta tres para un no admin (sus lectores, y las ramas con y sin lector por el índice `(lector, id)`), unos ms aunque no vea ninguna lectura. Con `despues_de_id`, el `id` más alto devuelto o, si no vino nada, el mismo `despues_de_id` (sin consultas extra).
   - `epc=XXXX` (hex, debug): busca directo este EPC en el payload y devuelve `debug_get.query_epc_search.found_in_scans` (booleano rápido sin iterar).
 

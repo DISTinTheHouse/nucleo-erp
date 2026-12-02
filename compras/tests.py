@@ -6289,6 +6289,55 @@ class DevolucionProveedorAltaYCancelacion1407Tests(TestCase):
         datos = {} if motivo is None else {"motivo": motivo}
         return self._client().post(f"{self.URL}{dev_id}/cancelar/", datos, format="json")
 
+    def test_oc_en_dolares_devuelve_al_tipo_de_cambio_de_la_entrada(self):
+        """#1472: la devolución se valúa con el tipo de cambio con que entró lo recibido,
+        porque una OC con recepciones ya no se edita (su ``tipo_cambio`` no cambia entre la
+        recepción y la devolución). Si algún día se permite, esta prueba avisa."""
+        from compras.api.views import CalidadInspeccionViewSet
+
+        a = self.a
+        usd = Moneda.objects.create(codigo_iso="USD", nombre="Dólar 1472")
+        oc = OrdenCompra.objects.create(
+            empresa=a["empresa"], sucursal=a["sucursal"], proveedor=a["proveedor"], moneda=usd,
+            tipo_cambio=Decimal("17.00"), usuario=a["usuario"], fecha_oc=timezone.now().date(),
+            estatus=OrdenCompra.EstatusOrdenCompra.AUTORIZADA,
+        )
+        linea = OrdenCompraDetalle.objects.create(
+            orden_compra=oc, producto=a["producto"], sucursal=a["sucursal"], cantidad=10, precio=10, importe=100,
+        )
+        recepcion = Recepcion.objects.create(
+            orden_compra=oc, empresa=a["empresa"], sucursal=a["sucursal"], proveedor=a["proveedor"],
+            almacen=a["almacen"], usuario=a["usuario"], folio="RC-1472", fecha_recepcion=timezone.now(),
+            estatus=Recepcion.EstatusRecepcion.RECIBIDA,
+        )
+        renglon = RecepcionDetalle.objects.create(
+            recepcion=recepcion, producto=a["producto"], cantidad_recibida=10, orden_compra_detalle=linea,
+        )
+        inspeccion = CalidadInspeccion.objects.create(
+            recepcion=recepcion, inspector=self.inspectores["a"], fecha=timezone.localdate(), estado="rechazada",
+        )
+        CalidadInspeccionDetalle.objects.create(
+            calidad_inspeccion=inspeccion, recepcion_detalle=renglon, cantidad_inspeccionada=10,
+            cantidad_aprobada=0, cantidad_rechazada=10, resultado="rechazo",
+        )
+        # La entrada, como la valúa Calidad: 10 USD × 17.00.
+        entrada = CalidadInspeccionViewSet()._costos_de_entrada(
+            recepcion, [{"recepcion_detalle_id": renglon.pk, "orden_compra_detalle_id": linea.pk}])
+        self.assertEqual(entrada[renglon.pk], Decimal("170.00"))
+
+        # Con recepciones, la OC ya no cambia su tipo de cambio.
+        resp = self._client().put(f"{ORDENES_URL}{oc.pk}/", {"orden_compra": {"tipo_cambio": "18.50"}}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content[:300])
+        oc.refresh_from_db()
+        self.assertEqual(oc.tipo_cambio, Decimal("17.00"))
+
+        # La devolución sale al costo de la entrada: la cancela exactamente.
+        resp = self._alta(inspeccion.pk)
+        self.assertEqual(resp.status_code, 201, resp.content[:300])
+        self.assertEqual(Decimal(resp.json()["total"]), Decimal("1700.00"))
+        (detalle,) = resp.json()["detalles"]
+        self.assertEqual(Decimal(detalle["costo_unitario"]), entrada[renglon.pk])
+
     def test_parcial_y_luego_el_resto_sin_detalles(self):
         """Un renglón parcial y luego, sin ``detalles``, todo lo que falta. Ya sin
         pendiente, el alta es 400 y no escribe nada."""

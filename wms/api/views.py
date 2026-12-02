@@ -194,6 +194,7 @@ class TransferenciaViewSet(
 
 @extend_schema_view(
     list=extend_schema(parameters=[
+        pickings_listado.PARAMETRO_VISTA_OPENAPI,
         pickings_listado.PARAMETRO_RESUMEN_OPENAPI,
         *pickings_listado.PARAMETROS_FILTRO_OPENAPI,
         pickings_listado.PARAMETRO_ORDERING_OPENAPI,
@@ -201,11 +202,13 @@ class TransferenciaViewSet(
 )
 class PickingViewSet(_ReleerAltaMixin, mixins.RetrieveModelMixin, mixins.ListModelMixin, GenericViewSet):
     """#1149: ``?limit=&offset=`` pagina (sin ``limit``, la lista completa como
-    antes) y ``?resumen=1`` regresa el listado sin renglones anidados.
+    antes) y ``?vista=lista`` regresa el listado sin renglones anidados.
 
-    EC-921 (modo servidor del listado): ``?estado=``, ``?prioridad=``, ``?search=`` y
-    ``?ordering=`` (``wms/api/pickings_listado.py``), y ``kpis/`` con los mismos
-    filtros. Sin parámetros, la misma respuesta de siempre.
+    Contrato del listado (#1284, consolidado en #1288; ``wms/api/pickings_listado.py``):
+    ``?vista=lista`` (lista ligera; ``?resumen=1`` es su alias obsoleto), los filtros de
+    ``pickings_listado.filtrar`` y ``?search=``/``?ordering=``, y ``resumen/`` (tarjetas)
+    y ``filtros/`` (catálogos) con los mismos filtros. ``kpis/`` (EC-921) queda obsoleto:
+    las tarjetas son ``resumen/``. Sin parámetros, la misma respuesta de siempre.
 
     EC-987: el alta y su ``onboarding/`` (GET y POST) piden ``C-WMS-PICKING``, como
     ``trasladar/``; ``selector/``, ``C-WMS-PACKING``. El resto de las lecturas no pide
@@ -329,9 +332,11 @@ class PickingViewSet(_ReleerAltaMixin, mixins.RetrieveModelMixin, mixins.ListMod
         return PickingSerializer
 
     @extend_schema(
-        summary="KPIs del listado de pickings con sus filtros",
+        summary="KPIs del listado de pickings con sus filtros (obsoleto: usar resumen/)",
+        deprecated=True,
         description=(
-            "Mismos `estado`, `prioridad` y `search` que el listado, sin paginar ni ordenar "
+            "Obsoleto (#1288): las tarjetas del listado son `GET pickings/resumen/`. "
+            "Mismos filtros y `search` que el listado, sin paginar ni ordenar "
             "(`limit`, `offset` y `ordering` se ignoran). Respuesta: `generado_en`, `total` "
             "(= `count` del listado con los mismos filtros), `lineas_por_surtir` (suma de "
             "`total_lineas - total_lineas_completas`, cada picking acotado a >= 0) y "
@@ -1030,6 +1035,8 @@ class EtiquetaRFIDViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, Gene
             "resultados": resultados,
         })
 
+    @extend_schema(methods=["POST"], request=EtiquetaRFIDCreateSerializer,
+                   responses={201: EtiquetaRFIDListSerializer})
     @action(
         detail=False,
         methods=["get", "post"],
@@ -1121,13 +1128,19 @@ class EtiquetaRFIDViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, Gene
                 ),
             })
 
+        return self._registrar(request)
+
+    def _registrar(self, request):
+        """POST de ``onboarding/``, ``registrar-impresion/`` y su alias: crea la impresión
+        y responde la fila ligera del listado (#1488), sin ``etiquetas`` (hasta 10 000
+        EPC) ni ``zpl_enviado``; ambos siguen en ``GET {id}/``."""
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         impresion = RFIDLabelService.store_impresion(
             serializer.validated_data, request.user
         )
         return Response(
-            EtiquetaRFIDSerializer(impresion).data, status=status.HTTP_201_CREATED
+            EtiquetaRFIDListSerializer(impresion).data, status=status.HTTP_201_CREATED
         )
 
     @action(
@@ -1150,6 +1163,7 @@ class EtiquetaRFIDViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, Gene
         payload = RFIDLabelService.onboarding_preview(request.user, variante_id=variante_id, producto_id=producto_id, cantidad=cantidad, rfid_mode=rfid_mode)
         return Response(payload)
 
+    @extend_schema(request=EtiquetaRFIDCreateSerializer, responses={201: EtiquetaRFIDListSerializer})
     @action(
         detail=False,
         methods=["post"],
@@ -1157,17 +1171,11 @@ class EtiquetaRFIDViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, Gene
         url_name="registrar_impresion",
     )
     def registrar_impresion(self, request):
-        serializer = self.get_serializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        impresion = RFIDLabelService.store_impresion(
-            serializer.validated_data, request.user
-        )
-        return Response(
-            EtiquetaRFIDSerializer(impresion).data, status=status.HTTP_201_CREATED
-        )
+        return self._registrar(request)
 
+    @extend_schema(request=EtiquetaRFIDCreateSerializer, responses={201: EtiquetaRFIDListSerializer})
     def create(self, request):
-        return self.registrar_impresion(request)
+        return self._registrar(request)
 
     # ── SCANNER / LECTOR RFID ───────────────────────────────────────────
     # Next.js consume scans/, scans/clear y scanner-stats.
@@ -1206,8 +1214,8 @@ class EtiquetaRFIDViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, Gene
                 "por `id` ascendente (lo más viejo primero, EC-984) y `limite` toma las primeras: "
                 "avanzar el cursor al `id` más alto de cada respuesta recorre las lecturas aunque "
                 "lleguen más de `limite` entre dos pollings. Puede perder lecturas que se "
-                "confirman fuera de orden de `id` (dos `scans/receive/` simultáneos) o que se "
-                "ligan después a su empresa o etiqueta (`ligar_lecturas_previas`). Sin cursor, "
+                "ligan después a su etiqueta (`ligar_lecturas_previas`); las de una empresa ya "
+                "se confirman en orden de `id` (#1468). Sin cursor, "
                 "lo más nuevo primero. Con `unicos`, la última lectura (por `id`) de cada EPC "
                 "entre los lectores visibles, solo si es posterior al cursor. Entero >= 0; "
                 "inválido → 400. "

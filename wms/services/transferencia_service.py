@@ -164,7 +164,7 @@ class TransferenciaService:
         transferencia = Transferencia.objects.create(
             empresa=empresa,
             sucursal=sucursal,
-            folio=generate_folio(empresa, sucursal, 'Transferencia'),
+            folio=generate_folio(empresa, sucursal, 'Transferencia', unico_en=Transferencia),
             usuario=user,
             **data,
         )

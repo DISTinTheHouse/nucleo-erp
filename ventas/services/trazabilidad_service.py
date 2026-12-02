@@ -12,7 +12,7 @@ Reglas: ``DOCS/arquitectura/plan-trazabilidad-pedido.md``.
 
 from collections import defaultdict
 
-from django.db.models import Exists, F, FloatField, OuterRef, Q, Subquery, Sum, Value
+from django.db.models import BooleanField, Case, Exists, F, FloatField, OuterRef, Q, Subquery, Sum, Value, When
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
@@ -630,10 +630,10 @@ def documentos_pedido(pedido, *, user, permisos=None):
     from ventas.scope import _ve_toda_la_empresa
     from ventas.services.pedido_field_filter_service import puede_ver_contabilidad
     from produccion.api.serializers import PERMISO_COSTOS_PRODUCCION
-    from produccion.models import OrdenProduccion, PreOrdenProduccion, SalidaMaquila
+    from produccion.models import OrdenProduccion, OrdenProduccionPedido, PreOrdenProduccion, SalidaMaquila
     from inventarios.models import MovimientoInventario
     from ventas.services.pedido_documentos_service import sucursales_de_documentos
-    from wms.models import Despacho, Picking
+    from wms.models import Despacho, Picking, Transferencia
 
     if user is None:
         raise ValueError("documentos_pedido necesita el usuario para acotar por sucursal.")
@@ -647,23 +647,48 @@ def documentos_pedido(pedido, *, user, permisos=None):
     # Cada bloque, además, de la empresa del pedido (EC-916): las escrituras ya lo
     # validan, esto evita que un dato legado de otra empresa se cuele en la lectura.
     pk, empresa_id = pedido.pk, pedido.empresa_id
+    # #1437: ¿el pedido quedó en la OP de la pre-orden? Su pedido principal o uno de
+    # ``OrdenProduccionPedido``. ``crear-op`` omite los pedidos del resurtido cancelados,
+    # dados de baja o de otra sucursal: siguen en ``pre.pedidos``, pero la OP no es suya.
+    en_la_op = Case(
+        When(Q(op__pedido_id=pk) | Exists(OrdenProduccionPedido.objects.filter(op_id=OuterRef("op_id"), pedido_id=pk)),
+             then=Value(True)),
+        default=Value(False),
+        output_field=BooleanField(),
+    )
     pre_ordenes = _lista(
-        PreOrdenProduccion.objects.filter(Q(pedido_id=pk) | Q(pedidos=pk), empresa_id=empresa_id).distinct().order_by("id"),
-        "id", "origen", "estatus", "op_id", "created_at", op_folio=F("op__folio_op"), op_estatus=F("op__estatus_op"),
+        PreOrdenProduccion.objects.filter(Q(pedido_id=pk) | Q(pedidos=pk), empresa_id=empresa_id)
+        .annotate(pedido_en_op=en_la_op).distinct().order_by("id"),
+        "id", "origen", "estatus", "op_id", "created_at", "pedidos_omitidos", "pedido_en_op",
+        op_folio=F("op__folio_op"), op_estatus=F("op__estatus_op"),
     )
     # EC-968: etiqueta del estatus de la OP ligada (``null`` sin OP), como en ``pre-ordenes/``.
     etiquetas_op = dict(OrdenProduccion.EstatusOrdenProduccion.choices)
     for fila in pre_ordenes:
+        registrados = fila.pop("pedidos_omitidos") or []
+        en_la_op = fila.pop("pedido_en_op")
+        omitido = fila["op_id"] is not None and not en_la_op
+        # #1437: la pre-orden sigue en la lista, pero sin la OP que no es del pedido, con
+        # el motivo que guardó ``crear-op`` (EC-980; ``null`` si se convirtió antes).
+        fila["omitido"] = omitido
+        fila["motivo_omision"] = (
+            next((o.get("motivo") for o in registrados if o.get("id") == pk), None) if omitido else None
+        )
+        if omitido:
+            fila.update(op_id=None, op_folio=None, op_estatus=None)
         fila["op_estatus_display"] = etiquetas_op.get(fila["op_estatus"]) if fila["op_estatus"] is not None else None
     salidas_maquila = None  # sin ``R-PRODUCCION-OP``: null, como su endpoint (403)
     if permisos.alguno(CODIGOS_PRODUCCION_OP):
+        # #1258: las OP del pedido por subconsulta (``IN``) y no por JOIN a sus pedidos:
+        # cada SM sale una vez (OB y OR son FK), sin ``DISTINCT``.
         sm_qs = SalidaMaquila.objects.filter(activo=True, empresa_id=empresa_id).filter(
-            Q(op__op_pedidos__pedido_id=pk) | Q(ob__pedido_id=pk) | Q(orden_r__pedido_id=pk)
+            Q(op_id__in=OrdenProduccionPedido.objects.filter(pedido_id=pk).values("op_id"))
+            | Q(ob__pedido_id=pk) | Q(orden_r__pedido_id=pk)
         )
         if sucursales is not None:  # EC-871: la sucursal de la SM (la de su OP)
             sm_qs = sm_qs.filter(sucursal_id__in=sucursales)
         salidas_maquila = _lista(
-            sm_qs.distinct().order_by("id"),
+            sm_qs.order_by("id"),
             "id", "folio", "estatus", "fecha_envio", "fecha_recepcion", "total_piezas", "total",
             centro_confeccion_nombre=F("centro_confeccion__nombre"), op_folio=F("op__folio_op"),
             ob_folio=F("ob__folio_bordado"), or_folio=F("orden_r__folio_reflejante"),
@@ -691,11 +716,13 @@ def documentos_pedido(pedido, *, user, permisos=None):
     # (EC-916; antes un regex sobre ``observaciones``, texto libre en la API). La
     # TR, además, de la empresa y sucursal de su picking; y todo, de la empresa
     # del pedido y vigente.
+    # #1258: las TR por subconsulta (``IN``) con la empresa como valor: mismas filas que
+    # el JOIN por ``transferencia__picking__*`` y menos tiempo de planificación.
     filtro = Q(pedido_id=pk) | Q(
-        transferencia__picking__pedido_id=pk,
-        transferencia__picking__empresa_id=empresa_id,
-        transferencia__empresa_id=empresa_id,
-        transferencia__sucursal_id=F("transferencia__picking__sucursal_id"),
+        transferencia_id__in=Transferencia.objects.filter(
+            picking__pedido_id=pk, picking__empresa_id=empresa_id, empresa_id=empresa_id,
+            sucursal_id=F("picking__sucursal_id"),
+        ).values("pk")
     )
     movimientos = _lista(
         movimientos_qs.filter(filtro).order_by("id"),
@@ -761,8 +788,16 @@ def _facturas_y_cobros(pedido, sucursales, *, con_facturas, con_cobros):
     # ``moneda_codigo`` como en el detalle del pedido. ``Cobro.moneda`` es nullable
     # (cobros previos a EC-537): entonces la de su cuenta bancaria, que es la que
     # el servidor le fija. JOINs en la misma consulta, sin viajes por fila.
+    # #1258: las mismas facturas que ``facturas_qs`` (regla de empresa, activas y de sus
+    # sucursales), filtradas sobre ``cxc__factura__`` con la empresa del pedido como
+    # valor: sin la subconsulta ni el JOIN a ``pedidos``, la planificación baja.
+    de_las_facturas = q_factura_del_pedido("cxc__factura__", empresa_id=pedido.empresa_id) & Q(
+        cxc__factura__pedido_id=pedido.pk, cxc__factura__activo=True,
+    )
+    if sucursales is not None:
+        de_las_facturas &= Q(cxc__factura__sucursal_id__in=sucursales)
     lineas = CobroDetalle.objects.filter(
-        cxc__factura__in=facturas_qs, cobro__empresa_id=pedido.empresa_id, cobro__activo=True,
+        de_las_facturas, cobro__empresa_id=pedido.empresa_id, cobro__activo=True,
     ).exclude(cobro__estatus=Cobro.Estatus.CANCELADO)
     if sucursales is not None:
         lineas = lineas.filter(cobro__in=cobros_de_sucursales(Cobro.objects.all(), sucursales).values("pk"))

@@ -103,6 +103,7 @@ Implementado:
 Implementado:
 - Secretos sensibles (por ejemplo `SECRET_KEY`, URLs de base de datos, orígenes confiables) se manejan por **variables de entorno**, no en código.
 - El repositorio excluye archivos `.env` y entornos virtuales para evitar filtraciones accidentales.
+- **Tokens cifrados en reposo (#850).** Los tokens OAuth de Google (`ia.CloudIntegration.access_token`/`refresh_token`) y los de Open Banking (`finanzas.CuentaBancaria.token`/`refresh_token`) se guardan cifrados con Fernet (`nucleo/cifrado.py`, `TextoCifradoField`). Claves: `FIELD_ENCRYPTION_KEYS` (opcional, claves Fernet separadas por comas; la primera cifra) y, al final, una derivada de `SECRET_KEY`. Rotación: poner la clave nueva primero en `FIELD_ENCRYPTION_KEYS` y correr `python manage.py cifrar_tokens` (cifra lo que quede en claro y re-cifra con la primera clave); `--descifrar` es el camino de reversa. Cambiar `SECRET_KEY` sin una clave propia deja los tokens ilegibles: se leen vacíos y la integración pide reconectar.
 
 ## 10) Recomendaciones operativas (mejores prácticas)
 

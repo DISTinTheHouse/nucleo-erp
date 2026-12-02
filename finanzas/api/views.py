@@ -142,7 +142,7 @@ from finanzas.scope import (
     sucursales_de_cxps,
     sucursales_visibles,
 )
-from finanzas.utils.folios import generate_factura_folio
+from finanzas.utils.folios import generate_factura_folio, generate_poliza_folio
 from nucleo.kpis import entero_estricto, vacio
 from nucleo.models import Moneda, Sucursal
 
@@ -1612,7 +1612,11 @@ class PolizaViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         cc = serializer.validated_data.get("centro_costo")
         _validate_fk_empresa(user, cc, "centro_costo", empresa)
         detalles_data = serializer.validated_data.pop("poliza_detalles", [])
-        poliza = serializer.save(empresa=empresa, usuario_creacion=user)
+        # #1573: el alta manual también toma folio de la serie de la empresa; antes
+        # quedaba en ``NULL`` o con el que mandara el cliente, aunque se repitiera.
+        folio, consecutivo = generate_poliza_folio(empresa.pk, suc.pk)
+        poliza = serializer.save(
+            empresa=empresa, usuario_creacion=user, folio=folio, folio_consecutivo=consecutivo)
         for detalle_data in detalles_data:
             for field_name in (
                 "cuenta_contable",
@@ -1652,8 +1656,14 @@ class PolizaViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         _exigir_de_la_empresa_del_usuario(user, instance.empresa_id)
         with transaction.atomic():
             # #1560: decide con la fila bloqueada; otra petición pudo contabilizarla.
-            if PolizaService.bloquear(instance).estatus == Poliza.PolizaStatus.CONTABILIZADA:
+            estatus = PolizaService.bloquear(instance).estatus
+            if estatus == Poliza.PolizaStatus.CONTABILIZADA:
                 raise ValidationError("No se puede eliminar una póliza contabilizada. Cancelela primero.")
+            # #1562: como facturas y facturas de proveedor, solo se borra un Borrador. Una
+            # Cancelada se conserva con su motivo, fecha y usuario de cancelación.
+            if estatus != Poliza.PolizaStatus.BORRADOR:
+                raise ValidationError(
+                    "Solo se puede eliminar una póliza en Borrador; la cancelada se conserva con su motivo.")
             canc.auditar_baja(instance, self.request)
             instance.delete()
 
@@ -2884,6 +2894,13 @@ class ConciliacionBancariaViewSet(FinanzasBaseViewSet):
 
     def get_queryset(self):
         user = self.request.user
+        qp = self.request.query_params
+        # #1580: mismas reglas que ``_aplicar_filtros_fecha`` (EC-1016): mal formada o rango
+        # invertido → 400, también sin empresa. No se usa tal cual porque aquí el rango se
+        # traslapa con el periodo de la conciliación (dos campos).
+        fi = _fecha_param(qp, "fecha_inicio", "fecha_desde", None)
+        ff = _fecha_param(qp, "fecha_fin", "fecha_hasta", None)
+        _exigir_rango(fi, ff)
         empresa = getattr(user, "empresa", None)
         if empresa is None:
             return ConciliacionBancaria.objects.none()
@@ -2892,19 +2909,18 @@ class ConciliacionBancariaViewSet(FinanzasBaseViewSet):
         qs = ConciliacionBancaria.objects.filter(cuenta_bancaria__empresa=empresa).select_related(
             "cuenta_bancaria", "cancelado_por"
         )
-        qp = self.request.query_params
         cuenta_bancaria = self.id_filtro("cuenta_bancaria")
         estatus = (qp.get("estatus") or "").strip()
         if cuenta_bancaria:
             qs = qs.filter(cuenta_bancaria_id=cuenta_bancaria)
         if estatus:
             qs = qs.filter(estatus=estatus)
-        fi = qp.get("fecha_inicio") or qp.get("fecha_desde")
-        ff = qp.get("fecha_fin") or qp.get("fecha_hasta")
+        # #1581: una fecha del periodo en NULL es un extremo abierto; antes la comparación
+        # con NULL sacaba la conciliación del listado en cuanto se filtraba por fechas.
         if fi:
-            qs = qs.filter(fecha_final__gte=fi)
+            qs = qs.filter(Q(fecha_final__gte=fi) | Q(fecha_final__isnull=True))
         if ff:
-            qs = qs.filter(fecha_inicio__lte=ff)
+            qs = qs.filter(Q(fecha_inicio__lte=ff) | Q(fecha_inicio__isnull=True))
         return _aplicar_ordering(qs, qp, ["-fecha_final", "-id"])
 
     @transaction.atomic
