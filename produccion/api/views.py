@@ -1,7 +1,7 @@
 from django.db.models.functions import JSONObject
 from django.contrib.postgres.expressions import ArraySubquery
 import math
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 from django.db.models import Sum, Count, Exists, F, IntegerField, OuterRef, Prefetch, Q, Subquery, Value, prefetch_related_objects
 from django.db.models.functions import Coalesce
@@ -2681,6 +2681,28 @@ def _alta_variante_catalogo(variante, producto, precio):
     return pv
 
 
+def _errores_con_renglon(detalle, fabricados):
+    """Al 400 de ``crear-op`` le agrega ``renglones: [{renglon, sku, errores}]`` con el
+    SKU de cada renglón de la pre-orden que falló; las llaves de siempre se quedan."""
+    if not isinstance(detalle, dict) or not isinstance(detalle.get("orden_produccion_detalle"), list):
+        return detalle
+    renglones = []
+    for i, err in enumerate(detalle["orden_produccion_detalle"]):
+        if not err or i >= len(fabricados):
+            continue
+        d = fabricados[i]
+        variante = d.variante_produccion or d.producto_variante
+        renglones.append({"renglon": i + 1, "sku": getattr(variante, "sku", None), "errores": err})
+    return {**detalle, "renglones": renglones} if renglones else detalle
+
+
+def cantidad_renglon_op(cantidad):
+    """Cantidad de un renglón de pre-orden (4 decimales, p. ej. ``25.0000``) para el
+    renglón de la OP, que admite 2: DRF cuenta los ceros a la derecha como decimales
+    y ``25.0000`` daba 400. Las piezas son enteras; se redondea por si acaso."""
+    return str(Decimal(str(cantidad)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
 def _require_produccion(user):
     """Gate compartido por las acciones de escritura de producción (ruta
     crítica de OP, onboarding de SKU de muestra): superuser/admin_empresa
@@ -3573,29 +3595,32 @@ class PreOrdenProduccionViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin
             pieza = UnidadMedida.objects.filter(clave__iexact="pz").first()
             if pieza is None:
                 raise ValidationError({"unidad": "No existe la unidad de medida 'pz'."})
+            fabricados = [d for d in pre.detalles.all() if d.tipo_linea == "fabricado"]
             data = {
                 "pedido": pre.pedido_id,
                 "centro_confeccion": request.data.get("centro_confeccion"),
                 "orden_produccion_detalle": [
                     {"variante_produccion_id": d.variante_produccion_id, "pedido_detalle": d.pedido_detalle_id,
-                     "cantidad": str(d.cantidad), "unidad": pieza.pk}
+                     "cantidad": cantidad_renglon_op(d.cantidad), "unidad": pieza.pk}
                     if d.variante_produccion_id else
                     # Resurtido: una sola OP con todos los SKUs fabricados (los de compra no).
-                    # La OP admite 2 decimales; el renglón guarda 4 (los fabricados son piezas enteras).
-                    {"producto_variante_id": d.producto_variante_id, "cantidad": str(d.cantidad.quantize(Decimal("0.01"))), "unidad": pieza.pk}
-                    for d in pre.detalles.all() if d.tipo_linea == "fabricado"
+                    {"producto_variante_id": d.producto_variante_id, "cantidad": cantidad_renglon_op(d.cantidad), "unidad": pieza.pk}
+                    for d in fabricados
                 ],
             }
             if request.data.get("prioridad") not in (None, ""):
                 data["prioridad"] = request.data.get("prioridad")
             vista = OrdenProduccionViewSet(request=request, format_kwarg=None, action="create")
-            respuesta = vista._crear_op_desde_request(
-                request, data=data, sucursal=pre.sucursal,
-                # Los pedidos del resurtido van directo a la OP, revisados arriba (no son
-                # pedidos de muestra: no pasan por ``_validar_pedido``).
-                post_crear=lambda op: (marcar_convertida(pre, op, request.user, pedidos_omitidos),
-                                       ligar_pedidos_op(op, pedidos_ligados)),
-            )
+            try:
+                respuesta = vista._crear_op_desde_request(
+                    request, data=data, sucursal=pre.sucursal,
+                    # Los pedidos del resurtido van directo a la OP, revisados arriba (no son
+                    # pedidos de muestra: no pasan por ``_validar_pedido``).
+                    post_crear=lambda op: (marcar_convertida(pre, op, request.user, pedidos_omitidos),
+                                           ligar_pedidos_op(op, pedidos_ligados)),
+                )
+            except ValidationError as exc:
+                raise ValidationError(_errores_con_renglon(exc.detail, fabricados))
         if respuesta.status_code != status.HTTP_201_CREATED:
             return respuesta
         return Response({**respuesta.data, "pre_orden": pre.pk, "estatus": pre.estatus,

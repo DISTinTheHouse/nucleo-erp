@@ -10852,3 +10852,32 @@ class SalidaMaquilaPermisoBordadoTests(SalidaMaquilaOrigenServicioTests):
         primera, segunda = alta(self.maquilero), alta(otro)
         self.assertEqual(cancelar(segunda), self.maquilero.pk)  # la más reciente vigente
         self.assertIsNone(cancelar(primera))  # sin SM vigentes: bordado interno
+
+
+class CantidadRenglonOpTests(SimpleTestCase):
+    """``pre-ordenes/{id}/crear-op/``: la pre-orden guarda 4 decimales (``25.0000``) y el
+    renglón de la OP admite 2; DRF cuenta los ceros a la derecha y respondía 400
+    "no más de 2 decimales" en toda pre-orden de muestra (pre-orden 51)."""
+
+    def test_cuatro_decimales_pasan_al_renglon_de_la_op(self):
+        from rest_framework import serializers as drf
+        from produccion.api.views import cantidad_renglon_op
+
+        campo = drf.DecimalField(max_digits=18, decimal_places=2)
+        self.assertEqual(cantidad_renglon_op(Decimal("25.0000")), "25.00")
+        self.assertEqual(campo.run_validation(cantidad_renglon_op(Decimal("25.0000"))), Decimal("25.00"))
+        self.assertEqual(cantidad_renglon_op(Decimal("2.3350")), "2.34")
+        with self.assertRaises(drf.ValidationError):
+            campo.run_validation("25.0000")  # lo que se mandaba antes
+
+    def test_el_400_dice_el_renglon_y_su_sku(self):
+        from types import SimpleNamespace
+        from produccion.api.views import _errores_con_renglon
+
+        fabricados = [SimpleNamespace(variante_produccion=SimpleNamespace(sku="MUE-1"), producto_variante=None),
+                      SimpleNamespace(variante_produccion=None, producto_variante=SimpleNamespace(sku="SKU-2"))]
+        err = {"cantidad": ["Asegúrese de que no haya más de 2 decimales."]}
+        detalle = _errores_con_renglon({"orden_produccion_detalle": [{}, err]}, fabricados)
+        self.assertEqual(detalle["renglones"], [{"renglon": 2, "sku": "SKU-2", "errores": err}])
+        self.assertIn("orden_produccion_detalle", detalle)
+        self.assertEqual(_errores_con_renglon({"pedido": ["x"]}, fabricados), {"pedido": ["x"]})
