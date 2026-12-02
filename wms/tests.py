@@ -3522,6 +3522,60 @@ class SurtidoPedidosPestanasEC988Tests(TestCase):
         ids = self._ids(por_surtir=1, ordering="-pct_surtido")
         self.assertEqual(ids[0], self.en_proceso.pk)
 
+    def test_surtido_parcial_no_saca_al_pedido_de_las_dos_pestanas(self):
+        """#1482: un pedido elegible (estatus 3, programado, no retenido, tallas surtibles)
+        con algo pedido está en "Por surtir" o en "surtido completo", nunca en ninguna:
+        un renglón PARCIAL/FALTANTE libera lo asignado que no se surtió."""
+        from wms.models import Picking, PickingDetalle
+
+        casos = {
+            "sin picking": None,
+            "surtido completo": ("SURTIDA", 2, 2),
+            "asignado a medias": ("SURTIDA", 1, 1),
+            "parcial": ("PARCIAL", 2, 1),
+            "faltante": ("FALTANTE", 2, 0),
+            "renglón cancelado": ("CANCELADA", 2, 2),
+        }
+        pedidos = {}
+        for n, (nombre, renglon) in enumerate(casos.items()):
+            pedido, talla = self._pedido(f"U-{n}")
+            pedidos[nombre] = pedido.pk
+            if renglon is None:
+                continue
+            estado, asignada, surtida = renglon
+            picking = Picking.objects.create(
+                folio=f"PK-U-{n}", empresa=self.empresa, sucursal=pedido.sucursal, pedido=pedido,
+                operador=self.usuario, almacen=self.almacen, usuario=self.usuario, estado="Completado",
+                programacion_destino="APARTADO",
+            )
+            linea = PickingDetalle.objects.create(
+                picking=picking, pedido_detalle=talla.pedido_detalle, pedido_detalle_talla=talla,
+                producto=self.producto, cantidad_solicitada=asignada, cantidad_asignada=asignada,
+                cantidad_surtida=surtida, estado=estado,
+            )
+            if estado in ("PARCIAL", "FALTANTE"):
+                linea.refresh_from_db()
+                self.assertEqual(linea.cantidad_asignada, linea.cantidad_surtida, nombre)
+        por_surtir = set(self._ids(por_surtir=1))
+        completos = set(self._ids(estatus="todos", completo=1))
+        for nombre, pk in pedidos.items():
+            with self.subTest(caso=nombre):
+                self.assertTrue((pk in por_surtir) != (pk in completos), (pk in por_surtir, pk in completos))
+        self.assertIn(pedidos["parcial"], por_surtir)
+        self.assertIn(pedidos["surtido completo"], completos)
+
+    def test_la_base_no_admite_un_parcial_con_asignado_sin_surtir(self):
+        from django.db import IntegrityError, transaction
+        from wms.models import PickingDetalle
+
+        linea = PickingDetalle.objects.filter(picking__pedido=self.en_proceso).get()
+        linea.estado, linea.cantidad_surtida = "PARCIAL", 0
+        linea.save(update_fields=["estado", "cantidad_surtida"])
+        linea.refresh_from_db()
+        self.assertEqual((linea.cantidad_asignada, linea.cantidad_surtida), (0, 0))
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            PickingDetalle.objects.filter(pk=linea.pk).update(cantidad_asignada=1)
+
     def test_ordering_por_cifras_no_agrega_consultas(self):
         for params in ({"estatus": "todos"}, {"por_surtir": 1}):
             esperadas = 2 if "estatus" in params else 4

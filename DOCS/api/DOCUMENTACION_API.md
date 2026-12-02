@@ -6308,7 +6308,7 @@ Por cada línea/talla se exponen tres booleanos + su JSON config:
 
 > El **movimiento de inventario** sí ocurre en este endpoint, vía la transferencia TR del paso 3; no se crean reservas. Las órdenes de producción quedan **fuera**: se generan desde el módulo Producción.
 >
-> Crear el picking es surtir: cada línea nace con `cantidad_surtida = cantidad_asignada` y estado `SURTIDA`. El picking queda `Completado` si cada línea cubre todo lo pendiente de su talla; si no, `Parcial`. Desde ese momento suben `total_asignado`, `total_surtido` y sus porcentajes en `header.tracker`, `cantidad_surtida_picking` por talla y `piezas_surtidas` del listado de pedidos. Empacar ya no cambia `cantidad_surtida`: solo registra lo empacado, con lo surtido como tope.
+> Crear el picking es surtir: cada línea nace con `cantidad_surtida = cantidad_asignada` y estado `SURTIDA`. Si una línea pasa a `PARCIAL` o `FALTANTE`, lo no surtido se libera: `cantidad_asignada` baja a `cantidad_surtida` (en `save()` y con un CHECK en la base, #1482), así el pedido vuelve a "Por surtir" en vez de salir de las dos pestañas de Pedidos WMS. El picking queda `Completado` si cada línea cubre todo lo pendiente de su talla; si no, `Parcial`. Desde ese momento suben `total_asignado`, `total_surtido` y sus porcentajes en `header.tracker`, `cantidad_surtida_picking` por talla y `piezas_surtidas` del listado de pedidos. Empacar ya no cambia `cantidad_surtida`: solo registra lo empacado, con lo surtido como tope.
 
 **Body**
 

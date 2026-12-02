@@ -31,6 +31,9 @@ EC-988 (pestañas "Por surtir" y "Surtidos" de Pedidos WMS en modo servidor):
   ``?estatus=``. Cada fila trae además ``sucursal_nombre`` y ``programaciones``
   (la forma del onboarding), en bloque por página.
 - ``?completo=1``: surtido completo, ``pedidas > 0`` y ``comprometidas = 0``.
+  "Por surtir" lee lo asignado y "completo" lo surtido; un renglón PARCIAL/FALTANTE
+  libera lo no surtido (``PickingDetalle.save()`` y su CHECK, #1482), así un pedido
+  elegible nunca queda fuera de las dos.
 - ``?destino=`` (alguna programación a ese destino), ``?etapa=`` (la de
   ``_etapa``, en SQL), uno o varios separados por coma; ``?cliente=<id>``.
 - ``?ordering=`` sobre ``CAMPOS_ORDEN`` (desempate por ``id``); sin él, ``-id``. Desde

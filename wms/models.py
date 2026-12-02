@@ -247,10 +247,34 @@ class PickingDetalle(models.Model):
 
     observaciones = models.TextField(blank=True, null=True)
 
+    # #1482: un renglón surtido a medias (o sin surtir) libera lo no surtido:
+    # ``cantidad_asignada`` baja a ``cantidad_surtida``. "Por surtir" lee lo asignado y
+    # "surtido completo" lo surtido; con ``asignada > surtida`` un pedido totalmente
+    # asignado no saldría en ninguna de las dos pestañas de Pedidos WMS.
+    ESTADOS_QUE_LIBERAN = (EstadoLinea.PARCIAL, EstadoLinea.FALTANTE)
+
     class Meta:
         db_table = "picking_detalle"
         verbose_name = "Picking Detalle"
         verbose_name_plural = "Picking Detalles"
+        constraints = [
+            models.CheckConstraint(
+                condition=~models.Q(estado__in=["PARCIAL", "FALTANTE"])
+                | models.Q(cantidad_asignada__lte=models.F("cantidad_surtida")),
+                name="ck_picking_detalle_parcial_libera_asignado",
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        if (
+            self.estado in self.ESTADOS_QUE_LIBERAN
+            and Decimal(str(self.cantidad_asignada or 0)) > Decimal(str(self.cantidad_surtida or 0))
+        ):
+            self.cantidad_asignada = self.cantidad_surtida
+            update_fields = kwargs.get("update_fields")
+            if update_fields is not None and "cantidad_asignada" not in update_fields:
+                kwargs["update_fields"] = [*update_fields, "cantidad_asignada"]
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return str(self.id)
