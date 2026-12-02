@@ -11892,6 +11892,70 @@ class PedidoPreOrdenOpEstatusTests(TestCase):
         self.assertEqual(len(consultas), 1, consultas)
 
 
+class PedidoDocumentosPreOrdenOmitidaTests(TestCase):
+    """#1437: en ``documentos/`` un pedido del resurtido que ``crear-op`` omitió (cancelado,
+    de baja u otra sucursal) sigue viendo la pre-orden, pero sin la OP, que no es suya,
+    con ``omitido`` y el ``motivo_omision`` que guardó ``crear-op`` (EC-980)."""
+
+    setUpTestData = classmethod(PedidoTrazabilidadTests.setUpTestData.__func__)
+    setUp = PedidoTrazabilidadTests.setUp
+    _siguiente = PedidoTrazabilidadTests._siguiente
+    _pedido = PedidoTrazabilidadTests._pedido
+
+    def _fila(self, pedido):
+        client = APIClient()
+        client.force_authenticate(user=self.admin)
+        with CaptureQueriesContext(connection) as ctx:
+            resp = client.get(f"/api/v1/ventas/pedidos/{pedido.pk}/documentos/")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        (fila,) = resp.json()["pre_ordenes"]
+        return fila, len(ctx.captured_queries)
+
+    def test_pedido_omitido_ve_la_pre_orden_sin_la_op(self):
+        from produccion.models import OrdenProduccionPedido, PreOrdenProduccion
+
+        principal, ligado, cancelado, legado = (self._pedido() for _ in range(4))
+        Pedido.objects.filter(pk=cancelado.pk).update(estatus=Pedido.ESTATUS_CANCELADO)
+        op = OrdenProduccion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, pedido=principal, folio_op=self._siguiente("OP"),
+            estatus_op=OrdenProduccion.EstatusOrdenProduccion.BORDANDO,
+        )
+        OrdenProduccionPedido.objects.create(op=op, pedido=ligado)
+        pre = PreOrdenProduccion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, origen=PreOrdenProduccion.Origen.RESURTIDO,
+            estatus=PreOrdenProduccion.Estatus.CONVERTIDA, op=op,
+            pedidos_omitidos=[{"id": cancelado.pk, "folio": cancelado.folio, "motivo": "cancelado"}],
+        )
+        pre.pedidos.add(principal, ligado, cancelado, legado)
+
+        consultas = set()
+        for pedido, omitido, motivo in (
+            (principal, False, None), (ligado, False, None),
+            (cancelado, True, "cancelado"),
+            (legado, True, None),  # convertida sin registro de omisiones: el motivo no se conoce
+        ):
+            with self.subTest(pedido=pedido.folio):
+                fila, n = self._fila(pedido)
+                consultas.add(n)
+                self.assertEqual(fila["id"], pre.pk)
+                self.assertEqual((fila["omitido"], fila["motivo_omision"]), (omitido, motivo))
+                if omitido:
+                    self.assertEqual(
+                        (fila["op_id"], fila["op_folio"], fila["op_estatus"], fila["op_estatus_display"]),
+                        (None, None, None, None))
+                else:
+                    self.assertEqual((fila["op_id"], fila["op_folio"]), (op.pk, op.folio_op))
+        self.assertEqual(len(consultas), 1, consultas)
+
+    def test_sin_op_no_es_omitido(self):
+        from produccion.models import PreOrdenProduccion
+
+        pedido = self._pedido()
+        PreOrdenProduccion.objects.create(empresa=self.empresa, sucursal=self.sucursal, pedido=pedido)
+        fila, _ = self._fila(pedido)
+        self.assertEqual((fila["omitido"], fila["motivo_omision"], fila["op_id"]), (False, None, None))
+
+
 STOCK_DIGITAL_URL = "/api/v1/ventas/stock-digital/"
 
 

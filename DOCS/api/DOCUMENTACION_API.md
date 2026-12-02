@@ -2249,11 +2249,12 @@ Cada documento que nació del pedido, para la pestaña "Documentos" del detalle.
 
   Una sola resolución de permisos por petición (`permisos_efectivos`); las claves de departamento solo se consultan si los códigos no abren facturas y cobros (#1259, #1310).
 - Número fijo de consultas, sin importar cuántos documentos tenga el pedido.
+- **`pre_ordenes[]` de un pedido omitido (#1437)**: si la pre-orden tiene OP y el pedido no quedó ligado a ella (no es su pedido principal ni está en `OrdenProduccionPedido`: `crear-op` omite los pedidos del resurtido cancelados, dados de baja o de otra sucursal), la fila sigue saliendo pero con `op_id`, `op_folio`, `op_estatus` y `op_estatus_display` en `null`, `omitido: true` y `motivo_omision` (`"cancelado"`, `"dado de baja"`, `"de otra sucursal"`, lo que guardó `crear-op`; `null` si se convirtió antes de EC-980). En las demás filas `omitido` es `false` y `motivo_omision` `null`. Sin consultas extra.
 - **Respuesta** (`200`), siempre con las 15 llaves; una lista vacía es "sin registros":
   ```json
   {
     "pre_ordenes": [{ "id": 3, "origen": "pedido", "estatus": "pendiente_validar", "op_id": null, "created_at": "...", "op_folio": null,
-                     "op_estatus": null, "op_estatus_display": null }],
+                     "op_estatus": null, "op_estatus_display": null, "omitido": false, "motivo_omision": null }],
     "salidas_maquila": [{ "id": 7, "folio": "SM-00007", "estatus": "ENVIADA", "fecha_envio": "2026-11-10", "fecha_recepcion": null,
                           "total_piezas": "120.00", "total": null, "centro_confeccion_nombre": "Maquila SA",
                           "op_folio": null, "ob_folio": "OB-00045", "or_folio": null }],
