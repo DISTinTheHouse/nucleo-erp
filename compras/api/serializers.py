@@ -954,6 +954,12 @@ class RecepcionRFIDEncuadreSerializer(_CancelacionRecepcionMixin, serializers.Mo
     op_folio = serializers.CharField(source="op.folio_op", read_only=True, default=None, allow_null=True)
     proveedor_nombre = serializers.CharField(source="proveedor.nombre", read_only=True, default=None, allow_null=True)
     almacen_nombre = serializers.CharField(source="almacen.nombre", read_only=True, default=None)
+    # EC-1026: la recepción ligada (``null`` sin ligar); ``recepcion`` sigue siendo el id.
+    # El estatus es el entero de la recepción, como ``recepcion_estatus`` de Calidad.
+    recepcion_folio = serializers.CharField(source="recepcion.folio", read_only=True, default=None, allow_null=True)
+    recepcion_estatus = serializers.IntegerField(
+        source="recepcion.estatus", read_only=True, default=None, allow_null=True
+    )
     estatus_label = serializers.CharField(source="get_estatus_display", read_only=True)
     lecturas = RecepcionRFIDLecturaSerializer(many=True, read_only=True)
     resumen = serializers.SerializerMethodField()
@@ -965,7 +971,7 @@ class RecepcionRFIDEncuadreSerializer(_CancelacionRecepcionMixin, serializers.Mo
         model = RecepcionRFIDEncuadre
         fields = [
             "id", "tipo_origen", "orden_compra", "orden_compra_folio", "op", "op_folio",
-            "recepcion", "empresa", "sucursal", "proveedor", "proveedor_nombre",
+            "recepcion", "recepcion_folio", "recepcion_estatus", "empresa", "sucursal", "proveedor", "proveedor_nombre",
             "almacen", "almacen_nombre", "usuario", "usuario_nombre", "serie_codigo", "fecha_recepcion",
             "remision", "factura_referencia", "observaciones", "estatus", "estatus_label",
             "activo", "created_at", "updated_at", "lecturas", "resumen",
