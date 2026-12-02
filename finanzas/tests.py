@@ -5747,6 +5747,47 @@ class EstatusDeListadosFinanzasTests(FinanzasBase):
         self.assertEqual(ids(""), set(c.pk for c in cxc.values()))
 
 
+class OpenApiFiltrosFinanzasTests(TestCase):
+    """#1587, #1596: el OpenAPI publica los filtros que ``cuentas-por-cobrar/`` y
+    ``facturas-proveedor/`` leen a mano, y ya no publica ``search`` donde no tiene efecto
+    (vistas sin ``search_fields``); una vista que lo lee a mano lo declara."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        import contextlib
+        import io
+
+        from drf_spectacular.generators import SchemaGenerator
+
+        # Las advertencias del generador (de otras vistas) van a stderr: no se mezclan con la corrida.
+        with contextlib.redirect_stderr(io.StringIO()):
+            cls.schema = SchemaGenerator().get_schema(request=None, public=True)
+
+    def _parametros(self, ruta):
+        return {p["name"] for p in self.schema["paths"][ruta]["get"].get("parameters", [])}
+
+    def test_filtros_de_cxc_y_facturas_de_proveedor(self):
+        casos = {
+            "/api/v1/finanzas/cuentas-por-cobrar/": {
+                "fecha_inicio", "fecha_fin", "cliente", "vendedor", "estatus", "saldo_pendiente", "vencidas",
+                "cobrable", "folio", "moneda", "factura", "ordering",
+            },
+            "/api/v1/finanzas/facturas-proveedor/": {
+                "ligero", "responsable", "proveedor", "moneda", "oc", "recepcion", "salida_maquila", "estatus",
+                "folio", "fecha_inicio", "fecha_fin", "ordering",
+            },
+        }
+        for ruta, esperados in casos.items():
+            with self.subTest(ruta=ruta):
+                self.assertEqual(self._parametros(ruta), esperados)
+
+    def test_search_solo_donde_busca(self):
+        self.assertNotIn("search", self._parametros("/api/v1/finanzas/facturas/"))
+        self.assertIn("search", self._parametros("/api/v1/produccion/variantes-produccion/"))
+        self.assertIn("search", self._parametros("/api/v1/terceros/clientes/"))
+
+
 class ConciliacionFiltroFechasTests(FinanzasBase):
     """#1580: fechas del filtro validadas (400); #1581: una fecha NULL del periodo es extremo abierto."""
 
@@ -14167,7 +14208,8 @@ class VendedorFacturasYCxcEC1014Tests(VendedorEnListadosBase):
     """Una sola regla de vendedor para ``facturas/`` y ``cuentas-por-cobrar/``, y los
     importes y el UUID de la factura en el listado de CxC."""
 
-    NUEVOS = {"subtotal", "impuestos", "factura_cfdi_uuid", "vendedor", "vendedor_nombre"}
+    # #1585: ``descuento`` también, con la misma regla de la factura de otra empresa.
+    NUEVOS = {"subtotal", "descuento", "impuestos", "factura_cfdi_uuid", "vendedor", "vendedor_nombre"}
 
     def _assert_vendedor(self, cxc, vendedor, nombre):
         """El mismo vendedor en los dos listados."""
@@ -14267,6 +14309,9 @@ class VendedorFacturasYCxcEC1014Tests(VendedorEnListadosBase):
         con_uuid = self._cxc(cfdi_uuid=uuid, descuento=Decimal("10.00"), total=Decimal("106.00"))
         fila = self._fila(CXC_URL, con_uuid.pk)
         self.assertEqual((fila["subtotal"], fila["impuestos"], fila["total"]), ("100.00", "16.00", "106.00"))
+        # #1585: con ``descuento`` la fila cuadra: 100.00 - 10.00 + 16.00 = 106.00.
+        self.assertEqual(fila["descuento"], "10.00")
+        self.assertEqual(self._fila(CXC_URL, self._cxc().pk)["descuento"], "0.00")
         self.assertEqual(fila["factura_cfdi_uuid"], uuid)
         self.assertIsNone(self._fila(CXC_URL, self._cxc().pk)["factura_cfdi_uuid"])
 
@@ -14277,7 +14322,7 @@ class VendedorFacturasYCxcEC1014Tests(VendedorEnListadosBase):
         fila = self._fila(CXC_URL, cxc.pk)
         self.assertEqual((fila["subtotal"], fila["impuestos"], fila["vendedor"]), ("100.00", "16.00", ana.pk))
 
-    def test_factura_de_otra_empresa_deja_null_los_cinco_campos(self):
+    def test_factura_de_otra_empresa_deja_null_los_campos_de_la_factura(self):
         cxc = self._cxc(cotizacion_de=self._usuario("Ana", "Ruiz"), cfdi_uuid="uuid-ajeno",
                         cliente=self._cliente(self._usuario("Luis", "Paz")))
         Factura.objects.filter(pk=cxc.factura_id).update(empresa=self.b["empresa"])

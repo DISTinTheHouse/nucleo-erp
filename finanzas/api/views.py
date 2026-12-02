@@ -26,6 +26,7 @@ from finanzas.services.facturama.service import FacturamaService
 from finanzas.services.facturama.exceptions import FacturamaAPIException
 from finanzas.services.pdf_fusion_service import fusionar_pdf_factura_proveedor
 from finanzas.services.factura_proveedor_montos import completar_linea, recalcular_encabezado
+from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import (
     OpenApiParameter, PolymorphicProxySerializer, extend_schema, extend_schema_view,
 )
@@ -496,6 +497,40 @@ FILTROS_ID = {grupo[0]: grupo for grupo in (
 )}
 
 
+# --- OpenAPI de los filtros que se leen a mano en ``get_queryset`` (#1587, #1596) ---
+# drf-spectacular no los ve; sin esto ``/api/docs/`` solo mostraba ``ordering``.
+
+
+def _param_filtro_id(grupo, descripcion):
+    nombre, *alias = FILTROS_ID[grupo]
+    texto = descripcion + (" Alias: " + ", ".join(f"`{a}`" for a in alias) + "." if alias else "")
+    return OpenApiParameter(nombre, OpenApiTypes.INT, description=texto + " Vacío no filtra; no entero → 400.")
+
+
+def _params_fecha(campo):
+    return [
+        OpenApiParameter("fecha_inicio", OpenApiTypes.DATE, description=(
+            f"`{campo}` desde, inclusive (AAAA-MM-DD). Alias `fecha_desde`. Mal formada → 400.")),
+        OpenApiParameter("fecha_fin", OpenApiTypes.DATE, description=(
+            f"`{campo}` hasta, inclusive. Alias `fecha_hasta`. Mal formada o anterior a `fecha_inicio` → 400.")),
+    ]
+
+
+def _param_estatus(modelo):
+    validos = [clave for clave, _ in modelo._meta.get_field("estatus").choices]
+    return OpenApiParameter("estatus", OpenApiTypes.STR, description=(
+        "Uno o varios separados por coma: " + ", ".join(f"`{v}`" for v in validos) + ". Otro valor → 400."))
+
+
+def _param_bool(nombre, descripcion):
+    return OpenApiParameter(nombre, OpenApiTypes.BOOL, description=(
+        descripcion + " `true`/`false` (también `1`/`0`); vacío = `false`; otro valor → 400."))
+
+
+def _param_folio(descripcion):
+    return OpenApiParameter("folio", OpenApiTypes.STR, description=descripcion)
+
+
 def _id_param(qp, grupo, clave=None):
     """Id del primer parámetro de ``grupo`` que no venga vacío ni con solo espacios;
     todos vacíos → ``None``; inválido → 400 con la clave ``clave`` (por omisión, ``grupo[0]``)."""
@@ -635,6 +670,19 @@ class ClienteViewSetContabilidad(FinanzasBaseViewSet):
 ClienteViewSet = ClienteViewSetContabilidad
 
 
+@extend_schema_view(list=extend_schema(parameters=[
+    *_params_fecha("fecha_emision"),
+    _param_filtro_id("cliente", "Cliente de la cuenta."),
+    OpenApiParameter("vendedor", OpenApiTypes.INT, description=(
+        "Usuario vendedor que muestra el listado (EC-1016). No entero → 400.")),
+    _param_estatus(CuentaPorCobrar),
+    _param_bool("saldo_pendiente", "`true`: con saldo mayor a 0 y no canceladas."),
+    _param_bool("vencidas", "`true`: vencidas (fecha de vencimiento pasada) con saldo, no canceladas."),
+    _param_bool("cobrable", "`true`: las que se pueden cobrar (selector de cobros)."),
+    _param_folio("Contiene, en el folio de la factura."),
+    _param_filtro_id("moneda", "Moneda de la factura."),
+    _param_filtro_id("factura", "Factura de la cuenta."),
+]))
 class CuentaPorCobrarViewSet(FinanzasBaseViewSet):
     filtros_id = ("cliente", "moneda", "factura")
     codigo_lectura_seccion = "R-CONTABILIDAD-CXC"  # EC-746
@@ -1726,11 +1774,24 @@ def _vacio_como_nulo(value):
 
 
 @extend_schema_view(list=extend_schema(
-    parameters=[OpenApiParameter(
-        "ligero", bool, OpenApiParameter.QUERY, required=False,
-        description="EC-1015: con `true`, cada factura trae `num_partidas` (entero) en lugar de "
-                    "`factura_proveedor_detalles`. Por omisión, `false`.",
-    )],
+    parameters=[
+        OpenApiParameter(
+            "ligero", bool, OpenApiParameter.QUERY, required=False,
+            description="EC-1015: con `true`, cada factura trae `num_partidas` (entero) en lugar de "
+                        "`factura_proveedor_detalles`. Por omisión, `false`.",
+        ),
+        # #1596: los filtros que ``get_queryset`` lee a mano.
+        OpenApiParameter("responsable", OpenApiTypes.INT, description=(
+            "Usuario `responsable` que muestra el listado (EC-1021). No entero → 400.")),
+        _param_filtro_id("proveedor", "Proveedor de la factura."),
+        _param_filtro_id("moneda", "Moneda de la factura."),
+        _param_filtro_id("oc", "Orden de compra de la factura."),
+        _param_filtro_id("recepcion", "Recepción de la factura."),
+        _param_filtro_id("salida_maquila", "Salida a maquila de la factura."),
+        _param_estatus(FacturaProveedor),
+        _param_folio("Contiene, en el folio de la factura."),
+        *_params_fecha("fecha_emision"),
+    ],
     # Todas las filas completas o todas ligeras, como los listados de WMS.
     responses=PolymorphicProxySerializer(
         component_name="FacturasProveedorListado",

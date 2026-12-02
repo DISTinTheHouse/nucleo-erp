@@ -389,10 +389,16 @@ class CuentaPorCobrarListSerializer(VendedorAnotadoMixin, CuentaPorCobrarSeriali
     vendedor de su factura. Solo el listado: el detalle ya trae la factura anidada y
     las escrituras no cambian. ``CuentaPorCobrarViewSet`` anota y une lo necesario."""
 
-    CAMPOS_DE_LA_FACTURA = ["subtotal", "impuestos", "factura_cfdi_uuid", "vendedor", "vendedor_nombre"]
+    CAMPOS_DE_LA_FACTURA = [
+        "subtotal", "descuento", "impuestos", "factura_cfdi_uuid", "vendedor", "vendedor_nombre",
+    ]
 
     subtotal = serializers.DecimalField(
         source="factura.subtotal", max_digits=18, decimal_places=2, read_only=True, allow_null=True)
+    # #1585: con descuento, ``subtotal + impuestos`` no da ``total``
+    # (``total = subtotal - descuento + impuestos``). ``factura`` ya viene en ``select_related``.
+    descuento = serializers.DecimalField(
+        source="factura.descuento", max_digits=18, decimal_places=2, read_only=True, allow_null=True)
     impuestos = serializers.DecimalField(
         source="factura.impuestos", max_digits=18, decimal_places=2, read_only=True, allow_null=True)
     factura_cfdi_uuid = serializers.CharField(source="factura.cfdi_uuid", read_only=True, allow_null=True)
@@ -400,6 +406,7 @@ class CuentaPorCobrarListSerializer(VendedorAnotadoMixin, CuentaPorCobrarSeriali
     class Meta(CuentaPorCobrarSerializer.Meta):
         fields = CuentaPorCobrarSerializer.Meta.fields + [
             "subtotal",
+            "descuento",
             "impuestos",
             "factura_cfdi_uuid",
             "vendedor",

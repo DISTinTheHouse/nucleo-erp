@@ -3956,6 +3956,8 @@ si la cuenta es de otra empresa, está de baja o es de agrupación.
 - Fecha mal formada o inexistente → `400 {"fecha_inicio": "Usa el formato AAAA-MM-DD."}`, o con la clave `fecha_fin`. La clave es esa aunque se use el alias.
 - Rango invertido → `400 {"fecha_fin": "No puede ser anterior a fecha_inicio."}` (antes, lista vacía).
 
+**OpenAPI (#1587, #1596).** `/api/docs/` publica los filtros de `cuentas-por-cobrar/` y `facturas-proveedor/` (se leen a mano y drf-spectacular no los veía). `search` ya no se publica en los listados que no lo usan (sin `search_fields`): ahí nunca tuvo efecto.
+
 **Estatus (#1586, #1591, #1595).** Aplica a cuentas por cobrar, facturas, pólizas, facturas de proveedor, cuentas por pagar, cobros, pagos, movimientos bancarios, conciliaciones bancarias y notas de crédito:
 
 - `estatus`: uno o varios separados por coma (`?estatus=Pendiente,Parcial`), como en OC y recepciones (EC-782). Cada valor con la mayúscula exacta del catálogo del documento (`Pendiente`, no `pendiente`). Vacío o con solo espacios no filtra.
@@ -4735,7 +4737,7 @@ Sin consultas extra por fila: sale de un `EXISTS` en la misma consulta del lista
 
 | Recurso | Campos | Dónde | Cuándo son `null` |
 |---|---|---|---|
-| `cuentas-por-cobrar/` | `subtotal`, `impuestos`, `factura_cfdi_uuid`, `vendedor` (id), `vendedor_nombre` | solo el listado (el detalle ya trae `factura`) | Los cinco, si la factura es de otra empresa que la CxC (sin empresa propia, la CxC usa la de su factura). `factura_cfdi_uuid`, además, si la factura no tiene UUID. `vendedor` y `vendedor_nombre`, con la regla de `GET /facturas/`; el cliente de respaldo es el de la factura, no el de la CxC |
+| `cuentas-por-cobrar/` | `subtotal`, `descuento` (#1585: `total = subtotal - descuento + impuestos`), `impuestos`, `factura_cfdi_uuid`, `vendedor` (id), `vendedor_nombre` | solo el listado (el detalle ya trae `factura`) | Los seis, si la factura es de otra empresa que la CxC (sin empresa propia, la CxC usa la de su factura). `factura_cfdi_uuid`, además, si la factura no tiene UUID. `vendedor` y `vendedor_nombre`, con la regla de `GET /facturas/`; el cliente de respaldo es el de la factura, no el de la CxC |
 | `notas-credito/` (EC-1016) | `vendedor` (id), `vendedor_nombre` | solo el listado | Con la regla de `GET /facturas/`, aplicada a la factura de la nota |
 | `cuentas-por-pagar/` | `subtotal`, `impuestos`, `responsable` (id), `responsable_nombre` | listado y detalle | Los cuatro, si la factura de proveedor es de otra empresa. `responsable` y `responsable_nombre`, además, con la regla de abajo |
 | `facturas-proveedor/` | `responsable` (id), `responsable_nombre` | listado, detalle y las respuestas de `cancelar/` y `ajustar-maquila/` | Con la regla de abajo |
