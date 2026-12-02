@@ -9,7 +9,13 @@
   ``costo_maquila_unitario`` como precio. OB/OR no tienen costo de maquila:
   ``detalles`` con ``precio_unitario`` es obligatorio (#1218).
 - Errores 400 siempre ``{campo: ["mensaje"]}`` (#1222).
-- Lectura: ``R-PRODUCCION-OP``; ``total``, ``precio_unitario`` e ``importe`` solo
+- Permisos por origen: SM de OP, ``R-PRODUCCION-OP`` para ver y el gate de
+  producción para generar/cancelar (como antes); SM de OB u OR, ``R-PRODUCCION-OB``
+  para ver y ``C-PRODUCCION-OB`` (o el gate de producción) para generar/cancelar.
+  Cada quien ve solo las SM de los orígenes que puede leer.
+- Al crear una SM desde una OB, su ``centro_confeccion`` queda como ``proveedor``
+  de la OB (el ``PATCH`` de la OB ya no lo cambia).
+- Costos: ``total``, ``precio_unitario`` e ``importe`` solo
   con ``R-PRODUCCION-COSTOS`` (#1211).
 - Detalle: ``recepciones`` (RC de WMS) y ``facturas_proveedor`` (maquila en CxP);
   listado: ``recepcion_folio`` (#1239).
@@ -43,7 +49,7 @@ from compras.models import Recepcion
 from finanzas.models import FacturaProveedor
 from nucleo.listados import nombre_para_mostrar_usuario
 from nucleo.models import SerieFolio
-from nucleo.permisos import CODIGOS_PRODUCCION_OP, LecturaPorCodigo, permisos_de_la_peticion
+from nucleo.permisos import CODIGOS_PRODUCCION_OB, CODIGOS_PRODUCCION_OP, LecturaPorCodigo, permisos_de_la_peticion
 from produccion.models import (
     OrdenBordadoDetalle, OrdenesBordado, OrdenesReflejante, OrdenReflejanteDetalle, OrdenProduccion, OrdenProduccionDetalle, SalidaMaquila, SalidaMaquilaDetalle,
 )
@@ -327,11 +333,23 @@ def _exigir_produccion(user):
         raise PermissionDenied(exc.detail.get("permiso") if isinstance(exc.detail, dict) else None)
 
 
+PERMISO_SM_SERVICIO = "C-PRODUCCION-OB"  # SM de OB u OR (bordado cubre ambas)
+
+
+def _exigir_por_origen(request, es_op):
+    """SM de OP: el gate de producción de siempre. SM de OB/OR: además pasa con
+    ``C-PRODUCCION-OB`` (almacén de bordados, sin permisos de OP)."""
+    if not es_op and PERMISO_SM_SERVICIO in permisos_de_la_peticion(request):
+        return
+    _exigir_produccion(request.user)
+
+
 class SalidaMaquilaViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.CreateModelMixin,
                            GenericViewSet):
     serializer_class = SalidaMaquilaSerializer
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
-    codigos_lectura = {"list": CODIGOS_PRODUCCION_OP, "retrieve": CODIGOS_PRODUCCION_OP}
+    codigos_lectura = {"list": CODIGOS_PRODUCCION_OP + CODIGOS_PRODUCCION_OB,
+                       "retrieve": CODIGOS_PRODUCCION_OP + CODIGOS_PRODUCCION_OB}
 
     def get_queryset(self):
         # EC-871: empresa activa + sucursales del usuario (la SM lleva la sucursal
@@ -344,6 +362,13 @@ class SalidaMaquilaViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mix
             .annotate(piezas_recibidas=recibido_sm_subquery(OuterRef("pk")))
             .order_by("-id")
         )
+        # Cada origen con su permiso de lectura: OP con R-PRODUCCION-OP, OB/OR con
+        # R-PRODUCCION-OB (superusuario y admin traen todos en permisos_efectivos).
+        permisos = permisos_de_la_peticion(self.request)
+        if not any(c in permisos for c in CODIGOS_PRODUCCION_OP):
+            qs = qs.filter(op__isnull=True)
+        if not any(c in permisos for c in CODIGOS_PRODUCCION_OB):
+            qs = qs.filter(op__isnull=False)
         if self.action == "retrieve":
             qs = qs.prefetch_related("detalles", *_PREFETCH_DOCUMENTOS)
         p = self.request.query_params
@@ -382,8 +407,8 @@ class SalidaMaquilaViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mix
     @transaction.atomic
     def perform_create(self, serializer):
         user = self.request.user
-        _exigir_produccion(user)
         datos = serializer.validated_data
+        _exigir_por_origen(self.request, datos.get("op") is not None)
         renglones = datos.pop("detalles", None)
         # Bloquea el documento de origen: dos SM simultáneas no rebasan juntas el tope (#1088).
         if datos.get("op") is not None:
@@ -468,11 +493,18 @@ class SalidaMaquilaViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mix
             piezas += r["cantidad"]
             total += importe
         SalidaMaquilaDetalle.objects.bulk_create(filas)
+        if sigla == "OB" and doc.proveedor_id != sm.centro_confeccion_id:
+            # El proveedor de la OB solo cambia con una salida real.
+            doc.proveedor_id = sm.centro_confeccion_id
+            doc.save(update_fields=["proveedor"])
         sm.total_piezas, sm.total = piezas, total
         sm.save(update_fields=["total_piezas", "total", "updated_at"])
 
     def create(self, request, *args, **kwargs):
-        _exigir_produccion(request.user)  # 403 antes de validar el cuerpo
+        # 403 antes de validar el cuerpo: sin gate de producción ni C-PRODUCCION-OB
+        # no hay origen posible; el origen exacto se revisa en perform_create.
+        if PERMISO_SM_SERVICIO not in permisos_de_la_peticion(request):
+            _exigir_produccion(request.user)
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         self.perform_create(serializer)
@@ -483,7 +515,7 @@ class SalidaMaquilaViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mix
                         status=status.HTTP_201_CREATED)
 
     def _cambiar(self, request, nuevo, permitido_desde):
-        _exigir_produccion(request.user)
+        _exigir_por_origen(request, self.get_object().op_id is not None)
         motivo = None
         if nuevo == SalidaMaquila.Estatus.CANCELADA:
             from produccion.services.cancelacion_service import motivo_de

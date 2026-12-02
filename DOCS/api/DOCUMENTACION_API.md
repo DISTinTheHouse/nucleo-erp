@@ -4809,6 +4809,15 @@ Toda cancelación pide `motivo` y guarda en la orden `motivo_cancelacion`, `fech
   - `null`: no aplica (pre-orden de pedido, resurtido rechazado o cancelado sin haberse convertido).
 - El evento `op_creada` del historial (`historial/`) lista los omitidos: `"OP OP-000123. Pedidos omitidos: P-000045 (cancelado), #46 (dado de baja)."`. Si no caben en los 500 caracteres de la descripción, lista los que quepan y termina con `"y K más."`; la lista completa está en `pedidos_omitidos`.
 
+### Salida a maquila — permisos por origen y proveedor de la OB
+
+- **SM de OP:** se ven con `R-PRODUCCION-OP`. Generarlas y cancelarlas exige lo mismo que antes: departamento Producción, admin de empresa o superusuario.
+- **SM de OB u OR:** se ven con `R-PRODUCCION-OB`. Se generan y cancelan con `C-PRODUCCION-OB` (que cubre OB y OR) o con el gate de producción.
+- Cada usuario lista solo las SM de los orígenes que puede leer; la de otro origen da `404`. Sin el permiso de creación, la respuesta es `403`.
+- `total`, `precio_unitario` e `importe` siguen requiriendo `R-PRODUCCION-COSTOS`.
+- Una SM creada desde una OB guarda su `centro_confeccion` como `proveedor` de esa OB.
+- El `PATCH`/`PUT` de `orden-bordado/{id}/` responde `400 {"proveedor": [...]}` si cambia `proveedor`. Mandar el mismo valor pasa.
+
 ### Salida a maquila — `POST /api/v1/produccion/salidas-maquila/{id}/cancelar/`
 
 - **Ahora exige `{"motivo": "..."}`**: sin motivo → `400 {"motivo": "Indica el motivo de la cancelación."}`.
