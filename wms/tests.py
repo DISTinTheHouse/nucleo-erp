@@ -11,7 +11,7 @@ from decimal import Decimal
 from unittest.mock import patch
 
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connections, transaction
 from django.db.transaction import TransactionManagementError
 from django.test import TestCase, TransactionTestCase
 from rest_framework.exceptions import ValidationError
@@ -8833,6 +8833,18 @@ class LecturasRFIDOrdenDeConfirmacionTests(TransactionTestCase):
     había avanzado, se lo saltaba."""
 
     RECEIVE_URL = "/api/v1/wms/etiquetas-rfid/scans/receive/"
+    # Como las clases de concurrencia de compras: TransactionTestCase vacía las tablas al
+    # terminar. Con ``serialized_rollback`` el flush no vuelve a crear los content types
+    # (con otros ids, que chocaban con la recarga de la siguiente clase serializada) y
+    # ``_fixture_teardown`` repone el contenido inicial para ``--keepdb`` y las demás.
+    serialized_rollback = True
+
+    def _fixture_teardown(self):
+        super()._fixture_teardown()
+        for alias in self._databases_names(include_mirrors=False):
+            contenido = getattr(connections[alias], "_test_serialized_contents", None)
+            if contenido:
+                connections[alias].creation.deserialize_db_from_string(contenido)
 
     def setUp(self):
         self.empresa = Empresa.objects.create(codigo="rfid-1468", razon_social="Empresa 1468")
