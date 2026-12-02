@@ -5681,6 +5681,64 @@ class ConciliacionSaldoLibrosTests(FinanzasBase):
                 self.assertEqual(mb.estatus, antes)
 
 
+class ConciliacionFiltroFechasTests(FinanzasBase):
+    """#1580: fechas del filtro validadas (400); #1581: una fecha NULL del periodo es extremo abierto."""
+
+    URL = "/api/v1/finanzas/conciliaciones-bancarias/"
+
+    def setUp(self):
+        self.cuenta = self._crear_cuenta_bancaria(self.a["empresa"])
+        self.client_a = self._client(self.a["usuario"])
+
+    def _conciliacion(self, inicio, final):
+        return ConciliacionBancaria.objects.create(cuenta_bancaria=self.cuenta, fecha_inicio=inicio, fecha_final=final)
+
+    def _ids(self, **params):
+        resp = self.client_a.get(self.URL, params)
+        self.assertEqual(resp.status_code, 200, resp.data)
+        return {fila["id"] for fila in resp.data}
+
+    def test_fecha_mal_formada_es_400(self):
+        for nombre, clave in (("fecha_inicio", "fecha_inicio"), ("fecha_desde", "fecha_inicio"),
+                              ("fecha_fin", "fecha_fin"), ("fecha_hasta", "fecha_fin")):
+            for valor in ("2026-02-30", "x", "20260101"):
+                with self.subTest(nombre=nombre, valor=valor):
+                    resp = self.client_a.get(self.URL, {nombre: valor})
+                    self.assertEqual(resp.status_code, 400, resp.data)
+                    self.assertEqual(resp.json(), {clave: "Usa el formato AAAA-MM-DD."})
+
+    def test_rango_invertido_es_400(self):
+        resp = self.client_a.get(self.URL, {"fecha_inicio": "2026-03-01", "fecha_fin": "2026-01-01"})
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(resp.json(), {"fecha_fin": "No puede ser anterior a fecha_inicio."})
+        resp = self.client_a.get(self.URL, {"fecha_desde": "2026-03-01", "fecha_hasta": "2026-01-01"})
+        self.assertEqual(resp.status_code, 400, resp.data)
+
+    def test_traslape_y_alias_se_conservan(self):
+        enero = self._conciliacion(date(2026, 1, 1), date(2026, 1, 31))
+        febrero = self._conciliacion(date(2026, 2, 1), date(2026, 2, 28))
+        marzo = self._conciliacion(date(2026, 3, 1), date(2026, 3, 31))
+        self.assertEqual(self._ids(fecha_inicio="2026-01-15", fecha_fin="2026-02-10"), {enero.pk, febrero.pk})
+        self.assertEqual(self._ids(fecha_desde="2026-02-28", fecha_hasta="2026-03-01"), {febrero.pk, marzo.pk})
+        self.assertEqual(self._ids(fecha_inicio="2026-03-01", fecha_fin="2026-03-01"), {marzo.pk})
+        self.assertEqual(self._ids(), {enero.pk, febrero.pk, marzo.pk})
+
+    def test_fechas_nulas_son_extremo_abierto(self):
+        sin_final = self._conciliacion(date(2026, 1, 1), None)
+        sin_inicio = self._conciliacion(None, date(2026, 1, 31))
+        sin_fechas = self._conciliacion(None, None)
+        self.assertEqual(self._ids(fecha_inicio="2026-02-01"), {sin_final.pk, sin_fechas.pk})
+        self.assertEqual(self._ids(fecha_fin="2025-12-31"), {sin_inicio.pk, sin_fechas.pk})
+        self.assertEqual(
+            self._ids(fecha_inicio="2026-01-10", fecha_fin="2026-01-20"), {sin_final.pk, sin_inicio.pk, sin_fechas.pk})
+        self.assertEqual(self._ids(fecha_inicio="2026-02-01", fecha_fin="2026-02-28"), {sin_final.pk, sin_fechas.pk})
+
+    def test_otra_empresa_no_aparece_con_filtro(self):
+        ajena = ConciliacionBancaria.objects.create(
+            cuenta_bancaria=self._crear_cuenta_bancaria(self.b["empresa"]), fecha_inicio=None, fecha_final=None)
+        self.assertNotIn(ajena.pk, self._ids(fecha_inicio="2026-01-01"))
+
+
 class ConciliacionPrepararIdempotenteTests(FinanzasBase):
     """Preparar dos veces el mismo periodo reutiliza el borrador."""
 

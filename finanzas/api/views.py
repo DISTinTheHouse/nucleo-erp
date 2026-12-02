@@ -2861,6 +2861,13 @@ class ConciliacionBancariaViewSet(FinanzasBaseViewSet):
 
     def get_queryset(self):
         user = self.request.user
+        qp = self.request.query_params
+        # #1580: mismas reglas que ``_aplicar_filtros_fecha`` (EC-1016): mal formada o rango
+        # invertido → 400, también sin empresa. No se usa tal cual porque aquí el rango se
+        # traslapa con el periodo de la conciliación (dos campos).
+        fi = _fecha_param(qp, "fecha_inicio", "fecha_desde", None)
+        ff = _fecha_param(qp, "fecha_fin", "fecha_hasta", None)
+        _exigir_rango(fi, ff)
         empresa = getattr(user, "empresa", None)
         if empresa is None:
             return ConciliacionBancaria.objects.none()
@@ -2869,19 +2876,18 @@ class ConciliacionBancariaViewSet(FinanzasBaseViewSet):
         qs = ConciliacionBancaria.objects.filter(cuenta_bancaria__empresa=empresa).select_related(
             "cuenta_bancaria", "cancelado_por"
         )
-        qp = self.request.query_params
         cuenta_bancaria = self.id_filtro("cuenta_bancaria")
         estatus = (qp.get("estatus") or "").strip()
         if cuenta_bancaria:
             qs = qs.filter(cuenta_bancaria_id=cuenta_bancaria)
         if estatus:
             qs = qs.filter(estatus=estatus)
-        fi = qp.get("fecha_inicio") or qp.get("fecha_desde")
-        ff = qp.get("fecha_fin") or qp.get("fecha_hasta")
+        # #1581: una fecha del periodo en NULL es un extremo abierto; antes la comparación
+        # con NULL sacaba la conciliación del listado en cuanto se filtraba por fechas.
         if fi:
-            qs = qs.filter(fecha_final__gte=fi)
+            qs = qs.filter(Q(fecha_final__gte=fi) | Q(fecha_final__isnull=True))
         if ff:
-            qs = qs.filter(fecha_inicio__lte=ff)
+            qs = qs.filter(Q(fecha_inicio__lte=ff) | Q(fecha_inicio__isnull=True))
         return _aplicar_ordering(qs, qp, ["-fecha_final", "-id"])
 
     @transaction.atomic

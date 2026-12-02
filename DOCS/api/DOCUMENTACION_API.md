@@ -3945,11 +3945,12 @@ si la cuenta es de otra empresa, está de baja o es de agrupación.
 
 ### Query params realmente soportados
 
-**Fechas (EC-1016).** Aplica a facturas, cuentas por cobrar, notas de crédito, pólizas, facturas de proveedor, cuentas por pagar, cobros, pagos y movimientos bancarios:
+**Fechas (EC-1016).** Aplica a facturas, cuentas por cobrar, notas de crédito, pólizas, facturas de proveedor, cuentas por pagar, cobros, pagos, movimientos bancarios y conciliaciones bancarias (#1580):
 
 - `fecha_inicio` y `fecha_fin` (alias `fecha_desde` y `fecha_hasta`), solo en formato `AAAA-MM-DD` (`20260101` o `2026-W01-1` → `400`). Son opcionales e incluyen ambos extremos. Vacías o con solo espacios no filtran.
 - `fecha_inicio` y `fecha_fin` tienen prioridad sobre su alias. El alias solo se lee, y se valida, si el nombre principal va vacío o con solo espacios.
 - Filtran por `fecha_emision`, salvo en pólizas y movimientos bancarios (`fecha`), cobros (`fecha_cobro`) y pagos (`fecha_pago`).
+- En conciliaciones bancarias el rango se **traslapa** con el periodo de la conciliación: `fecha_final >= fecha_inicio` del filtro y `fecha_inicio <= fecha_fin` del filtro. Una fecha del periodo vacía (`null`) es un extremo abierto: la conciliación no desaparece al filtrar (#1581).
 - Fecha mal formada o inexistente → `400 {"fecha_inicio": "Usa el formato AAAA-MM-DD."}`, o con la clave `fecha_fin`. La clave es esa aunque se use el alias.
 - Rango invertido → `400 {"fecha_fin": "No puede ser anterior a fecha_inicio."}` (antes, lista vacía).
 
