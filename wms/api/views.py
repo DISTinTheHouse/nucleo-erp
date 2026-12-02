@@ -1030,6 +1030,8 @@ class EtiquetaRFIDViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, Gene
             "resultados": resultados,
         })
 
+    @extend_schema(methods=["POST"], request=EtiquetaRFIDCreateSerializer,
+                   responses={201: EtiquetaRFIDListSerializer})
     @action(
         detail=False,
         methods=["get", "post"],
@@ -1121,13 +1123,19 @@ class EtiquetaRFIDViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, Gene
                 ),
             })
 
+        return self._registrar(request)
+
+    def _registrar(self, request):
+        """POST de ``onboarding/``, ``registrar-impresion/`` y su alias: crea la impresión
+        y responde la fila ligera del listado (#1488), sin ``etiquetas`` (hasta 10 000
+        EPC) ni ``zpl_enviado``; ambos siguen en ``GET {id}/``."""
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         impresion = RFIDLabelService.store_impresion(
             serializer.validated_data, request.user
         )
         return Response(
-            EtiquetaRFIDSerializer(impresion).data, status=status.HTTP_201_CREATED
+            EtiquetaRFIDListSerializer(impresion).data, status=status.HTTP_201_CREATED
         )
 
     @action(
@@ -1150,6 +1158,7 @@ class EtiquetaRFIDViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, Gene
         payload = RFIDLabelService.onboarding_preview(request.user, variante_id=variante_id, producto_id=producto_id, cantidad=cantidad, rfid_mode=rfid_mode)
         return Response(payload)
 
+    @extend_schema(request=EtiquetaRFIDCreateSerializer, responses={201: EtiquetaRFIDListSerializer})
     @action(
         detail=False,
         methods=["post"],
@@ -1157,17 +1166,11 @@ class EtiquetaRFIDViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, Gene
         url_name="registrar_impresion",
     )
     def registrar_impresion(self, request):
-        serializer = self.get_serializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        impresion = RFIDLabelService.store_impresion(
-            serializer.validated_data, request.user
-        )
-        return Response(
-            EtiquetaRFIDSerializer(impresion).data, status=status.HTTP_201_CREATED
-        )
+        return self._registrar(request)
 
+    @extend_schema(request=EtiquetaRFIDCreateSerializer, responses={201: EtiquetaRFIDListSerializer})
     def create(self, request):
-        return self.registrar_impresion(request)
+        return self._registrar(request)
 
     # ── SCANNER / LECTOR RFID ───────────────────────────────────────────
     # Next.js consume scans/, scans/clear y scanner-stats.

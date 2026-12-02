@@ -6221,6 +6221,35 @@ class EtiquetasRFIDListadoDetalleEC989Tests(TestCase):
         self.assertIn("scans", api.get(f"{self.URL}scans/", {"limit": 1}).json())
 
 
+class EtiquetasRFIDAlta201LigeraTests(TestCase):
+    """#1488: los POST de impresión responden la fila ligera del listado, sin los EPC
+    creados ni ``zpl_enviado``; ambos siguen en el detalle."""
+
+    setUpTestData = EtiquetasRFIDListadoDetalleEC989Tests.__dict__["setUpTestData"]
+    URL, EPC, ZPL_VIEJO = (
+        EtiquetasRFIDListadoDetalleEC989Tests.URL, EtiquetasRFIDListadoDetalleEC989Tests.EPC,
+        EtiquetasRFIDListadoDetalleEC989Tests.ZPL_VIEJO,
+    )
+
+    def test_los_tres_post_responden_la_fila_del_listado(self):
+        api = APIClient()
+        api.force_authenticate(self.admin)
+        for accion in ("registrar-impresion/", "", "onboarding/"):
+            with self.subTest(accion=accion):
+                resp = api.post(f"{self.URL}{accion}", {
+                    "producto": self.producto.pk, "cantidad": 3, "status": "EXITO", "zpl_enviado": "^XA^XZ",
+                }, format="json")
+                self.assertEqual(resp.status_code, 201, resp.content)
+                datos = resp.json()
+                self.assertEqual(list(datos), EtiquetasRFIDListadoDetalleEC989Tests.CAMPOS_LISTA)
+                self.assertEqual((datos["cantidad"], datos["status"]), (3, "EXITO"))
+                fila = next(f for f in api.get(self.URL).json() if f["id"] == datos["id"])
+                self.assertEqual(datos, fila)
+                detalle = api.get(f"{self.URL}{datos['id']}/").json()
+                self.assertEqual(len(detalle["etiquetas"]), 3)
+                self.assertEqual(detalle["zpl_enviado"], "^XA^XZ")
+
+
 class EtiquetasRFIDListadoServidorEC989Tests(TestCase):
     """EC-989 (modo servidor del historial): ``?search=`` (folio, SKU, producto,
     variante), ``?status=`` y ``?ordering=`` en el listado, combinados con

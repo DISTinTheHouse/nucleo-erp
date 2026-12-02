@@ -7369,7 +7369,7 @@ Campos opcionales avanzados (no necesarios para el flujo simple):
   **Si no lo mandas backend genera los EPCs automáticamente igual que el preview.**
 - Si el frontend envía `etiquetas` debe traer exactamente `cantidad` renglones.
 
-**Respuesta 201 de POST**: mismo shape que `GET /api/v1/wms/etiquetas-rfid/{id}/`.
+**Respuesta 201 de POST** (#1488): la fila ligera del listado (`GET /api/v1/wms/etiquetas-rfid/`), con los mismos campos y en el mismo orden, **sin `etiquetas` ni `zpl_enviado`** (con `cantidad` = 10 000 eran ~2.4 MB de EPC). Los EPC creados y el ZPL se piden a `GET /api/v1/wms/etiquetas-rfid/{id}/`.
 La impresión ya quedó registrada y se verá en `GET /api/v1/wms/etiquetas-rfid/` (`/wms/rfid-labels` del ERP).
 
 ---
@@ -7515,7 +7515,7 @@ La impresión ya quedó registrada y se verá en `GET /api/v1/wms/etiquetas-rfid
 - `zpl_enviado`, `observaciones`: opcionales.
 - `etiquetas[]`: opcional. Si lo envía el frontend, debe tener exactamente `cantidad` renglones y cada uno su `epc`. Si no lo envía, backend genera los EPCs automáticamente.
 
-**Respuesta 201**
+**Respuesta 201** (#1488): la fila ligera del listado, sin `etiquetas` ni `zpl_enviado` (siguen en `GET {id}/`).
 
 ```json
 {
@@ -7537,16 +7537,7 @@ La impresión ya quedó registrada y se verá en `GET /api/v1/wms/etiquetas-rfid
   "status": "EXITO",
   "observaciones": "Impreso desde Next.js vía Browser Print",
   "created_at": "2026-07-31T20:30:00Z",
-  "etiquetas": [
-    {
-      "id": 101,
-      "impresion": 42,
-      "epc": "E2806894FFFFFFFF0001ABCD",
-      "barcode_value": "1000700CH",
-      "serial": "0001",
-      "estado": "IMPRESO"
-    }
-  ]
+  "updated_at": "2026-07-31T20:30:00Z"
 }
 ```
 
