@@ -22,9 +22,8 @@ from django.db.models.functions import Coalesce, Collate, NullIf, Round, RowNumb
 from django.utils import timezone
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter
-from rest_framework.exceptions import ValidationError
 
-from nucleo.kpis import entero_param, rango_fechas
+from nucleo.kpis import entero_param, error_de_parametro, rango_fechas
 from nucleo.listados import OrdenamientoEstableFilter, estatus_param
 from nucleo.opciones_filtros import clave_orden
 from nucleo.selectores import q_param
@@ -82,7 +81,7 @@ def cliente_param(request):
     try:
         return int(valor)
     except ValueError:
-        raise ValidationError({"cliente": f"Debe ser un entero válido o `{SIN_CLIENTE}`."})
+        raise error_de_parametro("cliente", f"Debe ser un entero válido o `{SIN_CLIENTE}`.")
 
 
 def inicio_del_dia(fecha):
@@ -121,7 +120,7 @@ def filtrar(request, qs):
     if fecha_hasta and fecha_hasta >= date.max:
         # El límite superior es la medianoche del día siguiente: no existe para
         # ``date.max`` (``9999-12-31`` + 1 día desborda).
-        raise ValidationError({"fecha_hasta": "Fecha fuera de rango; usa una anterior a 9999-12-31."})
+        raise error_de_parametro("fecha_hasta", "Fecha fuera de rango; usa una anterior a 9999-12-31.")
     if fecha_desde:
         qs = qs.filter(created_at__gte=inicio_del_dia(fecha_desde))
     if fecha_hasta:
@@ -203,7 +202,7 @@ def por_columna_param(request):
     if valor is None:
         return POR_COLUMNA_DEFECTO
     if not 1 <= valor <= POR_COLUMNA_MAXIMO:
-        raise ValidationError({"por_columna": f"Debe ser un entero entre 1 y {POR_COLUMNA_MAXIMO}."})
+        raise error_de_parametro("por_columna", f"Debe ser un entero entre 1 y {POR_COLUMNA_MAXIMO}.")
     return valor
 
 

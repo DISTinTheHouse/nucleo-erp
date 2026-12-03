@@ -9,7 +9,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.filters import OrderingFilter, SearchFilter
 from rest_framework.pagination import LimitOffsetPagination
 
-from nucleo.kpis import entero_param, rango_fechas
+from nucleo.kpis import entero_param, error_de_parametro, rango_fechas
 
 
 def nombre_para_mostrar_sql(relacion):
@@ -86,7 +86,7 @@ class PaginacionOpcionalLimitOffset(LimitOffsetPagination):
         except ValueError:
             limit = 0
         if limit <= 0:
-            raise ValidationError({self.limit_query_param: "Debe ser un entero positivo."})
+            raise error_de_parametro(self.limit_query_param, "Debe ser un entero positivo.")
         return min(limit, self.max_limit) if self.max_limit else limit
 
     def get_offset(self, request):
@@ -98,7 +98,7 @@ class PaginacionOpcionalLimitOffset(LimitOffsetPagination):
         except ValueError:
             offset = -1
         if offset < 0:
-            raise ValidationError({self.offset_query_param: "Debe ser un entero mayor o igual a 0."})
+            raise error_de_parametro(self.offset_query_param, "Debe ser un entero mayor o igual a 0.")
         return offset
 
 
@@ -197,11 +197,11 @@ def estatus_param(request, estatus_validos, nombre="estatus"):
     try:
         lista = [int(parte) for parte in valor.split(",") if parte.strip()]
     except ValueError:
-        raise ValidationError({nombre: "Debe ser un entero válido."})
+        raise error_de_parametro(nombre, "Debe ser un entero válido.")
     if not lista:
-        raise ValidationError({nombre: "Debe ser un entero válido."})
+        raise error_de_parametro(nombre, "Debe ser un entero válido.")
     if any(e not in estatus_validos for e in lista):
-        raise ValidationError({nombre: "Estatus inexistente."})
+        raise error_de_parametro(nombre, "Estatus inexistente.")
     return lista
 
 
@@ -233,15 +233,15 @@ def booleano_param(request, nombre, default):
         return True
     if valor in ("false", "0"):
         return False
-    raise ValidationError({nombre: "Debe ser true o false."})
+    raise error_de_parametro(nombre, "Debe ser true o false.")
 
 
 def decimal_param(request, nombre, modelo, campo):
     """Decimal del query param ``nombre`` con la precisión de ``modelo.{campo}``
     (``max_digits``/``decimal_places``: el mismo ``DecimalField`` de DRF que valida
     la escritura); vacío → ``None``. Inválido o fuera de rango → 400 ``{nombre:
-    "mensaje"}``, texto como ``entero_param`` y ``booleano_param`` (EC-896; antes
-    lista). Sin el tope, un valor que la columna no puede representar llegaba a
+    ["mensaje"]}``, como ``entero_param`` y ``booleano_param`` (``error_de_parametro``,
+    #1627). Sin el tope, un valor que la columna no puede representar llegaba a
     Postgres y respondía 500."""
     valor = (request.query_params.get(nombre) or "").strip()
     if not valor:
@@ -254,7 +254,7 @@ def decimal_param(request, nombre, modelo, campo):
         return validador.run_validation(valor)
     except ValidationError as error:
         detalle = error.detail[0] if isinstance(error.detail, list) else error.detail
-        raise ValidationError({nombre: detalle})
+        raise error_de_parametro(nombre, detalle)
 
 
 def filtrar_rango(request, qs, campo, lector=None):

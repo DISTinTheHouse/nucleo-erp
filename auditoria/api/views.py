@@ -25,9 +25,10 @@ from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
 from rest_framework import permissions, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import NotFound, ValidationError
+from rest_framework.exceptions import NotFound
 from rest_framework.pagination import CursorPagination
 from rest_framework.response import Response
+from nucleo.kpis import error_de_parametro
 
 from nucleo.importes import tiene_claves_de_importes
 from nucleo.permisos import permisos_de_la_peticion
@@ -60,7 +61,7 @@ class PaginacionBitacora(CursorPagination):
         if valor in (None, ""):
             return self.page_size
         if not (valor.isascii() and valor.isdecimal()) or int(valor) < 1:
-            raise ValidationError({"limit": "Debe ser un entero positivo."})
+            raise error_de_parametro("limit", "Debe ser un entero positivo.")
         return min(int(valor), self.max_page_size)
 
 
@@ -70,7 +71,7 @@ def _entero(params, nombre):
         return None
     valor = str(valor)
     if not (valor.isascii() and valor.isdecimal()) or len(valor) > 9:
-        raise ValidationError({nombre: "Debe ser un número entero."})
+        raise error_de_parametro(nombre, "Debe ser un número entero.")
     return int(valor)
 
 
@@ -81,17 +82,17 @@ def _fecha(params, nombre):
     try:
         return date.fromisoformat(valor)
     except ValueError:
-        raise ValidationError({nombre: "Usa el formato YYYY-MM-DD."})
+        raise error_de_parametro(nombre, "Usa el formato YYYY-MM-DD.")
 
 
 def _tipo(params, requerido=False):
     tipo = params.get("tipo")
     if not tipo:
         if requerido:
-            raise ValidationError({"tipo": "Es obligatorio."})
+            raise error_de_parametro("tipo", "Es obligatorio.")
         return None
     if tipo not in TIPOS:
-        raise ValidationError({"tipo": f"Tipo inválido. Opciones: {', '.join(sorted(TIPOS))}."})
+        raise error_de_parametro("tipo", f"Tipo inválido. Opciones: {', '.join(sorted(TIPOS))}.")
     return tipo
 
 
@@ -160,7 +161,7 @@ class BitacoraDocumentoViewSet(viewsets.ReadOnlyModelViewSet):
         accion = p.get("accion")
         if accion:
             if accion not in BitacoraDocumento.Accion.values:
-                raise ValidationError({"accion": f"Opciones: {', '.join(BitacoraDocumento.Accion.values)}."})
+                raise error_de_parametro("accion", f"Opciones: {', '.join(BitacoraDocumento.Accion.values)}.")
             qs = qs.filter(accion=accion)
         for param, campo in (("usuario", "usuario_id"), ("sucursal", "sucursal_id"), ("origen_id", "origen_id")):
             valor = _entero(p, param)
@@ -168,7 +169,7 @@ class BitacoraDocumentoViewSet(viewsets.ReadOnlyModelViewSet):
                 qs = qs.filter(**{campo: valor})
         if p.get("origen_tipo"):
             if p["origen_tipo"] not in TIPOS:
-                raise ValidationError({"origen_tipo": "Tipo inválido."})
+                raise error_de_parametro("origen_tipo", "Tipo inválido.")
             qs = qs.filter(origen_tipo=p["origen_tipo"])
         if p.get("folio"):
             qs = qs.filter(folio__icontains=p["folio"])
@@ -192,7 +193,7 @@ class BitacoraDocumentoViewSet(viewsets.ReadOnlyModelViewSet):
         tipo = _tipo(p, requerido=True)
         doc_id = _entero(p, "documento_id")
         if doc_id is None:
-            raise ValidationError({"documento_id": "Es obligatorio."})
+            raise error_de_parametro("documento_id", "Es obligatorio.")
         user = request.user
         modelo = apps.get_model(TIPOS[tipo])
         # Despacho e inspección de calidad no guardan empresa ni sucursal: son las

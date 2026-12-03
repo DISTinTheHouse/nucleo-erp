@@ -4,9 +4,8 @@ paginado con ``{count, next, previous, results}``. Lo comparten los de catálogo
 
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter
-from rest_framework.exceptions import ValidationError
 
-from nucleo.kpis import MENSAJE_ENTERO, entero_estricto, vacio
+from nucleo.kpis import MENSAJE_ENTERO, entero_estricto, error_de_parametro, vacio
 from nucleo.listados import PaginacionOpcionalLimitOffset
 
 PARAM_Q = OpenApiParameter(
@@ -44,7 +43,7 @@ def q_param(request, nombre="q"):
     en un texto y la consulta terminaba en 500 (EC-987, #1577)."""
     q = (request.query_params.get(nombre) or "").strip()
     if "\x00" in q:
-        raise ValidationError({nombre: "No se permiten caracteres nulos."})
+        raise error_de_parametro(nombre, "No se permiten caracteres nulos.")
     return q
 
 
@@ -71,10 +70,10 @@ def ids_de_tokens(tokens, nombre):
     """Ids enteros positivos (``entero_estricto``) de ``tokens``, con 400 bajo la clave
     ``nombre`` si alguno es inválido o vacío o si pasan de ``TOPE_IDS_SELECTOR``."""
     if len(tokens) > TOPE_IDS_SELECTOR:
-        raise ValidationError({nombre: f"Máximo {TOPE_IDS_SELECTOR} ids."})
+        raise error_de_parametro(nombre, f"Máximo {TOPE_IDS_SELECTOR} ids.")
     ids = [entero_estricto(token, nombre, positivo=True) for token in tokens]
     if None in ids:
-        raise ValidationError({nombre: MENSAJE_ENTERO})
+        raise error_de_parametro(nombre, MENSAJE_ENTERO)
     return ids
 
 

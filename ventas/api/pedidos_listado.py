@@ -34,9 +34,8 @@ from decimal import Decimal
 from django.contrib.postgres.aggregates import ArrayAgg
 from django.db.models import Count, DateField, Exists, F, Func, IntegerField, OuterRef, Q, Subquery, Sum, Value
 from django.db.models.functions import Coalesce, JSONObject, NullIf, Trim, Trunc
-from rest_framework.exceptions import ValidationError
 
-from nucleo.kpis import entero_param, vacio
+from nucleo.kpis import entero_param, error_de_parametro, vacio
 from nucleo.listados import OrdenamientoEstableFilter, booleano_param, filtrar_rango, nombre_para_mostrar_sql
 from nucleo.opciones_filtros import clave_orden, mes_param, opciones_meses
 from ventas.models import Pedido, PedidoDetalleTalla
@@ -158,7 +157,7 @@ def filtrar(request, qs, ver_importes):
         codigos = [c.strip().upper() for c in clasificacion.split(",") if c.strip()]
         invalidos = sorted(set(codigos) - set(Pedido.Clasificacion.values))
         if invalidos or not codigos:
-            raise ValidationError({"clasificacion": f"Usa uno o varios de: {', '.join(Pedido.Clasificacion.values)}."})
+            raise error_de_parametro("clasificacion", f"Usa uno o varios de: {', '.join(Pedido.Clasificacion.values)}.")
         qs = qs.filter(clasificacion__in=codigos)
 
     confirmado = booleano_param(request, "confirmado", None)
@@ -188,7 +187,7 @@ def filtrar(request, qs, ver_importes):
 
     muestras = _texto(request, "muestras")
     if muestras and muestras not in MUESTRAS:
-        raise ValidationError({"muestras": f"Usa uno de: {', '.join(MUESTRAS)}."})
+        raise error_de_parametro("muestras", f"Usa uno de: {', '.join(MUESTRAS)}.")
 
     if ver_importes:
         # Importes con la precisión de ``Pedido.{campo}`` (``decimal_param``); fuera de

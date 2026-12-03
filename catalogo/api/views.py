@@ -15,7 +15,7 @@ from catalogo.tallas import talla_sort_key
 from catalogo.validaciones import talla_permitida_para_producto
 from catalogo.models import TipoProducto, CategoriaProducto, Color, Talla, Producto, ProductoVariante, CategoriaProductoProceso, VarianteProductoProduccion
 from catalogo.api.serializers import ANOTACIONES_PRODUCTO, ANOTACIONES_UNIDAD, REGLA_DUPLICADA, CategoriaProductoProcesoSerializer, TipoProductoSerializer, CategoriaProductoSerializer, ColorSerializer, TallaSerializer, ProductoSerializer, ProductoOnboardingSerializer, ProductoSelectorSerializer,ProductoVarianteSerializer, ProductoVarianteOnboardingSerializer, ProductoVarianteSelectorSerializer
-from nucleo.kpis import vacio
+from nucleo.kpis import error_de_parametro, vacio
 from nucleo.listados import (
     OrdenamientoEstableFilter,
     OrdenamientoNullsAlFinal,
@@ -200,7 +200,7 @@ def _lineas_param(request):
     } - {""}
     validos = [*CategoriaProducto.Linea.values, SIN_LINEA]
     if valores - set(validos):
-        raise ValidationError({"linea": f"Valor inválido. Usa uno de: {', '.join(validos)}."})
+        raise error_de_parametro("linea", f"Valor inválido. Usa uno de: {', '.join(validos)}.")
     return ["" if valor == SIN_LINEA else valor for valor in valores]
 
 
@@ -295,7 +295,7 @@ class CategoriaProductoProcesoViewSet(viewsets.ModelViewSet):
             try:
                 qs = qs.filter(categoria_producto_id=int(categoria_id))
             except (TypeError, ValueError):
-                raise ValidationError({"categoria_producto": "Debe ser un entero."})
+                raise error_de_parametro("categoria_producto", "Debe ser un entero.")
         return _alcance_empresa(qs, self.request.user)
 
     def perform_create(self, serializer):
@@ -352,7 +352,7 @@ class TallaViewSet(viewsets.ModelViewSet):
             try:
                 categoria_id = int(categoria_id)
             except (TypeError, ValueError):
-                raise ValidationError({"categoria_producto": "Debe ser un entero."})
+                raise error_de_parametro("categoria_producto", "Debe ser un entero.")
             # La categoría se acota a la empresa del usuario y activa: una ajena o
             # inexistente responde igual, lista vacía (#760).
             categorias = _alcance_empresa(CategoriaProducto.objects.filter(activo=True), self.request.user)
@@ -442,7 +442,7 @@ class ProductoViewSet(viewsets.ModelViewSet):
         es_compras = (self.request.query_params.get('es_compras') or '').strip().lower()
         if es_compras:
             if es_compras not in ('true', 'false', '1', '0'):
-                raise ValidationError({"es_compras": "Usa true o false."})
+                raise error_de_parametro("es_compras", "Usa true o false.")
             qs = qs.filter(es_compras=es_compras in ('true', '1'))
         q = q_param(self.request)
         if q:
@@ -527,7 +527,7 @@ class ProductoViewSet(viewsets.ModelViewSet):
 
     def _categoria_del_request(self, request, categoria_id):
         if not categoria_id:
-            raise ValidationError({"categoria_producto": "Este parametro es requerido."})
+            raise error_de_parametro("categoria_producto", "Este parametro es requerido.")
         try:
             categoria = CategoriaProducto.objects.get(pk=categoria_id)
         except (CategoriaProducto.DoesNotExist, ValueError, TypeError):

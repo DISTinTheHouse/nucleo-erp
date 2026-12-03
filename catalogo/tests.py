@@ -652,11 +652,11 @@ class ProductoFiltroTipoMultipleTests(TestCase):
         for query in ("tipo_id=1&tipo_id=x", "tipo_id=1,x", "tipo_id=1,", "tipo_id=1.5", "tipo_id=%2B3"):
             resp = self._get(query)
             self.assertEqual(resp.status_code, 400, query)
-            self.assertEqual(resp.json(), {"tipo_id": "Debe ser un entero válido."}, query)
+            self.assertEqual(resp.json(), {"tipo_id": ["Debe ser un entero válido."]}, query)
         for query in ("tipo_id=0", "tipo_id=-3"):
             resp = self._get(query)
             self.assertEqual(resp.status_code, 400, query)
-            self.assertEqual(resp.json(), {"tipo_id": "Debe ser un entero mayor a 0."}, query)
+            self.assertEqual(resp.json(), {"tipo_id": ["Debe ser un entero mayor a 0."]}, query)
 
     def test_vacio_no_filtra(self):
         # Vacío = ausente, como ``entero_param`` (antes era 400).
@@ -1312,7 +1312,7 @@ class QConByteNuloTests(CatalogoSelectorBase):
                 with self.subTest(url=url, valor=valor):
                     resp = self._get(url, q=valor)
                     self.assertEqual(resp.status_code, 400, resp.content)
-                    self.assertEqual(resp.json(), {"q": "No se permiten caracteres nulos."})
+                    self.assertEqual(resp.json(), {"q": ["No se permiten caracteres nulos."]})
 
     def test_con_ids_el_selector_no_lee_q(self):
         datos = self._ok(SELECTOR_PRODUCTOS_URL, ids=self.p_activo.pk, q="\x00")
@@ -1495,8 +1495,9 @@ class FiltrosServidorCatalogoBase(CatalogoSelectorBase):
             with self.subTest(url=url, param=nombre, valor=str(valor)[:20]):
                 resp = self._get(url, **{nombre: valor}, **extra)
                 self.assertEqual(resp.status_code, 400, resp.content)
-                # ``{param: "mensaje"}``: texto en ids, booleanos y precios (EC-896).
-                self.assertIsInstance(resp.json().get(nombre), str, resp.content)
+                # ``{param: ["mensaje"]}``: un mensaje en lista, la forma de DRF (#1627).
+                self.assertIsInstance(resp.json().get(nombre), list, resp.content)
+                self.assertEqual(len(resp.json()[nombre]), 1, resp.content)
 
 
 IDS_INVALIDOS = ("x", "1,", "1,,2", "0", "-1", "1.5", ",".join(["1"] * 501))

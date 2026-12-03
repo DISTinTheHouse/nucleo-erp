@@ -32,7 +32,7 @@ from rest_framework.response import Response
 from rest_framework.viewsets import GenericViewSet
 
 from catalogo.models import ProductoVariante
-from nucleo.kpis import entero_estricto, entero_param
+from nucleo.kpis import entero_estricto, entero_param, error_de_parametro
 from nucleo.models import Sucursal
 from nucleo.permisos import CODIGOS_STOCK_DIGITAL, LecturaPorCodigo
 from nucleo.selectores import q_param
@@ -62,7 +62,7 @@ class _Pagina(PageNumberPagination):
         if valor is None:
             return self.page_size
         if valor > self.max_page_size:
-            raise ValidationError({self.page_size_query_param: f"Máximo {self.max_page_size}."})
+            raise error_de_parametro(self.page_size_query_param, f"Máximo {self.max_page_size}.")
         return valor
 
 
@@ -103,7 +103,7 @@ class StockDigitalViewSet(GenericViewSet):
         if sucursal_id and not Sucursal.objects.filter(
             pk=sucursal_id, empresa_id=self.request.user.empresa_id,
         ).exists():
-            raise ValidationError({"sucursal": "No es una sucursal de tu empresa."})
+            raise error_de_parametro("sucursal", "No es una sucursal de tu empresa.")
         return sucursal_id
 
     def _variantes(self):
@@ -112,7 +112,7 @@ class StockDigitalViewSet(GenericViewSet):
             return None
         partes = [x for x in texto.split(",") if x.strip()]
         if len(partes) > MAX_VARIANTES:
-            raise ValidationError({"variantes": f"Máximo {MAX_VARIANTES} ids."})
+            raise error_de_parametro("variantes", f"Máximo {MAX_VARIANTES} ids.")
         return {entero_estricto(x, "variantes", positivo=True) for x in partes}
 
     def _filtrar(self, qs):
@@ -133,7 +133,7 @@ class StockDigitalViewSet(GenericViewSet):
     def list(self, request, *args, **kwargs):
         solo = (request.query_params.get("solo") or "").strip().lower()
         if solo and solo not in servicio.FILTROS_SOLO:
-            raise ValidationError({"solo": f"Usa uno de: {', '.join(servicio.FILTROS_SOLO)}."})
+            raise error_de_parametro("solo", f"Usa uno de: {', '.join(servicio.FILTROS_SOLO)}.")
         sucursal_id = self._sucursal()
         empresa_id = request.user.empresa_id
         qs = self._filtrar(self.get_queryset())

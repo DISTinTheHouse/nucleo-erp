@@ -4,6 +4,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from rest_framework.exceptions import ValidationError
+from nucleo.kpis import error_de_parametro
 
 from auditoria.models import AuditoriaEvento
 from ventas.models import Pedido, PedidoDetalleTalla
@@ -118,7 +119,7 @@ class PickingService:
         trae sólo las tallas que llevan ese servicio; EMBARQUE/APARTADO, todas."""
         programacion_destino = (programacion_destino or "").strip() or None
         if programacion_destino and programacion_destino not in Picking.ProgramacionDestino.values:
-            raise ValidationError({"programacion_destino": "Destino inexistente."})
+            raise error_de_parametro("programacion_destino", "Destino inexistente.")
         pedido_id = parse_pk_estricto(pedido_id, "pedido")
         solo_detalle = vista_detalle and pedido_id is not None
         limite_pedidos = min(
@@ -153,9 +154,9 @@ class PickingService:
         # Un id que no existe o está fuera de alcance es 400, igual que ``pedido``:
         # antes se reemplazaba en silencio por la sugerencia (#817).
         if almacen_origen_id and almacen_origen is None:
-            raise ValidationError({"almacen_origen": "Almacén no encontrado o sin acceso."})
+            raise error_de_parametro("almacen_origen", "Almacén no encontrado o sin acceso.")
         if almacen_destino_id and almacen_destino is None:
-            raise ValidationError({"almacen_destino": "Almacén no encontrado o sin acceso."})
+            raise error_de_parametro("almacen_destino", "Almacén no encontrado o sin acceso.")
 
         payload = {
             **catalogos,
@@ -175,7 +176,7 @@ class PickingService:
 
         pedido = pedido_qs.filter(pk=pedido_id).first()
         if pedido is None:
-            raise ValidationError({"pedido": "Pedido no encontrado o sin acceso."})
+            raise error_de_parametro("pedido", "Pedido no encontrado o sin acceso.")
 
         # Mapas históricos del pedido, UNA sola vez por petición: los consumen
         # el tracker del header y los snapshots por línea. Antes cada uno

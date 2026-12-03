@@ -2039,7 +2039,9 @@ class EnteroEstrictoTests(SimpleTestCase):
         with self.assertRaises(ValidationError) as ctx:
             self._leer(valor, **opciones)
         self.assertEqual(set(ctx.exception.detail), {"x"})
-        return str(ctx.exception.detail["x"])
+        # Un mensaje en lista, la forma de DRF para un error de campo (#1627).
+        self.assertEqual(len(ctx.exception.detail["x"]), 1)
+        return str(ctx.exception.detail["x"][0])
 
     def test_formatos_que_int_aceptaba_son_400(self):
         invalidos = (
@@ -2091,7 +2093,7 @@ class EnteroEstrictoTests(SimpleTestCase):
         self.assertEqual(entero_param(Peticion, "c", con_signo=True), -2)
         with self.assertRaises(ValidationError) as ctx:
             entero_param(Peticion, "b")
-        self.assertEqual(ctx.exception.detail, {"b": "Debe ser un entero válido."})
+        self.assertEqual(ctx.exception.detail, {"b": ["Debe ser un entero válido."]})
 
 
 class CambiarEmpresaTests(TestCase):
@@ -2943,4 +2945,4 @@ class TextoDeBusquedaConByteNuloTests(TestCase):
                 self.assertEqual(client.get(url, {nombre: "abc"}).status_code, 200)
                 resp = client.get(url, {nombre: "a\x00b"})
                 self.assertEqual(resp.status_code, 400, resp.content)
-                self.assertEqual(resp.json(), {nombre: "No se permiten caracteres nulos."})
+                self.assertEqual(resp.json(), {nombre: ["No se permiten caracteres nulos."]})

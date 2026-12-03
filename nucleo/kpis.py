@@ -14,18 +14,26 @@ TOPE_DRILL_DOWN = 20
 PARAMETROS_DRF = frozenset(p for p in (api_settings.URL_FORMAT_OVERRIDE,) if p)
 
 
+def error_de_parametro(nombre, mensaje):
+    """El 400 de un parámetro del query string: ``{nombre: [mensaje]}``, la forma de
+    DRF para un error de campo (#1627). Un ``ValidationError({nombre: "texto"})``
+    lanzado desde una vista no pasa por el serializer y DRF deja el texto suelto;
+    los filtros respondían así (EC-896 los había igualado a todos en texto) mientras
+    que los errores del cuerpo y los de renglón (#1601) son listas. Todos los
+    lectores de filtros salen por aquí, así que el cliente lee un solo formato."""
+    return ValidationError({nombre: [mensaje]})
+
+
 def validar_parametros(request, permitidos):
     """400 si el query string trae parámetros que el endpoint no soporta. Los de DRF
     (``?format=``, ``URL_FORMAT_OVERRIDE``) no son filtros y siempre pasan (EC-782):
     los listados los aceptan y estos endpoints respondían 400."""
     extra = sorted(set(request.query_params) - set(permitidos) - PARAMETROS_DRF)
     if extra:
-        raise ValidationError({
-            "parametros": (
-                f"Parámetros no soportados: {', '.join(extra)}. "
-                f"Soportados: {', '.join(sorted(permitidos)) or 'ninguno'}."
-            )
-        })
+        raise error_de_parametro("parametros", (
+            f"Parámetros no soportados: {', '.join(extra)}. "
+            f"Soportados: {', '.join(sorted(permitidos)) or 'ninguno'}."
+        ))
 
 
 def fecha_param(request, nombre):
@@ -38,7 +46,7 @@ def fecha_param(request, nombre):
     except ValueError:
         fecha = None
     if fecha is None:
-        raise ValidationError({nombre: "Fecha inválida; formato YYYY-MM-DD."})
+        raise error_de_parametro(nombre, "Fecha inválida; formato YYYY-MM-DD.")
     return fecha
 
 
@@ -46,7 +54,7 @@ def rango_fechas(request, desde="fecha_desde", hasta="fecha_hasta"):
     fecha_desde = fecha_param(request, desde)
     fecha_hasta = fecha_param(request, hasta)
     if fecha_desde and fecha_hasta and fecha_desde > fecha_hasta:
-        raise ValidationError({desde: f"No puede ser posterior a `{hasta}`."})
+        raise error_de_parametro(desde, f"No puede ser posterior a `{hasta}`.")
     return fecha_desde, fecha_hasta
 
 
@@ -81,14 +89,14 @@ def entero_estricto(valor, nombre, *, positivo=False, con_signo=False):
     negativo = texto.startswith("-")
     digitos = texto[1:] if negativo else texto
     if not (digitos.isascii() and digitos.isdigit()) or len(digitos) > DIGITOS_MAXIMOS:
-        raise ValidationError({nombre: MENSAJE_ENTERO})
+        raise error_de_parametro(nombre, MENSAJE_ENTERO)
     if negativo and not con_signo:
-        raise ValidationError({nombre: MENSAJE_POSITIVO if positivo else MENSAJE_ENTERO})
+        raise error_de_parametro(nombre, MENSAJE_POSITIVO if positivo else MENSAJE_ENTERO)
     numero = int(texto)
     if not -ENTERO_MAXIMO - 1 <= numero <= ENTERO_MAXIMO:
-        raise ValidationError({nombre: MENSAJE_ENTERO})
+        raise error_de_parametro(nombre, MENSAJE_ENTERO)
     if positivo and numero <= 0:
-        raise ValidationError({nombre: MENSAJE_POSITIVO})
+        raise error_de_parametro(nombre, MENSAJE_POSITIVO)
     return numero
 
 

@@ -31,6 +31,7 @@ from ventas.scope import cotizaciones_visibles, oportunidades_base, oportunidade
 from nucleo.permisos import CODIGOS_OPORTUNIDADES, LecturaPorCodigo
 from nucleo.selectores import q_param
 from rest_framework.permissions import IsAuthenticated
+from nucleo.kpis import error_de_parametro
 
 ESTATUS_BORRADOR = 1
 ESTATUS_AUTORIZADA = 3
@@ -321,7 +322,7 @@ class OportunidadViewSet(viewsets.ModelViewSet):
         estado = params.get("estado")
         if estado:
             if estado not in ESTADOS:
-                raise ValidationError({"estado": f"Estado inválido. Usa uno de: {', '.join(ESTADOS)}."})
+                raise error_de_parametro("estado", f"Estado inválido. Usa uno de: {', '.join(ESTADOS)}.")
             qs = qs.filter(estado=estado)
         if _entero(params, "cliente") is not None:
             qs = qs.filter(cliente_id=_entero(params, "cliente"))
@@ -341,7 +342,7 @@ class OportunidadViewSet(viewsets.ModelViewSet):
         if hasta:
             fecha = parse_date(hasta)
             if fecha is None:
-                raise ValidationError({"proximo_contacto_hasta": "Fecha inválida (AAAA-MM-DD)."})
+                raise error_de_parametro("proximo_contacto_hasta", "Fecha inválida (AAAA-MM-DD).")
             qs = qs.filter(proximo_contacto__lte=fecha).exclude(estado__in=["Ganada", "Perdida"])
         return qs
 
@@ -591,7 +592,7 @@ class SeguimientoViewSet(viewsets.ModelViewSet):
         if hasta:
             fecha = timezone.localdate() if hasta == "hoy" else parse_date(hasta)
             if fecha is None:
-                raise ValidationError({"hasta": "Fecha inválida (AAAA-MM-DD o 'hoy')."})
+                raise error_de_parametro("hasta", "Fecha inválida (AAAA-MM-DD o 'hoy').")
             qs = qs.filter(fecha_recordatorio__isnull=False, fecha_recordatorio__lte=fecha)
         if pendientes:
             return qs.order_by(F("fecha_recordatorio").asc(nulls_last=True), "id")

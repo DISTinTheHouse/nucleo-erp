@@ -441,7 +441,7 @@ class ProveedorKpisTests(TestCase):
             self.assertEqual(self._get(query=query).status_code, 400, query)
         # EC-829: ``-5`` responde el mismo mensaje de rango que ``0``; ``1_0`` no es entero.
         self.assertEqual(self._get(query="?limite=-5").data, self._get(query="?limite=0").data)
-        self.assertEqual(self._get(query="?limite=1_0").data, {"limite": "Debe ser un entero válido."})
+        self.assertEqual(self._get(query="?limite=1_0").data, {"limite": ["Debe ser un entero válido."]})
 
     def test_meta_scorecard_cambia_el_semaforo_y_se_devuelve(self):
         resp = self._get(query="?meta_scorecard=30")
@@ -1762,7 +1762,7 @@ class DireccionClienteTests(TestCase):
         sin_empresa = Usuario.objects.create(username="sin@x.test", email="sin@x.test")
         resp = self._api(sin_empresa).get(DIRECCIONES_URL, {"cliente": "abc"})
         self.assertEqual(resp.status_code, 400)
-        self.assertEqual(resp.data, {"cliente": "Debe ser un entero válido."})
+        self.assertEqual(resp.data, {"cliente": ["Debe ser un entero válido."]})
         # Con un entero válido sigue sin ver nada.
         self.assertEqual(self._listado(sin_empresa, cliente=self.cliente.pk), [])
 

@@ -24,7 +24,7 @@ from seguridad.role_identity import (
     usuario_tiene_clave_departamento,
 )
 
-from nucleo.kpis import TOPE_DRILL_DOWN, entero_param, rango_fechas, validar_parametros
+from nucleo.kpis import entero_param, error_de_parametro, rango_fechas, TOPE_DRILL_DOWN, validar_parametros
 from nucleo.errores import errores_por_renglon
 from nucleo.listados import nombre_para_mostrar_usuario
 from nucleo.permisos import (
@@ -525,15 +525,15 @@ class ListaMaterialBomViewSet(viewsets.ModelViewSet):
     def bulk(self, request):
         raw = request.query_params.get('producto_variante_ids', '').strip()
         if not raw:
-            raise ValidationError({'producto_variante_ids': 'This parameter is required.'})
+            raise error_de_parametro('producto_variante_ids', 'This parameter is required.')
 
         try:
             ids = [int(v.strip()) for v in raw.split(',') if v.strip()]
         except ValueError:
-            raise ValidationError({'producto_variante_ids': 'All values must be integers.'})
+            raise error_de_parametro('producto_variante_ids', 'All values must be integers.')
 
         if not ids:
-            raise ValidationError({'producto_variante_ids': 'This parameter is required.'})
+            raise error_de_parametro('producto_variante_ids', 'This parameter is required.')
 
         empresa = getattr(request.user, 'empresa', None)
         if empresa is None:
@@ -1042,7 +1042,7 @@ class OrdenProduccionViewSet(viewsets.ModelViewSet):
         try:
             ids = {int(x) for x in request.query_params.get('op_id', '').split(',') if x.strip()}
         except ValueError:
-            raise ValidationError({'op_id': 'Lista de enteros separados por coma.'})
+            raise error_de_parametro('op_id', 'Lista de enteros separados por coma.')
         if not ids:
             raise ValidationError({'op_id': 'Requerido.'})
         if len(ids) > self.MAX_OPS_RUTA_CRITICA:
@@ -3716,7 +3716,7 @@ class PreOrdenProduccionViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin
             limit = min(max(int(p.get("limit", 50)), 1), 200)
             offset = max(int(p.get("offset", 0)), 0)
         except ValueError:
-            raise ValidationError({"limit": "limit/offset deben ser enteros."})
+            raise error_de_parametro("limit", "limit/offset deben ser enteros.")
         total = qs.count()
         pagina = list(
             qs.select_related("tipo", "unidad_medida").order_by("nombre", "pk")[offset:offset + limit]
