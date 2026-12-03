@@ -10877,7 +10877,37 @@ class CantidadRenglonOpTests(SimpleTestCase):
         fabricados = [SimpleNamespace(variante_produccion=SimpleNamespace(sku="MUE-1"), producto_variante=None),
                       SimpleNamespace(variante_produccion=None, producto_variante=SimpleNamespace(sku="SKU-2"))]
         err = {"cantidad": ["Asegúrese de que no haya más de 2 decimales."]}
+        esperado = [{"renglon": 2, "sku": "SKU-2", "errores": err}]
+        # #1626: DRF 3.18 y las validaciones a mano (#1601) dan los renglones por índice.
+        detalle = _errores_con_renglon({"orden_produccion_detalle": {1: err}}, fabricados)
+        self.assertEqual(detalle["renglones"], esperado)
+        self.assertEqual(detalle["orden_produccion_detalle"], {1: err})
+        # La lista posicional (forma anterior) también.
         detalle = _errores_con_renglon({"orden_produccion_detalle": [{}, err]}, fabricados)
-        self.assertEqual(detalle["renglones"], [{"renglon": 2, "sku": "SKU-2", "errores": err}])
-        self.assertIn("orden_produccion_detalle", detalle)
+        self.assertEqual(detalle["renglones"], esperado)
         self.assertEqual(_errores_con_renglon({"pedido": ["x"]}, fabricados), {"pedido": ["x"]})
+        # Un error del campo completo no es de ningún renglón.
+        bom = {"orden_produccion_detalle": ["No existe un BOM activo para la variante de producción MUE-1."]}
+        self.assertEqual(_errores_con_renglon(bom, fabricados), bom)
+        sin_lista = {"orden_produccion_detalle": {"non_field_errors": ["Se esperaba una lista."]}}
+        self.assertEqual(_errores_con_renglon(sin_lista, fabricados), sin_lista)
+
+    def test_el_400_real_de_drf_trae_renglones(self):
+        """#1626: el error del anidado ``many=True`` tal como lo arma DRF 3.18."""
+        from types import SimpleNamespace
+        from rest_framework import serializers as drf
+        from produccion.api.views import _errores_con_renglon
+
+        class Renglon(drf.Serializer):
+            cantidad = drf.DecimalField(max_digits=18, decimal_places=2)
+
+        class Op(drf.Serializer):
+            orden_produccion_detalle = Renglon(many=True)
+
+        s = Op(data={"orden_produccion_detalle": [{"cantidad": "1.00"}, {"cantidad": "1.0000"}]})
+        self.assertFalse(s.is_valid())
+        fabricados = [SimpleNamespace(variante_produccion=SimpleNamespace(sku="MUE-1"), producto_variante=None),
+                      SimpleNamespace(variante_produccion=None, producto_variante=SimpleNamespace(sku="SKU-2"))]
+        detalle = _errores_con_renglon(drf.ValidationError(s.errors).detail, fabricados)
+        self.assertEqual([(r["renglon"], r["sku"]) for r in detalle["renglones"]], [(2, "SKU-2")])
+        self.assertIn("cantidad", detalle["renglones"][0]["errores"])

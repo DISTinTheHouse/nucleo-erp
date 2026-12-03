@@ -2683,11 +2683,20 @@ def _alta_variante_catalogo(variante, producto, precio):
 
 def _errores_con_renglon(detalle, fabricados):
     """Al 400 de ``crear-op`` le agrega ``renglones: [{renglon, sku, errores}]`` con el
-    SKU de cada renglón de la pre-orden que falló; las llaves de siempre se quedan."""
-    if not isinstance(detalle, dict) or not isinstance(detalle.get("orden_produccion_detalle"), list):
+    SKU de cada renglón de la pre-orden que falló; las llaves de siempre se quedan.
+
+    Los errores de renglón llegan como ``{<i>: {...}}`` (DRF 3.18 y #1601, #1626); la
+    lista posicional de dicts es la forma anterior. Un error del campo completo (texto o
+    lista de textos, p. ej. «No existe un BOM activo…») no es de ningún renglón."""
+    errores = detalle.get("orden_produccion_detalle") if isinstance(detalle, dict) else None
+    if isinstance(errores, dict):
+        pares = sorted(((int(i), err) for i, err in errores.items() if str(i).isdigit()), key=lambda par: par[0])
+    elif isinstance(errores, list) and all(isinstance(err, dict) for err in errores):
+        pares = enumerate(errores)
+    else:
         return detalle
     renglones = []
-    for i, err in enumerate(detalle["orden_produccion_detalle"]):
+    for i, err in pares:
         if not err or i >= len(fabricados):
             continue
         d = fabricados[i]
@@ -3620,7 +3629,11 @@ class PreOrdenProduccionViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin
                                            ligar_pedidos_op(op, pedidos_ligados)),
                 )
             except ValidationError as exc:
-                raise ValidationError(_errores_con_renglon(exc.detail, fabricados))
+                # ``detail`` se asigna directo: ``ValidationError(dict)`` volvería texto
+                # el número de ``renglon`` (#1626).
+                error = ValidationError()
+                error.detail = _errores_con_renglon(exc.detail, fabricados)
+                raise error
         if respuesta.status_code != status.HTTP_201_CREATED:
             return respuesta
         return Response({**respuesta.data, "pre_orden": pre.pk, "estatus": pre.estatus,
