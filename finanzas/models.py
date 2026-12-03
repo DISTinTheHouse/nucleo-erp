@@ -1270,3 +1270,39 @@ class SyncfyWebhookEvent(models.Model):
                 fields=["event_name", "created_at"],
             ),
         ]
+
+
+class ClaveIdempotencia(models.Model):
+    """``Idempotency-Key`` ya usada en un alta de finanzas (EC-1031).
+
+    Una fila por (empresa, usuario, endpoint, clave): la restricción única es también
+    el candado entre dos peticiones simultáneas con la misma clave (la segunda espera
+    a que la primera confirme o revierta). Se escribe en la misma transacción que el
+    documento, así que sólo existe si el alta se confirmó. ``huella`` es el SHA-256
+    del body tal como llegó; ``objeto_id`` es el ``id`` del documento creado (cobro o
+    pago, según ``endpoint``), con el que se rearma la respuesta al repetir.
+    Sin limpieza ni caducidad por ahora.
+    """
+
+    empresa = models.ForeignKey("nucleo.Empresa", on_delete=models.CASCADE, related_name="+")
+    usuario = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="+")
+    endpoint = models.CharField(max_length=50)
+    clave = models.UUIDField()
+    huella = models.CharField(max_length=64)
+    objeto_id = models.BigIntegerField(null=True, blank=True)
+    status_code = models.PositiveSmallIntegerField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "finanzas_claves_idempotencia"
+        verbose_name = "Clave de idempotencia"
+        verbose_name_plural = "Claves de idempotencia"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["empresa", "usuario", "endpoint", "clave"],
+                name="uq_clave_idempotencia",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.endpoint} {self.clave}"

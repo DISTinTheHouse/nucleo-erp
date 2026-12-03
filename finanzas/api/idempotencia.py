@@ -1,0 +1,130 @@
+"""``Idempotency-Key`` en las altas de cobros y pagos (EC-1031).
+
+Si el front pierde la respuesta de un ``POST`` y lo reintenta, sin esto el cobro o
+el pago se creaba dos veces. Con el encabezado (opcional, un UUID por intento de
+captura), el reintento devuelve el documento ya creado en lugar de crear otro.
+
+Sólo lo usan ``CobroViewSet`` y ``PagoViewSet``; las bases compartidas de finanzas
+no lo llevan.
+"""
+
+import hashlib
+import json
+import uuid
+
+from django.db import IntegrityError, transaction
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import OpenApiParameter
+from rest_framework import status
+from rest_framework.exceptions import APIException, ValidationError
+from rest_framework.response import Response
+
+from finanzas.models import ClaveIdempotencia
+
+ENCABEZADO = "Idempotency-Key"
+CAMPO_ERROR = "idempotency_key"
+
+MENSAJE_FORMATO = "El encabezado Idempotency-Key debe ser un UUID válido."
+MENSAJE_OTRO_BODY = (
+    "Esta Idempotency-Key ya se usó con otros datos. Genera una clave nueva para registrar otro documento."
+)
+MENSAJE_YA_NO_EXISTE = "El documento creado con esta Idempotency-Key ya no existe."
+
+PARAMETRO_IDEMPOTENCY_KEY = OpenApiParameter(
+    ENCABEZADO, OpenApiTypes.UUID, OpenApiParameter.HEADER, required=False,
+    description=(
+        "EC-1031: opcional, un UUID por intento de captura. Reenviar la misma clave con el "
+        "mismo body responde el documento ya creado sin crear otro; con otro body, 400 "
+        "`{\"idempotency_key\": [...]}`. Si el documento se borró después, 409."
+    ),
+)
+
+
+class DocumentoIdempotenteYaNoExiste(APIException):
+    """La clave ya creó un documento que después se borró: no se recrea."""
+
+    status_code = status.HTTP_409_CONFLICT
+    default_detail = MENSAJE_YA_NO_EXISTE
+    default_code = "idempotency_conflict"
+
+
+def huella_del_body(data):
+    """SHA-256 del body tal como llegó, con las llaves ordenadas.
+
+    Se compara el body crudo, no el validado: la repetición se resuelve antes de
+    validar (lo validado puede cambiar entre intentos, p. ej. el saldo de una CxC).
+    """
+    if hasattr(data, "lists"):  # QueryDict (form o multipart)
+        data = {k: v for k, v in data.lists()}
+    texto = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+    return hashlib.sha256(texto.encode("utf-8")).hexdigest()
+
+
+def clave_del_encabezado(request):
+    """El UUID del encabezado, ``None`` si no viene; 400 si viene mal formado."""
+    valor = request.headers.get(ENCABEZADO)
+    if valor is None:
+        return None
+    try:
+        return uuid.UUID(valor.strip())
+    except (ValueError, AttributeError):
+        raise ValidationError({CAMPO_ERROR: [MENSAJE_FORMATO]}, code="invalid")
+
+
+class AltaIdempotenteMixin:
+    """``create`` con ``Idempotency-Key`` opcional.
+
+    - Sin encabezado: el ``create`` de siempre.
+    - Primera vez: reserva la clave y crea el documento en la misma transacción; si
+      el alta falla, la reserva se revierte con ella y la clave queda libre.
+    - Misma clave y mismo body: no crea nada y responde el documento ya creado, con
+      el serializer y el status del alta original.
+    - Misma clave con otro body: 400 ``{"idempotency_key": [...]}``.
+
+    Dos peticiones simultáneas con la misma clave: el ``INSERT`` de la segunda choca
+    con la restricción única y Postgres la hace esperar hasta que la primera termine;
+    si la primera confirmó, la segunda recibe ``IntegrityError`` y repite la respuesta;
+    si revirtió, la segunda reserva y crea.
+
+    La clave es por empresa activa, usuario y ``idempotencia_endpoint``.
+    """
+
+    idempotencia_endpoint = None
+
+    def create(self, request, *args, **kwargs):
+        clave = clave_del_encabezado(request)
+        empresa_id = getattr(request.user, "empresa_id", None)
+        if clave is None or empresa_id is None:
+            # Sin empresa el alta responde su 400 de siempre: no hay nada que reservar.
+            return super().create(request, *args, **kwargs)
+
+        huella = huella_del_body(request.data)
+        filtro = {
+            "empresa_id": empresa_id,
+            "usuario_id": request.user.pk,
+            "endpoint": self.idempotencia_endpoint,
+            "clave": clave,
+        }
+        with transaction.atomic():
+            try:
+                with transaction.atomic():
+                    registro = ClaveIdempotencia.objects.create(huella=huella, **filtro)
+            except IntegrityError:
+                return self._repetir_alta(ClaveIdempotencia.objects.get(**filtro), huella)
+            response = super().create(request, *args, **kwargs)
+            registro.objeto_id = response.data["id"]
+            registro.status_code = response.status_code
+            registro.save(update_fields=["objeto_id", "status_code"])
+        return response
+
+    def _repetir_alta(self, registro, huella):
+        if registro.huella != huella:
+            raise ValidationError({CAMPO_ERROR: [MENSAJE_OTRO_BODY]}, code="idempotency_mismatch")
+        modelo = self.get_serializer_class().Meta.model
+        instancia = modelo._default_manager.filter(
+            pk=registro.objeto_id, empresa_id=registro.empresa_id, activo=True,
+        ).first()
+        if instancia is None:
+            raise DocumentoIdempotenteYaNoExiste()
+        data = self.get_serializer(instancia).data
+        return Response(data, status=registro.status_code, headers=self.get_success_headers(data))
