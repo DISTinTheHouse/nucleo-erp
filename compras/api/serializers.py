@@ -819,13 +819,9 @@ class RecepcionOnboardingSerializer(serializers.Serializer):
             )
         for idx, item in enumerate(detalle):
             if item["cantidad_recibida"] <= 0:
-                origen = item.get("orden_compra_detalle") and f"orden_compra_detalle {item['orden_compra_detalle']}" or (
-                    item.get("orden_produccion_detalle") and f"orden_produccion_detalle {item['orden_produccion_detalle']}")
                 # #1590: con la forma de DRF 3.18 (``{"<idx>": {"cantidad_recibida": [...]}}``);
-                # el mensaje conserva la referencia estable (#1188).
-                raise serializers.ValidationError({idx: {"cantidad_recibida": [
-                    f"El renglón #{idx + 1}{f' ({origen})' if origen else ''} debe tener cantidad_recibida > 0."
-                ]}})
+                # el índice va en la llave, así que el mensaje no repite el renglón (#1628).
+                raise serializers.ValidationError({idx: {"cantidad_recibida": ["Debe ser mayor a 0."]}})
         return detalle
 
 

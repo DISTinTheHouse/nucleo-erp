@@ -558,7 +558,7 @@ class OperacionInventarioScopeTenantTests(TestCase):
         self._assert_rechazo_sin_escrituras(resp, "items")
         # #1590: solo el renglón que falla, por su índice (desde 0), como DRF 3.18.
         self.assertEqual(resp.json()["items"], {"1": {"producto": [
-            "Item #2: producto no pertenece a la empresa del almacén."]}})
+            "producto no pertenece a la empresa del almacén."]}})
         self.assertEqual(self._huella(), antes)
 
     def test_errores_de_renglon_con_la_forma_de_drf(self):
@@ -569,10 +569,10 @@ class OperacionInventarioScopeTenantTests(TestCase):
         bueno = {"producto": producto, "cantidad": "1"}
         casos = [
             ("entrada", [bueno, {"producto": producto, "cantidad": "x"}],
-             {"items": {"1": {"cantidad": ["Item #2: cantidad inválida."]}}}),
+             {"items": {"1": {"cantidad": ["Cantidad inválida."]}}}),
             ("entrada", [bueno, {"cantidad": "1"}],
              {"items": {"1": {"non_field_errors": [
-                 "Item #2: producto, producto_variante o variante_produccion es requerido."]}}}),
+                 "producto, producto_variante o variante_produccion es requerido."]}}}),
             ("entrada", [{"producto": producto, "cantidad": "1", "ubicacion": self.b["ubicacion"].pk}],
              {"items": {"0": {"ubicacion": ["Ubicación inválida para el almacén."]}}}),
             ("salida", [bueno, {"producto": producto, "cantidad": "0"}],
@@ -591,7 +591,7 @@ class OperacionInventarioScopeTenantTests(TestCase):
         client.force_authenticate(admin)
         resp = client.post(f"{OPERACIONES_URL}entrada/", {
             "almacen": almacen.pk, "detalle": [{"producto": producto, "cantidad": "x"}]}, format="json")
-        self.assertEqual(resp.json(), {"detalle": {"0": {"cantidad": ["Item #1: cantidad inválida."]}}})
+        self.assertEqual(resp.json(), {"detalle": {"0": {"cantidad": ["Cantidad inválida."]}}})
         self.assertEqual(self._huella(), antes)
 
     # --- empresa/sucursal salen del almacén; el body no las puede contradecir ----
@@ -1318,14 +1318,14 @@ class AuxiliarMovimientosTests(TestCase):
             with self.subTest(params=params):
                 resp = self._get(**params, limite="1_0")
                 self.assertEqual(resp.status_code, 400)
-                self.assertEqual(resp.json(), {"limite": "Debe ser un entero válido."})
+                self.assertEqual(resp.json(), {"limite": ["Debe ser un entero válido."]})
 
     def test_limite_cero_o_negativo_es_400_sin_hablar_de_ids(self):
         for valor in ("0", "-1"):
             with self.subTest(valor=valor):
                 resp = self._get(producto_variante=self.variante.pk, limite=valor)
                 self.assertEqual(resp.status_code, 400)
-                self.assertEqual(resp.json(), {"limite": "Debe ser un entero mayor a 0."})
+                self.assertEqual(resp.json(), {"limite": ["Debe ser un entero mayor a 0."]})
 
     def test_fecha_que_no_existe_es_400_no_500(self):
         # EC-822: ``parse_fechas`` (compartida con los reportes por periodo)
@@ -1337,7 +1337,7 @@ class AuxiliarMovimientosTests(TestCase):
             resp = self._get(producto_variante=self.variante.pk, **fechas)
             self.assertEqual(resp.status_code, 400, fechas)
             self.assertEqual(
-                resp.json(), {clave: f"{clave} no es una fecha válida: ese día no existe."}, fechas,
+                resp.json(), {clave: [f"{clave} no es una fecha válida: ese día no existe."]}, fechas,
             )
 
     def test_renglon_sin_ubicacion_usa_el_almacen_del_detalle(self):
@@ -2773,7 +2773,7 @@ class PermisoYValidacionReportesPeriodoTests(ReportesPeriodoBase):
             for fechas, clave, mensaje in casos:
                 resp = self._get(self.a["usuario"], url, {**params, **fechas})
                 self.assertEqual(resp.status_code, 400, (nombre, fechas))
-                self.assertEqual(resp.json(), {clave: mensaje}, (nombre, fechas))
+                self.assertEqual(resp.json(), {clave: [mensaje]}, (nombre, fechas))
 
     def test_filtros_de_existencias_con_una_sola_forma(self):
         # Con permiso pero sin sucursales: ningún almacén en alcance y sin filtro.

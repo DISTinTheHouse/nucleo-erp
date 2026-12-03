@@ -19,7 +19,7 @@ from compras.models import CalidadInspeccion, CalidadInspeccionDetalle, Recepcio
 from compras.services.recepcion_pedidos import (
     ALIAS_PEDIDO_PRINCIPAL, folio_primer_pedido, ligadas_a, pedidos_ligados,
 )
-from nucleo.kpis import entero_param, rango_fechas, vacio
+from nucleo.kpis import entero_param, error_de_parametro, rango_fechas, vacio
 from nucleo.listados import BusquedaSoloListadoFilter, OrdenamientoPorColumnas, booleano_param
 from nucleo.opciones_filtros import clave_orden
 from nucleo.scope import empresa_ids_lectura
@@ -154,7 +154,7 @@ class BusquedaInspeccionesFilter(BusquedaSoloListadoFilter):
         try:
             palabras = self.get_search_terms(request)
         except ValidationError as error:  # carácter nulo: DRF responde una lista sin clave
-            raise ValidationError({self.search_param: error.detail[0]})
+            raise error_de_parametro(self.search_param, error.detail[0])
         if not palabras:
             return queryset
         queryset = queryset.alias(**{CAMPO_INSPECTOR_NOMBRE: _INSPECTOR_NOMBRE})
@@ -173,7 +173,7 @@ def _opcion_param(request, nombre, validas):
     if not valor:
         return None
     if valor not in validas:
-        raise ValidationError({nombre: f"Valor inválido. Usa {', '.join(validas)}."})
+        raise error_de_parametro(nombre, f"Valor inválido. Usa {', '.join(validas)}.")
     return valor
 
 
@@ -183,7 +183,7 @@ def _rango_fechas_exacto(request):
     for nombre in ("fecha_desde", "fecha_hasta"):
         valor = request.query_params.get(nombre)
         if not vacio(valor) and not FECHA_RE.fullmatch(valor.strip()):
-            raise ValidationError({nombre: "Fecha inválida; formato YYYY-MM-DD."})
+            raise error_de_parametro(nombre, "Fecha inválida; formato YYYY-MM-DD.")
     return rango_fechas(request)
 
 
