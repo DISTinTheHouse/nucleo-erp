@@ -169,8 +169,25 @@ class MovimientoOperacionViewSetScopeTenantTests(TestCase):
         client = APIClient()
         client.force_authenticate(user=self.a["usuario"])
         resp = client.get(f"{MOVIMIENTOS_URL}{self.b['evento'].pk}/detalles/")
-        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.status_code, 404)
         self.assertNotIn("despues_json", resp.json())
+
+    def test_detalles_no_encontrado_es_404_como_el_formal(self):
+        """#1633: id inexistente, no numérico, de otra empresa o sin empresa → 404 con el
+        mismo cuerpo que ``formal/{id}/detalles/`` (antes 400, o 500 si no era número)."""
+        no_encontrado = {"movimiento": "Movimiento no encontrado."}
+        client = APIClient()
+        client.force_authenticate(user=self.a["usuario"])
+        for pk in (self.b["evento"].pk, 999999999, "abc"):
+            with self.subTest(pk=pk):
+                resp = client.get(f"{MOVIMIENTOS_URL}{pk}/detalles/")
+                self.assertEqual((resp.status_code, resp.json()), (404, no_encontrado))
+        client.force_authenticate(user=self.sin_empresa)
+        resp = client.get(f"{MOVIMIENTOS_URL}{self.a['evento'].pk}/detalles/")
+        self.assertEqual((resp.status_code, resp.json()), (404, no_encontrado))
+        # El propio sigue abriendo.
+        client.force_authenticate(user=self.a["usuario"])
+        self.assertEqual(client.get(f"{MOVIMIENTOS_URL}{self.a['evento'].pk}/detalles/").status_code, 200)
 
     # --- el param sigue filtrando DENTRO del scope ----------------------------
 

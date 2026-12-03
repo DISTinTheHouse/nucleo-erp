@@ -865,7 +865,7 @@ Historial operativo de entradas, salidas y ajustes.
     }
   ]
   ```
-- **Detalle**: `GET /api/v1/inventarios/movimientos/{id}/detalles/`
+- **Detalle**: `GET /api/v1/inventarios/movimientos/{id}/detalles/`. Si no lo encuentra (id inexistente o no numérico, de otra empresa o usuario sin empresa): `404 {"movimiento": "Movimiento no encontrado."}`, igual que `formal/{id}/detalles/` (#1633; antes `400`).
 
 - **Respuesta del detalle**:
 

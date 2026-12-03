@@ -13,7 +13,7 @@ from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_sche
 from rest_framework import serializers as drf_serializers
 from rest_framework import status, viewsets, permissions
 from rest_framework.decorators import action
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.renderers import BaseRenderer, JSONRenderer
 from rest_framework.response import Response
@@ -1743,9 +1743,14 @@ class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModel
 
     @action(detail=True, methods=["get"], url_path="detalles")
     def detalles(self, request, pk=None):
-        movimiento = self.get_queryset().filter(id_evento=pk).first()
+        # #1633: "no encontrado" es 404, como ``formal/{id}/detalles/`` y el detalle: id
+        # inexistente o no numérico, de otra empresa o sin empresa (antes 400).
+        try:
+            movimiento = self.get_queryset().filter(id_evento=pk).first()
+        except (TypeError, ValueError):
+            movimiento = None
         if not movimiento:
-            raise ValidationError({"movimiento": "Movimiento no encontrado."})
+            raise NotFound({"movimiento": "Movimiento no encontrado."})
 
         before_items = (movimiento.antes_json or {}).get("items") or []
         after_items = (movimiento.despues_json or {}).get("items") or []
