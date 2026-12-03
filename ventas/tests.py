@@ -11194,11 +11194,20 @@ class CotizacionOpcionesTests(_CotizacionesModoServidorBase, TestCase):
 
     def test_admin_ve_los_clientes_de_su_empresa_y_sin_cliente(self):
         self.assertEqual(self._opciones(), {"cliente": [
-            {"value": self.acme.pk, "label": "ACME SA"},
+            {"value": self.acme.pk, "label": "ACME SA", "nombre": "acme"},
             # Razón social en blanco: cae al nombre.
-            {"value": self.zeta.pk, "label": "Zeta comercial"},
+            {"value": self.zeta.pk, "label": "Zeta comercial", "nombre": "Zeta comercial"},
             {"value": "sin_cliente", "label": "Sin cliente"},
         ]})
+
+    def test_cada_cliente_lleva_su_contacto_recortado(self):
+        """lazzar-erp#478: el buscador del filtro encuentra al cliente por su contacto,
+        que la etiqueta (la razón social) ya no muestra."""
+        Cliente.objects.filter(pk=self.acme.pk).update(nombre="  Gabriela Hernández ")
+        opciones = {o["value"]: o for o in self._opciones()["cliente"]}
+        self.assertEqual(opciones[self.acme.pk]["label"], "ACME SA")
+        self.assertEqual(opciones[self.acme.pk]["nombre"], "Gabriela Hernández")
+        self.assertNotIn("nombre", opciones["sin_cliente"])
 
     def test_sin_cliente_solo_si_existe_en_el_alcance(self):
         # Beto no tiene cotizaciones sin cliente: no aparece la opción.
@@ -11210,7 +11219,10 @@ class CotizacionOpcionesTests(_CotizacionesModoServidorBase, TestCase):
         )
 
     def test_alcance_por_empresa_y_sin_empresa(self):
-        self.assertEqual(self._opciones(self.admin_b), {"cliente": [{"value": self.secreto.pk, "label": "Secreto SA"}]})
+        self.assertEqual(
+            self._opciones(self.admin_b),
+            {"cliente": [{"value": self.secreto.pk, "label": "Secreto SA", "nombre": "secreto"}]},
+        )
         self.assertNotIn("Secreto", str(self._opciones()))
         self.assertEqual(self._opciones(self.sin_empresa), {"cliente": []})
 
@@ -11800,9 +11812,9 @@ class CotizacionOpcionesDeduplicadasTests(_CotizacionesModoServidorBase, TestCas
                 sin_cliente = True
                 continue
             etiqueta = (cot.cliente.razon_social or "").strip() or cot.cliente.nombre or ""
-            clientes[cot.cliente_id] = etiqueta.strip()
+            clientes[cot.cliente_id] = (etiqueta.strip(), (cot.cliente.nombre or "").strip())
         opciones = sorted(
-            ({"value": pk, "label": label} for pk, label in clientes.items()),
+            ({"value": pk, "label": label, "nombre": nombre} for pk, (label, nombre) in clientes.items()),
             key=lambda o: (clave_orden(o["label"]), o["value"]),
         )
         if sin_cliente:

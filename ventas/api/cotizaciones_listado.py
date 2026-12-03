@@ -306,7 +306,9 @@ def opciones(qs):
     """Opciones del filtro de cliente sobre el conjunto visible completo (no reaccionan
     a filtros, como ``pedidos_listado.opciones``), en UNA consulta. La etiqueta es la
     razón social o, si está vacía, el nombre; "Sin cliente" va al final y sólo si
-    alguna cotización visible no tiene cliente.
+    alguna cotización visible no tiene cliente. Cada cliente lleva además su
+    ``nombre`` (el contacto, recortado): el buscador del filtro lo compara sin
+    mostrarlo, porque la etiqueta ya no lo incluye (lazzar-erp#478).
 
     Primero se deduplican los clientes (``Cliente`` por ``pk__in`` de los
     ``cliente_id`` visibles) y sólo entonces se arma la etiqueta, una por cliente y
@@ -316,17 +318,25 @@ def opciones(qs):
     clientes = (
         Cliente.objects.filter(pk__in=visibles.filter(cliente__isnull=False).values("cliente_id"))
         .order_by()
-        .values_list("pk", Coalesce(NullIf(Trim(F("razon_social")), Value("")), F("nombre")))
+        .values_list("pk", Coalesce(NullIf(Trim(F("razon_social")), Value("")), F("nombre")), "nombre")
     )
     marca_sin_cliente = (
         visibles.filter(cliente__isnull=True)
-        .values_list(Value(None, output_field=IntegerField()), Value(ETIQUETA_SIN_CLIENTE, output_field=CharField()))[:1]
+        .values_list(
+            Value(None, output_field=IntegerField()),
+            Value(ETIQUETA_SIN_CLIENTE, output_field=CharField()),
+            Value(None, output_field=CharField()),
+        )[:1]
     )
     filas = list(clientes.union(marca_sin_cliente, all=True))
     opciones_cliente = sorted(
-        ({"value": pk, "label": (label or "").strip()} for pk, label in filas if pk is not None),
+        (
+            {"value": pk, "label": (label or "").strip(), "nombre": (nombre or "").strip()}
+            for pk, label, nombre in filas
+            if pk is not None
+        ),
         key=lambda o: (clave_orden(o["label"]), o["value"]),
     )
-    if any(pk is None for pk, _ in filas):
+    if any(pk is None for pk, _, _ in filas):
         opciones_cliente.append({"value": SIN_CLIENTE, "label": ETIQUETA_SIN_CLIENTE})
     return {"cliente": opciones_cliente}
