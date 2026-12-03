@@ -8990,3 +8990,59 @@ class OnboardingRecepcionesEC987Tests(TestCase):
                 completa = consultas(url)
                 self.assertLess(consultas(url, orden_compra_id=self.oc.pk), completa)
                 self.assertLessEqual(consultas(url, orden_produccion_id=self.op.pk), completa)
+
+
+class RecepcionVariasFacturasTests(TestCase):
+    """``facturas_referencia``: varios folios de factura del proveedor en una recepción.
+    Solo folios (no crea facturas en CxP). ``factura_referencia`` sigue funcionando."""
+
+    setUpTestData = classmethod(RecepcionOnboardingAlmacenScopeTests.setUpTestData.__func__)
+    URL = "/api/v1/compras/recepciones/"
+
+    def _api(self):
+        client = APIClient()
+        client.force_authenticate(user=self.usuario)
+        return client
+
+    def _recibir(self, **cabecera):
+        return self._api().post(RECEPCION_ONBOARDING_URL, {
+            "recepcion": {"orden_compra": self.oc.pk, "almacen": self.almacen.pk, "serie_codigo": "RC", **cabecera},
+            "detalle": [{"orden_compra_detalle": self.oc_detalle.pk, "cantidad_recibida": "1"}],
+        }, format="json")
+
+    def _id(self, resp):
+        self.assertEqual(resp.status_code, 200, resp.content)  # el onboarding responde 200
+        return resp.json()["recepcion"]["id"]
+
+    def test_varios_folios_en_detalle_y_listado(self):
+        from finanzas.models import FacturaProveedor
+
+        pk = self._id(self._recibir(facturas_referencia=[" F-001 ", "F-002"]))
+        detalle = self._api().get(f"{self.URL}{pk}/").json()
+        self.assertEqual(detalle["facturas_referencia"], ["F-001", "F-002"])
+        self.assertEqual(detalle["factura_referencia"], "F-001")
+        fila = next(f for f in self._api().get(self.URL).json() if f["id"] == pk)
+        self.assertEqual(fila["facturas_referencia"], ["F-001", "F-002"])
+        self.assertFalse(FacturaProveedor.objects.exists())  # solo folios
+
+    def test_repetidos_o_vacios_rechazan_sin_escribir(self):
+        for folios in (["F-1", "f-1"], ["F-1", " "]):
+            with self.subTest(folios=folios):
+                resp = self._recibir(facturas_referencia=folios)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIn("facturas_referencia", str(resp.content))
+        self.assertFalse(Recepcion.objects.exists())
+
+    def test_factura_referencia_sola_sigue_igual(self):
+        pk = self._id(self._recibir(factura_referencia="F-UNA"))
+        detalle = self._api().get(f"{self.URL}{pk}/").json()
+        self.assertEqual((detalle["factura_referencia"], detalle["facturas_referencia"]), ("F-UNA", ["F-UNA"]))
+
+    def test_listado_no_suma_consultas(self):
+        self._id(self._recibir(facturas_referencia=["F-A"]))
+        with CaptureQueriesContext(connection) as uno:
+            self._api().get(self.URL)
+        self._id(self._recibir(facturas_referencia=["F-B", "F-C"]))
+        with CaptureQueriesContext(connection) as dos:
+            self._api().get(self.URL)
+        self.assertEqual(len(uno), len(dos))

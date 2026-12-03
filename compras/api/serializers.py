@@ -542,7 +542,25 @@ class _PuedeCancelarRecepcionMixin(serializers.Serializer):
         return bool(request) and puede_cancelar_recepcion(request.user, obj)
 
 
-class RecepcionSerializer(_CancelacionRecepcionMixin, serializers.ModelSerializer):
+class _FacturasReferenciaMixin(serializers.Serializer):
+    """``facturas_referencia``: folios de factura del proveedor. Anotado por el
+    viewset (``facturas_lista``, misma consulta); sin anotación, una consulta. Las
+    recepciones de antes, sin folios en la tabla, regresan ``[factura_referencia]``."""
+
+    facturas_referencia = serializers.SerializerMethodField()
+
+    @extend_schema_field({"type": "array", "items": {"type": "string"}})
+    def get_facturas_referencia(self, obj):
+        if hasattr(obj, "facturas_lista"):
+            folios = list(obj.facturas_lista or [])
+        else:
+            folios = list(obj.facturas.values_list("folio", flat=True))
+        if not folios and obj.factura_referencia:
+            folios = [obj.factura_referencia]
+        return folios
+
+
+class RecepcionSerializer(_FacturasReferenciaMixin, _CancelacionRecepcionMixin, serializers.ModelSerializer):
     class Meta:
         model = Recepcion
         fields = '__all__'
@@ -647,7 +665,7 @@ class RecepcionDetalleRetrieveSerializer(RecepcionDetalleResumenSerializer):
 
 
 class RecepcionRetrieveSerializer(
-    _OrigenSalidaMaquilaMixin, _CancelacionRecepcionMixin, _PuedeCancelarRecepcionMixin, serializers.ModelSerializer,
+    _FacturasReferenciaMixin, _OrigenSalidaMaquilaMixin, _CancelacionRecepcionMixin, _PuedeCancelarRecepcionMixin, serializers.ModelSerializer,
 ):
     """Detalle individual de una recepción (acción ``retrieve``).
 
@@ -707,6 +725,7 @@ class RecepcionRetrieveSerializer(
             "folio",
             "remision",
             "factura_referencia",
+            "facturas_referencia",
             "fecha_recepcion",
             "estatus",
             "estatus_label",
@@ -746,8 +765,31 @@ class RecepcionOnboardingHeaderSerializer(serializers.Serializer):
     fecha_recepcion = serializers.DateTimeField(required=False, allow_null=True)
     remision = serializers.CharField(required=False, allow_null=True, allow_blank=True)
     factura_referencia = serializers.CharField(required=False, allow_null=True, allow_blank=True)
+    # Varias facturas del proveedor para la misma entrega: folios sin repetir.
+    facturas_referencia = serializers.ListField(
+        child=serializers.CharField(max_length=50, allow_blank=True), required=False, allow_empty=True,
+    )
     observaciones = serializers.CharField(required=False, allow_null=True, allow_blank=True)
     transportista = serializers.IntegerField(required=False, allow_null=True)
+
+    def validate_facturas_referencia(self, folios):
+        limpios = [(f or "").strip() for f in folios]
+        if any(not f for f in limpios):
+            raise serializers.ValidationError("Cada factura lleva su folio.")
+        vistos = set()
+        for f in limpios:
+            if f.upper() in vistos:
+                raise serializers.ValidationError(f"La factura {f} está repetida.")
+            vistos.add(f.upper())
+        return limpios
+
+    def validate(self, attrs):
+        # ``factura_referencia`` (un solo folio) sigue funcionando; con la lista,
+        # guarda el primero para el listado y la búsqueda de siempre.
+        folios = attrs.get("facturas_referencia") or []
+        if folios and not (attrs.get("factura_referencia") or "").strip():
+            attrs["factura_referencia"] = folios[0]
+        return attrs
 
 
 class RecepcionOnboardingDetalleInputSerializer(serializers.Serializer):

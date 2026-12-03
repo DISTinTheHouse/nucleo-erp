@@ -4,6 +4,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 from django.db import IntegrityError, transaction
+from django.contrib.postgres.expressions import ArraySubquery
 from django.db.models import (
     Count, DecimalField, Exists, ExpressionWrapper, F, OuterRef, Prefetch, Q, Subquery, Sum, Value, Window,
     prefetch_related_objects,
@@ -36,6 +37,7 @@ from compras.models import (
     OrdenCompraRutaCritica,
     Recepcion,
     RecepcionDetalle,
+    RecepcionFactura,
     RecepcionRFIDEncuadre,
     RecepcionRFIDLectura,
 )
@@ -1832,6 +1834,13 @@ def _anotar_listado_recepciones(qs):
     )
 
 
+def _guardar_facturas_referencia(recepcion, header):
+    """Folios de ``facturas_referencia`` (ya validados: sin vacíos ni repetidos)."""
+    folios = header.get("facturas_referencia") or []
+    if folios:
+        RecepcionFactura.objects.bulk_create([RecepcionFactura(recepcion=recepcion, folio=f) for f in folios])
+
+
 @extend_schema_view(list=extend_schema(
     parameters=[*PARAMETROS_LISTADO_RECEPCIONES, *recepciones_listado.PARAMETROS_OPENAPI],
 ))
@@ -1890,6 +1899,10 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
     def get_queryset(self):
         user = self.request.user
         qs = self._visibles(self.queryset).order_by("-fecha_recepcion", "-id")
+        # Folios de factura del proveedor en la misma consulta (listado y detalle).
+        qs = qs.annotate(facturas_lista=ArraySubquery(
+            RecepcionFactura.objects.filter(recepcion=OuterRef("pk")).order_by("id").values("folio")
+        ))
 
         # Solo el retrieve individual anida ``detalles``: se traen los renglones
         # con sus FK en un único prefetch (producto/producto_variante y su
@@ -2222,6 +2235,7 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
         )
         self._asignar_folio_recepcion(recepcion, serie_codigo)
         recepcion.save()
+        _guardar_facturas_referencia(recepcion, header)
         detalles = {d.pk: d for d in sm.detalles.select_related("ob_detalle", "or_detalle")}
         renglones = RecepcionDetalle.objects.bulk_create([
             RecepcionDetalle(
@@ -3062,6 +3076,7 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                 )
                 self._asignar_folio_recepcion(recepcion, serie_codigo)
                 recepcion.save()
+                _guardar_facturas_referencia(recepcion, header)
                 if header.get("encuadre_rfid"):
                     self._ligar_encuadre_rfid(header["encuadre_rfid"], recepcion, empresa)
 
