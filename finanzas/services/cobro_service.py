@@ -6,6 +6,7 @@ from django.utils import timezone
 from finanzas.exceptions import ErrorDeNegocio
 from finanzas.services.cobro_poliza_service import CobroPolizaService
 from finanzas.services.conciliacion_service import ConciliacionService
+from finanzas.services.cuentas_en_mensajes import ids_repetidos, mensaje_cuentas_repetidas, nombre_de_cuenta
 from finanzas.scope import exigir_sucursal_unica
 from finanzas.utils.folios import generate_cobro_folio
 from finanzas.models import (
@@ -19,8 +20,9 @@ from terceros.models import Cliente
 
 _MotivoNoCobrable = CuentaPorCobrar.MotivoNoCobrable
 # #1342: el 400 usa el mismo texto que ``motivo_no_cobrable_display`` (el label).
-def _mensaje_no_cobrable(motivo, cxc_id):
-    return f"CxC {cxc_id}: {_MotivoNoCobrable(motivo).label}. No admite cobros."
+# ``nombre``: el de ``nombre_de_cuenta``, por el folio de la factura (#1623).
+def _mensaje_no_cobrable(motivo, nombre):
+    return f"{nombre}: {_MotivoNoCobrable(motivo).label}. No admite cobros."
 
 
 class CobroService:
@@ -43,13 +45,22 @@ class CobroService:
             raise ErrorDeNegocio({"cliente": "El cliente está dado de baja."})
 
         cxc_ids = [d.cxc_id for d in detalles]
-        if len(set(cxc_ids)) != len(cxc_ids):  # #586
-            raise ErrorDeNegocio({"cobro_detalles": "Una CxC aparece dos veces en el cobro."})
         cxcs = {
             cxc.pk: cxc
             for cxc in CuentaPorCobrar.objects.select_for_update()
             .select_related("factura").filter(pk__in=cxc_ids)
         }
+
+        def nombre_cxc(cxc_id):
+            # #1623: por el folio de su factura, que viene en ``select_related``.
+            factura = getattr(cxcs.get(cxc_id), "factura", None)
+            return nombre_de_cuenta("CxC", cxc_id, factura, cobro.empresa_id)
+
+        repetidas = ids_repetidos(cxc_ids)
+        if repetidas:  # #586; el mismo texto que al validar (#1625)
+            raise ErrorDeNegocio({"cobro_detalles": mensaje_cuentas_repetidas(
+                [nombre_cxc(i) for i in repetidas], "cobro",
+            )})
         moneda_cuenta, cuenta_activa = CuentaBancaria.objects.values_list("moneda_id", "activo").get(
             pk=cobro.cuenta_bancaria_id
         )
@@ -64,16 +75,16 @@ class CobroService:
                     {"cobro_detalles": f"CxC {det.cxc_id} no encontrada."}
                 )
             if cxc.cliente_id != cobro.cliente_id:  # #643: también si el cliente cambió por PATCH
-                raise ErrorDeNegocio({"cobro_detalles": f"La CxC {cxc.pk} es de otro cliente."})
+                raise ErrorDeNegocio({"cobro_detalles": f"La {nombre_cxc(cxc.pk)} es de otro cliente."})
             # La regla de ``cobrable`` (lazzar-erp#353), un mensaje por causa (#1330) y
             # sin consultas: la factura ya viene en ``select_related`` (#1329). El saldo
             # se valida abajo contra el importe aplicado.
             motivo = cxc.motivo_no_cobrable(considerar_saldo=False)
             if motivo is not None:
-                raise ErrorDeNegocio({"cobro_detalles": _mensaje_no_cobrable(motivo, cxc.pk)})
+                raise ErrorDeNegocio({"cobro_detalles": _mensaje_no_cobrable(motivo, nombre_cxc(cxc.pk))})
             if cxc.factura.moneda_id != moneda_cuenta:  # #587
                 raise ErrorDeNegocio(
-                    {"cuenta_bancaria": f"La CxC {cxc.pk} está en otra moneda que la cuenta bancaria."}
+                    {"cuenta_bancaria": f"La {nombre_cxc(cxc.pk)} está en otra moneda que la cuenta bancaria."}
                 )
             if cxc.empresa_efectiva_id != cobro.empresa_id:
                 raise ErrorDeNegocio(
@@ -90,7 +101,7 @@ class CobroService:
                     {
                         "cobro_detalles": (
                             f"Importe {importe} excede saldo {saldo_actual} "
-                            f"de la CxC {cxc.pk}."
+                            f"de la {nombre_cxc(cxc.pk)}."
                         )
                     }
                 )

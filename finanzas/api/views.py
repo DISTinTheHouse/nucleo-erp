@@ -68,7 +68,8 @@ from finanzas.models import (
 )
 
 from finanzas.api.serializers import (
-    validar_desglose_nota_credito,
+    IMPORTES_NOTA_CREDITO,
+    validar_importes_nota_credito,
     AjusteMaquilaSerializer,
     AlertaMoraSerializer,
     BancoSerializer,
@@ -144,7 +145,7 @@ from finanzas.scope import (
     sucursales_visibles,
 )
 from finanzas.utils.folios import generate_factura_folio, generate_poliza_folio
-from nucleo.kpis import entero_estricto, vacio
+from nucleo.kpis import entero_estricto, error_de_parametro, vacio
 from nucleo.models import Moneda, Sucursal
 
 PERMISO_CANCELAR_FACTURA = 'E-FIN-FACTURAS'
@@ -165,7 +166,30 @@ def _bool_param(v, campo="valor"):
         return True
     if s in _FALSOS:
         return False
-    raise ValidationError({campo: "Debe ser true o false."})
+    raise error_de_parametro(campo, "Debe ser true o false.")
+
+
+def _bool_opcional(qp, nombre):
+    """Booleano de un filtro que se puede omitir (``?activo=``, ``?acepta_movimientos=``):
+    ausente, vacío o de solo espacios → ``None`` (no filtra); si no, ``_bool_param``.
+    #1608: las vistas comprobaban ``not in (None, "")`` y ``?activo=%20`` pasaba esa
+    comprobación; ``_bool_param`` lo recortaba a ``""`` y lo leía como ``false``, así que
+    el listado traía solo las bajas."""
+    valor = qp.get(nombre)
+    return None if vacio(valor) else _bool_param(valor, nombre)
+
+
+def _opcion_param(qp, nombre, modelo, campo=None):
+    """Un valor del catálogo (``choices``) de ``modelo.campo`` en ``?nombre=``, con su
+    mayúscula exacta como ``_estatus_param``. Ausente o vacío → ``None``; fuera del
+    catálogo → 400 (#1608: ``?tipo=xyz`` respondía ``200 []``, igual que "no hay")."""
+    valor = (qp.get(nombre) or "").strip()
+    if not valor:
+        return None
+    validos = [clave for clave, _ in modelo._meta.get_field(campo or nombre).choices]
+    if valor not in validos:
+        raise error_de_parametro(nombre, f"Valor inexistente. Usa {', '.join(validos)}.")
+    return valor
 
 
 def _fecha_param(qp, nombre, alias, defecto):
@@ -180,14 +204,14 @@ def _fecha_param(qp, nombre, alias, defecto):
         fecha = None
     # ``parse_date`` también acepta ``20260101``, ``2026-W01-1`` y ``2026-1-5``.
     if fecha is None or fecha.isoformat() != valor:
-        raise ValidationError({nombre: "Usa el formato AAAA-MM-DD."})
+        raise error_de_parametro(nombre, "Usa el formato AAAA-MM-DD.")
     return fecha
 
 
 def _exigir_rango(fecha_inicio, fecha_fin):
     """Rango invertido → 400; una fecha vacía (``None``) deja ese lado abierto."""
     if fecha_inicio and fecha_fin and fecha_inicio > fecha_fin:
-        raise ValidationError({"fecha_fin": "No puede ser anterior a fecha_inicio."})
+        raise error_de_parametro("fecha_fin", "No puede ser anterior a fecha_inicio.")
 
 
 def _estatus_param(qp, modelo):
@@ -201,7 +225,7 @@ def _estatus_param(qp, modelo):
     validos = [clave for clave, _ in modelo._meta.get_field("estatus").choices]
     lista = [parte.strip() for parte in valor.split(",") if parte.strip()]
     if not lista or any(v not in validos for v in lista):
-        raise ValidationError({"estatus": f"Estatus inexistente. Usa {', '.join(validos)}."})
+        raise error_de_parametro("estatus", f"Estatus inexistente. Usa {', '.join(validos)}.")
     return lista
 
 
@@ -494,6 +518,7 @@ FILTROS_ID = {grupo[0]: grupo for grupo in (
     ("centro_costo", "centro_costo_id"), ("cuenta_bancaria", "cuenta_bancaria_id"), ("cobro", "cobro_id"),
     ("pago", "pago_id"), ("cuenta_por_cobrar", "cxc"), ("cuenta_por_pagar", "cxp"),
     ("factura_proveedor", "factura_proveedor_id"), ("banco", "banco_id"),
+    ("cuenta_contable", "cuenta_contable_id"),
 )}
 
 
@@ -529,6 +554,25 @@ def _param_bool(nombre, descripcion):
 
 def _param_folio(descripcion):
     return OpenApiParameter("folio", OpenApiTypes.STR, description=descripcion)
+
+
+def _param_bool_opcional(nombre, descripcion):
+    """Booleano leído con ``_bool_opcional``: a diferencia de ``_param_bool``, vacío no filtra."""
+    return OpenApiParameter(nombre, OpenApiTypes.BOOL, description=(
+        descripcion + " `true`/`false` (también `1`/`0`); vacío o solo espacios no filtra; otro valor → 400."))
+
+
+def _param_contiene(nombre, descripcion):
+    return OpenApiParameter(nombre, OpenApiTypes.STR, description=(
+        f"Contiene, sin distinguir mayúsculas, en {descripcion}. Vacío no filtra."))
+
+
+def _param_opcion(nombre, modelo, descripcion, campo=None):
+    """Parámetro leído con ``_opcion_param``: el catálogo del campo como ``enum``."""
+    validos = [clave for clave, _ in modelo._meta.get_field(campo or nombre).choices]
+    return OpenApiParameter(nombre, OpenApiTypes.STR, enum=validos, description=(
+        f"{descripcion} Uno de: " + ", ".join(f"`{v}`" for v in validos)
+        + ", con su mayúscula exacta. Vacío no filtra; otro valor → 400."))
 
 
 def _id_param(qp, grupo, clave=None):
@@ -646,6 +690,14 @@ def _aplicar_ordering(qs, params, default):
     return qs.order_by(*default)
 
 
+# #1612: los filtros que ``get_queryset`` lee a mano, en el OpenAPI de los cinco catálogos.
+@extend_schema_view(list=extend_schema(parameters=[
+    OpenApiParameter("nombre", OpenApiTypes.STR, description=(
+        "Contiene, sin distinguir mayúsculas, en el nombre o la razón social. Vacío no filtra.")),
+    OpenApiParameter("activo", OpenApiTypes.BOOL, description=(
+        "Sin él (o vacío), solo activos; `false` trae solo las bajas. `true`/`false` (también `1`/`0`); "
+        "otro valor → 400.")),
+]))
 class ClienteViewSetContabilidad(FinanzasBaseViewSet):
     codigo_lectura_seccion = "R-CONTABILIDAD-CLIENTES"  # EC-746
     queryset = Cliente.objects.filter(activo=True)
@@ -662,9 +714,11 @@ class ClienteViewSetContabilidad(FinanzasBaseViewSet):
         if nombre:
             qs = qs.filter(Q(nombre__icontains=nombre) | Q(razon_social__icontains=nombre))
         # Sin ``activo``, solo activos (como antes); ``?activo=false`` trae las bajas (#799).
-        activo = qp.get("activo")
-        qs = qs.filter(activo=_bool_param(activo, "activo") if activo not in (None, "") else True)
-        return qs
+        activo = _bool_opcional(qp, "activo")
+        qs = qs.filter(activo=True if activo is None else activo)
+        # #1612: sin ``order_by`` el orden lo decidía Postgres y podía cambiar entre
+        # peticiones (y entre páginas). Por nombre, con desempate por id.
+        return _aplicar_ordering(qs, qp, ["nombre", "id"])
 
 
 ClienteViewSet = ClienteViewSetContabilidad
@@ -682,9 +736,10 @@ ClienteViewSet = ClienteViewSetContabilidad
     _param_folio("Contiene, en el folio de la factura."),
     _param_filtro_id("moneda", "Moneda de la factura."),
     _param_filtro_id("factura", "Factura de la cuenta."),
+    _param_filtro_id("sucursal", "Sucursal de la factura (#1622)."),
 ]))
 class CuentaPorCobrarViewSet(FinanzasBaseViewSet):
-    filtros_id = ("cliente", "moneda", "factura")
+    filtros_id = ("cliente", "moneda", "factura", "sucursal")
     codigo_lectura_seccion = "R-CONTABILIDAD-CXC"  # EC-746
     serializer_class = CuentaPorCobrarSerializer
     # Sin POST: una CxC nace de la factura (``uq_cxc_factura``). El alta manual daba
@@ -741,9 +796,12 @@ class CuentaPorCobrarViewSet(FinanzasBaseViewSet):
         folio = (qp.get('folio') or "").strip()
         moneda = self.id_filtro("moneda")
         factura_id = self.id_filtro("factura")
+        sucursal = self.id_filtro("sucursal")
 
         if cliente_id is not None:
             qs = qs.filter(cliente_id=cliente_id)
+        if sucursal:  # #1622: la de la factura, la que exige el cobro (EC-874)
+            qs = qs.filter(factura__sucursal_id=sucursal)
         if estatus:
             qs = qs.filter(estatus__in=estatus)
         if _bool_param(saldo_pendiente, "saldo_pendiente"):
@@ -1327,6 +1385,14 @@ class FacturaViewSet(FinanzasBaseViewSet):
         })
 
 
+@extend_schema_view(list=extend_schema(parameters=[
+    _param_contiene("codigo", "el código"),
+    _param_contiene("nombre", "el nombre"),
+    _param_opcion("tipo", CuentaContable, "Tipo de cuenta."),
+    OpenApiParameter("nivel", OpenApiTypes.INT, description="Nivel exacto. Vacío no filtra; no entero → 400."),
+    _param_bool_opcional("acepta_movimientos", "`false`: solo las de agrupación."),
+    _param_bool_opcional("activo", "`false`: solo las dadas de baja."),
+]))
 class CuentaContableViewSet(FinanzasBaseViewSet):
     queryset = CuentaContable.objects.all()
     serializer_class = CuentaContableSerializer
@@ -1345,24 +1411,23 @@ class CuentaContableViewSet(FinanzasBaseViewSet):
         qp = self.request.query_params
         codigo = (qp.get("codigo") or "").strip()
         nombre = (qp.get("nombre") or "").strip()
-        tipo = (qp.get("tipo") or "").strip()
-        nivel = qp.get("nivel")
-        acepta_movimientos = qp.get("acepta_movimientos")
-        activo = qp.get("activo")
+        # #1608: un tipo fuera del catálogo era ``200 []``; #1606: ``?nivel=abc``, un 500.
+        tipo = _opcion_param(qp, "tipo", CuentaContable)
+        nivel = entero_estricto(qp.get("nivel"), "nivel")
+        acepta_movimientos = _bool_opcional(qp, "acepta_movimientos")
+        activo = _bool_opcional(qp, "activo")
         if codigo:
             qs = qs.filter(codigo__icontains=codigo)
         if nombre:
             qs = qs.filter(nombre__icontains=nombre)
         if tipo:
             qs = qs.filter(tipo=tipo)
-        if nivel:
+        if nivel is not None:
             qs = qs.filter(nivel=nivel)
-        if acepta_movimientos not in (None, ""):
-            qs = qs.filter(acepta_movimientos=_bool_param(acepta_movimientos, "acepta_movimientos"))
-        if activo not in (None, "") and _bool_param(activo, "activo"):
-            qs = qs.filter(activo=True)
-        elif activo not in (None, "") and not _bool_param(activo, "activo"):
-            qs = qs.filter(activo=False)
+        if acepta_movimientos is not None:
+            qs = qs.filter(acepta_movimientos=acepta_movimientos)
+        if activo is not None:
+            qs = qs.filter(activo=activo)
         return _aplicar_ordering(qs, qp, ["codigo", "id"])
 
     def perform_create(self, serializer):
@@ -1388,6 +1453,11 @@ class CuentaContableViewSet(FinanzasBaseViewSet):
         instance.delete()
 
 
+@extend_schema_view(list=extend_schema(parameters=[
+    _param_contiene("codigo", "el código"),
+    _param_contiene("nombre", "el nombre"),
+    _param_bool_opcional("activo", "`false`: solo los dados de baja."),
+]))
 class CentroCostoViewSet(FinanzasBaseViewSet):
     queryset = CentroCosto.objects.all()
     serializer_class = CentroCostoSerializer
@@ -1404,13 +1474,13 @@ class CentroCostoViewSet(FinanzasBaseViewSet):
         qp = self.request.query_params
         codigo = (qp.get("codigo") or "").strip()
         nombre = (qp.get("nombre") or "").strip()
-        activo = qp.get("activo")
+        activo = _bool_opcional(qp, "activo")
         if codigo:
             qs = qs.filter(codigo__icontains=codigo)
         if nombre:
             qs = qs.filter(nombre__icontains=nombre)
-        if activo not in (None, ""):
-            qs = qs.filter(activo=_bool_param(activo, "activo"))
+        if activo is not None:
+            qs = qs.filter(activo=activo)
         return _aplicar_ordering(qs, qp, ["codigo", "id"])
 
     def perform_create(self, serializer):
@@ -1451,11 +1521,11 @@ class ConfiguracionContableViewSet(FinanzasBaseViewSet):
         qs = qs.filter(empresa=empresa)
         qp = self.request.query_params
         concepto = (qp.get("concepto") or "").strip()
-        activo = qp.get("activo")
+        activo = _bool_opcional(qp, "activo")
         if concepto:
             qs = qs.filter(concepto=concepto)
-        if activo not in (None, ""):
-            qs = qs.filter(activo=_bool_param(activo, "activo"))
+        if activo is not None:
+            qs = qs.filter(activo=activo)
         return _aplicar_ordering(qs, qp, ["concepto", "clave", "id"])
 
     def perform_create(self, serializer):
@@ -1567,11 +1637,28 @@ class LecturaConDatosPdfMixin:
 
 
 @extend_schema_view(list=extend_schema(
-    parameters=[OpenApiParameter(
-        "ligero", bool, OpenApiParameter.QUERY, required=False,
-        description="#1566: con `true`, cada póliza trae `tiene_documentos_ligados` (booleano) en lugar "
-                    "de `poliza_detalles`; los totales y el cuadre no cambian. Por omisión, `false`.",
-    )],
+    parameters=[
+        OpenApiParameter(
+            "ligero", bool, OpenApiParameter.QUERY, required=False,
+            description="#1566: con `true`, cada póliza trae `tiene_documentos_ligados` (booleano) en lugar "
+                        "de `poliza_detalles`; los totales y el cuadre no cambian. Por omisión, `false`.",
+        ),
+        # #1631: los filtros que ``get_queryset`` lee a mano.
+        OpenApiParameter("usuario_creacion", OpenApiTypes.INT, description=(
+            "Usuario que dio de alta la póliza (`usuario_creacion_nombre`, EC-1021). Vacío no filtra; "
+            "no entero → 400.")),
+        *_params_fecha("fecha"),
+        OpenApiParameter("tipo", OpenApiTypes.STR, description="Tipo de póliza, coincidencia exacta."),
+        _param_estatus(Poliza),
+        _param_folio("Contiene, en el folio de la póliza."),
+        _param_filtro_id("sucursal", "Sucursal de la póliza."),
+        _param_filtro_id("centro_costo", "Centro de costo de la póliza."),
+        OpenApiParameter("origen_tipo", OpenApiTypes.STR, description=(
+            "Tipo del documento que originó la póliza (`origen_tipo`), coincidencia exacta.")),
+        _param_filtro_id("origen_id", "Id del documento que originó la póliza (`origen_id`)."),
+        _param_filtro_id("cuenta_contable", (
+            "Pólizas con al menos una línea en esa cuenta contable (#1614); cada póliza sale una vez.")),
+    ],
     responses=PolymorphicProxySerializer(
         component_name="PolizasListado",
         serializers=[PolizaLecturaSerializer(many=True), PolizaLigeraSerializer(many=True)],
@@ -1580,7 +1667,7 @@ class LecturaConDatosPdfMixin:
     ),
 ))
 class PolizaViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
-    filtros_id = ("sucursal", "centro_costo", "origen_id")
+    filtros_id = ("sucursal", "centro_costo", "origen_id", "cuenta_contable")
     queryset = Poliza.objects.all()
     serializer_class = PolizaSerializer
     serializer_lectura = PolizaLecturaSerializer
@@ -1660,6 +1747,14 @@ class PolizaViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
             qs = qs.filter(origen_tipo=origen_tipo)
         if origen_id:
             qs = qs.filter(origen_id=origen_id)
+        # #1614: las pólizas con al menos una línea en esa cuenta (antes el parámetro se
+        # ignoraba y salían todas). ``Exists`` sobre ``poliza_detalle`` (índices de sus FK
+        # ``poliza_id`` y ``cuenta_contable_id``): ni filas repetidas ni ``DISTINCT``.
+        cuenta_contable = self.id_filtro("cuenta_contable")
+        if cuenta_contable:
+            qs = qs.filter(Exists(PolizaDetalle.objects.filter(
+                poliza=OuterRef("pk"), cuenta_contable_id=cuenta_contable,
+            )))
         return _aplicar_ordering(qs, qp, ["-fecha", "-folio_consecutivo", "-id"])
 
     # El encabezado y sus renglones entran juntos: las líneas se crean DESPUÉS
@@ -1788,6 +1883,9 @@ def _vacio_como_nulo(value):
         _param_filtro_id("oc", "Orden de compra de la factura."),
         _param_filtro_id("recepcion", "Recepción de la factura."),
         _param_filtro_id("salida_maquila", "Salida a maquila de la factura."),
+        _param_bool_opcional("sin_cxp", (
+            "#1624: `true`, solo las facturas sin ninguna CxP (de cualquier estatus, como exige el alta "
+            "de la CxP); `false`, solo las que tienen una.")),
         _param_estatus(FacturaProveedor),
         _param_folio("Contiene, en el folio de la factura."),
         *_params_fecha("fecha_emision"),
@@ -1878,8 +1976,13 @@ class FacturaProveedorViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         oc = self.id_filtro("oc")
         recepcion = self.id_filtro("recepcion")
         salida_maquila = self.id_filtro("salida_maquila")
+        sin_cxp = _bool_opcional(qp, "sin_cxp")
         if salida_maquila:
             qs = qs.filter(salida_maquila_id=salida_maquila)
+        if sin_cxp is not None:
+            # #1624: cualquier CxP cuenta, también una Cancelada (``uq_cxp_factura_proveedor``).
+            con_cxp = Exists(CuentaPorPagar.objects.filter(factura_proveedor=OuterRef("pk")))
+            qs = qs.filter(~con_cxp if sin_cxp else con_cxp)
         if proveedor:
             qs = qs.filter(proveedor_id=proveedor)
         if estatus:
@@ -2126,6 +2229,12 @@ class FacturaProveedorViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         return response
 
 
+@extend_schema_view(list=extend_schema(parameters=[
+    _param_contiene("nombre", "el nombre"),
+    _param_contiene("codigo", "el código"),
+    _param_contiene("swift", "el SWIFT"),
+    _param_bool_opcional("activo", "`false`: solo los dados de baja."),
+]))
 class BancoViewSet(FinanzasBaseViewSet):
     queryset = Banco.objects.all()
     serializer_class = BancoSerializer
@@ -2141,15 +2250,15 @@ class BancoViewSet(FinanzasBaseViewSet):
         nombre = (qp.get("nombre") or "").strip()
         codigo = (qp.get("codigo") or "").strip()
         swift = (qp.get("swift") or "").strip()
-        activo = qp.get("activo")
+        activo = _bool_opcional(qp, "activo")
         if nombre:
             qs = qs.filter(nombre__icontains=nombre)
         if codigo:
             qs = qs.filter(codigo__icontains=codigo)
         if swift:
             qs = qs.filter(swift__icontains=swift)
-        if activo not in (None, ""):
-            qs = qs.filter(activo=_bool_param(activo, "activo"))
+        if activo is not None:
+            qs = qs.filter(activo=activo)
         return _aplicar_ordering(qs, qp, ["nombre", "codigo", "id"])
 
     def perform_create(self, serializer):
@@ -2168,6 +2277,14 @@ class BancoViewSet(FinanzasBaseViewSet):
         instance.delete()
 
 
+@extend_schema_view(list=extend_schema(parameters=[
+    _param_filtro_id("banco", "Banco de la cuenta."),
+    _param_filtro_id("moneda", "Moneda de la cuenta."),
+    _param_contiene("alias", "el alias"),
+    OpenApiParameter("numero_cuenta", OpenApiTypes.STR, description=(
+        "Contiene, sin distinguir mayúsculas, en el número de cuenta. Alias `numero`. Vacío no filtra.")),
+    _param_bool_opcional("activo", "`false`: solo las dadas de baja."),
+]))
 class CuentaBancariaViewSet(FinanzasBaseViewSet):
     filtros_id = ("banco", "moneda")
     queryset = CuentaBancaria.objects.all()
@@ -2185,7 +2302,7 @@ class CuentaBancariaViewSet(FinanzasBaseViewSet):
         moneda = self.id_filtro("moneda")
         alias = (qp.get("alias") or "").strip()
         numero = (qp.get("numero_cuenta") or qp.get("numero") or "").strip()
-        activo = qp.get("activo")
+        activo = _bool_opcional(qp, "activo")
         if banco:
             qs = qs.filter(banco_id=banco)
         if moneda:
@@ -2194,8 +2311,8 @@ class CuentaBancariaViewSet(FinanzasBaseViewSet):
             qs = qs.filter(alias__icontains=alias)
         if numero:
             qs = qs.filter(numero_cuenta__icontains=numero)
-        if activo not in (None, ""):
-            qs = qs.filter(activo=_bool_param(activo, "activo"))
+        if activo is not None:
+            qs = qs.filter(activo=activo)
         return _aplicar_ordering(qs.select_related("banco", "moneda"), qp, ["banco__nombre", "alias", "id"])
 
     def perform_create(self, serializer):
@@ -2224,9 +2341,25 @@ class CuentaBancariaViewSet(FinanzasBaseViewSet):
         return Response(MovimientoBancarioService.resumen_cuenta(cuenta))
 
 
-@extend_schema_view(destroy=_DESTROY_CON_MOTIVO)  # #1399
+@extend_schema_view(
+    destroy=_DESTROY_CON_MOTIVO,  # #1399
+    # #1631: los filtros que ``get_queryset`` lee a mano; el listado solo publicaba ``ordering``.
+    list=extend_schema(parameters=[
+        OpenApiParameter("responsable", OpenApiTypes.INT, description=(
+            "Usuario `responsable` que muestra el listado (EC-1021). Vacío no filtra; no entero → 400.")),
+        *_params_fecha("fecha_emision"),
+        _param_filtro_id("proveedor", "Proveedor de la cuenta."),
+        _param_estatus(CuentaPorPagar),
+        _param_bool("saldo_pendiente", "`true`: con saldo mayor a 0 y no canceladas."),
+        _param_bool("vencidas", "`true`: vencidas (fecha de vencimiento pasada) con saldo, no canceladas."),
+        _param_folio("Contiene, en el folio de la factura."),
+        _param_filtro_id("moneda", "Moneda de la factura."),
+        _param_filtro_id("factura_proveedor", "Factura de la cuenta."),
+        _param_filtro_id("sucursal", "Sucursal de la factura de proveedor (#1622)."),
+    ]),
+)
 class CuentaPorPagarViewSet(FinanzasBaseViewSet):
-    filtros_id = ("proveedor", "moneda", "factura_proveedor")
+    filtros_id = ("proveedor", "moneda", "factura_proveedor", "sucursal")
     queryset = CuentaPorPagar.objects.all()
     serializer_class = CuentaPorPagarSerializer
 
@@ -2254,8 +2387,10 @@ class CuentaPorPagarViewSet(FinanzasBaseViewSet):
             # Proveedor, factura y moneda del serializer en la misma consulta (antes
             # eran tres por fila); el PDF binario de la factura no viaja.
             # EC-1014: ``oc__usuario`` de la factura para ``responsable``.
+            # #1622: ``factura_proveedor__sucursal`` para ``sucursal_*``.
             qs = qs.select_related(
-                "proveedor", "factura_proveedor__moneda", "factura_proveedor__oc__usuario", "cancelado_por",
+                "proveedor", "factura_proveedor__moneda", "factura_proveedor__oc__usuario",
+                "factura_proveedor__sucursal", "cancelado_por",
             ).defer("factura_proveedor__pdf_adjunto")
         proveedor = self.id_filtro("proveedor")
         estatus = _estatus_param(qp, CuentaPorPagar)
@@ -2264,8 +2399,11 @@ class CuentaPorPagarViewSet(FinanzasBaseViewSet):
         folio = (qp.get("folio") or "").strip()
         moneda = self.id_filtro("moneda")
         factura_proveedor = self.id_filtro("factura_proveedor")
+        sucursal = self.id_filtro("sucursal")
         if proveedor:
             qs = qs.filter(proveedor_id=proveedor)
+        if sucursal:  # #1622: la de la factura, la que exige el pago (EC-874)
+            qs = qs.filter(factura_proveedor__sucursal_id=sucursal)
         if estatus:
             qs = qs.filter(estatus__in=estatus)
         if _bool_param(saldo_pendiente, "saldo_pendiente"):
@@ -3207,6 +3345,7 @@ class NotaCreditoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
             if factura_detalle is not None and factura_detalle.factura_id != factura.pk:
                 raise ValidationError({"factura_detalle": "Detalle de factura no corresponde a la factura de la nota."})
         emite = serializer.validated_data.get("estatus") == NotaCredito.Estatus.EMITIDA
+        self._validar_importes(serializer.validated_data, None, emite)
         timbra = emite and self._exigir_permiso_timbrar(factura, user)
         # Emitida: se guarda y aplica con la CxC bloqueada (valida saldo) y SOLO después se timbra,
         # con la reserva ``cfdi_pendiente`` de ``timbrar/`` (#613).
@@ -3218,6 +3357,19 @@ class NotaCreditoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
                 self._aplicar(nota, user, timbra)
         if timbra:
             self._timbrar_al_emitir(nota, user, desde_borrador=False)
+
+    @staticmethod
+    def _validar_importes(datos, nota, emite):
+        """Valida los importes (``validar_importes_nota_credito``) al crear, al emitir o
+        cuando la petición cambia alguno; lo que el cuerpo no trae se toma de ``nota``, la
+        fila ya bloqueada. Reenviar los mismos valores o solo ``estatus`` no revalida
+        (#1619): una nota anterior a #1549 que no cuadra sigue admitiendo
+        ``observaciones``."""
+        cambia = nota is None or any(c in datos and datos[c] != getattr(nota, c) for c in IMPORTES_NOTA_CREDITO)
+        if cambia or emite:
+            validar_importes_nota_credito(
+                *(datos[c] if c in datos else getattr(nota, c, 0) for c in IMPORTES_NOTA_CREDITO), emite=emite,
+            )
 
     @staticmethod
     def _exigir_permiso_timbrar(factura, user):
@@ -3323,6 +3475,9 @@ class NotaCreditoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
             ]
             if cambiados:
                 raise ValidationError({c: "No se edita en una nota Emitida; cancélala y emite otra." for c in cambiados})
+        else:
+            # Borrador: en una Emitida los importes ya no cambian (#615).
+            self._validar_importes(serializer.validated_data, serializer.instance, emite)
         nota = serializer.save()
         if emite:
             self._aplicar(nota, user, timbra)
@@ -3372,8 +3527,8 @@ class NotaCreditoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         nota = self.get_object()  # otra empresa -> 404
         if not request.user.tiene_permiso(PERMISO_CANCELAR_FACTURA):
             raise PermissionDenied("No tienes permiso para timbrar notas de crédito.")
-        # #1537: notas guardadas antes de la validación del desglose.
-        validar_desglose_nota_credito(nota.subtotal, nota.impuestos, nota.total)
+        # #1537, #1620: notas guardadas antes de validar el desglose y el signo.
+        validar_importes_nota_credito(nota.subtotal, nota.impuestos, nota.total, emite=True)
         FacturaTimbradoService.timbrar_nota_credito(nota)
         return Response(NotaCreditoSerializer(nota).data)
 
@@ -3405,7 +3560,7 @@ class AlertaMoraViewSet(FinanzasBaseReadOnlyViewSet):
         nivel = (qp.get("nivel") or "").strip()
         cxc = self.id_filtro("cuenta_por_cobrar")
         cxp = self.id_filtro("cuenta_por_pagar")
-        notificado = qp.get("notificado")
+        notificado = _bool_opcional(qp, "notificado")
         if tipo_cuenta:
             qs = qs.filter(tipo_cuenta=tipo_cuenta)
         if nivel:
@@ -3414,8 +3569,8 @@ class AlertaMoraViewSet(FinanzasBaseReadOnlyViewSet):
             qs = qs.filter(cuenta_por_cobrar_id=cxc)
         if cxp:
             qs = qs.filter(cuenta_por_pagar_id=cxp)
-        if notificado not in (None, ""):
-            qs = qs.filter(notificado=_bool_param(notificado, "notificado"))
+        if notificado is not None:
+            qs = qs.filter(notificado=notificado)
         return _aplicar_ordering(qs, qp, ["-dias_mora", "-fecha_generada"])
 
     @action(detail=False, methods=["post"], url_path="generar")
@@ -3470,10 +3625,10 @@ class ReporteContableViewSet(FinanzasBaseSimpleViewSet):
         for campo in ("fecha_inicio", "fecha_fin"):
             valor = parse_date(qp.get(campo) or "")
             if valor is None:
-                raise ValidationError({campo: "Requerida, con formato AAAA-MM-DD."})
+                raise error_de_parametro(campo, "Requerida, con formato AAAA-MM-DD.")
             fechas[campo] = valor
         if fechas["fecha_inicio"] > fechas["fecha_fin"]:
-            raise ValidationError({"fecha_fin": "No puede ser anterior a fecha_inicio."})
+            raise error_de_parametro("fecha_fin", "No puede ser anterior a fecha_inicio.")
         return fechas["fecha_inicio"], fechas["fecha_fin"]
 
     @staticmethod
@@ -3481,7 +3636,7 @@ class ReporteContableViewSet(FinanzasBaseSimpleViewSet):
         try:
             return int(qp.get("limit", LIMITE_OMISION)), int(qp.get("offset", 0))
         except ValueError:
-            raise ValidationError({"limit": "limit y offset deben ser enteros."})
+            raise error_de_parametro("limit", "limit y offset deben ser enteros.")
 
     @action(detail=False, methods=["get"], url_path="libro-diario")
     def libro_diario(self, request):
@@ -3499,7 +3654,7 @@ class ReporteContableViewSet(FinanzasBaseSimpleViewSet):
             pk=request.query_params.get("cuenta") or 0, empresa_id=empresa_id
         ).first()
         if cuenta is None:
-            raise ValidationError({"cuenta": "Requerida; cuenta no encontrada en la empresa."})
+            raise error_de_parametro("cuenta", "Requerida; cuenta no encontrada en la empresa.")
         limit, offset = self._pagina(request.query_params)
         return Response(ReporteContableService.auxiliar(empresa_id, cuenta, inicio, fin, limit=limit, offset=offset))
 

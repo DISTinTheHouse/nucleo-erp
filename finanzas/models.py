@@ -169,7 +169,7 @@ class ConfiguracionContable(models.Model):
     )
     descripcion = models.CharField(max_length=200, default="", blank=True)
     activo = models.BooleanField(default=True)
-    created_at = models.DateTimeField(default=timezone.now, null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now, editable=False, null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
 
     class Meta:
@@ -208,7 +208,7 @@ class ParametrosContabilidad(models.Model):
     # Evita que editar un documento viejo genere un asiento retroactivo en un
     # periodo ya entregado. Nulo = sin piso.
     fecha_inicio_contabilizacion = models.DateField(null=True, blank=True)
-    created_at = models.DateTimeField(default=timezone.now, null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now, editable=False, null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
 
     class Meta:
@@ -263,7 +263,7 @@ class Poliza(CancelacionFinanzasMixin, models.Model):
     origen_tipo = models.CharField(max_length=30, null=True, blank=True)
     origen_id = models.PositiveIntegerField(null=True, blank=True)
     activo = models.BooleanField(default=True)
-    created_at = models.DateTimeField(default=timezone.now, null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now, editable=False, null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
 
     class Meta:
@@ -465,7 +465,7 @@ class FacturaProveedor(CancelacionFinanzasMixin, models.Model):
     # vive bien en la base de datos sin necesitar un bucket.
     pdf_adjunto = models.BinaryField(null=True, blank=True)
     pdf_adjunto_nombre = models.CharField(max_length=255, null=True, blank=True)
-    created_at = models.DateTimeField(default=timezone.now, null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now, editable=False, null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
     activo = models.BooleanField(default=True)
 
@@ -511,7 +511,7 @@ class Banco(models.Model):
     codigo = models.CharField(max_length=20, null=True, blank=True)
     swift = models.CharField(max_length=20, null=True, blank=True)
     observaciones = models.TextField(null=True, blank=True)
-    created_at = models.DateTimeField(default=timezone.now, null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now, editable=False, null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
     activo = models.BooleanField(default=True)
 
@@ -519,9 +519,12 @@ class Banco(models.Model):
         db_table = "bancos"
         verbose_name = "Banco"
         verbose_name_plural = "Bancos"
-    
+
     def __str__(self):
-        return self.nombre
+        # ``nombre`` admite null en la base (bancos dados de alta vacíos, #1609): un
+        # ``__str__`` que devuelve ``None`` truena en el admin, la auditoría y cualquier
+        # ``f"{banco}"``.
+        return self.nombre or self.codigo or (f"Banco {self.pk}" if self.pk else "Banco")
 
 class CuentaBancaria(models.Model):
     empresa = models.ForeignKey('nucleo.Empresa', on_delete=models.PROTECT, related_name="cuentas_bancarias")
@@ -553,7 +556,7 @@ class CuentaBancaria(models.Model):
     ultima_sincronizacion = models.DateTimeField(null=True, blank=True)
     # ---
 
-    created_at = models.DateTimeField(default=timezone.now, null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now, editable=False, null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
     activo = models.BooleanField(default=True)
 
@@ -704,7 +707,7 @@ class CuentaPorPagar(CancelacionFinanzasMixin, models.Model):
     estatus = models.CharField(max_length=30, choices=EstatusCxP.choices, default=EstatusCxP.PENDIENTE)
     fecha_ultimo_pago = models.DateField(null=True, blank=True)
     observaciones = models.TextField(null=True, blank=True)
-    created_at = models.DateTimeField(default=timezone.now, null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now, editable=False, null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -832,7 +835,7 @@ class Pago(CancelacionFinanzasMixin, models.Model):
     total_pagado = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     estatus = models.CharField(max_length=30, choices=Estatus.choices, default=Estatus.APLICADO)
     observaciones = models.TextField(null=True, blank=True)
-    created_at = models.DateTimeField(default=timezone.now, null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now, editable=False, null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
     activo = models.BooleanField(default=True)
 
@@ -849,7 +852,7 @@ class PagoDetalle(models.Model):
     cxp = models.ForeignKey(CuentaPorPagar, on_delete=models.PROTECT, related_name="pago_detalles")
     importe_aplicado = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     observaciones = models.TextField(null=True, blank=True)
-    created_at = models.DateTimeField(default=timezone.now, null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now, editable=False, null=True, blank=True)
 
     class Meta:
         db_table = "pago_detalle"
@@ -898,7 +901,7 @@ class MovimientoBancario(CancelacionFinanzasMixin, models.Model):
     tipo_movimiento = models.CharField(max_length=10, choices=TipoMovimiento.choices, default=TipoMovimiento.CARGO)
     estatus = models.CharField(max_length=20, choices=Estatus.choices, default=Estatus.PENDIENTE)
     observaciones = models.TextField(null=True, blank=True)
-    created_at = models.DateTimeField(default=timezone.now, null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now, editable=False, null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
     activo = models.BooleanField(default=True)
 
@@ -926,7 +929,13 @@ class PolizaDetalle(models.Model):
     # huérfanos en poliza_detalle, con cuenta, cargo y abono intactos. Los
     # demás FKs siguen en SET_NULL: son referencias, no el documento padre.
     poliza = models.ForeignKey(Poliza, on_delete=models.CASCADE, related_name="poliza_detalles", null=True)
-    cuenta_contable = models.ForeignKey(CuentaContable, on_delete=models.SET_NULL, related_name="poliza_detalles", null=True)
+    # PROTECT (#1605): con SET_NULL, borrar una cuenta contable dejaba sin cuenta
+    # los renglones de las pólizas que la usan --contabilizadas incluidas--, los
+    # reportes perdían esos cargos y abonos, y ``contabilizar/`` ya no aceptaba la
+    # póliza. Como las demás referencias a la cuenta (subcuentas, configuración,
+    # cuentas y movimientos bancarios), el borrado responde 409; la cuenta se da
+    # de baja con ``activo``.
+    cuenta_contable = models.ForeignKey(CuentaContable, on_delete=models.PROTECT, related_name="poliza_detalles", null=True)
     centro_costo = models.ForeignKey(CentroCosto, on_delete=models.SET_NULL, related_name="poliza_detalles", null=True)
     
     factura = models.ForeignKey(Factura, on_delete=models.SET_NULL, related_name="poliza_detalles", null=True, blank=True)
@@ -942,8 +951,10 @@ class PolizaDetalle(models.Model):
 
     class Meta:
         db_table = "poliza_detalle"
-        verbose_name = "Poliza Detalle"
-        verbose_name_plural = "Polizas Detalle"
+        # El plural sale en el 409 de ``BorradoProtegidoComo409Mixin`` (#1605):
+        # "tiene renglones de póliza ligados".
+        verbose_name = "Renglón de póliza"
+        verbose_name_plural = "Renglones de póliza"
         constraints = [
             models.CheckConstraint(
                 condition=models.Q(cargo__gte=0, abono__gte=0)
@@ -969,7 +980,7 @@ class ConciliacionBancaria(CancelacionFinanzasMixin, models.Model):
     saldo_libros = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     estatus = models.CharField(max_length=20, choices=Estatus.choices, default=Estatus.BORRADOR)
     observaciones = models.TextField(null=True, blank=True)
-    created_at = models.DateTimeField(default=timezone.now, null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now, editable=False, null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
 
 
@@ -998,7 +1009,7 @@ class ConciliacionDetalle(models.Model):
     conciliacion = models.ForeignKey(ConciliacionBancaria, on_delete=models.CASCADE, related_name="conciliacion_detalles")
     movimiento_bancario = models.ForeignKey(MovimientoBancario, on_delete=models.PROTECT, related_name="conciliacion_detalles")
     observaciones = models.TextField(null=True, blank=True)
-    created_at = models.DateTimeField(default=timezone.now, null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now, editable=False, null=True, blank=True)
 
     class Meta:
         db_table = "conciliacion_detalle"
@@ -1033,7 +1044,7 @@ class NotaCredito(CancelacionFinanzasMixin, models.Model):
     cfdi_fecha_timbrado = models.DateTimeField(null=True, blank=True)
     cfdi_pendiente = models.BooleanField(default=False)
     cfdi_pendiente_desde = models.DateTimeField(null=True, blank=True)  # #901
-    created_at = models.DateTimeField(default=timezone.now, null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now, editable=False, null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
 
 

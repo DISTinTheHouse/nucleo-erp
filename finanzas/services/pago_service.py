@@ -15,6 +15,7 @@ from finanzas.models import (
 from finanzas.scope import exigir_sucursal_unica
 from finanzas.services.conciliacion_service import ConciliacionService
 from finanzas.services.cuenta_por_pagar_service import CuentaPorPagarService
+from finanzas.services.cuentas_en_mensajes import ids_repetidos, mensaje_cuentas_repetidas, nombre_de_cuenta
 from finanzas.services.pago_poliza_service import PagoPolizaService
 
 
@@ -50,9 +51,17 @@ class PagoService:
             pago.sucursal_id, [factura.sucursal_id for factura in facturas.values()], documento="pago", requerida=True,
         )
 
+        def nombre_cxp(cxp):
+            # #1623: por el folio de su factura, que ya está en memoria (sin consultas).
+            return nombre_de_cuenta("CxP", cxp.pk, facturas.get(cxp.factura_proveedor_id), pago.empresa_id)
+
         cxp_ids = [d.cxp_id for d in detalles]
-        if len(set(cxp_ids)) != len(cxp_ids):  # #1546, como #586 en cobros
-            raise ErrorDeNegocio({"pago_detalles": "Una CxP aparece dos veces en el pago."})
+        repetidas = ids_repetidos(cxp_ids)
+        if repetidas:  # #1546, como #586 en cobros; el mismo texto que al validar (#1625)
+            cxp_de = {d.cxp_id: d.cxp for d in detalles}
+            raise ErrorDeNegocio({"pago_detalles": mensaje_cuentas_repetidas(
+                [nombre_cxp(cxp_de[i]) for i in repetidas], "pago",
+            )})
         cxps = {
             cxp.pk: cxp
             for cxp in CuentaPorPagar.objects.select_for_update()
@@ -82,7 +91,7 @@ class PagoService:
                     {
                         "pago_detalles": (
                             f"Importe {importe} excede saldo {saldo_actual} "
-                            f"de la CxP {cxp.pk}."
+                            f"de la {nombre_cxp(cxp)}."
                         )
                     }
                 )
@@ -117,12 +126,16 @@ class PagoService:
             raise ErrorDeNegocio(
                 {"cuenta_bancaria": "Cuenta bancaria no pertenece a la empresa."}
             )
+        # #1621, como #645 en cobros: tampoco se aplica un Borrador cuya cuenta se
+        # desactivó después de guardarlo.
+        if not cuenta.activo:
+            raise ErrorDeNegocio({"cuenta_bancaria": "La cuenta bancaria está inactiva."})
         # #1545, como #587 en cobros: sin tipo de cambio, las CxP van en la moneda de
         # la cuenta. Las facturas ya están en memoria: no agrega consultas.
         for cxp in cxps.values():
             if facturas[cxp.factura_proveedor_id].moneda_id != cuenta.moneda_id:
                 raise ErrorDeNegocio(
-                    {"cuenta_bancaria": f"La CxP {cxp.pk} está en otra moneda que la cuenta bancaria."}
+                    {"cuenta_bancaria": f"La {nombre_cxp(cxp)} está en otra moneda que la cuenta bancaria."}
                 )
 
         hoy = timezone.localdate()
