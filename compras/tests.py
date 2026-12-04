@@ -1517,6 +1517,21 @@ class OrdenCompraCancelacionTests(TestCase):
         self.assertEqual([r["id"] for r in resp.json()["busqueda"]["ordenes_compra"]], [a.pk])
         self.assertEqual(client.get(RECEPCION_ONBOARDING_URL, {"orden_compra_id": "x"}).status_code, 400)
 
+    def test_onboarding_get_no_ofrece_oc_sin_proveedor(self):
+        """#1643: el POST siempre rechaza una OC sin proveedor; el GET no la ofrece
+        (ni en la lista, ni por id, ni en ``?vista=lista``)."""
+        con = self._oc(Estatus.AUTORIZADA)
+        sin = self._oc(Estatus.AUTORIZADA)
+        OrdenCompra.objects.filter(pk=sin.pk).update(proveedor=None)
+        client = self._client()
+
+        for params in ({}, {"vista": "lista"}):
+            resp = client.get(RECEPCION_ONBOARDING_URL, params)
+            self.assertEqual(resp.status_code, 200, resp.content)
+            self.assertEqual([r["id"] for r in resp.json()["busqueda"]["ordenes_compra"]], [con.pk], params)
+        resp = client.get(RECEPCION_ONBOARDING_URL, {"orden_compra_id": sin.pk})
+        self.assertEqual(resp.json()["busqueda"]["ordenes_compra"], [])
+
     def test_tipo_compra_es_filtro_del_listado_y_no_del_detalle(self):
         oc = self._oc(Estatus.AUTORIZADA)
         recepcion = self._recepcion(oc)
