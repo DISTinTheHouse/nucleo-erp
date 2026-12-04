@@ -8,7 +8,9 @@ producción en solo lectura o dentro de una transacción con rollback (ver
 
 import importlib
 import inspect
+import threading
 import time
+import uuid
 from datetime import date, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -18,10 +20,10 @@ from unittest.mock import MagicMock, patch
 from django.apps import apps as django_apps
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import IntegrityError, OperationalError, connection, transaction
+from django.db import IntegrityError, OperationalError, connection, connections, transaction
 from django.db.models import ProtectedError
 from django.db.models.signals import post_delete
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from drf_spectacular.generators import SchemaGenerator
@@ -16440,3 +16442,424 @@ class PagosYCobrosEC1013Tests(FinanzasBase):
             self.client_a.get(FACTURAS_PROVEEDOR_URL, {"sin_cxp": "true"})
         self.assertGreater(len(con_filtro), 0)
         self.assertLessEqual(len(con_filtro), len(sin_filtro))
+
+
+class IdempotencyKeyAltasEC1031Tests(FinanzasBase):
+    """EC-1031: ``Idempotency-Key`` opcional en ``POST cobros/`` y ``POST pagos/``."""
+
+    def setUp(self):
+        self.cuenta = self._crear_cuenta_bancaria(self.a["empresa"])
+
+    def _cxc(self, total="100.00"):
+        factura = Factura.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], cliente=self.a["cliente"], moneda=self.moneda,
+        )
+        return CuentaPorCobrar.objects.create(
+            empresa=self.a["empresa"], cliente=self.a["cliente"], factura=factura,
+            total=Decimal(total), saldo=Decimal(total),
+        )
+
+    def _body_cobro(self, cxc, importe="40.00", estatus=None):
+        body = {
+            "cliente": self.a["cliente"].pk, "cuenta_bancaria": self.cuenta.pk, "total_cobrado": importe,
+            "cobro_detalles": [{"cxc": cxc.pk, "importe_aplicado": importe}],
+        }
+        if estatus:
+            body["estatus"] = estatus
+        return body
+
+    def _post(self, url, body, clave=None, user=None):
+        headers = {} if clave is None else {"Idempotency-Key": str(clave)}
+        return self._client(user or self.a["usuario"]).post(url, body, format="json", headers=headers)
+
+    def _cxp(self):
+        proveedor, *_, factura = self._crear_oc_recepcion_y_factura_proveedor(
+            self.a["empresa"], self.a["sucursal"], self.a["usuario"])
+        return CuentaPorPagar.objects.create(
+            empresa=self.a["empresa"], proveedor=proveedor, factura_proveedor=factura,
+            total=Decimal("100.00"), saldo=Decimal("100.00"),
+        )
+
+    # -- sin encabezado --------------------------------------------------------
+
+    def test_sin_encabezado_cada_post_crea_un_cobro_como_antes(self):
+        from finanzas.models import ClaveIdempotencia
+        cxc = self._cxc()
+        body = self._body_cobro(cxc, estatus=Cobro.Estatus.BORRADOR)
+
+        r1, r2 = self._post(COBROS_URL, body), self._post(COBROS_URL, body)
+
+        self.assertEqual((r1.status_code, r2.status_code), (201, 201), (r1.data, r2.data))
+        self.assertNotEqual(r1.data["id"], r2.data["id"])
+        self.assertFalse(ClaveIdempotencia.objects.exists())
+
+    # -- primera vez y repetición ---------------------------------------------
+
+    def test_cobro_aplicado_repetido_con_la_misma_clave_no_cobra_dos_veces(self):
+        cxc = self._cxc()
+        clave = uuid.uuid4()
+        body = self._body_cobro(cxc)
+
+        primero = self._post(COBROS_URL, body, clave)
+        repetido = self._post(COBROS_URL, body, clave)
+
+        self.assertEqual(primero.status_code, 201, primero.data)
+        self.assertEqual(repetido.status_code, 201, repetido.data)
+        self.assertEqual(repetido.data, primero.data)
+        self.assertEqual(Cobro.objects.filter(empresa=self.a["empresa"]).count(), 1)
+        cxc.refresh_from_db()
+        self.assertEqual(cxc.saldo, Decimal("60.00"))  # se aplicó una sola vez
+
+    def test_cobro_borrador_con_clave_y_repeticion(self):
+        cxc = self._cxc()
+        clave = uuid.uuid4()
+        body = self._body_cobro(cxc, estatus=Cobro.Estatus.BORRADOR)
+
+        primero = self._post(COBROS_URL, body, clave)
+        repetido = self._post(COBROS_URL, body, clave)
+
+        self.assertEqual(primero.status_code, 201, primero.data)
+        self.assertEqual(primero.data["estatus"], Cobro.Estatus.BORRADOR)
+        self.assertIsNone(primero.data["folio"])
+        self.assertEqual((repetido.status_code, repetido.data), (201, primero.data))
+        self.assertEqual(Cobro.objects.filter(empresa=self.a["empresa"]).count(), 1)
+        self.assertEqual(CobroDetalle.objects.filter(cobro_id=primero.data["id"]).count(), 1)
+
+    def test_pago_repetido_con_la_misma_clave_no_crea_otro(self):
+        cxp = self._cxp()
+        clave = uuid.uuid4()
+        body = {
+            "proveedor": cxp.proveedor_id, "cuenta_bancaria": self.cuenta.pk, "total_pagado": "30.00",
+            "estatus": Pago.Estatus.BORRADOR,
+            "pago_detalles": [{"cxp": cxp.pk, "importe_aplicado": "30.00"}],
+        }
+
+        primero = self._post(PAGOS_URL, body, clave)
+        repetido = self._post(PAGOS_URL, body, clave)
+
+        self.assertEqual(primero.status_code, 201, primero.data)
+        self.assertEqual((repetido.status_code, repetido.data), (201, primero.data))
+        self.assertEqual(Pago.objects.filter(empresa=self.a["empresa"]).count(), 1)
+
+    def test_repeticion_no_valida_otra_vez_ni_crea_aunque_el_saldo_ya_no_alcance(self):
+        cxc = self._cxc(total="40.00")
+        clave = uuid.uuid4()
+        body = self._body_cobro(cxc)  # aplica los 40 y deja la CxC en 0
+        primero = self._post(COBROS_URL, body, clave)
+
+        repetido = self._post(COBROS_URL, body, clave)
+
+        self.assertEqual((repetido.status_code, repetido.data), (201, primero.data))
+        self.assertEqual(Cobro.objects.filter(empresa=self.a["empresa"]).count(), 1)
+
+    def test_repeticion_en_carrera_resuelve_por_la_restriccion_unica(self):
+        """La perdedora de una carrera ve la reserva ya confirmada al insertar: la
+        rama ``IntegrityError`` responde el documento y no crea otro."""
+        from finanzas.models import ClaveIdempotencia
+        from finanzas.api.idempotencia import huella_del_body
+        cxc = self._cxc()
+        body = self._body_cobro(cxc, estatus=Cobro.Estatus.BORRADOR)
+        primero = self._post(COBROS_URL, body)
+        clave = uuid.uuid4()
+        ClaveIdempotencia.objects.create(
+            empresa=self.a["empresa"], usuario=self.a["usuario"], endpoint="finanzas.cobros", clave=clave,
+            huella=huella_del_body(body), objeto_id=primero.data["id"], status_code=201,
+        )
+
+        resp = self._post(COBROS_URL, body, clave)
+
+        self.assertEqual((resp.status_code, resp.data), (201, primero.data))
+        self.assertEqual(Cobro.objects.filter(empresa=self.a["empresa"]).count(), 1)
+
+    # -- errores ----------------------------------------------------------------
+
+    def test_misma_clave_con_otro_body_es_400_y_no_crea(self):
+        cxc = self._cxc()
+        clave = uuid.uuid4()
+        self._post(COBROS_URL, self._body_cobro(cxc, "40.00", Cobro.Estatus.BORRADOR), clave)
+
+        resp = self._post(COBROS_URL, self._body_cobro(cxc, "50.00", Cobro.Estatus.BORRADOR), clave)
+
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(resp.json(), {"idempotency_key": [
+            "Este cobro ya se registró con otros datos. Revisa el listado antes de registrar otro."]})
+        self.assertEqual(Cobro.objects.filter(empresa=self.a["empresa"]).count(), 1)
+
+    def test_mensajes_del_pago_hablan_de_pago(self):
+        cxp = self._cxp()
+        clave = uuid.uuid4()
+        body = {
+            "proveedor": cxp.proveedor_id, "cuenta_bancaria": self.cuenta.pk, "total_pagado": "30.00",
+            "estatus": Pago.Estatus.BORRADOR, "pago_detalles": [{"cxp": cxp.pk, "importe_aplicado": "30.00"}],
+        }
+        primero = self._post(PAGOS_URL, body, clave)
+
+        otro_body = self._post(PAGOS_URL, {**body, "total_pagado": "31.00"}, clave)
+        mal_formada = self._post(PAGOS_URL, body, "no-es-uuid")
+        Pago.objects.filter(pk=primero.data["id"]).delete()
+        borrado = self._post(PAGOS_URL, body, clave)
+
+        self.assertEqual((otro_body.status_code, otro_body.json()), (400, {"idempotency_key": [
+            "Este pago ya se registró con otros datos. Revisa el listado antes de registrar otro."]}))
+        self.assertEqual((mal_formada.status_code, mal_formada.json()), (400, {"idempotency_key": [
+            "No se pudo registrar el pago. Recarga la página e inténtalo de nuevo."]}))
+        self.assertEqual((borrado.status_code, borrado.json()), (409, {
+            "detail": "El pago registrado con este envío ya fue eliminado."}))
+
+    def test_clave_que_no_es_uuid_es_400_y_no_crea(self):
+        cxc = self._cxc()
+        resp = self._post(COBROS_URL, self._body_cobro(cxc, estatus=Cobro.Estatus.BORRADOR), "no-es-uuid")
+
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(
+            [str(m) for m in resp.data["idempotency_key"]],
+            ["No se pudo registrar el cobro. Recarga la página e inténtalo de nuevo."],
+        )
+        self.assertFalse(Cobro.objects.exists())
+
+    def test_alta_rechazada_no_consume_la_clave(self):
+        from finanzas.models import ClaveIdempotencia
+        cxc = self._cxc(total="10.00")
+        clave = uuid.uuid4()
+
+        rechazada = self._post(COBROS_URL, self._body_cobro(cxc, "40.00"), clave)  # excede el saldo
+        corregida = self._post(COBROS_URL, self._body_cobro(cxc, "10.00"), clave)
+
+        self.assertEqual(rechazada.status_code, 400, rechazada.data)
+        self.assertEqual(corregida.status_code, 201, corregida.data)
+        self.assertEqual(ClaveIdempotencia.objects.get(clave=clave).objeto_id, corregida.data["id"])
+
+    def test_documento_borrado_despues_responde_409_y_no_lo_recrea(self):
+        cxc = self._cxc()
+        clave = uuid.uuid4()
+        body = self._body_cobro(cxc, estatus=Cobro.Estatus.BORRADOR)
+        primero = self._post(COBROS_URL, body, clave)
+        Cobro.objects.filter(pk=primero.data["id"]).delete()
+
+        resp = self._post(COBROS_URL, body, clave)
+
+        self.assertEqual((resp.status_code, resp.json()), (409, {
+            "detail": "El cobro registrado con este envío ya fue eliminado."}))
+        self.assertFalse(Cobro.objects.exists())
+
+    # -- alcance ---------------------------------------------------------------
+
+    def test_la_misma_clave_de_otro_usuario_de_la_empresa_crea_su_propio_cobro(self):
+        otro = self._usuario_sin_cancelar()
+        cxc = self._cxc()
+        clave = uuid.uuid4()
+        body = self._body_cobro(cxc, estatus=Cobro.Estatus.BORRADOR)
+
+        r1 = self._post(COBROS_URL, body, clave)
+        r2 = self._post(COBROS_URL, body, clave, user=otro)
+
+        self.assertEqual((r1.status_code, r2.status_code), (201, 201), (r1.data, r2.data))
+        self.assertNotEqual(r1.data["id"], r2.data["id"])
+
+    def test_la_misma_clave_en_otra_empresa_no_devuelve_el_cobro_ajeno(self):
+        cxc = self._cxc()
+        clave = uuid.uuid4()
+        self._post(COBROS_URL, self._body_cobro(cxc, estatus=Cobro.Estatus.BORRADOR), clave)
+        cuenta_b = self._crear_cuenta_bancaria(self.b["empresa"])
+
+        resp = self._post(COBROS_URL, {
+            "cliente": self.b["cliente"].pk, "cuenta_bancaria": cuenta_b.pk, "total_cobrado": "40.00",
+            "estatus": Cobro.Estatus.BORRADOR,
+        }, clave, user=self.b["usuario"])
+
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual(Cobro.objects.get(pk=resp.data["id"]).empresa_id, self.b["empresa"].pk)
+
+    def test_repeticion_de_un_cobro_cancelado_despues_responde_201_con_su_estado_actual(self):
+        cxc = self._cxc()
+        clave = uuid.uuid4()
+        body = self._body_cobro(cxc)
+        primero = self._post(COBROS_URL, body, clave)
+        self.assertEqual(primero.data["estatus"], Cobro.Estatus.APLICADO)
+        cancelado = self._client(self.a["usuario"]).post(
+            f"{COBROS_URL}{primero.data['id']}/cancelar/", {"motivo": MOTIVO_PRUEBA}, format="json")
+        self.assertEqual(cancelado.status_code, 200, cancelado.data)
+
+        repetido = self._post(COBROS_URL, body, clave)
+
+        self.assertEqual(repetido.status_code, 201, repetido.data)
+        self.assertEqual((repetido.data["id"], repetido.data["estatus"]), (primero.data["id"], Cobro.Estatus.CANCELADO))
+        self.assertEqual(Cobro.objects.filter(empresa=self.a["empresa"]).count(), 1)
+
+    def test_repeticion_de_un_cobro_que_ya_no_ve_por_sucursal_es_404_como_el_detalle(self):
+        cxc = self._cxc()  # factura de la sucursal MTY de ``a``
+        clave = uuid.uuid4()
+        body = self._body_cobro(cxc, estatus=Cobro.Estatus.BORRADOR)
+        primero = self._post(COBROS_URL, body, clave)
+        self.assertEqual(primero.status_code, 201, primero.data)
+        # Pierde MTY: ahora sólo ve otra sucursal de la misma empresa.
+        otra = Sucursal.objects.create(empresa=self.a["empresa"], codigo="SAL", nombre="SAL")
+        usuario = self.a["usuario"]
+        usuario.sucursal_default = otra
+        usuario.save(update_fields=["sucursal_default"])
+
+        repetido = self._post(COBROS_URL, body, clave)
+        detalle = self._client(usuario).get(f"{COBROS_URL}{primero.data['id']}/")
+
+        self.assertEqual(detalle.status_code, 404)
+        self.assertEqual((repetido.status_code, repetido.json()), (404, detalle.json()))
+        self.assertEqual(Cobro.objects.filter(empresa=self.a["empresa"]).count(), 1)
+
+    def test_la_misma_clave_en_cobros_y_pagos_no_se_cruza(self):
+        cxc, cxp = self._cxc(), self._cxp()
+        clave = uuid.uuid4()
+
+        cobro = self._post(COBROS_URL, self._body_cobro(cxc, estatus=Cobro.Estatus.BORRADOR), clave)
+        pago = self._post(PAGOS_URL, {
+            "proveedor": cxp.proveedor_id, "cuenta_bancaria": self.cuenta.pk, "total_pagado": "30.00",
+            "estatus": Pago.Estatus.BORRADOR, "pago_detalles": [{"cxp": cxp.pk, "importe_aplicado": "30.00"}],
+        }, clave)
+
+        self.assertEqual((cobro.status_code, pago.status_code), (201, 201), (cobro.data, pago.data))
+        self.assertTrue(Pago.objects.filter(pk=pago.data["id"]).exists())
+
+    def test_preflight_cors_acepta_el_encabezado(self):
+        from django.conf import settings
+        origen = settings.FRONTEND_ORIGINS_PRODUCCION[0]
+        for url in (COBROS_URL, PAGOS_URL):
+            with self.subTest(url):
+                resp = APIClient().options(
+                    url, HTTP_ORIGIN=origen, HTTP_ACCESS_CONTROL_REQUEST_METHOD="POST",
+                    HTTP_ACCESS_CONTROL_REQUEST_HEADERS="content-type,idempotency-key",
+                )
+                self.assertEqual(resp["Access-Control-Allow-Origin"], origen)
+                permitidos = resp["Access-Control-Allow-Headers"].split(", ")
+                self.assertIn("idempotency-key", permitidos)
+                self.assertIn("authorization", permitidos)  # los de siempre siguen
+
+
+class IdempotencyKeyConcurrenciaEC1031Tests(TransactionTestCase):
+    """EC-1031 con dos conexiones a Postgres (un hilo cada una): dos ``POST cobros/``
+    con la misma ``Idempotency-Key``. El hilo ``A`` se detiene dentro de su alta, con
+    la reserva de la clave hecha y sin confirmar; ``B`` arranca entonces y su reserva
+    choca con la de ``A`` en el índice único.
+
+    Todas las esperas tienen tope (``ESPERA``) y ``A`` se suelta siempre en ``finally``:
+    la prueba no puede colgar la suite."""
+
+    # Como las clases de concurrencia de ``compras``: TransactionTestCase vacía las
+    # tablas al terminar; ``serialized_rollback`` repone el contenido inicial para que
+    # ``--keepdb`` y las clases siguientes no encuentren la base vacía.
+    serialized_rollback = True
+    ESPERA = 10
+    PAUSA = 0.6
+
+    def setUp(self):
+        super().setUp()
+        moneda = Moneda.objects.create(codigo_iso="MXN", nombre="Peso")
+        self.empresa = Empresa.objects.create(codigo="idem", razon_social="Idem SA")
+        sucursal = Sucursal.objects.create(empresa=self.empresa, codigo="MTY", nombre="MTY")
+        self.cliente = Cliente.objects.create(empresa=self.empresa, nombre="Cliente idem", correo="c@idem.test")
+        self.usuario = Usuario.objects.create(
+            username="idem@idem.test", email="idem@idem.test", empresa=self.empresa,
+            sucursal_default=sucursal, is_admin_empresa=True,
+        )
+        banco = Banco.objects.create(empresa=self.empresa, nombre="Banco idem")
+        self.cuenta = CuentaBancaria.objects.create(empresa=self.empresa, banco=banco, moneda=moneda, alias="Operativa")
+        self.body = {"cliente": self.cliente.pk, "cuenta_bancaria": self.cuenta.pk, "total_cobrado": "10.00",
+                     "estatus": Cobro.Estatus.BORRADOR}
+        self.clave = str(uuid.uuid4())
+
+    def _fixture_teardown(self):
+        super()._fixture_teardown()
+        for alias in self._databases_names(include_mirrors=False):
+            contenido = getattr(connections[alias], "_test_serialized_contents", None)
+            if contenido:
+                connections[alias].creation.deserialize_db_from_string(contenido)
+
+    def _en_hilo(self, nombre, resultados):
+        def correr():
+            try:
+                api = APIClient()
+                api.force_authenticate(self.usuario)
+                resultados[f"{nombre}_inicio"] = time.perf_counter()
+                resultados[nombre] = api.post(COBROS_URL, self.body, format="json",
+                                              headers={"Idempotency-Key": self.clave})
+                resultados[f"{nombre}_fin"] = time.perf_counter()
+            finally:
+                connection.close()
+        hilo = threading.Thread(target=correr, name=nombre, daemon=True)
+        hilo.start()
+        return hilo
+
+    def _detener_a(self, dentro, soltar, momentos, *, revertir=False):
+        """Envuelve ``perform_create``: en el hilo ``A``, ya creado el cobro (y la
+        reserva hecha), avisa con ``dentro`` y espera ``soltar``; anota ``liberado``
+        antes de salir, todavía dentro de su transacción. Con ``revertir`` falla
+        después, y toda la transacción de ``A`` (reserva incluida) se revierte."""
+        original = CobroViewSet.perform_create
+
+        def envuelto(viewset, serializer):
+            original(viewset, serializer)
+            if threading.current_thread().name == "A":
+                dentro.set()
+                soltar.wait(self.ESPERA)
+                momentos["liberado"] = time.perf_counter()
+                if revertir:
+                    raise DRFValidationError({"detalle": "Falla simulada."})
+
+        return patch.object(CobroViewSet, "perform_create", envuelto)
+
+    def _correr_carrera(self, *, revertir=False, soltar_tras_b=False):
+        dentro, soltar, momentos, resultados = threading.Event(), threading.Event(), {}, {}
+        with self._detener_a(dentro, soltar, momentos, revertir=revertir):
+            a = self._en_hilo("A", resultados)
+            b = None
+            try:
+                self.assertTrue(dentro.wait(self.ESPERA), "A no llegó a su alta.")
+                b = self._en_hilo("B", resultados)
+                if soltar_tras_b:
+                    b.join(self.ESPERA)
+                else:
+                    time.sleep(self.PAUSA)  # B ya está esperando en la reserva
+            finally:
+                soltar.set()
+                a.join(self.ESPERA)
+                if b is not None:
+                    b.join(self.ESPERA)
+        self.assertFalse(a.is_alive() or (b is not None and b.is_alive()), "Un hilo no terminó.")
+        return resultados, momentos
+
+    def test_la_segunda_espera_a_la_primera_y_repite_su_respuesta(self):
+        resultados, momentos = self._correr_carrera()
+
+        a, b = resultados["A"], resultados["B"]
+        self.assertEqual((a.status_code, b.status_code), (201, 201), (a.content, b.content))
+        self.assertEqual(b.json(), a.json())
+        self.assertEqual(Cobro.objects.filter(empresa=self.empresa).count(), 1)
+        # B arrancó con A detenida y sólo terminó después de que A confirmó.
+        self.assertLess(resultados["B_inicio"], momentos["liberado"])
+        self.assertGreater(resultados["B_fin"], momentos["liberado"])
+
+    def test_si_la_primera_revierte_la_segunda_crea_el_cobro(self):
+        resultados, momentos = self._correr_carrera(revertir=True)
+
+        a, b = resultados["A"], resultados["B"]
+        self.assertEqual((a.status_code, b.status_code), (400, 201), (a.content, b.content))
+        self.assertEqual(list(Cobro.objects.filter(empresa=self.empresa).values_list("pk", flat=True)),
+                         [b.json()["id"]])
+        self.assertLess(resultados["B_inicio"], momentos["liberado"])
+        self.assertGreater(resultados["B_fin"], momentos["liberado"])
+        from finanzas.models import ClaveIdempotencia
+        self.assertEqual(ClaveIdempotencia.objects.get().objeto_id, b.json()["id"])
+
+    def test_la_espera_por_la_reserva_tiene_tope_y_responde_409_reintentable(self):
+        with patch.object(CobroViewSet, "lock_timeout_reserva_ms", 300):
+            resultados, momentos = self._correr_carrera(soltar_tras_b=True)
+
+        a, b = resultados["A"], resultados["B"]
+        self.assertEqual((a.status_code, b.status_code), (201, 409), (a.content, b.content))
+        self.assertEqual(b.json(), [CONCURRENT_OPERATION_MESSAGE])
+        # B se rindió sin esperar a que A terminara.
+        self.assertLess(resultados["B_fin"], momentos["liberado"])
+        self.assertEqual(Cobro.objects.filter(empresa=self.empresa).count(), 1)
+        # El reintento de B, ya confirmado A, repite su respuesta.
+        api = APIClient()
+        api.force_authenticate(self.usuario)
+        otra = api.post(COBROS_URL, self.body, format="json", headers={"Idempotency-Key": self.clave})
+        self.assertEqual((otra.status_code, otra.json()), (201, a.json()))

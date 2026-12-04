@@ -8,7 +8,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ("finanzas", "0058_tokens_cifrados"),
+        ("finanzas", "0059_clave_idempotencia"),
     ]
 
     operations = [
