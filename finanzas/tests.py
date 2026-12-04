@@ -16199,6 +16199,29 @@ class IdempotencyKeyConcurrenciaEC1031Tests(TransactionTestCase):
         self.assertFalse(a.is_alive() or (b is not None and b.is_alive()), "Un hilo no terminó.")
         return resultados, momentos
 
+    def test_la_segunda_espera_a_la_primera_y_repite_su_respuesta(self):
+        resultados, momentos = self._correr_carrera()
+
+        a, b = resultados["A"], resultados["B"]
+        self.assertEqual((a.status_code, b.status_code), (201, 201), (a.content, b.content))
+        self.assertEqual(b.json(), a.json())
+        self.assertEqual(Cobro.objects.filter(empresa=self.empresa).count(), 1)
+        # B arrancó con A detenida y sólo terminó después de que A confirmó.
+        self.assertLess(resultados["B_inicio"], momentos["liberado"])
+        self.assertGreater(resultados["B_fin"], momentos["liberado"])
+
+    def test_si_la_primera_revierte_la_segunda_crea_el_cobro(self):
+        resultados, momentos = self._correr_carrera(revertir=True)
+
+        a, b = resultados["A"], resultados["B"]
+        self.assertEqual((a.status_code, b.status_code), (400, 201), (a.content, b.content))
+        self.assertEqual(list(Cobro.objects.filter(empresa=self.empresa).values_list("pk", flat=True)),
+                         [b.json()["id"]])
+        self.assertLess(resultados["B_inicio"], momentos["liberado"])
+        self.assertGreater(resultados["B_fin"], momentos["liberado"])
+        from finanzas.models import ClaveIdempotencia
+        self.assertEqual(ClaveIdempotencia.objects.get().objeto_id, b.json()["id"])
+
     def test_la_espera_por_la_reserva_tiene_tope_y_responde_409_reintentable(self):
         with patch.object(CobroViewSet, "lock_timeout_reserva_ms", 300):
             resultados, momentos = self._correr_carrera(soltar_tras_b=True)
