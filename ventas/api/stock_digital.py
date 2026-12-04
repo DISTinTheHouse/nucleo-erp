@@ -141,16 +141,23 @@ class StockDigitalViewSet(GenericViewSet):
         sucursal_id = self._sucursal()
         empresa_id = request.user.empresa_id
         qs = self._filtrar(self.get_queryset())
-        ids = list(qs.order_by("sku", "pk").values_list("pk", flat=True))
+        ordenadas = qs.order_by("sku", "pk").values_list("pk", flat=True)
         datos = {}
-        if solo and ids:
+        if solo:
             # El filtro depende de los totales: se calculan para todo el filtro (mismas 5 consultas).
-            datos = servicio.totales(empresa_id, qs.values("pk"), sucursal_id)
-            cumple = servicio.FILTROS_SOLO[solo]
-            ids = [i for i in ids if cumple(datos.get(i, servicio.TOTALES_VACIOS))]
-        pagina = self.paginate_queryset(ids)
-        if pagina and not solo:
-            datos = servicio.totales(empresa_id, pagina, sucursal_id)
+            ids = list(ordenadas)
+            if ids:
+                datos = servicio.totales(empresa_id, qs.values("pk"), sucursal_id)
+                cumple = servicio.FILTROS_SOLO[solo]
+                ids = [i for i in ids if cumple(datos.get(i, servicio.TOTALES_VACIOS))]
+            pagina = self.paginate_queryset(ids)
+        else:
+            # Sin ``solo`` la página sale de la BD (``COUNT`` + ``LIMIT``/``OFFSET``): antes
+            # se traían y ordenaban todos los ids en cada petición (con el catálogo oficial,
+            # ~53 mil variantes).
+            pagina = self.paginate_queryset(ordenadas)
+            if pagina:
+                datos = servicio.totales(empresa_id, pagina, sucursal_id)
         variantes = ProductoVariante.objects.select_related(
             "producto__categoria_producto", "color", "talla",
         ).in_bulk(pagina) if pagina else {}

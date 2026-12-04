@@ -11,6 +11,7 @@ from catalogo.models import (
     ProductoVariante,
     Talla,
     TipoProducto,
+    VarianteProductoProduccion,
 )
 from catalogo.tallas import talla_sort_key
 from nucleo.models import Empresa
@@ -1233,6 +1234,114 @@ class SelectorVariantesTests(CatalogoSelectorBase):
         anidado = OrdenProduccionDetalleSerializer().fields["producto_variante"]
         self.assertNotIn("tiene_bom", anidado.fields)
         self.assertEqual(set(anidado.to_representation(self.v_con_bom)), CAMPOS_LISTA_VARIANTE)
+
+
+class BusquedaVariantesTests(CatalogoSelectorBase):
+    """``?q=`` del listado y de ``selector/`` de variantes: SKU, código Proscai y nombre
+    de la variante o de su producto, y el SKU de producción que publica
+    ``sku_produccion``. Cada tabla va en su propia subconsulta (catálogo oficial, ~53
+    mil variantes): mismas filas y mismas consultas que con el ``OR`` de antes."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        talla_ch = Talla.objects.create(nombre="CH")
+
+        def sku_produccion(sku, **extra):
+            datos = {
+                "empresa": cls.empresa_a, "producto_base": cls.p_activo, "color": cls.color,
+                "talla": cls.talla, "aplica_catalogo": True, **extra,
+            }
+            return VarianteProductoProduccion.objects.create(sku=sku, **datos)
+
+        # El único que cuenta: activo, promovido a catálogo y con el producto, color y
+        # talla de ``v_sin_bom``.
+        sku_produccion("MPX1-ROJ-G")
+        sku_produccion("MPX2-ROJ-G", activo=False)
+        sku_produccion("MPX3-ROJ-G", aplica_catalogo=False)
+        sku_produccion("MPX4-ROJ-CH", talla=talla_ch)
+
+    def _buscar(self, url, q, user=None):
+        """Ids que regresa ``url`` con ``?q=``. El listado trae también variantes
+        inactivas: con ``activo=true`` ofrece lo mismo que ``selector/``."""
+        extra = {"activo": "true"} if url == VARIANTES_URL else {}
+        return self._ids(self._ok(url, user, q=q, **extra))
+
+    def test_q_por_sku_de_produccion(self):
+        for url in (SELECTOR_VARIANTES_URL, VARIANTES_URL):
+            for q in ("MPX1", "mpx1-roj"):
+                with self.subTest(url=url, q=q):
+                    self.assertEqual(self._buscar(url, q), [self.v_sin_bom.pk])
+        fila = self._ok(SELECTOR_VARIANTES_URL, q="MPX1")["results"][0]
+        self.assertEqual(fila["sku_produccion"], "MPX1-ROJ-G")
+
+    def test_q_ignora_sku_de_produccion_inactivo_sin_catalogo_o_de_otra_talla(self):
+        for url in (SELECTOR_VARIANTES_URL, VARIANTES_URL):
+            for q in ("MPX2", "MPX3", "MPX4"):
+                with self.subTest(url=url, q=q):
+                    self.assertEqual(self._buscar(url, q), [])
+
+    def test_q_con_varios_skus_de_produccion_basta_uno(self):
+        # ``sku_produccion`` publica uno solo; la búsqueda encuentra la variante por
+        # cualquiera de ellos y sin repetirla.
+        VarianteProductoProduccion.objects.create(
+            empresa=self.empresa_a, producto_base=self.p_activo, color=self.color,
+            talla=self.talla, sku="MPX5-ROJ-G", aplica_catalogo=True,
+        )
+        for url in (SELECTOR_VARIANTES_URL, VARIANTES_URL):
+            for q in ("MPX1", "MPX5", "-ROJ-G"):
+                with self.subTest(url=url, q=q):
+                    ids = self._buscar(url, q)
+                    self.assertIn(self.v_sin_bom.pk, ids)
+                    self.assertEqual(len(ids), len(set(ids)))
+
+    def test_q_por_codigo_proscai_y_nombre_de_variante_o_producto(self):
+        Producto.objects.filter(pk=self.p_otro.pk).update(cod_proscai="PX-77")
+        ProductoVariante.objects.filter(pk=self.v_sin_bom.pk).update(cod_proscai="VR-55", nombre="Tela cruda")
+        del_producto = sorted([self.v_con_bom.pk, self.v_bom_inactivo.pk, self.v_bom_ajeno.pk], reverse=True)
+        casos = {
+            "px-77": del_producto,              # código Proscai del producto
+            "Playera": del_producto,            # nombre del producto
+            "VR-55": [self.v_sin_bom.pk],       # código Proscai de la variante
+            "cruda": [self.v_sin_bom.pk],       # nombre de la variante
+            "PL001-ROJ-G": [self.v_con_bom.pk],  # SKU
+        }
+        for url in (SELECTOR_VARIANTES_URL, VARIANTES_URL):
+            for q, esperado in casos.items():
+                with self.subTest(url=url, q=q):
+                    self.assertEqual(self._buscar(url, q), esperado)
+
+    def test_q_no_cruza_empresas(self):
+        for url in (SELECTOR_VARIANTES_URL, VARIANTES_URL):
+            with self.subTest(url=url):
+                # El SKU de producción y el producto de A no abren nada a B.
+                self.assertEqual(self._buscar(url, "MPX1", self.user_b), [])
+                self.assertEqual(self._buscar(url, "algodón", self.user_b), [])
+                self.assertEqual(self._buscar(url, "Tela", self.user_b), [self.v_b.pk])
+                self.assertEqual(self._buscar(url, "MPX1", self.sin_empresa), [])
+                self.assertEqual(self._buscar(url, "MPX1", self.superuser), [self.v_sin_bom.pk])
+
+    def test_consultas_constantes_con_q(self):
+        # Con ``q``: ``count`` + página en ``selector/`` y una sola en el listado sin
+        # paginar, sin importar cuántas variantes coincidan.
+        client = APIClient()
+        client.force_authenticate(user=self.user_a)
+
+        def consultas():
+            with self.assertNumQueries(2):
+                self.assertEqual(client.get(SELECTOR_VARIANTES_URL, {"q": "ROJ"}).status_code, 200)
+            with self.assertNumQueries(1):
+                self.assertEqual(client.get(VARIANTES_URL, {"q": "ROJ"}).status_code, 200)
+
+        consultas()
+        ProductoVariante.objects.bulk_create([
+            ProductoVariante(
+                producto=self.p_otro, empresa=self.empresa_a, color=self.color, talla=self.talla,
+                sku=f"ROJ-MAS-{i}", precio_base="1.00",
+            )
+            for i in range(30)
+        ])
+        consultas()
 
 
 class SelectorProductosTests(CatalogoSelectorBase):
