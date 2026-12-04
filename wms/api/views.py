@@ -7,12 +7,10 @@ from django.utils.dateparse import parse_datetime
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import (
     OpenApiParameter,
-    PolymorphicProxySerializer,
     extend_schema,
     extend_schema_view,
-    inline_serializer,
 )
-from rest_framework import mixins, serializers, status
+from rest_framework import mixins, status
 from rest_framework.decorators import action
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.filters import OrderingFilter, SearchFilter
@@ -56,7 +54,7 @@ from wms.models import (
     TransferenciaDetalle,
 )
 from nucleo.kpis import entero_param, error_de_parametro
-from nucleo.listados import PaginacionOpcionalLimitOffset
+from nucleo.listados import PaginacionOpcionalLimitOffset, respuesta_listado_paginable
 from nucleo.permisos import (
     CODIGO_WMS_ENVIO_ALTA,
     CODIGO_WMS_PACKING_ALTA,
@@ -471,29 +469,6 @@ def _exigir_codigo(request, codigo):
         raise PermissionDenied(f"No tienes permiso para esta acción ({codigo}).")
 
 
-def _respuesta_listado(nombre, completa, ligera):
-    """Respuesta del listado para OpenAPI: filas completas o ligeras (``vista=lista``),
-    cada una como arreglo (sin ``limit``) o como página (con ``limit``)."""
-
-    def pagina(sufijo, fila):
-        return inline_serializer(f"{nombre}Pagina{sufijo}", {
-            "count": serializers.IntegerField(),
-            "next": serializers.URLField(allow_null=True),
-            "previous": serializers.URLField(allow_null=True),
-            "results": fila(many=True),
-        })
-
-    # ``many=False`` y sin discriminador: cada forma ya dice si es arreglo o página.
-    return PolymorphicProxySerializer(
-        component_name=f"{nombre}Listado",
-        serializers=[
-            completa(many=True), ligera(many=True), pagina("Completa", completa), pagina("Ligera", ligera),
-        ],
-        resource_type_field_name=None,
-        many=False,
-    )
-
-
 def _vista_lista(view):
     """``?vista=lista`` (filas ligeras, EC-986), sólo en el listado."""
     return view.action == "list" and view.request.query_params.get("vista") == "lista"
@@ -501,7 +476,7 @@ def _vista_lista(view):
 
 @extend_schema_view(list=extend_schema(
     parameters=[*packings_listado.PARAMETROS_OPENAPI],
-    responses=_respuesta_listado("Packings", PackingSerializer, PackingListSerializer),
+    responses=respuesta_listado_paginable("Packings", PackingSerializer, PackingListSerializer),
 ))
 class PackingViewSet(
     ExportacionArchivoMixin, _ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet,
@@ -666,7 +641,7 @@ class PackingViewSet(
 
 @extend_schema_view(list=extend_schema(
     parameters=[*despachos_listado.PARAMETROS_OPENAPI],
-    responses=_respuesta_listado("Despachos", DespachoSerializer, DespachoListSerializer),
+    responses=respuesta_listado_paginable("Despachos", DespachoSerializer, DespachoListSerializer),
 ))
 class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet):
     """EC-986: ``?limit=&offset=`` pagina (sin ``limit``, la lista completa como antes) y

@@ -49,7 +49,7 @@ from nucleo.kpis import error_de_parametro
 
 from compras.models import Recepcion
 from finanzas.models import FacturaProveedor
-from nucleo.listados import nombre_para_mostrar_usuario
+from nucleo.listados import ListadoPaginableMixin, nombre_para_mostrar_usuario
 from nucleo.models import SerieFolio
 from nucleo.permisos import CODIGOS_PRODUCCION_OB, CODIGOS_PRODUCCION_OP, LecturaPorCodigo, permisos_de_la_peticion
 from produccion.models import (
@@ -360,8 +360,8 @@ def _recalcular_proveedor_ob(ob_id):
         ob.save(update_fields=["proveedor"])
 
 
-class SalidaMaquilaViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.CreateModelMixin,
-                           GenericViewSet):
+class SalidaMaquilaViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin,
+                           mixins.CreateModelMixin, GenericViewSet):
     serializer_class = SalidaMaquilaSerializer
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
     codigos_lectura = {"list": CODIGOS_PRODUCCION_OP + CODIGOS_PRODUCCION_OB,
@@ -416,9 +416,14 @@ class SalidaMaquilaViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mix
             .order_by("-id").values("folio")[:1]
         )
         qs = self.get_queryset().annotate(recepcion_folio=Subquery(ultima))
-        return Response(
-            SalidaMaquilaListSerializer(qs, many=True, context=self.get_serializer_context()).data
-        )
+        contexto = self.get_serializer_context()
+        # ``?limit=&offset=`` opcional (EC-1025); sin ``limit``, el arreglo de siempre.
+        page = self.paginate_queryset(qs)
+        if page is not None:
+            return self.get_paginated_response(
+                SalidaMaquilaListSerializer(page, many=True, context=contexto).data
+            )
+        return Response(SalidaMaquilaListSerializer(qs, many=True, context=contexto).data)
 
     @transaction.atomic
     def perform_create(self, serializer):

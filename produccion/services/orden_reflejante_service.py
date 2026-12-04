@@ -188,8 +188,9 @@ class OrdenReflejanteService:
         ``retrieve()`` ya prefetcheó los renglones de la OR (numerador) y ya
         resolvió las tallas contratadas del pedido vía ``partialidad_de_orden``
         (denominador, mismo predicado que ``contratado_por_pedido``). El
-        LISTADO no pasa ninguno de los dos y sigue costando exactamente las 2
-        queries agrupadas de siempre.
+        LISTADO pasa ``cubierto_override``, sumado de los renglones que ya
+        prefetcheó (todos, como la query agrupada), y sólo paga la de lo
+        contratado (EC-1025).
         """
         ordenes = list(ordenes)
         if not ordenes:

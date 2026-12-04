@@ -500,8 +500,12 @@ class OrdenProduccionService:
 
         from produccion.api.serializers import OrdenProduccionSerializer
         # ``request``: el costo de maquila solo viaja con permiso de costos (#1135).
-        res_data = OrdenProduccionSerializer(op, context={"pedidos_con_cliente": True, "request": request}).data
-        res_data.pop("orden_produccion_detalle", None)
+        serializer = OrdenProduccionSerializer(op, context={"pedidos_con_cliente": True, "request": request})
+        # El onboarding no publica ``orden_produccion_detalle`` (lo resumen
+        # ``productos`` y ``consumos``): se quita antes de serializar, no
+        # después, para no pagar sus variantes y BOM anidados (EC-1025).
+        serializer.fields.pop("orden_produccion_detalle", None)
+        res_data = serializer.data
         res_data["op_info"] = op.folio_op
         res_data["productos"] = productos_list
         res_data["consumos"] = [

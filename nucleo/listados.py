@@ -4,6 +4,8 @@
 from django.core.exceptions import FieldDoesNotExist
 from django.db.models import CharField, F, Value
 from django.db.models.functions import Coalesce, Concat, NullIf, Trim
+from django_filters.rest_framework import DjangoFilterBackend
+from drf_spectacular.utils import PolymorphicProxySerializer, inline_serializer
 from rest_framework import serializers
 from rest_framework.exceptions import ValidationError
 from rest_framework.filters import OrderingFilter, SearchFilter
@@ -112,6 +114,63 @@ class OrdenamientoEstableFilter(OrderingFilter):
         if ordering and not any(campo.lstrip("-") in ("id", "pk") for campo in ordering):
             ordering = [*ordering, "-id" if ordering[0].startswith("-") else "id"]
         return ordering
+
+
+class PaginacionOpcionalDocumentada(PaginacionOpcionalLimitOffset):
+    """``PaginacionOpcionalLimitOffset`` con el schema real (EC-886): sin ``?limit=``
+    el arreglo plano de siempre; con él, ``{count, next, previous, results}``.
+    drf-spectacular documentaba sólo el sobre."""
+
+    def get_paginated_response_schema(self, schema):
+        return {
+            "oneOf": [schema, super().get_paginated_response_schema(schema)],
+            "description": "Arreglo plano sin ``limit``; sobre paginado con ``limit``.",
+        }
+
+
+def respuesta_listado_paginable(nombre, completa, ligera):
+    """Respuesta OpenAPI de un listado con filas completas o ligeras, cada una como
+    arreglo (sin ``limit``) o como página (con ``limit``). Componentes
+    ``{nombre}Listado`` y ``{nombre}Pagina{Completa,Ligera}`` (EC-986, EC-1025)."""
+
+    def pagina(sufijo, fila):
+        return inline_serializer(f"{nombre}Pagina{sufijo}", {
+            "count": serializers.IntegerField(),
+            "next": serializers.URLField(allow_null=True),
+            "previous": serializers.URLField(allow_null=True),
+            "results": fila(many=True),
+        })
+
+    # ``many=False`` y sin discriminador: cada forma ya dice si es arreglo o página.
+    return PolymorphicProxySerializer(
+        component_name=f"{nombre}Listado",
+        serializers=[
+            completa(many=True), ligera(many=True), pagina("Completa", completa), pagina("Ligera", ligera),
+        ],
+        resource_type_field_name=None,
+        many=False,
+    )
+
+
+class ListadoPaginableMixin:
+    # ``?limit=&offset=`` opcional en el listado (EC-1025): sin ``limit`` responde el
+    # arreglo plano de siempre, así que quien no pagina no nota nada; con él, una página
+    # ``{count, next, previous, results}`` (tope ``max_limit``). ``?ordering=`` desempata
+    # por ``id`` para que las páginas no repitan ni pierdan filas.
+    #
+    # Sólo para viewsets cuyo orden por defecto ya es estable (termina en ``id``): el
+    # arreglo sin ``limit`` conserva su orden.
+    #
+    # Comentario y no docstring: drf-spectacular toma el primer docstring del MRO como
+    # descripción de cada operación del viewset, y éste taparía el del viewset.
+
+    filter_backends = [DjangoFilterBackend, BusquedaSoloListadoFilter, OrdenamientoEstableFilter]
+
+    @property
+    def pagination_class(self):
+        # Sólo ``list``: las acciones que responden arreglos (``alta-catalogo``,
+        # ``onboarding``...) no paginan, y el OpenAPI no les publica ``limit``/``offset``.
+        return PaginacionOpcionalDocumentada if getattr(self, "action", None) == "list" else None
 
 
 class OrdenamientoNullsAlFinal(OrdenamientoEstableFilter):

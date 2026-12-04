@@ -29,7 +29,7 @@ from finanzas.services.pdf_fusion_service import fusionar_pdf_factura_proveedor
 from finanzas.services.factura_proveedor_montos import completar_linea, recalcular_encabezado
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import (
-    OpenApiParameter, PolymorphicProxySerializer, extend_schema, extend_schema_view,
+    OpenApiParameter, extend_schema, extend_schema_view,
 )
 from finanzas.services.syncfy.client import SyncfyClient
 from finanzas.services.syncfy.exceptions import SyncfyAPIException
@@ -143,10 +143,10 @@ from finanzas.scope import (
     resolver_sucursal_documento,
     sucursales_de_cxcs,
     sucursales_de_cxps,
-    sucursales_visibles,
 )
 from finanzas.utils.folios import generate_factura_folio, generate_poliza_folio
 from nucleo.kpis import entero_estricto, error_de_parametro, vacio
+from nucleo.listados import ListadoPaginableMixin, respuesta_listado_paginable
 from nucleo.models import Moneda, Sucursal
 
 PERMISO_CANCELAR_FACTURA = 'E-FIN-FACTURAS'
@@ -666,6 +666,13 @@ class FinanzasBaseSimpleViewSet(
     permission_classes = [IsAuthenticated, PermisoFinanzas]
 
 
+# Tokens cifrados de Open Banking (#850): ``TextoCifradoField`` los descifra al
+# cargar cada fila. Los listados que traen la cuenta por ``select_related`` solo
+# leen alias y moneda, así que los difieren: sin un descifrado Fernet por fila
+# (EC-1025). Ningún serializer los publica.
+_TOKENS_CUENTA_BANCARIA = ("cuenta_bancaria__token", "cuenta_bancaria__refresh_token")
+
+
 def _aplicar_filtros_fecha(qs, params, fecha_campo="fecha"):
     """``?fecha_inicio=``/``?fecha_fin=`` (alias ``fecha_desde``/``fecha_hasta``), ambas
     inclusive y opcionales. Una fecha mal formada o un rango invertido → 400 (EC-1016):
@@ -699,7 +706,7 @@ def _aplicar_ordering(qs, params, default):
         "Sin él (o vacío), solo activos; `false` trae solo las bajas. `true`/`false` (también `1`/`0`); "
         "otro valor → 400.")),
 ]))
-class ClienteViewSetContabilidad(FinanzasBaseViewSet):
+class ClienteViewSetContabilidad(ListadoPaginableMixin, FinanzasBaseViewSet):
     codigo_lectura_seccion = "R-CONTABILIDAD-CLIENTES"  # EC-746
     queryset = Cliente.objects.filter(activo=True)
     serializer_class = ClienteSerializer
@@ -739,7 +746,7 @@ ClienteViewSet = ClienteViewSetContabilidad
     _param_filtro_id("factura", "Factura de la cuenta."),
     _param_filtro_id("sucursal", "Sucursal de la factura (#1622)."),
 ]))
-class CuentaPorCobrarViewSet(FinanzasBaseViewSet):
+class CuentaPorCobrarViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
     filtros_id = ("cliente", "moneda", "factura", "sucursal")
     codigo_lectura_seccion = "R-CONTABILIDAD-CXC"  # EC-746
     serializer_class = CuentaPorCobrarSerializer
@@ -768,7 +775,6 @@ class CuentaPorCobrarViewSet(FinanzasBaseViewSet):
                 'cliente',
                 'factura',
                 'factura__moneda',
-                'factura__cliente',
                 'factura__sucursal',
             )
         )
@@ -777,7 +783,20 @@ class CuentaPorCobrarViewSet(FinanzasBaseViewSet):
             return CuentaPorCobrar.objects.none()
         if self.action == 'retrieve':
             # EC-971: ``cancelado_por_nombre`` de la factura anidada.
-            qs = qs.select_related('factura__cancelado_por')
+            # EC-1025: la factura anidada (``FacturaSerializer``) lee su pedido
+            # (``correo_facturas``) y cada renglón su producto o servicio y su
+            # talla: en bloque, como el detalle de ``facturas/`` (EC-904). Antes
+            # cada renglón costaba ~3 consultas.
+            # ``factura__cliente``: ``cliente_nombre`` de la factura anidada; el listado no
+            # lo lee (EC-1025).
+            qs = qs.select_related('factura__cancelado_por', 'factura__pedido', 'factura__cliente').prefetch_related(
+                Prefetch(
+                    'factura__factura_detalles',
+                    queryset=FacturaDetalle.objects.select_related(
+                        'producto', 'pedido_servicio_extra', 'pedido_detalle_talla__talla',
+                    ),
+                )
+            )
         if self.action == 'list':
             # EC-1014: vendedor con la regla de ``facturas/``; el cliente es el de la
             # factura porque ``CxC.cliente`` se puede editar.
@@ -825,7 +844,7 @@ class CuentaPorCobrarViewSet(FinanzasBaseViewSet):
         return qs
 
 
-class FacturaViewSet(FinanzasBaseViewSet):
+class FacturaViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
     filtros_id = ("cliente", "moneda", "pedido")
     # EC-746. Incluye ``desglose``, que trae la cobranza (CxC) y las notas de crédito
     # de la factura: son su seguimiento, no la sección de CxC.
@@ -876,6 +895,13 @@ class FacturaViewSet(FinanzasBaseViewSet):
                     ),
                 )
             )
+        if self.action == 'desglose':
+            # EC-1025: emisor (empresa, sucursal) y catálogos SAT del receptor
+            # (``datos_fiscales``) en la misma consulta; antes, uno por uno.
+            qs = qs.select_related(
+                'empresa', 'sucursal',
+                'cliente__sat_regimen_fiscal', 'cliente__sat_uso_cfdi', 'pedido__cliente_regimen_fiscal',
+            )
         if self._es_listado():
             # Piezas y precio por subconsulta, no uniendo renglones: el filtro
             # ``saldo_pendiente`` ya une con CxC y multiplicaría las sumas.
@@ -922,7 +948,11 @@ class FacturaViewSet(FinanzasBaseViewSet):
         if _bool_param(saldo_pendiente, "saldo_pendiente"):
             # Una CxC cancelada conserva su saldo: no es pendiente (#734, como en CxC #591).
             vivas = [e for e in CuentaPorCobrar.EstatusCxC.values if e != CuentaPorCobrar.EstatusCxC.CANCELADA]
-            qs = qs.filter(cuentas_por_cobrar__saldo__gt=0, cuentas_por_cobrar__estatus__in=vivas).distinct()
+            # ``Exists`` en vez de JOIN + ``distinct()`` (EC-1025): mismas facturas, sin
+            # que Postgres deduplique cada fila con todas sus columnas y anotaciones.
+            qs = qs.filter(Exists(CuentaPorCobrar.objects.filter(
+                factura_id=OuterRef('pk'), saldo__gt=0, estatus__in=vivas,
+            )))
         qs = _aplicar_filtros_fecha(qs, qp, fecha_campo="fecha_emision")
         qs = _aplicar_ordering(qs, qp, ["-fecha_emision", "-id"])
         return qs
@@ -1660,14 +1690,10 @@ class LecturaConDatosPdfMixin:
         _param_filtro_id("cuenta_contable", (
             "Pólizas con al menos una línea en esa cuenta contable (#1614); cada póliza sale una vez.")),
     ],
-    responses=PolymorphicProxySerializer(
-        component_name="PolizasListado",
-        serializers=[PolizaLecturaSerializer(many=True), PolizaLigeraSerializer(many=True)],
-        resource_type_field_name=None,
-        many=False,
-    ),
+    # Todas las filas completas o todas ligeras; arreglo sin ``limit``, página con él (EC-1025).
+    responses=respuesta_listado_paginable("Polizas", PolizaLecturaSerializer, PolizaLigeraSerializer),
 ))
-class PolizaViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
+class PolizaViewSet(ListadoPaginableMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
     filtros_id = ("sucursal", "centro_costo", "origen_id", "cuenta_contable")
     queryset = Poliza.objects.all()
     serializer_class = PolizaSerializer
@@ -1891,15 +1917,12 @@ def _vacio_como_nulo(value):
         _param_folio("Contiene, en el folio de la factura."),
         *_params_fecha("fecha_emision"),
     ],
-    # Todas las filas completas o todas ligeras, como los listados de WMS.
-    responses=PolymorphicProxySerializer(
-        component_name="FacturasProveedorListado",
-        serializers=[FacturaProveedorLecturaSerializer(many=True), FacturaProveedorLigeraSerializer(many=True)],
-        resource_type_field_name=None,
-        many=False,
-    ),
+    # Todas las filas completas o todas ligeras, como los listados de WMS; arreglo sin
+    # ``limit``, página con él (EC-1025).
+    responses=respuesta_listado_paginable(
+        "FacturasProveedor", FacturaProveedorLecturaSerializer, FacturaProveedorLigeraSerializer),
 ))
-class FacturaProveedorViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
+class FacturaProveedorViewSet(ListadoPaginableMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
     filtros_id = ("proveedor", "moneda", "oc", "recepcion", "salida_maquila")
     queryset = FacturaProveedor.objects.all()
     serializer_class = FacturaProveedorSerializer
@@ -1944,7 +1967,9 @@ class FacturaProveedorViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
                 .values("factura_proveedor")
             )
             qs = qs.annotate(num_partidas=Coalesce(Subquery(partidas.annotate(n=Count("pk")).values("n")), 0))
-        else:
+        elif self.action != "pdf_fusionado":
+            # ``pdf-fusionado`` consulta sus partidas con su propio orden: el prefetch
+            # era una consulta de más (EC-1025).
             # EC-904: al leer, el producto de cada línea en la misma consulta de las líneas.
             qs = qs.prefetch_related(
                 Prefetch(
@@ -2359,7 +2384,7 @@ class CuentaBancariaViewSet(FinanzasBaseViewSet):
         _param_filtro_id("sucursal", "Sucursal de la factura de proveedor (#1622)."),
     ]),
 )
-class CuentaPorPagarViewSet(FinanzasBaseViewSet):
+class CuentaPorPagarViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
     filtros_id = ("proveedor", "moneda", "factura_proveedor", "sucursal")
     queryset = CuentaPorPagar.objects.all()
     serializer_class = CuentaPorPagarSerializer
@@ -2585,7 +2610,7 @@ def _validar_transicion_estatus_cobro_pago(Estatus, anterior, nuevo, documento):
 
 @extend_schema_view(destroy=_DESTROY_CON_MOTIVO)  # #1399
 @extend_schema_view(create=extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY]))  # EC-1031
-class CobroViewSet(AltaIdempotenteMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
+class CobroViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
     idempotencia_endpoint = "finanzas.cobros"
     idempotencia_documento = "cobro"
     filtros_id = ("cliente", "cuenta_bancaria", "sucursal", "moneda", "factura", "cuenta_por_cobrar")
@@ -2617,7 +2642,8 @@ class CobroViewSet(AltaIdempotenteMixin, LecturaConDatosPdfMixin, FinanzasBaseVi
             # EC-874: y la sucursal (``sucursal_nombre``/``sucursal_codigo``).
             # EC-971: ``cancelado_por`` para ``cancelado_por_nombre``.
             # #1552: ``moneda`` para ``moneda_codigo``.
-            qs = qs.select_related("cliente", "cuenta_bancaria__moneda", "moneda", "sucursal", "cancelado_por").prefetch_related(
+            qs = qs.select_related("cliente", "cuenta_bancaria__moneda", "moneda", "sucursal", "cancelado_por").defer(
+                *_TOKENS_CUENTA_BANCARIA).prefetch_related(
                 Prefetch("cobro_detalles", queryset=CobroDetalle.objects.select_related("cxc__factura"))
             )
         qp = self.request.query_params
@@ -2888,7 +2914,7 @@ class CobroViewSet(AltaIdempotenteMixin, LecturaConDatosPdfMixin, FinanzasBaseVi
 
 
 @extend_schema_view(destroy=_DESTROY_CON_MOTIVO, create=extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY]))  # #1399, EC-1031
-class PagoViewSet(AltaIdempotenteMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
+class PagoViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
     idempotencia_endpoint = "finanzas.pagos"
     idempotencia_documento = "pago"
     filtros_id = ("proveedor", "cuenta_bancaria")
@@ -2918,8 +2944,12 @@ class PagoViewSet(AltaIdempotenteMixin, LecturaConDatosPdfMixin, FinanzasBaseVie
             # listado. Sólo al leer, como en ``CobroViewSet``.
             # EC-874: y la sucursal (``sucursal_nombre``/``sucursal_codigo``).
             # EC-971: ``cancelado_por`` para ``cancelado_por_nombre``.
-            qs = qs.select_related("proveedor", "cuenta_bancaria__moneda", "sucursal", "cancelado_por").prefetch_related(
-                Prefetch("pago_detalles", queryset=PagoDetalle.objects.select_related("cxp__factura_proveedor"))
+            qs = qs.select_related("proveedor", "cuenta_bancaria__moneda", "sucursal", "cancelado_por").defer(
+                *_TOKENS_CUENTA_BANCARIA).prefetch_related(
+                # Sin el PDF adjunto de la factura de proveedor (hasta 10 MB por
+                # línea): la línea sólo publica su folio (EC-1025), igual que CxP.
+                Prefetch("pago_detalles", queryset=PagoDetalle.objects.select_related(
+                    "cxp__factura_proveedor").defer("cxp__factura_proveedor__pdf_adjunto"))
             )
         proveedor = self.id_filtro("proveedor")
         metodo_pago = (qp.get("metodo_pago") or "").strip()
@@ -3022,7 +3052,7 @@ class PagoViewSet(AltaIdempotenteMixin, LecturaConDatosPdfMixin, FinanzasBaseVie
 
 
 @extend_schema_view(destroy=_DESTROY_CON_MOTIVO)  # #1399
-class MovimientoBancarioViewSet(FinanzasBaseViewSet):
+class MovimientoBancarioViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
     filtros_id = ("cuenta_bancaria", "cobro", "pago")
     queryset = MovimientoBancario.objects.all()
     serializer_class = MovimientoBancarioSerializer
@@ -3035,7 +3065,8 @@ class MovimientoBancarioViewSet(FinanzasBaseViewSet):
         if empresa is None:
             return MovimientoBancario.objects.none()
         # EC-971: ``cancelado_por`` para ``cancelado_por_nombre``, sin consulta por fila.
-        qs = qs.filter(cuenta_bancaria__empresa=empresa).select_related("cuenta_bancaria", "cancelado_por")
+        qs = qs.filter(cuenta_bancaria__empresa=empresa).select_related("cuenta_bancaria", "cancelado_por").defer(
+            *_TOKENS_CUENTA_BANCARIA)
         cuenta_bancaria = self.id_filtro("cuenta_bancaria")
         tipo_movimiento = (qp.get("tipo_movimiento") or "").strip()
         estatus = _estatus_param(qp, MovimientoBancario)
@@ -3115,7 +3146,7 @@ class MovimientoBancarioViewSet(FinanzasBaseViewSet):
         return Response(MovimientoBancarioSerializer(mb).data)
 
 
-class ConciliacionBancariaViewSet(FinanzasBaseViewSet):
+class ConciliacionBancariaViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
     filtros_id = ("cuenta_bancaria",)
     queryset = ConciliacionBancaria.objects.all()
     serializer_class = ConciliacionBancariaSerializer
@@ -3139,7 +3170,7 @@ class ConciliacionBancariaViewSet(FinanzasBaseViewSet):
         # ``cuenta_bancaria_alias``, sin consulta por fila.
         qs = ConciliacionBancaria.objects.filter(cuenta_bancaria__empresa=empresa).select_related(
             "cuenta_bancaria", "cancelado_por"
-        )
+        ).defer(*_TOKENS_CUENTA_BANCARIA)
         cuenta_bancaria = self.id_filtro("cuenta_bancaria")
         estatus = _estatus_param(qp, ConciliacionBancaria)
         if cuenta_bancaria:
@@ -3282,7 +3313,7 @@ class TimbradoNotaCreditoFallido(ValidationError):
         self.detail["nota_credito"] = {"id": nota.pk, "estatus": nota.estatus}
 
 
-class NotaCreditoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
+class NotaCreditoViewSet(ListadoPaginableMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
     filtros_id = ("cliente", "factura")
     queryset = NotaCredito.objects.all()
     serializer_class = NotaCreditoSerializer
@@ -3569,9 +3600,10 @@ class AlertaMoraViewSet(FinanzasBaseReadOnlyViewSet):
         if not empresa:
             return qs.none()
         qs = qs.filter(empresa=empresa)
-        ids = sucursales_visibles(user)
-        if ids is not None:  # las de CxP siguen por empresa (#753)
-            qs = qs.filter(Q(cuenta_por_cobrar__isnull=True) | Q(cuenta_por_cobrar__factura__sucursal__in=ids))
+        # Las de CxC, por la sucursal de su factura; las de CxP siguen por empresa (#753).
+        qs = por_sucursal(
+            qs, user, "cuenta_por_cobrar__factura__sucursal_id", ademas=Q(cuenta_por_cobrar__isnull=True),
+        )
         qp = self.request.query_params
         tipo_cuenta = (qp.get("tipo_cuenta") or "").strip()
         nivel = (qp.get("nivel") or "").strip()

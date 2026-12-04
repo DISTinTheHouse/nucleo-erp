@@ -20,12 +20,14 @@ def _quantize(v):
     return (Decimal("0") if v is None else Decimal(str(v))).quantize(Decimal("0.01"))
 
 
-def _de_la_empresa(qs, empresa, *campos):
+def _de_la_empresa(qs, empresa, *campos, q=None):
     """``qs`` acotado a ``empresa`` por cualquiera de ``campos`` (por omisión
-    ``empresa``); sin empresa, ``qs.none()``: nunca el de todas las empresas (EC-849).
-    Toda consulta del dashboard pasa por aquí."""
+    ``empresa``), o por ``q(empresa)`` si se da; sin empresa, ``qs.none()``: nunca el
+    de todas las empresas (EC-849). Toda consulta del dashboard pasa por aquí."""
     if not empresa:
         return qs.none()
+    if q is not None:
+        return qs.filter(q(empresa))
     campos = campos or ("empresa",)
     condicion = Q()
     for campo in campos:
@@ -61,7 +63,13 @@ class DashboardFinancieroService:
         cxc_qs = CuentaPorCobrar.objects.exclude(
             estatus__in=[CuentaPorCobrar.EstatusCxC.CANCELADA]
         )
-        cxc_qs = _de_la_empresa(cxc_qs, empresa, "empresa", "factura__empresa")
+        # La regla de la lista de CxC (``q_de_la_empresa``, EC-846): la CxC es de su
+        # empresa; la de su factura solo cuenta si la CxC no tiene (datos antiguos). Antes
+        # el ``OR`` con ``factura__empresa`` contaba también CxC de otra empresa cuya
+        # factura era de esta (montos y cliente ajenos en ``top_clientes``) y, al poner
+        # una condición en cada tabla, obligaba a recorrer las CxC de todas las empresas
+        # en vez de usar el índice de ``empresa`` (EC-1025).
+        cxc_qs = _de_la_empresa(cxc_qs, empresa, q=CuentaPorCobrar.q_de_la_empresa)
         if moneda_id:
             cxc_qs = cxc_qs.filter(factura__moneda_id=moneda_id)
 

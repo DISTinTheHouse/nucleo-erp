@@ -9,6 +9,7 @@ from django.db.models import Exists, OuterRef, Q
 from rest_framework.exceptions import ValidationError
 
 from finanzas.exceptions import ErrorDeNegocio
+from nucleo.scope import sucursales_permitidas_q
 
 
 def sucursales_visibles(user):
@@ -20,10 +21,20 @@ def sucursales_visibles(user):
     return user.sucursales_permitidas()
 
 
-def por_sucursal(qs, user, campo):
-    """Filtra ``qs`` por ``campo``, la ruta a la sucursal (``"sucursal"``, ``"factura__sucursal"``, ``"pk"``)."""
-    ids = sucursales_visibles(user)
-    return qs if ids is None else qs.filter(**{f"{campo}__in": ids})
+def por_sucursal(qs, user, campo, *, ademas=None):
+    """Filtra ``qs`` por ``campo``, la ruta a la sucursal (``"sucursal"``, ``"factura__sucursal"``, ``"pk"``).
+
+    Mismo conjunto que ``sucursales_visibles``, pero como subconsulta dentro de la
+    consulta de ``qs`` (``sucursales_permitidas_q``): sin el viaje aparte a la BD en
+    cada petición de quien no es superusuario ni admin de empresa (EC-1025).
+    ``ademas``: ``Q`` de las filas que se ven sin importar la sucursal (las alertas de
+    CxP, que siguen por empresa)."""
+    if not getattr(user, "is_authenticated", False):
+        return qs.none()  # p. ej. al generar el schema OpenAPI (#890)
+    if user.is_superuser or getattr(user, "is_admin_empresa", False):
+        return qs
+    visible = sucursales_permitidas_q(user, campo=campo)
+    return qs.filter(visible if ademas is None else visible | ademas)
 
 
 def cobros_por_sucursal(qs, user):
@@ -32,8 +43,15 @@ def cobros_por_sucursal(qs, user):
 
     EC-874: un Borrador sin líneas no tiene sucursal (``null``): lo ve toda la empresa.
     Uno con líneas y sin sucursal (no debería existir) no.
+
+    Las sucursales del usuario van como subconsulta (``sucursales_permitidas_q``), como
+    en ``por_sucursal``: sin el viaje aparte a la BD en cada petición (EC-1025).
     """
-    return cobros_de_sucursales(qs, sucursales_visibles(user))
+    if not getattr(user, "is_authenticated", False):
+        return cobros_de_sucursales(qs, [])  # p. ej. al generar el schema OpenAPI (#890)
+    if user.is_superuser or getattr(user, "is_admin_empresa", False):
+        return qs
+    return _cobros_en_sucursales(qs, lambda campo: sucursales_permitidas_q(user, campo=campo))
 
 
 def cobros_de_sucursales(qs, ids):
@@ -41,12 +59,18 @@ def cobros_de_sucursales(qs, ids):
     acotar), para quien ya los tiene y no quiere consultarlos otra vez."""
     if ids is None:
         return qs
+    return _cobros_en_sucursales(qs, lambda campo: Q(**{f"{campo}__in": ids}))
+
+
+def _cobros_en_sucursales(qs, en_sucursales):
+    """La regla de ``cobros_por_sucursal``; ``en_sucursales(campo)`` es el ``Q`` de
+    «``campo`` es una de las sucursales visibles»."""
     from finanzas.models import CobroDetalle
 
     lineas = CobroDetalle.objects.filter(cobro=OuterRef("pk"))
-    ajenas = lineas.exclude(cxc__factura__sucursal_id__in=ids)
+    ajenas = lineas.exclude(en_sucursales("cxc__factura__sucursal_id"))
     return qs.filter(
-        Q(sucursal_id__in=ids) | (Q(sucursal__isnull=True) & ~Exists(lineas))
+        en_sucursales("sucursal_id") | (Q(sucursal__isnull=True) & ~Exists(lineas))
     ).exclude(Exists(ajenas))
 
 

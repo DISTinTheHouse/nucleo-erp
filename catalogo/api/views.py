@@ -19,7 +19,7 @@ from nucleo.kpis import error_de_parametro, vacio
 from nucleo.listados import (
     OrdenamientoEstableFilter,
     OrdenamientoNullsAlFinal,
-    PaginacionOpcionalLimitOffset,
+    PaginacionOpcionalDocumentada,
     booleano_param,
     filtrar_rango,
 )
@@ -110,17 +110,10 @@ def _alcance_empresa(qs, user):
     return qs.none()
 
 
-class PaginacionOpcionalCatalogo(PaginacionOpcionalLimitOffset):
-    """``PaginacionOpcionalLimitOffset`` con el schema real de ``producto/`` y
-    ``producto-variante/`` (EC-886): sin ``?limit=`` regresan el arreglo plano de
-    siempre; con él, ``{count, next, previous, results}``. drf-spectacular
-    documentaba sólo el sobre."""
-
-    def get_paginated_response_schema(self, schema):
-        return {
-            "oneOf": [schema, super().get_paginated_response_schema(schema)],
-            "description": "Arreglo plano sin ``limit``; sobre paginado con ``limit``.",
-        }
+class PaginacionOpcionalCatalogo(PaginacionOpcionalDocumentada):
+    """``PaginacionOpcionalDocumentada`` de ``producto/`` y ``producto-variante/``
+    (EC-886): sin ``?limit=`` regresan el arreglo plano de siempre; con él,
+    ``{count, next, previous, results}``, y así lo documenta el OpenAPI."""
 
 
 def _ids_filtro(request, nombre):
