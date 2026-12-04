@@ -12,7 +12,7 @@ import hashlib
 import json
 import uuid
 
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
 from django.shortcuts import get_object_or_404
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter
@@ -23,6 +23,11 @@ from rest_framework.response import Response
 from finanzas.models import ClaveIdempotencia
 
 ENCABEZADO = "Idempotency-Key"
+
+# Cuánto espera la reserva a otra petición en curso con la misma clave. Pasado ese
+# tiempo Postgres levanta 55P03 y ``ConcurrencyConflictsAs409Mixin`` responde un 409
+# reintentable. Sólo rige para el INSERT de la reserva: el resto del alta no cambia.
+LOCK_TIMEOUT_RESERVA_MS = 5000
 CAMPO_ERROR = "idempotency_key"
 
 MENSAJE_FORMATO = "El encabezado Idempotency-Key debe ser un UUID válido."
@@ -96,12 +101,22 @@ class AltaIdempotenteMixin:
     Dos peticiones simultáneas con la misma clave: el ``INSERT`` de la segunda choca
     con la restricción única y Postgres la hace esperar hasta que la primera termine;
     si la primera confirmó, la segunda recibe ``IntegrityError`` y repite la respuesta;
-    si revirtió, la segunda reserva y crea.
+    si revirtió, la segunda reserva y crea. La espera dura a lo más
+    ``LOCK_TIMEOUT_RESERVA_MS``; después, 409 reintentable.
 
     La clave es por empresa activa, usuario y ``idempotencia_endpoint``.
     """
 
     idempotencia_endpoint = None
+    lock_timeout_reserva_ms = LOCK_TIMEOUT_RESERVA_MS
+
+    @staticmethod
+    def _limitar_espera(valor):
+        """``SET LOCAL``: dura hasta el fin de la transacción (o del savepoint, si se
+        revierte), así que pasa bien por el Transaction pooler."""
+        if connection.vendor == "postgresql":
+            with connection.cursor() as cursor:
+                cursor.execute(f"SET LOCAL lock_timeout = {valor}")
 
     def visibles_para_repetir(self):
         """Documentos que el usuario ve en ``retrieve``, sin los filtros del listado."""
@@ -124,8 +139,11 @@ class AltaIdempotenteMixin:
         with transaction.atomic():
             try:
                 with transaction.atomic():
+                    self._limitar_espera(f"'{int(self.lock_timeout_reserva_ms)}ms'")
                     registro = ClaveIdempotencia.objects.create(huella=huella, **filtro)
+                    self._limitar_espera("DEFAULT")
             except IntegrityError:
+                # El ROLLBACK TO SAVEPOINT ya devolvió ``lock_timeout`` a su valor.
                 return self._repetir_alta(ClaveIdempotencia.objects.get(**filtro), huella)
             response = super().create(request, *args, **kwargs)
             registro.objeto_id = response.data["id"]

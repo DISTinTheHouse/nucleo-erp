@@ -8,6 +8,7 @@ producción en solo lectura o dentro de una transacción con rollback (ver
 
 import importlib
 import inspect
+import threading
 import time
 import uuid
 from datetime import date, timedelta
@@ -19,10 +20,10 @@ from unittest.mock import MagicMock, patch
 from django.apps import apps as django_apps
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import IntegrityError, OperationalError, connection, transaction
+from django.db import IntegrityError, OperationalError, connection, connections, transaction
 from django.db.models import ProtectedError
 from django.db.models.signals import post_delete
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from drf_spectacular.generators import SchemaGenerator
@@ -16104,3 +16105,112 @@ class IdempotencyKeyAltasEC1031Tests(FinanzasBase):
                 permitidos = resp["Access-Control-Allow-Headers"].split(", ")
                 self.assertIn("idempotency-key", permitidos)
                 self.assertIn("authorization", permitidos)  # los de siempre siguen
+
+
+class IdempotencyKeyConcurrenciaEC1031Tests(TransactionTestCase):
+    """EC-1031 con dos conexiones a Postgres (un hilo cada una): dos ``POST cobros/``
+    con la misma ``Idempotency-Key``. El hilo ``A`` se detiene dentro de su alta, con
+    la reserva de la clave hecha y sin confirmar; ``B`` arranca entonces y su reserva
+    choca con la de ``A`` en el índice único.
+
+    Todas las esperas tienen tope (``ESPERA``) y ``A`` se suelta siempre en ``finally``:
+    la prueba no puede colgar la suite."""
+
+    # Como las clases de concurrencia de ``compras``: TransactionTestCase vacía las
+    # tablas al terminar; ``serialized_rollback`` repone el contenido inicial para que
+    # ``--keepdb`` y las clases siguientes no encuentren la base vacía.
+    serialized_rollback = True
+    ESPERA = 10
+    PAUSA = 0.6
+
+    def setUp(self):
+        super().setUp()
+        moneda = Moneda.objects.create(codigo_iso="MXN", nombre="Peso")
+        self.empresa = Empresa.objects.create(codigo="idem", razon_social="Idem SA")
+        sucursal = Sucursal.objects.create(empresa=self.empresa, codigo="MTY", nombre="MTY")
+        self.cliente = Cliente.objects.create(empresa=self.empresa, nombre="Cliente idem", correo="c@idem.test")
+        self.usuario = Usuario.objects.create(
+            username="idem@idem.test", email="idem@idem.test", empresa=self.empresa,
+            sucursal_default=sucursal, is_admin_empresa=True,
+        )
+        banco = Banco.objects.create(empresa=self.empresa, nombre="Banco idem")
+        self.cuenta = CuentaBancaria.objects.create(empresa=self.empresa, banco=banco, moneda=moneda, alias="Operativa")
+        self.body = {"cliente": self.cliente.pk, "cuenta_bancaria": self.cuenta.pk, "total_cobrado": "10.00",
+                     "estatus": Cobro.Estatus.BORRADOR}
+        self.clave = str(uuid.uuid4())
+
+    def _fixture_teardown(self):
+        super()._fixture_teardown()
+        for alias in self._databases_names(include_mirrors=False):
+            contenido = getattr(connections[alias], "_test_serialized_contents", None)
+            if contenido:
+                connections[alias].creation.deserialize_db_from_string(contenido)
+
+    def _en_hilo(self, nombre, resultados):
+        def correr():
+            try:
+                api = APIClient()
+                api.force_authenticate(self.usuario)
+                resultados[f"{nombre}_inicio"] = time.perf_counter()
+                resultados[nombre] = api.post(COBROS_URL, self.body, format="json",
+                                              headers={"Idempotency-Key": self.clave})
+                resultados[f"{nombre}_fin"] = time.perf_counter()
+            finally:
+                connection.close()
+        hilo = threading.Thread(target=correr, name=nombre, daemon=True)
+        hilo.start()
+        return hilo
+
+    def _detener_a(self, dentro, soltar, momentos, *, revertir=False):
+        """Envuelve ``perform_create``: en el hilo ``A``, ya creado el cobro (y la
+        reserva hecha), avisa con ``dentro`` y espera ``soltar``; anota ``liberado``
+        antes de salir, todavía dentro de su transacción. Con ``revertir`` falla
+        después, y toda la transacción de ``A`` (reserva incluida) se revierte."""
+        original = CobroViewSet.perform_create
+
+        def envuelto(viewset, serializer):
+            original(viewset, serializer)
+            if threading.current_thread().name == "A":
+                dentro.set()
+                soltar.wait(self.ESPERA)
+                momentos["liberado"] = time.perf_counter()
+                if revertir:
+                    raise DRFValidationError({"detalle": "Falla simulada."})
+
+        return patch.object(CobroViewSet, "perform_create", envuelto)
+
+    def _correr_carrera(self, *, revertir=False, soltar_tras_b=False):
+        dentro, soltar, momentos, resultados = threading.Event(), threading.Event(), {}, {}
+        with self._detener_a(dentro, soltar, momentos, revertir=revertir):
+            a = self._en_hilo("A", resultados)
+            b = None
+            try:
+                self.assertTrue(dentro.wait(self.ESPERA), "A no llegó a su alta.")
+                b = self._en_hilo("B", resultados)
+                if soltar_tras_b:
+                    b.join(self.ESPERA)
+                else:
+                    time.sleep(self.PAUSA)  # B ya está esperando en la reserva
+            finally:
+                soltar.set()
+                a.join(self.ESPERA)
+                if b is not None:
+                    b.join(self.ESPERA)
+        self.assertFalse(a.is_alive() or (b is not None and b.is_alive()), "Un hilo no terminó.")
+        return resultados, momentos
+
+    def test_la_espera_por_la_reserva_tiene_tope_y_responde_409_reintentable(self):
+        with patch.object(CobroViewSet, "lock_timeout_reserva_ms", 300):
+            resultados, momentos = self._correr_carrera(soltar_tras_b=True)
+
+        a, b = resultados["A"], resultados["B"]
+        self.assertEqual((a.status_code, b.status_code), (201, 409), (a.content, b.content))
+        self.assertEqual(b.json(), [CONCURRENT_OPERATION_MESSAGE])
+        # B se rindió sin esperar a que A terminara.
+        self.assertLess(resultados["B_fin"], momentos["liberado"])
+        self.assertEqual(Cobro.objects.filter(empresa=self.empresa).count(), 1)
+        # El reintento de B, ya confirmado A, repite su respuesta.
+        api = APIClient()
+        api.force_authenticate(self.usuario)
+        otra = api.post(COBROS_URL, self.body, format="json", headers={"Idempotency-Key": self.clave})
+        self.assertEqual((otra.status_code, otra.json()), (201, a.json()))
