@@ -1794,16 +1794,16 @@ class OrdenReflejanteListShapeTests(TestCase):
             self.assertEqual(fila["sucursal_nombre"], "Monterrey")
 
     #: 1 query de órdenes (con los ``select_related`` en el JOIN) + 1 del
-    #: ``Prefetch`` de ``detalles`` + las 2 agrupadas de la cobertura
-    #: (``cobertura_por_orden``: suma por ``orden_r_id`` y contratado por
-    #: pedido). No incluye las 2-3 queries de auth/sesión del request, que se
+    #: ``Prefetch`` de ``detalles`` + 1 agrupada de la cobertura (lo contratado
+    #: por pedido; lo cubierto sale de los ``detalles`` ya precargados desde
+    #: EC-1025). No incluye las 2-3 queries de auth/sesión del request, que se
     #: aíslan usando ``CaptureQueriesContext`` sólo sobre el GET ya autenticado.
     #:
-    #: Era 2 antes de exponer la cobertura en el listado. Las 2 nuevas son
-    #: CONSTANTES —no crecen con el nº de órdenes ni de renglones, que es lo que
-    #: sigue aseverando ``test_list_sin_n_mas_1_constante`` comparando 3 contra
-    #: 12 órdenes— y son el mismo costo que ya paga el listado de Bordado.
-    QUERIES_LIST = 4
+    #: Era 2 antes de exponer la cobertura en el listado y 4 con sus dos
+    #: agrupadas. La que queda es CONSTANTE —no crece con el nº de órdenes ni de
+    #: renglones, que es lo que sigue aseverando ``test_list_sin_n_mas_1_constante``
+    #: comparando 3 contra 12 órdenes—, el mismo costo que el listado de Bordado.
+    QUERIES_LIST = 3
 
     def test_list_sin_n_mas_1_constante(self):
         """El N+1 del serializer queda cortado: el nº de queries no crece con
@@ -1839,10 +1839,11 @@ class OrdenReflejanteListShapeTests(TestCase):
         self.assertEqual(queries_con_3, queries_con_12)
         # Y además fija el número exacto. Con ``force_authenticate`` no hay
         # queries de auth, así que el total es el del ORM del list: 1 de
-        # órdenes + 1 del ``Prefetch`` de ``detalles``. Se asevera directo (no
-        # restando un "overhead" derivado de la propia medición) para que una
-        # query constante de más —un ``.count()`` colado, un prefetch sin
-        # batch— haga fallar el test en vez de absorberse.
+        # órdenes + 1 del ``Prefetch`` de ``detalles`` + 1 de lo contratado.
+        # Se asevera directo (no restando un "overhead" derivado de la propia
+        # medición) para que una query constante de más —un ``.count()``
+        # colado, un prefetch sin batch— haga fallar el test en vez de
+        # absorberse.
         self.assertEqual(queries_con_3, self.QUERIES_LIST)
         self.assertEqual(queries_con_12, self.QUERIES_LIST)
 
