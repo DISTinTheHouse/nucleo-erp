@@ -15,6 +15,7 @@ from datetime import timedelta
 from pathlib import Path
 from decouple import config
 import dj_database_url
+from corsheaders.defaults import default_headers
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -385,6 +386,9 @@ CORS_URLS_REGEX = r'^/api/.*$'
 # Las descargas de la API mandan el nombre del archivo en Content-Disposition;
 # sin exponerlo, el navegador se lo oculta al front, que vive en otro origen (EC-824).
 CORS_EXPOSE_HEADERS = ["Content-Disposition"]
+# Las altas de cobros y pagos aceptan ``Idempotency-Key`` (EC-1031); sin listarlo, el
+# preflight del navegador lo rechaza porque no está entre los encabezados por omisión.
+CORS_ALLOW_HEADERS = (*default_headers, "idempotency-key")
 
 # Mismos orígenes. Las páginas del propio backend (admin, Core, Swagger) son
 # same-origin y Django las acepta sin listarlas.

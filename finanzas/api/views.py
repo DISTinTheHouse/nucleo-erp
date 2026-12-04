@@ -19,6 +19,7 @@ from rest_framework.fields import get_error_detail
 from rest_framework.parsers import MultiPartParser
 from rest_framework.response import Response
 from rest_framework.permissions import SAFE_METHODS, BasePermission, IsAuthenticated
+from finanzas.api.idempotencia import AltaIdempotenteMixin, PARAMETRO_IDEMPOTENCY_KEY
 from finanzas.api.permisos import permisos_de_la_peticion
 from finanzas.services import cancelacion_auditoria as canc
 from finanzas.services.facturama.acceso import empresa_usa_facturama, puede_consultar_cfdis, puede_usar_facturama
@@ -2445,7 +2446,10 @@ def _validar_transicion_estatus_cobro_pago(Estatus, anterior, nuevo, documento):
 
 
 @extend_schema_view(destroy=_DESTROY_CON_MOTIVO)  # #1399
-class CobroViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
+@extend_schema_view(create=extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY]))  # EC-1031
+class CobroViewSet(AltaIdempotenteMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
+    idempotencia_endpoint = "finanzas.cobros"
+    idempotencia_documento = "cobro"
     filtros_id = ("cliente", "cuenta_bancaria", "sucursal", "moneda", "factura", "cuenta_por_cobrar")
     codigo_lectura_seccion = "R-CONTABILIDAD-CXC"  # EC-746: CxC y Cobros son una sección
     queryset = Cobro.objects.all()
@@ -2461,6 +2465,9 @@ class CobroViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
             return qs.none()
         qs = qs.filter(empresa=empresa)
         return cobros_por_sucursal(qs, user)
+
+    def visibles_para_repetir(self):  # EC-1031
+        return self._cobros_visibles()
 
     def get_queryset(self):
         # Cliente, cuenta (con su moneda, EC-746) y líneas en bloque: antes eran tres
@@ -2742,21 +2749,31 @@ class CobroViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
         return Response(CobroSerializer(cobro).data)
 
 
-@extend_schema_view(destroy=_DESTROY_CON_MOTIVO)  # #1399
-class PagoViewSet(LecturaConDatosPdfMixin, FinanzasBaseViewSet):
+@extend_schema_view(destroy=_DESTROY_CON_MOTIVO, create=extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY]))  # #1399, EC-1031
+class PagoViewSet(AltaIdempotenteMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
+    idempotencia_endpoint = "finanzas.pagos"
+    idempotencia_documento = "pago"
     filtros_id = ("proveedor", "cuenta_bancaria")
     queryset = Pago.objects.all()
     serializer_class = PagoSerializer
     serializer_lectura = PagoLecturaSerializer
 
+    def _pagos_visibles(self):
+        """Alcance sin los filtros de ``?``: activos y de la empresa activa, sin acotar por
+        sucursal (como el listado y el detalle de siempre)."""
+        empresa = getattr(self.request.user, "empresa", None)
+        qs = super().get_queryset().filter(activo=True)
+        return qs.filter(empresa=empresa) if empresa else qs.none()
+
+    def visibles_para_repetir(self):  # EC-1031
+        return self._pagos_visibles()
+
     def get_queryset(self):
-        user = self.request.user
         qp = self.request.query_params
-        qs = _aplicar_filtros_fecha(super().get_queryset().filter(activo=True), qp, fecha_campo="fecha_pago")
-        empresa = getattr(user, "empresa", None)
-        if not empresa:
-            return qs.none()
-        qs = qs.filter(empresa=empresa)
+        # Las fechas se validan aun sin empresa (EC-1016): sobre ``none()`` también.
+        qs = _aplicar_filtros_fecha(self._pagos_visibles(), qp, fecha_campo="fecha_pago")
+        if not getattr(self.request.user, "empresa", None):
+            return qs  # vacío, sin validar los demás filtros (como antes)
         if self._es_lectura():
             # EC-904: proveedor, cuenta (con su moneda) y líneas (con el folio de su
             # factura de proveedor) en bloque; antes eran ~3 consultas por fila del
