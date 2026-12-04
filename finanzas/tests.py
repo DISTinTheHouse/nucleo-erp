@@ -16043,6 +16043,22 @@ class IdempotencyKeyAltasEC1031Tests(FinanzasBase):
         self.assertEqual(resp.status_code, 201, resp.data)
         self.assertEqual(Cobro.objects.get(pk=resp.data["id"]).empresa_id, self.b["empresa"].pk)
 
+    def test_repeticion_de_un_cobro_cancelado_despues_responde_201_con_su_estado_actual(self):
+        cxc = self._cxc()
+        clave = uuid.uuid4()
+        body = self._body_cobro(cxc)
+        primero = self._post(COBROS_URL, body, clave)
+        self.assertEqual(primero.data["estatus"], Cobro.Estatus.APLICADO)
+        cancelado = self._client(self.a["usuario"]).post(
+            f"{COBROS_URL}{primero.data['id']}/cancelar/", {"motivo": MOTIVO_PRUEBA}, format="json")
+        self.assertEqual(cancelado.status_code, 200, cancelado.data)
+
+        repetido = self._post(COBROS_URL, body, clave)
+
+        self.assertEqual(repetido.status_code, 201, repetido.data)
+        self.assertEqual((repetido.data["id"], repetido.data["estatus"]), (primero.data["id"], Cobro.Estatus.CANCELADO))
+        self.assertEqual(Cobro.objects.filter(empresa=self.a["empresa"]).count(), 1)
+
     def test_repeticion_de_un_cobro_que_ya_no_ve_por_sucursal_es_404_como_el_detalle(self):
         cxc = self._cxc()  # factura de la sucursal MTY de ``a``
         clave = uuid.uuid4()

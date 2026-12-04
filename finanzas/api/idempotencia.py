@@ -35,8 +35,15 @@ PARAMETRO_IDEMPOTENCY_KEY = OpenApiParameter(
     ENCABEZADO, OpenApiTypes.UUID, OpenApiParameter.HEADER, required=False,
     description=(
         "EC-1031: opcional, un UUID por intento de captura. Reenviar la misma clave con el "
-        "mismo body responde el documento ya creado sin crear otro; con otro body, 400 "
-        "`{\"idempotency_key\": [...]}`. Si el documento se borró después, 409."
+        "mismo body responde el documento ya creado sin crear otro.\n\n"
+        "- El reintento debe mandar **exactamente el mismo body** que la petición original "
+        "(mismos campos y mismos valores, con el mismo formato: `40`, `40.0` y `\"40.00\"` son "
+        "distintos, igual que un campo en `null` frente a uno omitido). Cualquier diferencia "
+        "cuenta como otros datos: 400 `{\"idempotency_key\": [...]}` y no se crea nada.\n"
+        "- La repetición responde 201 con el **estado actual** del documento, que puede haber "
+        "cambiado desde el alta: editado, aplicado o incluso `estatus: Cancelado`.\n"
+        "- Si el usuario ya no ve el documento (p. ej. perdió su sucursal), 404 como "
+        "`GET {id}/`. Si el documento se eliminó, 409."
     ),
 )
 
@@ -79,7 +86,11 @@ class AltaIdempotenteMixin:
     - Primera vez: reserva la clave y crea el documento en la misma transacción; si
       el alta falla, la reserva se revierte con ella y la clave queda libre.
     - Misma clave y mismo body: no crea nada y responde el documento ya creado, con
-      el serializer y el status del alta original.
+      el serializer y el status del alta original. Responde su **estado actual**, no
+      una copia de la respuesta original: puede haberse editado, aplicado o cancelado
+      desde el alta (``estatus`` Cancelado incluido) y aun así es un 201.
+    - "Mismo body" es byte a byte en valores (ver ``huella_del_body``): el cliente
+      guarda el body junto con la clave y lo reenvía igual.
     - Misma clave con otro body: 400 ``{"idempotency_key": [...]}``.
 
     Dos peticiones simultáneas con la misma clave: el ``INSERT`` de la segunda choca
