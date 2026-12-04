@@ -13,6 +13,7 @@ import json
 import uuid
 
 from django.db import IntegrityError, transaction
+from django.shortcuts import get_object_or_404
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter
 from rest_framework import status
@@ -91,6 +92,10 @@ class AltaIdempotenteMixin:
 
     idempotencia_endpoint = None
 
+    def visibles_para_repetir(self):
+        """Documentos que el usuario ve en ``retrieve``, sin los filtros del listado."""
+        raise NotImplementedError
+
     def create(self, request, *args, **kwargs):
         clave = clave_del_encabezado(request)
         empresa_id = getattr(request.user, "empresa_id", None)
@@ -120,11 +125,15 @@ class AltaIdempotenteMixin:
     def _repetir_alta(self, registro, huella):
         if registro.huella != huella:
             raise ValidationError({CAMPO_ERROR: [MENSAJE_OTRO_BODY]}, code="idempotency_mismatch")
-        modelo = self.get_serializer_class().Meta.model
-        instancia = modelo._default_manager.filter(
-            pk=registro.objeto_id, empresa_id=registro.empresa_id, activo=True,
-        ).first()
+        # El mismo alcance que ``GET {id}/``: si el usuario ya no ve el documento
+        # (p. ej. perdió la sucursal, #753), 404 como ese detalle, sin revelar que existe.
+        instancia = self.visibles_para_repetir().filter(pk=registro.objeto_id).first()
         if instancia is None:
+            modelo = self.get_serializer_class().Meta.model
+            if modelo._default_manager.filter(
+                pk=registro.objeto_id, empresa_id=registro.empresa_id, activo=True,
+            ).exists():
+                get_object_or_404(self.visibles_para_repetir(), pk=registro.objeto_id)  # el 404 del detalle
             raise DocumentoIdempotenteYaNoExiste()
         data = self.get_serializer(instancia).data
         return Response(data, status=registro.status_code, headers=self.get_success_headers(data))

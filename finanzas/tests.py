@@ -16043,6 +16043,25 @@ class IdempotencyKeyAltasEC1031Tests(FinanzasBase):
         self.assertEqual(resp.status_code, 201, resp.data)
         self.assertEqual(Cobro.objects.get(pk=resp.data["id"]).empresa_id, self.b["empresa"].pk)
 
+    def test_repeticion_de_un_cobro_que_ya_no_ve_por_sucursal_es_404_como_el_detalle(self):
+        cxc = self._cxc()  # factura de la sucursal MTY de ``a``
+        clave = uuid.uuid4()
+        body = self._body_cobro(cxc, estatus=Cobro.Estatus.BORRADOR)
+        primero = self._post(COBROS_URL, body, clave)
+        self.assertEqual(primero.status_code, 201, primero.data)
+        # Pierde MTY: ahora sólo ve otra sucursal de la misma empresa.
+        otra = Sucursal.objects.create(empresa=self.a["empresa"], codigo="SAL", nombre="SAL")
+        usuario = self.a["usuario"]
+        usuario.sucursal_default = otra
+        usuario.save(update_fields=["sucursal_default"])
+
+        repetido = self._post(COBROS_URL, body, clave)
+        detalle = self._client(usuario).get(f"{COBROS_URL}{primero.data['id']}/")
+
+        self.assertEqual(detalle.status_code, 404)
+        self.assertEqual((repetido.status_code, repetido.json()), (404, detalle.json()))
+        self.assertEqual(Cobro.objects.filter(empresa=self.a["empresa"]).count(), 1)
+
     def test_la_misma_clave_en_cobros_y_pagos_no_se_cruza(self):
         cxc, cxp = self._cxc(), self._cxp()
         clave = uuid.uuid4()

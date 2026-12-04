@@ -2465,6 +2465,9 @@ class CobroViewSet(AltaIdempotenteMixin, LecturaConDatosPdfMixin, FinanzasBaseVi
         qs = qs.filter(empresa=empresa)
         return cobros_por_sucursal(qs, user)
 
+    def visibles_para_repetir(self):  # EC-1031
+        return self._cobros_visibles()
+
     def get_queryset(self):
         # Cliente, cuenta (con su moneda, EC-746) y líneas en bloque: antes eran tres
         # consultas por fila del listado. Sólo al leer: en las escrituras ``get_object``
@@ -2753,14 +2756,22 @@ class PagoViewSet(AltaIdempotenteMixin, LecturaConDatosPdfMixin, FinanzasBaseVie
     serializer_class = PagoSerializer
     serializer_lectura = PagoLecturaSerializer
 
+    def _pagos_visibles(self):
+        """Alcance sin los filtros de ``?``: activos y de la empresa activa, sin acotar por
+        sucursal (como el listado y el detalle de siempre)."""
+        empresa = getattr(self.request.user, "empresa", None)
+        qs = super().get_queryset().filter(activo=True)
+        return qs.filter(empresa=empresa) if empresa else qs.none()
+
+    def visibles_para_repetir(self):  # EC-1031
+        return self._pagos_visibles()
+
     def get_queryset(self):
-        user = self.request.user
         qp = self.request.query_params
-        qs = _aplicar_filtros_fecha(super().get_queryset().filter(activo=True), qp, fecha_campo="fecha_pago")
-        empresa = getattr(user, "empresa", None)
-        if not empresa:
-            return qs.none()
-        qs = qs.filter(empresa=empresa)
+        # Las fechas se validan aun sin empresa (EC-1016): sobre ``none()`` también.
+        qs = _aplicar_filtros_fecha(self._pagos_visibles(), qp, fecha_campo="fecha_pago")
+        if not getattr(self.request.user, "empresa", None):
+            return qs  # vacío, sin validar los demás filtros (como antes)
         if self._es_lectura():
             # EC-904: proveedor, cuenta (con su moneda) y líneas (con el folio de su
             # factura de proveedor) en bloque; antes eran ~3 consultas por fila del
