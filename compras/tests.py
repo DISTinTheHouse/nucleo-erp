@@ -721,6 +721,50 @@ class RecepcionOnboardingRenglonesTests(TestCase):
             [(self.op_detalle.pk, Decimal("4"))],
         )
 
+    # --- origen sin nada que recibir y encabezado (#1640, #1641, #1642) ---------------
+
+    def test_oc_sin_renglones_responde_bajo_orden_compra(self):
+        # Sin nada que recibir es error del documento, no del paso de renglones (#1640).
+        OrdenCompraDetalle.objects.filter(orden_compra=self.oc).delete()
+        self._assert_400_sin_escrituras(
+            "oc", [self._renglon("oc", "1")],
+            {"orden_compra": ["La orden de compra no tiene productos para recibir."]},
+        )
+
+    def test_op_con_renglones_dados_de_baja_responde_bajo_orden_produccion(self):
+        # La OP cuenta solo sus renglones activos; la OC no tiene baja lógica (#1641).
+        from produccion.models import OrdenProduccionDetalle
+
+        OrdenProduccionDetalle.objects.filter(op=self.op).update(activo=False)
+        self._assert_400_sin_escrituras(
+            "op", [self._renglon("op", "1")],
+            {"orden_produccion": ["La orden de producción no tiene productos para recibir."]},
+        )
+
+    def test_error_del_encabezado_siempre_es_objeto(self):
+        # #1642: ``recepcion`` nunca llega como lista.
+        client = APIClient()
+        client.force_authenticate(user=self.usuario)
+        renglon = [self._renglon("oc", "1")]
+        uno = {"recepcion": {"non_field_errors": ["Debes enviar exactamente uno de orden_compra u orden_produccion."]}}
+        casos = {
+            "sin_origen": ({"recepcion": {"almacen": self.almacen.pk}, "detalle": renglon}, uno),
+            "con_los_dos": ({"recepcion": {"orden_compra": self.oc.pk, "orden_produccion": self.op.pk,
+                                           "almacen": self.almacen.pk}, "detalle": renglon}, uno),
+            "sin_encabezado": ({"detalle": renglon}, None),
+            "encabezado_nulo": ({"recepcion": None, "detalle": renglon}, None),
+            "campo_del_encabezado": ({"recepcion": {"orden_compra": self.oc.pk}, "detalle": renglon}, None),
+        }
+        antes = self._huella()
+        for caso, (cuerpo, esperado) in casos.items():
+            with self.subTest(caso=caso):
+                resp = client.post(RECEPCION_ONBOARDING_URL, cuerpo, format="json")
+                self.assertEqual(resp.status_code, 400, resp.content)
+                if esperado is not None:
+                    self.assertEqual(resp.json(), esperado)
+                self.assertIsInstance(resp.json()["recepcion"], dict)
+        self.assertEqual(self._huella(), antes)
+
     # --- restricción en BD ----------------------------------------------------------
 
     def test_la_bd_rechaza_un_renglon_sin_cantidad_positiva(self):
@@ -5705,6 +5749,19 @@ class RecepcionSalidaMaquilaServicioTests(TestCase):
                         {"salida_maquila_detalle": self.smd.pk, "cantidad_recibida": 3}):
             self.assertEqual(self._post(detalle=[renglon]).status_code, 400)
         self.assertFalse(Recepcion.objects.filter(salida_maquila=self.sm).exists())
+
+    def test_sm_sin_piezas_pendientes_responde_bajo_salida_maquila(self):
+        """#1640: es error del documento de origen, no del paso de renglones."""
+        rc = Recepcion.objects.create(
+            tipo_origen=Recepcion.TipoOrigen.SALIDA_MAQUILA, salida_maquila=self.sm, empresa=self.empresa,
+            sucursal=self.sucursal, almacen=self.almacen, usuario=self.usuario, fecha_recepcion=timezone.now(),
+            estatus=Recepcion.EstatusRecepcion.CERRADA, activo=True,
+        )
+        RecepcionDetalle.objects.create(recepcion=rc, salida_maquila_detalle=self.smd, cantidad_recibida=Decimal("2"))
+        r = self._post()
+        self.assertEqual(r.status_code, 400, r.data)
+        self.assertEqual(r.json(), {"salida_maquila": ["La SM SM-OB1 no tiene piezas pendientes."]})
+        self.assertEqual(Recepcion.objects.filter(salida_maquila=self.sm).count(), 1)
 
     def test_onboarding_get_trae_los_renglones_de_la_sm(self):
         r = self.client.get(RECEPCION_ONBOARDING_URL)

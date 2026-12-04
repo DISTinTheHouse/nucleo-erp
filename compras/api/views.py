@@ -17,6 +17,7 @@ from rest_framework.decorators import action
 from rest_framework.permissions import SAFE_METHODS, IsAuthenticated
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.response import Response
+from rest_framework.settings import api_settings
 from inventarios.services import costeo
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import (
@@ -184,8 +185,8 @@ def _error_renglon(idx, subcampo, mensaje):
     ``{"detalle": {"<idx>": {"<subcampo>": ["msg"]}}}``, índice desde 0 como el del
     payload, igual que cuando falla la validación de un campo del renglón. El mensaje no
     repite el renglón (#1628): el índice ya va en la llave y quien lo muestra lo pinta
-    junto al renglón. Los errores del campo completo (sin renglones, orden sin productos)
-    siguen como lista de mensajes."""
+    junto al renglón. Los errores del campo completo (sin renglones) siguen como lista
+    de mensajes; un origen sin nada que recibir va con la llave de su documento (#1640)."""
     return ValidationError({"detalle": {idx: {subcampo: [mensaje]}}})
 
 class OrdenamientoSinMontosFilter(OrdenamientoEstableFilter):
@@ -2204,7 +2205,8 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
         if not detalle_raw:
             detalle_raw = [{"salida_maquila_detalle": k, "cantidad_recibida": v} for k, v in pendientes.items() if v > 0]
             if not detalle_raw:
-                raise _error_detalle({"detalle": f"La SM {sm.folio} no tiene piezas pendientes."})
+                # Error del documento de origen, no de los renglones (#1640).
+                raise _error_detalle({"salida_maquila": f"La SM {sm.folio} no tiene piezas pendientes."})
         acumulado = {}
         for idx, item in enumerate(detalle_raw):
             smd_id = item.get("salida_maquila_detalle")
@@ -2824,9 +2826,10 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                     if not detalle_raw:
                         raise _error_detalle({"detalle": "La recepción debe tener al menos un renglón con cantidad recibida."})
                 if bool(orden_compra_id) == bool(orden_produccion_id):
-                    raise _error_detalle(
-                        {"recepcion": "Debes enviar exactamente uno de orden_compra u orden_produccion."}
-                    )
+                    # #1642: ``recepcion`` siempre como objeto, igual que cuando falla un
+                    # campo del encabezado; la regla entre campos va en ``non_field_errors``.
+                    raise _error_detalle({"recepcion": {api_settings.NON_FIELD_ERRORS_KEY: [
+                        "Debes enviar exactamente uno de orden_compra u orden_produccion."]}})
 
                 oc = None
                 op = None
@@ -2885,7 +2888,12 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                 ).exists():
                     raise _error_detalle({"transportista": "Transportista no encontrado."})
 
+                # Sin nada que recibir es error del documento de origen: va con su
+                # llave, no en ``detalle``, que es del paso de renglones (#1640).
                 if oc:
+                    # Todos los renglones de la OC: ``OrdenCompraDetalle`` no tiene
+                    # ``activo`` (al editar la OC se borran y se vuelven a crear). Los de
+                    # la OP sí tienen baja lógica, por eso abajo se filtra ``activo`` (#1641).
                     detalles_oc = {
                         d.pk: d
                         for d in OrdenCompraDetalle.objects.select_related("producto")
@@ -2893,7 +2901,7 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                         .order_by("id")
                     }
                     if not detalles_oc:
-                        raise _error_detalle({"detalle": "La orden de compra no tiene productos para recibir."})
+                        raise _error_detalle({"orden_compra": "La orden de compra no tiene productos para recibir."})
 
                     acumulado = {}  # cantidad ya aceptada en esta petición por renglón de origen
                     for idx, item in enumerate(detalle_raw):
@@ -2961,7 +2969,7 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                         .order_by("op_detalle_id")
                     }
                     if not detalles_op:
-                        raise _error_detalle({"detalle": "La orden de producción no tiene productos para recibir."})
+                        raise _error_detalle({"orden_produccion": "La orden de producción no tiene productos para recibir."})
                     # Piezas en maquila de OTRAS SM Enviadas: no se reciben por la OP
                     # directa ni con otra SM (#1234). Con SM, el tope es lo pendiente
                     # de la SM, no de la OP (#1232).
@@ -3133,6 +3141,10 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                 status=status.HTTP_200_OK,
             )
         except ValidationError as exc:
+            # #1642: sin encabezado (o ``null``) el serializer deja ``recepcion`` como
+            # lista; va como objeto, igual que los demás errores del encabezado.
+            if isinstance(exc.detail, dict) and isinstance(exc.detail.get("recepcion"), list):
+                exc.detail["recepcion"] = {api_settings.NON_FIELD_ERRORS_KEY: exc.detail["recepcion"]}
             logger.warning(
                 "Recepcion onboarding validation error | user=%s | superuser=%s | empresa=%s | ids=%s | detail=%s",
                 getattr(user, "username", None),
