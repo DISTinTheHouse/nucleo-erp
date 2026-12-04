@@ -666,13 +666,6 @@ class FinanzasBaseSimpleViewSet(
     permission_classes = [IsAuthenticated, PermisoFinanzas]
 
 
-# Tokens cifrados de Open Banking (#850): ``TextoCifradoField`` los descifra al
-# cargar cada fila. Los listados que traen la cuenta por ``select_related`` solo
-# leen alias y moneda, así que los difieren: sin un descifrado Fernet por fila
-# (EC-1025). Ningún serializer los publica.
-_TOKENS_CUENTA_BANCARIA = ("cuenta_bancaria__token", "cuenta_bancaria__refresh_token")
-
-
 def _aplicar_filtros_fecha(qs, params, fecha_campo="fecha"):
     """``?fecha_inicio=``/``?fecha_fin=`` (alias ``fecha_desde``/``fecha_hasta``), ambas
     inclusive y opcionales. Una fecha mal formada o un rango invertido → 400 (EC-1016):
@@ -2642,8 +2635,7 @@ class CobroViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, LecturaConDatosP
             # EC-874: y la sucursal (``sucursal_nombre``/``sucursal_codigo``).
             # EC-971: ``cancelado_por`` para ``cancelado_por_nombre``.
             # #1552: ``moneda`` para ``moneda_codigo``.
-            qs = qs.select_related("cliente", "cuenta_bancaria__moneda", "moneda", "sucursal", "cancelado_por").defer(
-                *_TOKENS_CUENTA_BANCARIA).prefetch_related(
+            qs = qs.select_related("cliente", "cuenta_bancaria__moneda", "moneda", "sucursal", "cancelado_por").prefetch_related(
                 Prefetch("cobro_detalles", queryset=CobroDetalle.objects.select_related("cxc__factura"))
             )
         qp = self.request.query_params
@@ -2944,10 +2936,9 @@ class PagoViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, LecturaConDatosPd
             # listado. Sólo al leer, como en ``CobroViewSet``.
             # EC-874: y la sucursal (``sucursal_nombre``/``sucursal_codigo``).
             # EC-971: ``cancelado_por`` para ``cancelado_por_nombre``.
-            qs = qs.select_related("proveedor", "cuenta_bancaria__moneda", "sucursal", "cancelado_por").defer(
-                *_TOKENS_CUENTA_BANCARIA).prefetch_related(
-                # Sin el PDF adjunto de la factura de proveedor (hasta 10 MB por
-                # línea): la línea sólo publica su folio (EC-1025), igual que CxP.
+            qs = qs.select_related("proveedor", "cuenta_bancaria__moneda", "sucursal", "cancelado_por").prefetch_related(
+                # Sin el PDF adjunto de la factura de proveedor (``bytea``, hasta 10 MB
+                # por línea): la línea sólo publica su folio (EC-1025), igual que CxP.
                 Prefetch("pago_detalles", queryset=PagoDetalle.objects.select_related(
                     "cxp__factura_proveedor").defer("cxp__factura_proveedor__pdf_adjunto"))
             )
@@ -3065,8 +3056,7 @@ class MovimientoBancarioViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
         if empresa is None:
             return MovimientoBancario.objects.none()
         # EC-971: ``cancelado_por`` para ``cancelado_por_nombre``, sin consulta por fila.
-        qs = qs.filter(cuenta_bancaria__empresa=empresa).select_related("cuenta_bancaria", "cancelado_por").defer(
-            *_TOKENS_CUENTA_BANCARIA)
+        qs = qs.filter(cuenta_bancaria__empresa=empresa).select_related("cuenta_bancaria", "cancelado_por")
         cuenta_bancaria = self.id_filtro("cuenta_bancaria")
         tipo_movimiento = (qp.get("tipo_movimiento") or "").strip()
         estatus = _estatus_param(qp, MovimientoBancario)
@@ -3170,7 +3160,7 @@ class ConciliacionBancariaViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
         # ``cuenta_bancaria_alias``, sin consulta por fila.
         qs = ConciliacionBancaria.objects.filter(cuenta_bancaria__empresa=empresa).select_related(
             "cuenta_bancaria", "cancelado_por"
-        ).defer(*_TOKENS_CUENTA_BANCARIA)
+        )
         cuenta_bancaria = self.id_filtro("cuenta_bancaria")
         estatus = _estatus_param(qp, ConciliacionBancaria)
         if cuenta_bancaria:

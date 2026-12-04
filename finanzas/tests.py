@@ -17068,26 +17068,21 @@ class VelocidadSinPerderInformacionEC1025Tests(FinanzasBase):
                 )
                 self.assertEqual(resp_cinco.data["factura"]["cliente_nombre"], self.a["cliente"].nombre)
 
-    def test_cobros_pagos_y_bancos_no_leen_el_pdf_ni_los_tokens(self):
-        # Ningún serializer de estos endpoints publica el PDF de la factura de proveedor
-        # (``bytea``) ni los tokens de la cuenta (un descifrado Fernet por fila): no se
-        # leen. Lo que sí se publica de esas filas sigue igual.
+    def test_pagos_no_leen_el_pdf_de_la_factura_de_proveedor(self):
+        # La línea del pago sólo publica el folio de su factura de proveedor: el PDF
+        # (``bytea``, hasta 10 MB) no se lee. Los tokens de la cuenta bancaria sí:
+        # mientras sean nulos, diferirlos cuesta más de lo que ahorra (ver
+        # ``CuentaBancaria.token``). Lo que se publica sigue igual.
         docs = self._documentos(1)
         client = self._client(self.admin)
-        pesadas = ('."pdf_adjunto"', '."token"', '."refresh_token"')
-        for url in (
-            "cobros/", f"cobros/{docs['cobro'].pk}/", "pagos/", f"pagos/{docs['pago'].pk}/",
-            "movimientos-bancarios/", f"movimientos-bancarios/{docs['mov_cobro'].pk}/",
-            "conciliaciones-bancarias/", f"conciliaciones-bancarias/{docs['conciliacion'].pk}/",
-        ):
+        for url in ("pagos/", f"pagos/{docs['pago'].pk}/"):
             _, sql = self._get_con_sql(client, url)
             with self.subTest(url=url):
-                self.assertEqual([q for q in sql if any(columna in q for columna in pesadas)], [])
+                self.assertEqual([q for q in sql if '."pdf_adjunto"' in q], [])
         pago = client.get(f"{self.BASE}pagos/{docs['pago'].pk}/").data
         self.assertEqual(pago["cuenta_bancaria_alias"], "Cuenta 1")
         self.assertEqual(pago["pago_detalles"][0]["factura_proveedor_folio"], "FP1025-1")
-        self.assertEqual(client.get(f"{self.BASE}cobros/").data[0]["cuenta_bancaria_alias"], "Cuenta 1")
-        self.assertEqual(client.get(f"{self.BASE}movimientos-bancarios/").data[0]["cuenta_bancaria_alias"], "Cuenta 1")
+        self.assertEqual(client.get(f"{self.BASE}pagos/").data[0]["pago_detalles"][0]["factura_proveedor_folio"], "FP1025-1")
 
     def test_quien_no_es_admin_solo_paga_sus_permisos_y_no_ve_otra_sucursal(self):
         # El alcance por sucursal va como subconsulta (``sucursales_permitidas_q``): quien
