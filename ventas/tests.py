@@ -12213,7 +12213,7 @@ class StockDigitalTests(TestCase):
 
     # --- Rechazos de Calidad (#1424) y ``estatus_display`` (#1426), pruebas de #1467 ---
 
-    def _recepcion_oc(self, recibida, folio="RC-SD-OC"):
+    def _recepcion_oc(self, recibida, folio="RC-SD-OC", estatus=None):
         """Recepción parcial de la OC autorizada (5 de ``PLA-SD-M``) con ``recibida`` piezas."""
         from compras.models import OrdenCompra, OrdenCompraDetalle, Recepcion, RecepcionDetalle
 
@@ -12224,7 +12224,7 @@ class StockDigitalTests(TestCase):
             empresa=self.empresa, sucursal=self.sucursal, almacen=Almacen.objects.get(empresa=self.empresa, codigo="ALM-00"),
             usuario=self.admin, folio=folio, fecha_recepcion=timezone.now(),
             tipo_origen=Recepcion.TipoOrigen.ORDEN_COMPRA, orden_compra=det.orden_compra,
-            proveedor=det.orden_compra.proveedor, estatus=Recepcion.EstatusRecepcion.PARCIAL,
+            proveedor=det.orden_compra.proveedor, estatus=estatus or Recepcion.EstatusRecepcion.PARCIAL,
         )
         return RecepcionDetalle.objects.create(
             recepcion=recepcion, producto=det.producto, producto_variante=self.var_m, orden_compra_detalle=det,
@@ -12331,3 +12331,79 @@ class StockDigitalTests(TestCase):
             (oc["estatus"], oc["estatus_display"]),
             (OrdenCompra.EstatusOrdenCompra.PARCIALMENTE_RECIBIDA, "Parcialmente recibida"),
         )
+
+    # --- ``?variantes=`` (#1651, #1652) y recepciones en Calidad (#1649) ---
+
+    def test_variantes_presente_y_vacio_no_trae_nada(self):
+        """Sin el parámetro, el catálogo; presente y vacío, ninguno (como ``,,``)."""
+        self.assertEqual(self._get(STOCK_DIGITAL_URL).data["count"], 3)
+        for params in ("variantes=", "variantes=,,", "variantes=%20", "variantes=&solo=existencia"):
+            resp = self._get(f"{STOCK_DIGITAL_URL}?{params}")
+            self.assertEqual((resp.status_code, resp.data["count"]), (200, 0), params)
+
+    def test_tope_de_variantes_sobre_ids_distintos(self):
+        repetidos = ",".join([str(self.var_m.pk)] * 201)
+        self.assertEqual(list(self._filas(f"{STOCK_DIGITAL_URL}?variantes={repetidos}")), [self.var_m.pk])
+        distintos = ",".join(str(10**9 + i) for i in range(201))
+        resp = self._get(f"{STOCK_DIGITAL_URL}?variantes={distintos}")
+        self.assertEqual((resp.status_code, resp.data), (400, {"variantes": ["Máximo 200 ids."]}))
+        resp = self._get(f"{STOCK_DIGITAL_URL}?variantes={repetidos},x")
+        self.assertEqual((resp.status_code, list(resp.data)), (400, ["variantes"]))
+
+    def test_recepcion_en_calidad_sigue_por_entrar(self):
+        """Borrador o En calidad: llegó, pero sin ``Existencia`` hasta que Calidad la
+        libera. Sigue en ``en_compra``/``en_produccion`` aunque la OC/OP ya se haya
+        dado por recibida; al liberarla deja de contar ahí (#1649)."""
+        from compras.models import OrdenCompra, Recepcion, RecepcionDetalle
+
+        E = Recepcion.EstatusRecepcion
+        renglon = self._recepcion_oc(3, estatus=E.EN_CALIDAD)
+        m = self._filas(STOCK_DIGITAL_URL)[self.var_m.pk]
+        self.assertEqual((m["en_compra"], m["disponible_digital"]), (5, 16))
+        (oc,) = self._get(f"{STOCK_DIGITAL_URL}{self.var_m.pk}/").data["entradas_compra"]
+        self.assertEqual((oc["recibido"], oc["en_calidad"], oc["pendiente"]), (0, 3, 5))
+
+        # Recibida de más y en Calidad: cuenta lo que llegó, no lo pedido.
+        RecepcionDetalle.objects.filter(pk=renglon.pk).update(cantidad_recibida=7)
+        self.assertEqual(self._filas(STOCK_DIGITAL_URL)[self.var_m.pk]["en_compra"], 7)
+
+        # La OC ya se dio por recibida: sigue contando lo que está en Calidad (también en Borrador).
+        OrdenCompra.objects.filter(pk=renglon.recepcion.orden_compra_id).update(
+            estatus=OrdenCompra.EstatusOrdenCompra.RECIBIDA,
+        )
+        for estatus in (E.EN_CALIDAD, E.BORRADOR):
+            Recepcion.objects.filter(pk=renglon.recepcion_id).update(estatus=estatus)
+            with self.subTest(estatus=estatus.label):
+                self.assertEqual(self._filas(STOCK_DIGITAL_URL)[self.var_m.pk]["en_compra"], 7)
+                (oc,) = self._get(f"{STOCK_DIGITAL_URL}{self.var_m.pk}/").data["entradas_compra"]
+                self.assertEqual((oc["estatus_display"], oc["en_calidad"], oc["pendiente"]), ("Recibida", 7, 7))
+
+        # Calidad la liberó: ya está en el inventario, la OC cerrada sale de las entradas.
+        Recepcion.objects.filter(pk=renglon.recepcion_id).update(estatus=E.CERRADA)
+        self.assertEqual(self._filas(STOCK_DIGITAL_URL)[self.var_m.pk]["en_compra"], 0)
+        self.assertEqual(self._get(f"{STOCK_DIGITAL_URL}{self.var_m.pk}/").data["entradas_compra"], [])
+
+        # OP Completada con lo recibido en Calidad: cuenta; la que no tiene nada ahí (OP-SD-2), no.
+        rc_op = self._recepcion_op()
+        Recepcion.objects.filter(pk=rc_op.recepcion_id).update(estatus=E.EN_CALIDAD)
+        OrdenProduccion.objects.filter(folio_op="OP-SD-1").update(
+            estatus_op=OrdenProduccion.EstatusOrdenProduccion.COMPLETADO,
+        )
+        self.assertEqual(self._filas(STOCK_DIGITAL_URL)[self.var_m.pk]["en_produccion"], 2)
+        (op,) = self._get(f"{STOCK_DIGITAL_URL}{self.var_m.pk}/").data["entradas_produccion"]
+        self.assertEqual((op["folio"], op["recibido"], op["en_calidad"], op["pendiente"]), ("OP-SD-1", 0, 2, 2))
+
+    def test_consultas_no_crecen_con_recepciones_en_calidad(self):
+        from compras.models import Recepcion
+
+        def consultas(url):
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(self._get(url).status_code, 200)
+            return len(ctx.captured_queries)
+
+        urls = (f"{STOCK_DIGITAL_URL}?page_size=3", f"{STOCK_DIGITAL_URL}?solo=entradas",
+                f"{STOCK_DIGITAL_URL}{self.var_m.pk}/")
+        antes = [consultas(url) for url in urls]
+        self._recepcion_oc(3, estatus=Recepcion.EstatusRecepcion.EN_CALIDAD)
+        self._recepcion_oc(1, folio="RC-SD-OC2", estatus=Recepcion.EstatusRecepcion.BORRADOR)
+        self.assertEqual([consultas(url) for url in urls], antes)
