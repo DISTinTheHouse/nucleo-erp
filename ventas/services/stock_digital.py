@@ -25,6 +25,15 @@ OC. Por variante de catálogo (SKU):
   recepciones en Borrador o En calidad: llegaron pero aún no tienen
   ``Existencia`` (solo la inspección de Calidad la abona), así que siguen
   contando como por entrar aunque la OC/OP ya se haya dado por recibida (#1649).
+- **En tránsito interno** (informativo, #1648, #1650): producto terminado que ya
+  llegó a la empresa pero todavía no a ``ALM-00``. Por almacén activo distinto de
+  ``ALM-00``, lo recibido ahí (recepciones liberadas por Calidad, menos rechazos)
+  que sigue ahí: ``min(existencia, recibido)``. Un almacén de tipo Tránsito cuenta
+  completo. No depende del tipo del resto: ALM-02 (MP) que recibe PT de una OC sí
+  cuenta. Lo que el picking sacó de ``ALM-00`` para pedidos (apartados, bordado,
+  reflejantes, corte de manga) no llegó por recepción y no cuenta: ya se vendió y
+  su compromiso ya se liberó. Al trasladar a ``ALM-00`` sale de aquí y entra a la
+  existencia real, así que no se cuenta dos veces. No entra en los disponibles.
 - **Disponible hoy** = real − comprometido.
 - **Disponibilidad digital** = real + en producción + en compra − comprometido.
   Negativa = faltante: lo comprometido no alcanza ni con lo que viene.
@@ -41,8 +50,10 @@ from datetime import date
 from decimal import Decimal
 from types import SimpleNamespace
 
-from django.db.models import Case, DecimalField, F, Min, Q, Sum, Value, When
-from django.db.models.functions import Greatest
+from django.db.models import (
+    Case, DecimalField, ExpressionWrapper, F, Min, OuterRef, Q, Subquery, Sum, Value, When,
+)
+from django.db.models.functions import Coalesce, Greatest
 
 from compras.models import (
     CalidadInspeccion, CalidadInspeccionDetalle, OrdenCompra, OrdenCompraDetalle, Recepcion, RecepcionDetalle,
@@ -144,18 +155,63 @@ def existencias(empresa_id, sucursal_id=None):
     return qs
 
 
-def existencias_transito_interno(empresa_id, sucursal_id=None):
-    """EC-983 (#1425): piezas con SKU que ya no están "en camino" (la OP/OC ya las
-    recibió) pero tampoco en ``ALM-00``: almacenes ACTIVOS de producto terminado
-    distintos de ``ALM-00`` y de cuarentena (Calidad). Solo informativo: no entra en
-    ``existencia_real`` ni en los disponibles."""
+def existencias_fuera_de_surtido(empresa_id, sucursal_id=None):
+    """Filas de ``Existencia`` con SKU en almacenes activos de la empresa (o de la
+    sucursal) distintos de ``ALM-00``."""
     qs = Existencia.objects.filter(
-        Q(almacen__tipo_almacen=TipoAlmacen.PRODUCTO_TERMINADO) | Q(almacen__tipo_almacen=TipoAlmacen.CUARENTENA),
         almacen__empresa_id=empresa_id, almacen__estatus="ACTIVO", producto_variante__isnull=False,
     ).exclude(almacen__codigo=ALMACEN_SURTIDO)
     if sucursal_id:
         qs = qs.filter(almacen__sucursal_id=sucursal_id)
     return qs
+
+
+def _suma_en_almacen(qs, campo, variante, almacen):
+    """Subconsulta ``Σ campo`` del SKU y almacén de la fila de existencia agrupada."""
+    return Coalesce(
+        Subquery(qs.filter(**{variante: OuterRef("producto_variante_id"), almacen: OuterRef("almacen_id")})
+                 .order_by().values(variante).annotate(t=Sum(campo)).values("t")[:1], output_field=NUM),
+        _CERO, output_field=NUM,
+    )
+
+
+def _recibido_en_almacen():
+    """Recibido − rechazado del SKU en ese almacén: recepciones liberadas por Calidad
+    (de OP, OC o maquila) y rechazos sin inspecciones anuladas, como ``_recibido_neto``."""
+    liberadas = _recepciones_vivas().exclude(recepcion__estatus__in=ESTATUS_RECEPCION_EN_CALIDAD)
+    return (
+        _suma_en_almacen(liberadas, "cantidad_recibida", "producto_variante_id", "recepcion__almacen_id")
+        - _suma_en_almacen(_rechazos_vivos(), "cantidad_rechazada", "recepcion_detalle__producto_variante_id",
+                           "recepcion_detalle__recepcion__almacen_id")
+    )
+
+
+class _DelGrupo(ExpressionWrapper):
+    """Expresión que solo depende de columnas que ya van en el ``GROUP BY`` (SKU y
+    almacén). Sin esto Django la repite, con sus subconsultas, en el ``GROUP BY``."""
+
+    def get_group_by_cols(self):
+        return []
+
+
+def transito_interno(qs):
+    """Lo que está en tránsito, por SKU y almacén fuera de ``ALM-00`` (#1648, #1650):
+    todo en un almacén de tipo Tránsito; en cualquier otro, ``min(existencia, recibido
+    ahí)``. Una sola consulta agrupada (lo recibido, en subconsultas por FK indexada de
+    cada grupo); regresa solo los que tienen algo, por sucursal y almacén."""
+    filas = qs.exclude(cantidad=0).order_by("almacen__sucursal_id", "almacen_id", "producto_variante_id").values(
+        "producto_variante_id", "almacen_id", "almacen__codigo", "almacen__tipo_almacen",
+        "almacen__sucursal_id", "almacen__sucursal__nombre",
+    ).annotate(existencia=Sum("cantidad"), recibido=_DelGrupo(_recibido_en_almacen(), output_field=NUM))
+    salida = []
+    for r in filas:
+        r["transito"] = (
+            r["existencia"] if r["almacen__tipo_almacen"] == TipoAlmacen.TRANSITO
+            else min(r["existencia"], r["recibido"])
+        )
+        if r["transito"] > 0:
+            salida.append(r)
+    return salida
 
 
 def tallas_comprometidas(empresa_id, sucursal_id=None):
@@ -198,14 +254,14 @@ def renglones_oc(empresa_id, sucursal_id=None):
     return _con_pendiente(qs, "orden_compra_detalle_id", Q(orden_compra__estatus__in=ESTATUS_OC_ABIERTAS))
 
 
-def _totales(real=CERO, comprometido=CERO, en_produccion=CERO, en_compra=CERO, fechas=(), transito_interno=CERO):
+def _totales(real=CERO, comprometido=CERO, en_produccion=CERO, en_compra=CERO, fechas=(), en_transito=CERO):
     fechas = [f for f in fechas if f]
     return {
         "existencia_real": real,
         "comprometido": comprometido,
         "en_produccion": en_produccion,
         "en_compra": en_compra,
-        "en_transito_interno": transito_interno,
+        "en_transito_interno": en_transito,
         "disponible_hoy": real - comprometido,
         "disponible_digital": real + en_produccion + en_compra - comprometido,
         "proxima_entrada": min(fechas) if fechas else None,
@@ -215,15 +271,19 @@ def _totales(real=CERO, comprometido=CERO, en_produccion=CERO, en_compra=CERO, f
 TOTALES_VACIOS = _totales()
 
 
-def totales(empresa_id, variantes, sucursal_id=None):
-    """``{variante_id: totales}`` de ``variantes`` (lista de ids o subconsulta de
-    pks). Solo trae las que tienen algo; el resto es ``TOTALES_VACIOS``. 5 consultas."""
+def totales(empresa_id, variantes=None, sucursal_id=None):
+    """``{variante_id: totales}`` de ``variantes`` (lista de ids o subconsulta de pks;
+    ``None``: todas las de la empresa). Solo trae las que tienen algo; el resto es
+    ``TOTALES_VACIOS``. 5 consultas."""
+
+    def de_las_variantes(qs, campo):
+        return qs if variantes is None else qs.filter(**{f"{campo}__in": variantes})
 
     def agrupar(qs, campo, total, fecha=None):
         anotaciones = {"t": Sum(total)}
         if fecha:
             anotaciones["f"] = Min(fecha)
-        filas = qs.filter(**{f"{campo}__in": variantes}).order_by().values(campo).annotate(**anotaciones)
+        filas = de_las_variantes(qs, campo).order_by().values(campo).annotate(**anotaciones)
         return {r[campo]: (r["t"] or CERO, r.get("f")) for r in filas}
 
     real = agrupar(existencias(empresa_id, sucursal_id), "producto_variante_id", "cantidad")
@@ -232,13 +292,17 @@ def totales(empresa_id, variantes, sucursal_id=None):
                    "op__fecha_entrega_estimada")
     compra = agrupar(renglones_oc(empresa_id, sucursal_id), "producto_variante_id", "pendiente",
                      "orden_compra__fecha_entrega_estimada")
-    interno = agrupar(existencias_transito_interno(empresa_id, sucursal_id), "producto_variante_id", "cantidad")
+    interno = {}
+    for r in transito_interno(
+        de_las_variantes(existencias_fuera_de_surtido(empresa_id, sucursal_id), "producto_variante_id")
+    ):
+        interno[r["producto_variante_id"]] = interno.get(r["producto_variante_id"], CERO) + r["transito"]
     salida = {}
     for vid in set(real) | set(comp) | set(prod) | set(compra) | set(interno):
         p, fp = prod.get(vid, (CERO, None))
         c, fc = compra.get(vid, (CERO, None))
         salida[vid] = _totales(real.get(vid, (CERO,))[0], comp.get(vid, (CERO,))[0], p, c, (fp, fc),
-                               interno.get(vid, (CERO,))[0])
+                               interno.get(vid, CERO))
     return salida
 
 
@@ -264,7 +328,16 @@ def detalle(empresa_id, variante_id, sucursal_id=None):
         ]
 
     existencia = por_almacen(existencias(empresa_id, sucursal_id))
-    transito_interno = por_almacen(existencias_transito_interno(empresa_id, sucursal_id))
+    transito = [
+        {
+            "almacen_id": r["almacen_id"], "almacen": r["almacen__codigo"],
+            "sucursal_id": r["almacen__sucursal_id"], "sucursal": r["almacen__sucursal__nombre"],
+            "cantidad": r["transito"],
+        }
+        for r in transito_interno(
+            existencias_fuera_de_surtido(empresa_id, sucursal_id).filter(producto_variante_id=variante_id)
+        )
+    ]
 
     p = "pedido_detalle__pedido__"
     compromisos = []
@@ -334,10 +407,10 @@ def detalle(empresa_id, variante_id, sucursal_id=None):
             sum((e["pendiente"] for e in entradas_op), CERO),
             sum((e["pendiente"] for e in entradas_oc), CERO),
             [e["fecha_entrega_estimada"] for e in entradas_op + entradas_oc],
-            sum((e["cantidad"] for e in transito_interno), CERO),
+            sum((e["cantidad"] for e in transito), CERO),
         ),
         "existencias": existencia,
-        "transito_interno": transito_interno,
+        "transito_interno": transito,
         "compromisos": compromisos,
         "entradas_produccion": entradas_op,
         "entradas_compra": entradas_oc,

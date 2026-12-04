@@ -12149,28 +12149,127 @@ class StockDigitalTests(TestCase):
         for clave in ("existencia_real", "comprometido", "en_produccion", "en_compra", "disponible_digital"):
             self.assertEqual(resp.data[clave], fila[clave], clave)
 
-    def test_en_transito_interno_pt_y_cuarentena_fuera_de_alm_00(self):
-        """EC-983 (#1425): lo recibido que aún no llega a ALM-00 se ve en
-        ``en_transito_interno`` (PT activos distintos de ALM-00 y cuarentena); no
-        cambia ``existencia_real`` ni los disponibles. MP e inactivos no cuentan."""
-        for codigo, tipo, estatus, cantidad in (
-            ("CUA-SD", TipoAlmacen.CUARENTENA, "ACTIVO", 7),
-            ("MP-SD", TipoAlmacen.MATERIA_PRIMA, "ACTIVO", 50),
-            ("PT-INA-SD", TipoAlmacen.PRODUCTO_TERMINADO, "INACTIVO", 30),
+    # --- En tránsito interno: lo recibido fuera de ALM-00 que sigue ahí (#1648, #1650) ---
+
+    def _almacen(self, codigo, tipo, estatus="ACTIVO", sucursal=None):
+        return Almacen.objects.create(
+            empresa=self.empresa, sucursal=sucursal or self.sucursal, codigo=codigo, nombre=codigo,
+            tipo_almacen=tipo, estatus=estatus,
+        )
+
+    def _transito(self, params=""):
+        """``en_transito_interno`` de ``PLA-SD-M`` (el listado y el detalle coinciden) y el
+        desglose por almacén del detalle."""
+        fila = self._filas(f"{STOCK_DIGITAL_URL}?variantes={self.var_m.pk}{params}")[self.var_m.pk]
+        detalle = self._get(f"{STOCK_DIGITAL_URL}{self.var_m.pk}/?{params.lstrip('&')}").data
+        self.assertEqual(fila["en_transito_interno"], detalle["en_transito_interno"])
+        return fila["en_transito_interno"], [(e["almacen"], e["cantidad"]) for e in detalle["transito_interno"]]
+
+    def test_en_transito_interno_no_cuenta_lo_surtido_a_pedidos(self):
+        """#1648: lo que el picking pasó de ALM-00 a apartados, bordado o reflejantes ya
+        se vendió (su compromiso se liberó). No llegó por recepción ni va en camino a
+        ALM-00, sea cual sea el tipo del almacén: los 99 de ``ALM-APT`` (PT) son eso."""
+        for codigo, tipo in (
+            ("BOR-SD", TipoAlmacen.MATERIA_PRIMA), ("REF-SD", TipoAlmacen.PRODUCTO_TERMINADO),
+            ("CUA-SD", TipoAlmacen.CUARENTENA),
         ):
-            almacen = Almacen.objects.create(
-                empresa=self.empresa, sucursal=self.sucursal, codigo=codigo, nombre=codigo,
-                tipo_almacen=tipo, estatus=estatus,
-            )
-            Existencia.objects.create(almacen=almacen, producto_variante=self.var_m, cantidad=cantidad)
+            Existencia.objects.create(almacen=self._almacen(codigo, tipo), producto_variante=self.var_m, cantidad=7)
+        self.assertEqual(self._transito(), (0, []))
         m = self._filas(STOCK_DIGITAL_URL)[self.var_m.pk]
-        self.assertEqual(m["en_transito_interno"], 99 + 7)
         self.assertEqual((m["existencia_real"], m["disponible_hoy"], m["disponible_digital"]), (10, 7, 16))
-        self.assertEqual(self._filas(STOCK_DIGITAL_URL)[self.var_l.pk]["en_transito_interno"], 0)
-        resp = self._get(f"{STOCK_DIGITAL_URL}{self.var_m.pk}/")
-        self.assertEqual(resp.data["totales"]["en_transito_interno"] if "totales" in resp.data
-                         else resp.data["en_transito_interno"], 106)
-        self.assertEqual(sorted(e["cantidad"] for e in resp.data["transito_interno"]), [7, 99])
+
+    def test_en_transito_interno_es_lo_recibido_fuera_de_alm_00(self):
+        """#1650: PT de la OC recibido en un almacén MP (como ALM-02 «AVIOS»): 4 recibidas
+        − 1 rechazada = 3 en ese almacén. Ya no está en camino (en compra 5 − 3 = 2) ni en
+        ALM-00: se ve aquí. Lo que ese almacén tenga de más no cuenta (tope: lo recibido).
+        Al trasladar 2 a ALM-00 quedan 1 aquí y 12 de existencia real: no se cuenta dos veces."""
+        avios = self._almacen("AVI-SD", TipoAlmacen.MATERIA_PRIMA)
+        self._rechazo(self._recepcion_oc(4, almacen=avios), 1)
+        existencia = Existencia.objects.create(almacen=avios, producto_variante=self.var_m, cantidad=3)
+        self.assertEqual(self._transito(), (3, [("AVI-SD", 3)]))
+        m = self._filas(STOCK_DIGITAL_URL)[self.var_m.pk]
+        self.assertEqual((m["existencia_real"], m["en_compra"], m["disponible_digital"]), (10, 2, 13))
+
+        Existencia.objects.filter(pk=existencia.pk).update(cantidad=50)
+        self.assertEqual(self._transito(), (3, [("AVI-SD", 3)]))
+
+        Existencia.objects.filter(pk=existencia.pk).update(cantidad=1)
+        Existencia.objects.filter(almacen__codigo="ALM-00", producto_variante=self.var_m).update(cantidad=12)
+        self.assertEqual(self._transito(), (1, [("AVI-SD", 1)]))
+        m = self._filas(STOCK_DIGITAL_URL)[self.var_m.pk]
+        self.assertEqual((m["existencia_real"], m["disponible_digital"]), (12, 15))
+
+    def test_en_transito_interno_sin_liberar_o_cancelado_no_cuenta(self):
+        """Lo que Calidad no ha liberado (Borrador, En calidad) sigue en ``en_compra``
+        (#1649), no aquí; una recepción cancelada o inactiva no cuenta."""
+        from compras.models import Recepcion
+
+        E = Recepcion.EstatusRecepcion
+        avios = self._almacen("AVI-SD", TipoAlmacen.MATERIA_PRIMA)
+        renglon = self._recepcion_oc(4, almacen=avios)
+        Existencia.objects.create(almacen=avios, producto_variante=self.var_m, cantidad=4)
+        for cambios in ({"estatus": E.EN_CALIDAD}, {"estatus": E.BORRADOR}, {"estatus": E.CANCELADA},
+                        {"activo": False}):
+            Recepcion.objects.filter(pk=renglon.recepcion_id).update(**{"estatus": E.PARCIAL, "activo": True, **cambios})
+            with self.subTest(**{k: str(v) for k, v in cambios.items()}):
+                self.assertEqual(self._transito(), (0, []))
+        Recepcion.objects.filter(pk=renglon.recepcion_id).update(estatus=E.EN_CALIDAD, activo=True)
+        self.assertEqual(self._filas(STOCK_DIGITAL_URL)[self.var_m.pk]["en_compra"], 5)
+
+    def test_almacen_de_transito_cuenta_completo(self):
+        """Un almacén de tipo Tránsito cuenta todo lo que tiene, si está activo y en la sucursal pedida."""
+        otra = Sucursal.objects.create(empresa=self.empresa, codigo="SD2", nombre="Norte")
+        for codigo, estatus, sucursal, cantidad in (
+            ("TRA-SD", "ACTIVO", self.sucursal, 7), ("TRA-INA-SD", "INACTIVO", self.sucursal, 30),
+            ("TRA-N-SD", "ACTIVO", otra, 5),
+        ):
+            almacen = self._almacen(codigo, TipoAlmacen.TRANSITO, estatus=estatus, sucursal=sucursal)
+            Existencia.objects.create(almacen=almacen, producto_variante=self.var_m, cantidad=cantidad)
+        self.assertEqual(self._transito(), (12, [("TRA-SD", 7), ("TRA-N-SD", 5)]))
+        self.assertEqual(self._transito(f"&sucursal={self.sucursal.pk}"), (7, [("TRA-SD", 7)]))
+
+    def test_consultas_no_crecen_con_transito(self):
+        def consultas(url):
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(self._get(url).status_code, 200)
+            return len(ctx.captured_queries)
+
+        urls = (f"{STOCK_DIGITAL_URL}?page_size=3", f"{STOCK_DIGITAL_URL}?solo=existencia",
+                f"{STOCK_DIGITAL_URL}{self.var_m.pk}/")
+        antes = [consultas(url) for url in urls]
+        for i, tipo in enumerate((TipoAlmacen.MATERIA_PRIMA, TipoAlmacen.TRANSITO, TipoAlmacen.PRODUCTO_TERMINADO)):
+            almacen = self._almacen(f"T{i}-SD", tipo)
+            self._rechazo(self._recepcion_oc(2, folio=f"RC-T{i}-SD", almacen=almacen), 1)
+            for variante in (self.var_m, self.var_l, self.var_xl):
+                Existencia.objects.create(almacen=almacen, producto_variante=variante, cantidad=3)
+        self.assertEqual([consultas(url) for url in urls], antes)
+
+    # --- ``?solo=`` pagina en la BD (#1664) ---
+
+    def test_solo_pagina_en_la_bd(self):
+        """Con ``solo`` la página sale de la BD con los SKUs que cumplen (``COUNT`` +
+        ``LIMIT``), en orden de SKU: ya no se traen todos los ids del filtro."""
+        url = f"{STOCK_DIGITAL_URL}?solo=comprometidos&page_size=1"
+        primera = self._get(url).data
+        self.assertEqual((primera["count"], [f["variante_id"] for f in primera["results"]]), (2, [self.var_l.pk]))
+        (m,) = self._get(f"{url}&page=2").data["results"]
+        self.assertEqual((m["variante_id"], m["comprometido"], m["disponible_digital"]), (self.var_m.pk, 3, 16))
+        self.assertEqual(self._get(f"{url}&page=3").status_code, 404)
+        with CaptureQueriesContext(connection) as ctx:
+            self.assertEqual(self._get(url).status_code, 200)
+        de_variantes = [q["sql"] for q in ctx.captured_queries if q["sql"].startswith('SELECT "variantes_producto"."id"')]
+        self.assertTrue(de_variantes)
+        # La página (``LIMIT``) o sus SKUs por id (``in_bulk``); ninguna trae todo el filtro.
+        self.assertTrue(
+            all(" LIMIT " in sql or ' WHERE "variantes_producto"."id" IN (' in sql for sql in de_variantes), de_variantes,
+        )
+
+    def test_ningun_solo_acepta_skus_sin_movimientos(self):
+        # Con ``solo`` el listado solo mira los SKUs que traen totales: los demás nunca cumplen.
+        from ventas.services import stock_digital as servicio
+
+        for nombre, cumple in servicio.FILTROS_SOLO.items():
+            self.assertFalse(cumple(servicio.TOTALES_VACIOS), nombre)
 
     def test_surtir_o_cancelar_libera_el_compromiso(self):
         PickingDetalle.objects.filter(pk=self.linea_m.pk).update(cantidad_asignada=4, cantidad_surtida=4)
@@ -12187,6 +12286,21 @@ class StockDigitalTests(TestCase):
         self.assertEqual(ids("solo=comprometidos"), [self.var_l.pk, self.var_m.pk])
         self.assertEqual(ids("solo=entradas"), [self.var_m.pk])
         self.assertEqual(ids("q=sd-xl"), [self.var_xl.pk])
+        # ``?q=`` también por nombre de la variante o del producto, nunca de otra empresa, y
+        # junto con ``solo`` (sobre los SKUs que cumplen).
+        ProductoVariante.objects.filter(pk=self.var_l.pk).update(nombre="Edición especial")
+        self.assertEqual(ids("q=ESPECIAL"), [self.var_l.pk])
+        self.assertEqual(ids("q=playera%20sd"), [self.var_l.pk, self.var_m.pk, self.var_xl.pk])
+        self.assertEqual(ids("q=ajena"), [])
+        self.assertEqual(ids("q=especial&solo=comprometidos"), [self.var_l.pk])
+        self.assertEqual(ids("q=sd-xl&solo=comprometidos"), [])
+        # Con ``solo`` los totales son los de toda la empresa activa, nunca los de otra.
+        alm_b = Almacen.objects.create(
+            empresa=self.var_b.empresa, sucursal=self.sucursal_b, codigo="ALM-00", nombre="PT B",
+            tipo_almacen=TipoAlmacen.PRODUCTO_TERMINADO,
+        )
+        Existencia.objects.create(almacen=alm_b, producto_variante=self.var_b, cantidad=5)
+        self.assertEqual(ids("solo=existencia"), [self.var_m.pk])
         self.assertEqual(ids(f"sucursal={self.sucursal.pk}&solo=existencia"), [self.var_m.pk])
         for params in ("solo=otro", f"sucursal={self.sucursal_b.pk}", "variantes=1,x", "talla=abc"):
             self.assertEqual(self._get(f"{STOCK_DIGITAL_URL}?{params}").status_code, 400, params)
@@ -12202,26 +12316,34 @@ class StockDigitalTests(TestCase):
         self.assertEqual(client.post(STOCK_DIGITAL_URL, {}).status_code, 405)
         for page_size in ("abc", "0", "201"):
             self.assertEqual(self._get(f"{STOCK_DIGITAL_URL}?page_size={page_size}").status_code, 400, page_size)
+        # Sin empresa activa no se ve nada, tampoco con ``solo`` o ``q``.
+        sin_empresa = Usuario.objects.create(username="root_sd", email="root_sd@acme.test", is_superuser=True)
+        for params in ("", "?solo=existencia", "?q=pla&solo=comprometidos"):
+            resp = self._get(f"{STOCK_DIGITAL_URL}{params}", sin_empresa)
+            self.assertEqual((resp.status_code, resp.data["count"]), (200, 0), params)
 
     def test_consultas_no_crecen_con_los_skus(self):
-        def consultas(n):
+        def consultas(params):
             with CaptureQueriesContext(connection) as ctx:
-                self.assertEqual(self._get(f"{STOCK_DIGITAL_URL}?page_size={n}").status_code, 200)
+                self.assertEqual(self._get(f"{STOCK_DIGITAL_URL}?{params}").status_code, 200)
             return len(ctx.captured_queries)
 
-        self.assertEqual(consultas(1), consultas(3))
+        for extra in ("", "&q=pla-sd", "&solo=comprometidos", "&q=playera&solo=comprometidos"):
+            self.assertEqual(consultas(f"page_size=1{extra}"), consultas(f"page_size=3{extra}"), extra)
 
     # --- Rechazos de Calidad (#1424) y ``estatus_display`` (#1426), pruebas de #1467 ---
 
-    def _recepcion_oc(self, recibida, folio="RC-SD-OC", estatus=None):
-        """Recepción parcial de la OC autorizada (5 de ``PLA-SD-M``) con ``recibida`` piezas."""
+    def _recepcion_oc(self, recibida, folio="RC-SD-OC", estatus=None, almacen=None):
+        """Recepción parcial de la OC autorizada (5 de ``PLA-SD-M``) con ``recibida`` piezas,
+        en ``almacen`` (ALM-00 si no se da)."""
         from compras.models import OrdenCompra, OrdenCompraDetalle, Recepcion, RecepcionDetalle
 
         det = OrdenCompraDetalle.objects.select_related("orden_compra").get(
             orden_compra__empresa=self.empresa, orden_compra__estatus=OrdenCompra.EstatusOrdenCompra.AUTORIZADA,
         )
         recepcion = Recepcion.objects.create(
-            empresa=self.empresa, sucursal=self.sucursal, almacen=Almacen.objects.get(empresa=self.empresa, codigo="ALM-00"),
+            empresa=self.empresa, sucursal=self.sucursal,
+            almacen=almacen or Almacen.objects.get(empresa=self.empresa, codigo="ALM-00"),
             usuario=self.admin, folio=folio, fecha_recepcion=timezone.now(),
             tipo_origen=Recepcion.TipoOrigen.ORDEN_COMPRA, orden_compra=det.orden_compra,
             proveedor=det.orden_compra.proveedor, estatus=estatus or Recepcion.EstatusRecepcion.PARCIAL,

@@ -32,7 +32,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.viewsets import GenericViewSet
 
-from catalogo.models import ProductoVariante
+from catalogo.models import Producto, ProductoVariante
 from nucleo.kpis import entero_estricto, entero_param, error_de_parametro
 from nucleo.models import Sucursal
 from nucleo.permisos import CODIGOS_STOCK_DIGITAL, LecturaPorCodigo
@@ -129,10 +129,21 @@ class StockDigitalViewSet(GenericViewSet):
             valor = entero_param(self.request, nombre, positivo=True)
             if valor:
                 qs = qs.filter(**{campo: valor})
-        q = q_param(self.request)
-        if q:
-            qs = qs.filter(Q(sku__icontains=q) | Q(nombre__icontains=q) | Q(producto__nombre__icontains=q))
         return qs
+
+    def _buscar(self, qs, empresa_id):
+        """``?q=``: SKU, nombre de la variante o del producto. Los productos que coinciden
+        van primero (una consulta), así el filtro queda en una sola tabla: PostgreSQL combina
+        los índices trigram de ``UPPER(sku)`` y ``UPPER(nombre)`` (catalogo/0025 y 0038) con
+        el de ``producto_id`` y estima bien cuántas filas salen. Un OR que cruzaba a
+        ``productos`` recorría todo el catálogo (con el oficial, ~53 mil variantes)."""
+        q = q_param(self.request)
+        if not q or not empresa_id:
+            return qs
+        productos = list(
+            Producto.objects.filter(empresa_id=empresa_id, nombre__icontains=q).values_list("pk", flat=True)
+        )
+        return qs.filter(Q(sku__icontains=q) | Q(nombre__icontains=q) | Q(producto_id__in=productos))
 
     def list(self, request, *args, **kwargs):
         solo = (request.query_params.get("solo") or "").strip().lower()
@@ -141,23 +152,23 @@ class StockDigitalViewSet(GenericViewSet):
         sucursal_id = self._sucursal()
         empresa_id = request.user.empresa_id
         qs = self._filtrar(self.get_queryset())
-        ordenadas = qs.order_by("sku", "pk").values_list("pk", flat=True)
         datos = {}
-        if solo:
-            # El filtro depende de los totales: se calculan para todo el filtro (mismas 5 consultas).
-            ids = list(ordenadas)
-            if ids:
-                datos = servicio.totales(empresa_id, qs.values("pk"), sucursal_id)
-                cumple = servicio.FILTROS_SOLO[solo]
-                ids = [i for i in ids if cumple(datos.get(i, servicio.TOTALES_VACIOS))]
-            pagina = self.paginate_queryset(ids)
-        else:
-            # Sin ``solo`` la página sale de la BD (``COUNT`` + ``LIMIT``/``OFFSET``): antes
-            # se traían y ordenaban todos los ids en cada petición (con el catálogo oficial,
-            # ~53 mil variantes).
-            pagina = self.paginate_queryset(ordenadas)
-            if pagina:
-                datos = servicio.totales(empresa_id, pagina, sucursal_id)
+        if solo and empresa_id:
+            # El filtro depende de los totales: se calculan los de toda la empresa (las mismas
+            # 5 consultas, que solo regresan los SKUs con algo, así que no crecen con el
+            # catálogo) y la página se queda con los que cumplen y pasan los demás filtros.
+            # Ningún ``solo`` acepta un SKU sin movimientos (``TOTALES_VACIOS``): bastan esos.
+            datos = servicio.totales(empresa_id, None, sucursal_id)
+            cumple = servicio.FILTROS_SOLO[solo]
+            qs = qs.filter(pk__in=[vid for vid, t in datos.items() if cumple(t)])
+        # La página sale de la BD (``COUNT`` + ``LIMIT``/``OFFSET``), con o sin ``solo``:
+        # con ``solo`` se traían y ordenaban todos los ids del filtro en cada petición (con
+        # el catálogo oficial, ~53 mil variantes; #1664).
+        pagina = self.paginate_queryset(
+            self._buscar(qs, empresa_id).order_by("sku", "pk").values_list("pk", flat=True)
+        )
+        if pagina and not solo:
+            datos = servicio.totales(empresa_id, pagina, sucursal_id)
         variantes = ProductoVariante.objects.select_related(
             "producto__categoria_producto", "color", "talla",
         ).in_bulk(pagina) if pagina else {}
