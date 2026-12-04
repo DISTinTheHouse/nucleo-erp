@@ -291,6 +291,18 @@ CODIGOS_PRODUCCION_CM = ("R-PRODUCCION-CM",)
 # el módulo.
 CODIGOS_WMS_PACKING = ("R-WMS-PACKING",)
 CODIGOS_WMS_ENVIO = ("R-WMS-ENVIO",)
+
+# Recepciones (#1510): lectura plana, con los códigos de las rutas del frontend que las
+# leen. La lista, sus filtros, el resumen por pestaña y los KPIs: Recepciones de WMS
+# (``/wms/receipts``) y de Compras (``/procurement/purchase-order-receipts``).
+CODIGOS_RECEPCIONES = ("R-WMS-RECEPCIONES", "R-COMPRAS-RECEP")
+# El detalle se abre además desde Calidad y los encuadres RFID (``R-WMS-RECEPCIONES``),
+# la OC (``R-COMPRAS-OC``), la OP y sus salidas a maquila (``R-PRODUCCION-OP``), las
+# órdenes de bordado y reflejante (``R-PRODUCCION-OB`` y ``-OR``), el detalle del pedido
+# (``/orders/[id]``: ``CODIGOS_PEDIDO_NEUTRO``) y la bitácora de documentos (``/system``).
+CODIGOS_RECEPCION_DETALLE = tuple(dict.fromkeys(
+    (*CODIGOS_RECEPCIONES, *CODIGOS_PEDIDO_NEUTRO, "R-CORE", "R-CORE-REPORTES")
+))
 # Alta y su onboarding: los códigos de "Nuevo surtido" (EC-987), "Nuevo embarque" y
 # "Nuevo envío" en el front.
 CODIGO_WMS_PICKING_ALTA = "C-WMS-PICKING"

@@ -22,8 +22,8 @@ from django.utils.dateparse import parse_date
 from django.db.models.functions import Coalesce, Greatest
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter
-from rest_framework.exceptions import ValidationError
 from rest_framework.filters import SearchFilter
+from nucleo.kpis import error_de_parametro
 
 from nucleo.listados import OrdenamientoEstableFilter, nombre_para_mostrar_sql
 
@@ -93,7 +93,7 @@ def _valores_param(request, nombre, validos, mensaje):
         return None
     lista = [parte.strip() for parte in valor.split(",") if parte.strip()]
     if not lista or any(v not in validos for v in lista):
-        raise ValidationError({nombre: mensaje})
+        raise error_de_parametro(nombre, mensaje)
     return lista
 
 
@@ -118,7 +118,7 @@ def filtrar(request, qs):
         valor = (request.query_params.get(nombre) or "").strip()
         if valor:
             if not valor.isdigit():
-                raise ValidationError({nombre: "Debe ser un id."})
+                raise error_de_parametro(nombre, "Debe ser un id.")
             qs = qs.filter(**{campo: int(valor)})
     entrega = {
         nombre: (request.query_params.get(nombre) or "").strip()
@@ -130,7 +130,7 @@ def filtrar(request, qs):
             if entrega[nombre]:
                 fecha = parse_date(entrega[nombre])
                 if fecha is None:
-                    raise ValidationError({nombre: "Fecha inválida (AAAA-MM-DD)."})
+                    raise error_de_parametro(nombre, "Fecha inválida (AAAA-MM-DD).")
                 qs = qs.filter(**{f"orden_fecha_entrega__{lookup}": fecha})
     estados = _valores_param(request, "estado", ESTADOS_VALIDOS, "Estado inexistente.")
     if estados is not None:
@@ -146,7 +146,7 @@ def filtrar(request, qs):
     almacen = (request.query_params.get("almacen_actual") or "").strip()
     if almacen:
         if not almacen.isdigit():
-            raise ValidationError({"almacen_actual": "Debe ser un id de almacén."})
+            raise error_de_parametro("almacen_actual", "Debe ser un id de almacén.")
         # Misma regla que ``Picking.almacen_actual``: el destino si la TR ya se completó.
         movido = Q(transferencia__isnull=False, almacen_destino__isnull=False,
                    transferencia__status=Transferencia.TransferenciaStatus.COMPLETADA)
@@ -156,7 +156,7 @@ def filtrar(request, qs):
         if valor:
             fecha = parse_date(valor)
             if fecha is None:
-                raise ValidationError({nombre: "Fecha inválida (AAAA-MM-DD)."})
+                raise error_de_parametro(nombre, "Fecha inválida (AAAA-MM-DD).")
             qs = qs.filter(**{lookup: fecha})
     return qs
 

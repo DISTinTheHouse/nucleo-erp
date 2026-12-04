@@ -55,7 +55,7 @@ from wms.models import (
     Transferencia,
     TransferenciaDetalle,
 )
-from nucleo.kpis import entero_param
+from nucleo.kpis import entero_param, error_de_parametro
 from nucleo.listados import PaginacionOpcionalLimitOffset
 from nucleo.permisos import (
     CODIGO_WMS_ENVIO_ALTA,
@@ -758,7 +758,7 @@ class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveMo
         if self.action == "list" and entregado is not None:
             entregado = entregado.strip().lower()
             if entregado not in {"true", "false"}:
-                raise ValidationError({"entregado": "Usa true o false."})
+                raise error_de_parametro("entregado", "Usa true o false.")
             qs = qs.filter(fecha_entrega__isnull=entregado == "false")
         if not (getattr(user, "is_superuser", False) or getattr(user, "is_admin_empresa", False)):
             # ``sucursales_permitidas()`` como subconsulta, sin un viaje aparte a la BD.

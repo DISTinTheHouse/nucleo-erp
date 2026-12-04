@@ -8,8 +8,8 @@ from django.db.models.functions import Cast, Concat, LPad
 from django.db.models.lookups import GreaterThanOrEqual
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter
-from rest_framework.exceptions import ValidationError
 
+from nucleo.kpis import error_de_parametro
 from nucleo.listados import BusquedaSoloListadoFilter, OrdenamientoNullsAlFinal
 from wms.models import EtiquetaRFIDImpresion
 
@@ -97,5 +97,5 @@ def filtrar_status(request, queryset):
         return queryset
     lista = [parte.strip().upper() for parte in valor.split(",") if parte.strip()]
     if not lista or any(e not in EtiquetaRFIDImpresion.Estatus.values for e in lista):
-        raise ValidationError({"status": "Estatus inexistente. Usa PENDIENTE, EXITO o FALLIDO."})
+        raise error_de_parametro("status", "Estatus inexistente. Usa PENDIENTE, EXITO o FALLIDO.")
     return queryset.filter(status__in=lista)

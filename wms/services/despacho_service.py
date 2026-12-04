@@ -4,6 +4,7 @@ from decimal import Decimal
 from django.db import transaction
 from django.db.models import Count, Exists, OuterRef, Q, Sum
 from rest_framework.exceptions import ValidationError
+from nucleo.kpis import error_de_parametro
 
 from logistica.models import Envio
 from hr.models import Empleado
@@ -173,7 +174,7 @@ class DespachoService:
             .first()
         )
         if packing is None:
-            raise ValidationError({"packing": "Packing no encontrado o sin acceso."})
+            raise error_de_parametro("packing", "Packing no encontrado o sin acceso.")
 
         envios_qs = (
             Envio.objects.filter(

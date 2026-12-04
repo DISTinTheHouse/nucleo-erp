@@ -45,6 +45,7 @@ from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.viewsets import GenericViewSet
+from nucleo.kpis import error_de_parametro
 
 from compras.models import Recepcion
 from finanzas.models import FacturaProveedor
@@ -392,7 +393,7 @@ class SalidaMaquilaViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mix
             valor = p.get(param)
             if valor:
                 if not str(valor).isdigit():
-                    raise ValidationError({param: "Debe ser un número entero."})
+                    raise error_de_parametro(param, "Debe ser un número entero.")
                 qs = qs.filter(**{campo: int(valor)})
         origen = (p.get("origen") or "").upper()
         if origen:

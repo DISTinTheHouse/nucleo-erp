@@ -28,9 +28,8 @@ que la pantalla hace hoy en memoria (``StockView.tsx``, ``StockColumns.tsx``,
 from django.contrib.postgres.aggregates import ArrayAgg
 from django.db.models import Case, CharField, Count, DateField, F, Max, Q, Sum, Value, When
 from django.db.models.functions import Coalesce, Concat, JSONObject, Trunc
-from rest_framework.exceptions import ValidationError
 
-from nucleo.kpis import entero_param
+from nucleo.kpis import entero_param, error_de_parametro
 from nucleo.opciones_filtros import clave_orden, mes_param, opciones_meses
 from nucleo.listados import OrdenamientoNullsAlFinal
 
@@ -61,7 +60,7 @@ def almacen_id_requerido(request):
     """``?almacen_id=`` obligatorio y entero positivo; si no, 400."""
     almacen_id = entero_param(request, "almacen_id", positivo=True)
     if almacen_id is None:
-        raise ValidationError({"almacen_id": "Este parámetro es obligatorio."})
+        raise error_de_parametro("almacen_id", "Este parámetro es obligatorio.")
     return almacen_id
 
 
@@ -156,7 +155,7 @@ def filtrar(request, qs, maximo):
     rango = _texto(request, "existencias")
     if rango:
         if rango not in RANGOS_EXISTENCIAS:
-            raise ValidationError({"existencias": f"Usa uno de: {', '.join(RANGOS_EXISTENCIAS)}."})
+            raise error_de_parametro("existencias", f"Usa uno de: {', '.join(RANGOS_EXISTENCIAS)}.")
         qs = qs.filter(**RANGOS_EXISTENCIAS[rango])
 
     mes = mes_param(request, "mes")
@@ -168,7 +167,7 @@ def filtrar(request, qs, maximo):
     estado = _texto(request, "estado")
     if estado:
         if estado not in ESTADOS:
-            raise ValidationError({"estado": f"Usa uno de: {', '.join(ESTADOS)}."})
+            raise error_de_parametro("estado", f"Usa uno de: {', '.join(ESTADOS)}.")
         qs = qs.filter(**_condiciones_estado(estado, maximo))
     return qs
 

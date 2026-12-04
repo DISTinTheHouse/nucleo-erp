@@ -41,6 +41,7 @@ from finanzas.models import FacturaProveedor, FacturaProveedorDetalle
 from hr.models import Empleado, Puesto
 from inventarios.models import Almacen, Existencia, MovimientoInventario, MovimientoInventarioDetalle, Ubicacion
 from nucleo.models import Departamento, Empresa, Moneda, SatFormaPago, SatMetodoPago, SatRegimenFiscal, SerieFolio, Sucursal
+from nucleo.permisos import CODIGOS_PEDIDO_NEUTRO, CODIGOS_RECEPCION_DETALLE, CODIGOS_RECEPCIONES
 from terceros.models import Proveedor
 from usuarios.models import Usuario
 
@@ -77,6 +78,7 @@ class RecepcionViewSetScopeTenantTests(TestCase):
         usuario = Usuario.objects.create(
             username=email, email=email, empresa=empresa, sucursal_default=sucursal
         )
+        _conceder(usuario, "R-WMS-RECEPCIONES")  # #1510
         recepcion = Recepcion.objects.create(
             empresa=empresa,
             sucursal=sucursal,
@@ -138,11 +140,99 @@ class RecepcionViewSetScopeTenantTests(TestCase):
         self.assertEqual(resp.status_code, 404)
 
     def test_usuario_sin_empresa_no_ve_ninguna_recepcion(self):
-        self.assertEqual(self._ids(self.sin_empresa), [])
+        # #1510: los códigos son de la empresa activa; sin empresa no hay ninguno.
+        client = APIClient()
+        client.force_authenticate(user=self.sin_empresa)
+        self.assertEqual(client.get(RECEPCIONES_URL).status_code, 403)
 
     def test_filtro_tipo_origen_sigue_vivo(self):
         url = f"{RECEPCIONES_URL}?tipo_origen=OP"
         self.assertEqual(self._ids(self.a["usuario"], url), [])
+
+
+class RecepcionLecturaPorCodigoTests(TestCase):
+    """#1510: leer recepciones exige el código de una pantalla que las lee.
+
+    Antes bastaba la sesión. La lista, ``filtros/``, ``resumen/`` y ``kpis/`` se leen
+    desde Recepciones de WMS o de Compras; el detalle, además, desde la OC, la OP y sus
+    salidas a maquila, bordado, reflejante, el detalle del pedido y la bitácora. El código
+    de módulo (``R-WMS``, ``R-COMPRAS``) no abre la sección, como en el frontend.
+    """
+
+    LECTURAS_LISTA = ("", "filtros/", "resumen/", "kpis/")
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.t = RecepcionViewSetScopeTenantTests._tenant("acme-1510", "a@acme-1510.test")
+
+    def _usuario(self, *claves, **extra):
+        n = Usuario.objects.count()
+        usuario = Usuario.objects.create(
+            username=f"u{n}@1510.test", email=f"u{n}@1510.test", empresa=self.t["empresa"], **extra,
+        )
+        _conceder(usuario, *claves)
+        return usuario
+
+    def _status(self, usuario, ruta):
+        client = APIClient()
+        client.force_authenticate(user=usuario)
+        return client.get(f"{RECEPCIONES_URL}{ruta}").status_code
+
+    def _detalle(self):
+        return f"{self.t['recepcion'].pk}/"
+
+    def test_sin_codigo_de_la_seccion_es_403_en_toda_lectura(self):
+        usuario = self._usuario("R-WMS", "R-COMPRAS", "R-CRM-COTIZACIONES")
+        for ruta in (*self.LECTURAS_LISTA, self._detalle()):
+            with self.subTest(ruta=ruta):
+                self.assertEqual(self._status(usuario, ruta), 403)
+
+    def test_codigos_de_la_lista_leen_lista_y_detalle(self):
+        for codigo in CODIGOS_RECEPCIONES:
+            usuario = self._usuario(codigo)
+            for ruta in (*self.LECTURAS_LISTA, self._detalle()):
+                with self.subTest(codigo=codigo, ruta=ruta):
+                    self.assertEqual(self._status(usuario, ruta), 200)
+
+    def test_codigos_del_detalle_no_abren_la_lista(self):
+        for codigo in sorted(set(CODIGOS_RECEPCION_DETALLE) - set(CODIGOS_RECEPCIONES)):
+            usuario = self._usuario(codigo)
+            with self.subTest(codigo=codigo):
+                self.assertEqual(self._status(usuario, self._detalle()), 200)
+                for ruta in self.LECTURAS_LISTA:
+                    self.assertEqual(self._status(usuario, ruta), 403, ruta)
+
+    def test_admin_de_empresa_y_superusuario_no_necesitan_codigos(self):
+        for usuario in (self._usuario(is_admin_empresa=True), self._usuario(is_superuser=True)):
+            for ruta in (*self.LECTURAS_LISTA, self._detalle()):
+                with self.subTest(usuario=usuario.username, ruta=ruta):
+                    self.assertEqual(self._status(usuario, ruta), 200)
+
+    def test_deny_gana_al_codigo_de_un_rol(self):
+        from seguridad.models import Permiso, UsuarioPermiso
+
+        usuario = self._usuario("R-WMS-RECEPCIONES")
+        UsuarioPermiso.objects.filter(usuario=usuario).update(tipo=UsuarioPermiso.TIPO_DENY)
+        self.assertTrue(Permiso.objects.filter(clave="R-WMS-RECEPCIONES").exists())
+        self.assertEqual(self._status(usuario, ""), 403)
+
+    def test_onboarding_sigue_con_su_codigo(self):
+        # Compras lee la lista, pero el alta sigue pidiendo el de WMS (#1295).
+        self.assertEqual(self._status(self._usuario("R-COMPRAS-RECEP"), "onboarding/"), 403)
+
+    def test_codigos_del_detalle_son_los_de_las_pantallas_que_lo_abren(self):
+        # ``routePermissions.ts``: ``/wms/receipts``, ``/wms/quality-inspections`` y
+        # ``/wms/rfid-reconciliations`` (R-WMS-RECEPCIONES), ``/procurement/purchase-order-receipts``
+        # (R-COMPRAS-RECEP), ``/procurement/purchase-orders`` (R-COMPRAS-OC),
+        # ``/manufacturing/production-orders`` y ``/maquila-outputs`` (R-PRODUCCION-OP),
+        # ``/embroidery`` (-OB), ``/reflective-orders`` (-OR), ``/orders`` y ``/system``.
+        self.assertEqual(len(CODIGOS_RECEPCION_DETALLE), len(set(CODIGOS_RECEPCION_DETALLE)))
+        self.assertEqual(
+            set(CODIGOS_RECEPCION_DETALLE),
+            {*CODIGOS_RECEPCIONES, *CODIGOS_PEDIDO_NEUTRO, "R-CORE", "R-CORE-REPORTES"},
+        )
+        for codigo in ("R-COMPRAS-OC", "R-PRODUCCION-OP", "R-PRODUCCION-OB", "R-PRODUCCION-OR"):
+            self.assertIn(codigo, CODIGOS_RECEPCION_DETALLE)
 
 
 class RecepcionMovimientoFormalVarianteTests(TestCase):
@@ -432,24 +522,9 @@ class RecepcionOnboardingRenglonesTests(TestCase):
 
     MSG_SIN_RENGLONES = "La recepción debe tener al menos un renglón con cantidad recibida."
 
-    def _ref(self, origen, renglon, etiqueta=True):
-        """``#N (campo pk[, etiqueta])`` como lo arma ``_ref_renglon`` (#1188): el segundo
-        renglón del payload (``renglon=2``) es el ``*_detalle_2``."""
-        segundo = renglon == 2
-        if origen == "oc":
-            detalle = self.oc_detalle_2 if segundo else self.oc_detalle
-            campo, nombre = "orden_compra_detalle", detalle.producto.nombre
-        else:
-            detalle = self.op_detalle_2 if segundo else self.op_detalle
-            campo, nombre = "orden_produccion_detalle", f"SKU {detalle.producto_variante.sku}"
-        return f"#{renglon} ({campo} {detalle.pk}" + (f", {nombre})" if etiqueta else ")")
-
-    def _msg_cantidad(self, origen, renglon):
-        # El serializer valida antes y no conoce el producto: solo la referencia.
-        return f"El renglón {self._ref(origen, renglon, etiqueta=False)} debe tener cantidad_recibida > 0."
-
-    def _msg_excede(self, origen, renglon):
-        return f"El renglón {self._ref(origen, renglon)} excede la cantidad pendiente por recibir."
+    # #1628: el índice del renglón va en la llave; el mensaje ya no lo repite.
+    MSG_CANTIDAD = "Debe ser mayor a 0."
+    MSG_EXCEDE = "Excede la cantidad pendiente por recibir."
 
     @classmethod
     def setUpTestData(cls):
@@ -576,7 +651,7 @@ class RecepcionOnboardingRenglonesTests(TestCase):
                 with self.subTest(origen=origen, cantidad=cantidad):
                     self._assert_400_sin_escrituras(
                         origen, [self._renglon(origen, cantidad)],
-                        {"detalle": {"0": {"cantidad_recibida": [self._msg_cantidad(origen, 1)]}}},
+                        {"detalle": {"0": {"cantidad_recibida": [self.MSG_CANTIDAD]}}},
                     )
 
     def test_segundo_renglon_en_cero_es_400_sin_escrituras(self):
@@ -585,7 +660,7 @@ class RecepcionOnboardingRenglonesTests(TestCase):
                 self._assert_400_sin_escrituras(
                     origen,
                     [self._renglon(origen, "1"), self._renglon(origen, "0", segundo=True)],
-                    {"detalle": {"1": {"cantidad_recibida": [self._msg_cantidad(origen, 2)]}}},
+                    {"detalle": {"1": {"cantidad_recibida": [self.MSG_CANTIDAD]}}},
                 )
 
     def test_cantidad_minima_representable_se_acepta(self):
@@ -601,7 +676,7 @@ class RecepcionOnboardingRenglonesTests(TestCase):
             with self.subTest(origen=origen):
                 self._assert_400_sin_escrituras(
                     origen, [self._renglon(origen, cantidad)],
-                    {"detalle": {"0": {"cantidad_recibida": [self._msg_excede(origen, 1)]}}},
+                    {"detalle": {"0": {"cantidad_recibida": [self.MSG_EXCEDE]}}},
                 )
 
     def test_segundo_renglon_excede_lo_pendiente_es_400_sin_escrituras(self):
@@ -613,7 +688,7 @@ class RecepcionOnboardingRenglonesTests(TestCase):
                 self._assert_400_sin_escrituras(
                     origen,
                     [self._renglon(origen, "1"), self._renglon(origen, cantidad, segundo=True)],
-                    {"detalle": {"1": {"cantidad_recibida": [self._msg_excede(origen, 2)]}}},
+                    {"detalle": {"1": {"cantidad_recibida": [self.MSG_EXCEDE]}}},
                 )
 
     # --- regresión: recepción válida ----------------------------------------------
@@ -995,6 +1070,11 @@ class OrdenCompraCancelacionTests(TestCase):
             empresa=cls.a["empresa"], sucursal=cls.a["sucursal"], tipo_documento="ORDEN_COMPRA", serie="OC",
         )
         cls.sin_empresa = Usuario.objects.create(username="n@nowhere-cx.test", email="n@nowhere-cx.test")
+        # Sin empresa activa no hay códigos (#1510): en recepciones la regla #511 (sin
+        # empresa, lista vacía y sin 400) la prueba un superusuario sin empresa.
+        cls.su_sin_empresa = Usuario.objects.create(
+            username="su@nowhere-cx.test", email="su@nowhere-cx.test", is_superuser=True,
+        )
 
     # --- helpers ---------------------------------------------------------------
 
@@ -1404,12 +1484,15 @@ class OrdenCompraCancelacionTests(TestCase):
             self.assertEqual(resp.status_code, 200, resp.content)
         # Listado: filtra y valida.
         self.assertEqual(client.get(RECEPCIONES_URL, {"tipo_compra": "XX"}).status_code, 400)
-        # Usuario sin empresa: 200 vacío aunque el valor sea inválido.
-        sin_empresa = Usuario.objects.create(username="sin-emp", email="sin@emp.test")
+        # Sin empresa: 403 sin códigos (#1510); el superusuario sin empresa, 200 vacío
+        # aunque el valor sea inválido (#511).
         c = APIClient()
-        c.force_authenticate(user=sin_empresa)
+        c.force_authenticate(user=self.sin_empresa)
+        self.assertEqual(c.get(RECEPCIONES_URL, {"tipo_compra": "XX"}).status_code, 403)
+        c.force_authenticate(user=self.su_sin_empresa)
         resp = c.get(RECEPCIONES_URL, {"tipo_compra": "XX"})
         self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json(), [])
 
     # --- PUT con recepciones o facturas reales ------------------------------------
 
@@ -1945,10 +2028,12 @@ class RecepcionKpisTests(TestCase):
         return client.get(self.URL)
 
     def _sin_contabilidad(self):
-        return Usuario.objects.create(
+        usuario = Usuario.objects.create(
             username="almacen@acme.test", email="almacen@acme.test", empresa=self.empresa,
             sucursal_default=self.sucursal,
         )
+        _conceder(usuario, "R-COMPRAS-RECEP")  # leer los KPIs (#1510), sin contabilidad
+        return usuario
 
     def test_sin_permiso_de_contabilidad_no_ve_montos(self):
         """#377: mismos campos ocultos que el listado de OC."""
@@ -1988,11 +2073,15 @@ class RecepcionKpisTests(TestCase):
         self.assertEqual(ids(ordenes, "tipo_compra=mp"), {self.oc1.pk})
         self.assertEqual(client.get(f"{ordenes}?tipo_compra=XX").status_code, 400)
 
-        # Sin empresa: lista vacía, sin 400 (#511).
+        # Sin empresa: lista vacía, sin 400 (#511). En recepciones, sin empresa no hay
+        # códigos (#1510): 403, y la regla la cumple el superusuario sin empresa.
         sin_empresa = APIClient()
         sin_empresa.force_authenticate(user=self.sin_empresa)
-        self.assertEqual(sin_empresa.get(f"{url}?almacen=x").json(), [])
+        self.assertEqual(sin_empresa.get(f"{url}?almacen=x").status_code, 403)
         self.assertEqual(sin_empresa.get(f"{ordenes}?tipo_compra=XX").json(), [])
+        su = APIClient()
+        su.force_authenticate(user=Usuario.objects.create(username="su-se", email="su-se@nowhere.test", is_superuser=True))
+        self.assertEqual(su.get(f"{url}?almacen=x").json(), [])
 
     def test_cumplimiento_cantidad(self):
         resp = self._get()
@@ -2147,7 +2236,9 @@ class RecepcionKpisTests(TestCase):
         self.assertEqual(data["recepciones_parciales"]["ocs_recibidas_o_parciales"], 2)
 
     def test_usuario_sin_empresa_no_ve_nada(self):
-        resp = self._get(self.sin_empresa)
+        # #1510: sin empresa no hay códigos, 403; el superusuario sin empresa no ve nada.
+        self.assertEqual(self._get(self.sin_empresa).status_code, 403)
+        resp = self._get(Usuario.objects.create(username="su-se", email="su-se@nowhere.test", is_superuser=True))
 
         self.assertEqual(resp.status_code, 200)
         self.assertFalse(resp.data["cumplimiento_cantidad"]["disponible"])
@@ -3854,7 +3945,7 @@ class EstatusMultivalorListadosComprasTests(_OrdenesModoServidorBase, TestCase):
             with self.subTest(valor=valor):
                 resp = self._get(self.URL, {"estatus": valor})
                 self.assertEqual(resp.status_code, 400)
-                self.assertEqual(resp.json(), {"estatus": mensaje})
+                self.assertEqual(resp.json(), {"estatus": [mensaje]})
 
     def test_recepciones(self):
         almacen = Almacen.objects.create(empresa=self.empresa, sucursal=self.sucursal, codigo="A-782", nombre="MP")
@@ -4856,7 +4947,7 @@ class RecepcionRFIDEncuadreSinRecepcionTests(_EncuadresRFIDFixture, TestCase):
             with self.subTest(valor=valor):
                 resp = self._api().get(self.URL_ENCUADRES, {"sin_recepcion": valor})
                 self.assertEqual(resp.status_code, 400, resp.content)
-                self.assertEqual(resp.json(), {"sin_recepcion": "Debe ser true o false."})  # plano, como `estatus`
+                self.assertEqual(resp.json(), {"sin_recepcion": ["Debe ser true o false."]})  # lista, como `estatus` (#1627)
 
     def test_se_combina_con_los_demas_filtros_y_la_paginacion(self):
         """El caso de Nueva Recepción (EC-985): aceptados, de la OC y el almacén, sin ligar."""
@@ -5167,7 +5258,7 @@ class RecepcionRetrieveOrigenTallaTests(TestCase):
             username="u@acme-879.test", email="u@acme-879.test", empresa=cls.empresa,
             sucursal_default=cls.sucursal,
         )
-        _conceder(cls.usuario, "A-COMPRAS-OC")
+        _conceder(cls.usuario, "A-COMPRAS-OC", "R-COMPRAS-RECEP")  # R-: leer recepciones (#1510)
         moneda = Moneda.objects.create(codigo_iso="MXN", nombre="Peso 879")
         cls.oc = OrdenCompra.objects.create(
             empresa=cls.empresa, sucursal=cls.sucursal, moneda=moneda, usuario=cls.usuario,
@@ -5420,7 +5511,7 @@ class RecepcionSalidaMaquilaTests(TestCase):
     def test_renglon_que_no_va_en_la_sm(self):
         r = self._recibir_sm(1, op_detalle=self.op_detalle_2)
         self.assertEqual(r.status_code, 400)
-        self.assertIn("no va en la SM", str(r.data["detalle"]))
+        self.assertIn("No va en la SM", str(r.data["detalle"]))
 
     def test_la_op_directa_no_recibe_piezas_en_maquila(self):
         # 10 de la OP, 4 en maquila: la OP directa recibe a lo más 6.
@@ -5847,6 +5938,7 @@ class RecepcionPuedeCancelarTests(TestCase):
         cls.b = tenant("globex-pc")
         empresa, sucursal = cls.a["empresa"], cls.a["sucursal"]
         cls.no_admin = Usuario.objects.create(username="u@acme-pc.test", email="u@acme-pc.test", empresa=empresa)
+        _conceder(cls.no_admin, "R-WMS-RECEPCIONES")  # lee la recepción (#1510), no la cancela
         cls.superusuario = Usuario.objects.create(
             username="su@acme-pc.test", email="su@acme-pc.test", empresa=empresa, is_superuser=True,
         )
@@ -6074,7 +6166,8 @@ class RecepcionPuedeCancelarTests(TestCase):
         with self.assertNumQueries(2):
             r = self._retrieve(rc)
         self.assertIs(r.data["puede_cancelar"], True)
-        with self.assertNumQueries(2):
+        # +1 para el no-admin: resuelve sus códigos de lectura una vez por petición (#1510).
+        with self.assertNumQueries(3):
             self.assertIs(self._retrieve(rc, self.no_admin).data["puede_cancelar"], False)
         cerrada = self._rc(Recepcion.EstatusRecepcion.CERRADA)
         with self.assertNumQueries(2):
@@ -6379,10 +6472,10 @@ class DevolucionProveedorContratoTests(TestCase):
             with self.subTest(campo=campo):
                 resp = self._client().get(self.URL, {campo: "abc"})
                 self.assertEqual(resp.status_code, 400, resp.content[:300])
-                self.assertEqual(resp.json(), {campo: "Debe ser un entero válido."})
+                self.assertEqual(resp.json(), {campo: ["Debe ser un entero válido."]})
         resp = self._client().get(f"{self.URL}pendientes/", {"calidad_inspeccion": "abc"})
         self.assertEqual(resp.status_code, 400)
-        self.assertEqual(resp.json(), {"calidad_inspeccion": "Debe ser un entero válido."})
+        self.assertEqual(resp.json(), {"calidad_inspeccion": ["Debe ser un entero válido."]})
 
         inspeccion = self._inspeccion()
         detalle = inspeccion.detalles.get()
@@ -6447,7 +6540,7 @@ class DevolucionProveedorContratoTests(TestCase):
             self.assertIs(resp.json()["tiene_devolucion_pendiente"], esperado)
         resp = self._client().get(self.CALIDAD_URL, {"devolucion_pendiente": "quizas"})
         self.assertEqual(resp.status_code, 400)
-        self.assertEqual(resp.json(), {"devolucion_pendiente": "Debe ser true o false."})
+        self.assertEqual(resp.json(), {"devolucion_pendiente": ["Debe ser true o false."]})
 
     def test_bandera_en_la_respuesta_de_onboarding(self):
         """La respuesta del POST ``onboarding/`` serializa la inspección sin anotar:
@@ -7245,9 +7338,14 @@ class CalidadDatosRecepcionTests(TestCase):
                 with self.subTest(usuario=usuario.username, metodo=metodo):
                     self.assertEqual(getattr(self._client(usuario), metodo)(url).status_code, 405)
 
-    def test_el_detalle_de_recepcion_no_pide_permiso(self):
-        # Lo usan también Compras, Producción y la bitácora.
-        self._get(f"{RECEPCIONES_URL}{self._recepcion().pk}/", self._usuario("rec-sin"))
+    def test_el_detalle_de_recepcion_pide_el_codigo_de_una_pantalla_que_lo_abre(self):
+        # #1510: lo abren también Compras, Producción, el pedido y la bitácora, cada
+        # quien con el código de su pantalla; sin ninguno es 403.
+        url = f"{RECEPCIONES_URL}{self._recepcion().pk}/"
+        self.assertEqual(self._client(self._usuario("rec-sin")).get(url).status_code, 403)
+        for codigo in ("R-WMS-RECEPCIONES", "R-COMPRAS-OC", "R-PRODUCCION-OP", "R-CORE"):
+            with self.subTest(codigo=codigo):
+                self._get(url, self._usuario(f"rec-{codigo.lower()}", codigo))
 
     def test_otra_empresa_no_se_ve_ni_con_superusuario(self):
         propia, pendiente = self._inspeccion(), self._pendiente()
@@ -7679,7 +7777,7 @@ class RecepcionListadoServidorTests(TestCase):
         resp = self._client().get(RECEPCIONES_URL, {"tipo_origen": "XX"})
         self.assertEqual(resp.status_code, 400)
         self.assertEqual(list(resp.json()), ["tipo_origen"])
-        self.assertEqual(self._client(self.sin_empresa).get(RECEPCIONES_URL, {"tipo_origen": "XX"}).json(), [])
+        self.assertEqual(self._client(self.su_sin_empresa).get(RECEPCIONES_URL, {"tipo_origen": "XX"}).json(), [])
 
     def test_pedido_solo_en_la_fk_de_la_oc_o_la_op(self):
         """#1536: el pedido solo en ``orden_compra.pedido`` u ``op.pedido``, sin
@@ -7770,7 +7868,7 @@ class RecepcionListadoServidorTests(TestCase):
 
     def test_parametros_invalidos_son_400(self):
         client = self._client()
-        sin_empresa = self._client(self.sin_empresa)
+        sin_empresa = self._client(self.su_sin_empresa)  # sin empresa no hay códigos (#1510)
         casos = [("pedido", v) for v in ("x", "0", "-1", "1.5", "1,2", "٣", "9" * 25)]
         casos += [(n, v) for n in ("con_pedido", "con_proveedor", "con_rechazos") for v in ("tal-vez", "2", "si")]
         for nombre, valor in casos:
@@ -7859,7 +7957,10 @@ class RecepcionListadoServidorTests(TestCase):
         self.assertEqual(self._filas(search="PED-AJENO"), [])
 
     def test_sin_empresa_vacio_y_sin_sesion_rechazado(self):
-        client = self._client(self.sin_empresa)
+        # Sin empresa no hay códigos (#1510): 403; el superusuario sin empresa, vacío.
+        for url in (RECEPCIONES_URL, self.FILTROS_URL, self.RESUMEN_URL):
+            self.assertEqual(self._client(self.sin_empresa).get(url).status_code, 403, url)
+        client = self._client(self.su_sin_empresa)
         self.assertEqual(client.get(self.FILTROS_URL).json(), {"pedidos": [], "proveedores": []})
         resumen = client.get(self.RESUMEN_URL).json()
         self.assertEqual([resumen[k] for k in ("pendientes", "completas", "canceladas")], [0, 0, 0])
@@ -7901,7 +8002,9 @@ class RecepcionListadoServidorTests(TestCase):
         # Ni la búsqueda ni los filtros agregan viajes al listado paginado.
         self.assertEqual(antes[2], antes[1])
         self.assertLessEqual(antes[3], antes[1])
-        self.assertEqual(antes[4:], [2, 1])
+        # ``filtros/`` y ``resumen/``: +1 porque el usuario (no admin) resuelve sus códigos
+        # de lectura una vez por petición (#1510); fija, no crece con las filas.
+        self.assertEqual(antes[4:], [3, 2])
 
 
 class CalidadInspeccionListadoServidorTests(TestCase):
@@ -8047,7 +8150,7 @@ class CalidadInspeccionListadoServidorTests(TestCase):
         for url in (self.URL, self.FILTROS_URL, self.RESUMEN_URL):
             resp = self._client().get(url, {"devolucion_pendiente": "quizas"})
             self.assertEqual(
-                (resp.status_code, resp.json()), (400, {"devolucion_pendiente": "Debe ser true o false."}))
+                (resp.status_code, resp.json()), (400, {"devolucion_pendiente": ["Debe ser true o false."]}))
 
     def test_los_parametros_no_afectan_el_detalle_ni_revertir(self):
         params = {"search": "nada", "pedido": "x", "estado": "x", "con_rechazos": "true", "ordering": "pedido_folio"}
@@ -8105,7 +8208,7 @@ class CalidadInspeccionListadoServidorTests(TestCase):
             with self.subTest(url=url):
                 resp = client.get(url, {"search": "a\x00b"})
                 self.assertEqual((resp.status_code, list(resp.json())), (400, ["search"]))
-                self.assertIsInstance(resp.json()["search"], str)
+                self.assertEqual(resp.json()["search"], ["Caracteres nulos no están permitidos."])  # el de DRF, en lista (#1627)
                 self.assertEqual(sin_empresa.get(url, {"search": "a\x00b"}).status_code, 200)
 
     # --- filtros ---------------------------------------------------------------
@@ -8224,7 +8327,7 @@ class CalidadInspeccionListadoServidorTests(TestCase):
         # Tampoco lo trae la empresa nueva: sus inspecciones son de la otra.
         self.assertEqual(self._filas(self.b["usuario"], inspector=self.beto.pk), [])
 
-    def test_parametros_invalidos_son_400_con_texto(self):
+    def test_parametros_invalidos_son_400_con_un_mensaje(self):
         casos = [(n, v) for n in ("pedido", "proveedor", "inspector") for v in ("x", "0", "-1", "1.5", "1,2", "9" * 25)]
         casos += [(n, v) for n in ("con_pedido", "con_proveedor", "con_rechazos") for v in ("tal-vez", "2", "si")]
         casos += [(n, v) for n in ("fecha_desde", "fecha_hasta") for v in (
@@ -8239,7 +8342,9 @@ class CalidadInspeccionListadoServidorTests(TestCase):
                     resp = client.get(url, {nombre: valor})
                     self.assertEqual(resp.status_code, 400)
                     self.assertEqual(list(resp.json()), [nombre])
-                    self.assertIsInstance(resp.json()[nombre], str)
+                    # Un mensaje en lista, la forma de DRF (#1627).
+                    self.assertIsInstance(resp.json()[nombre], list)
+                    self.assertEqual(len(resp.json()[nombre]), 1)
                     self.assertEqual(sin_empresa.get(url, {nombre: valor}).status_code, 200)
         for url in (self.URL, self.FILTROS_URL, self.RESUMEN_URL):
             resp = client.get(url, {"fecha_desde": "2026-03-02", "fecha_hasta": "2026-03-01"})
@@ -8529,7 +8634,7 @@ class OnboardingRecepcionesEC987Tests(TestCase):
                 with self.subTest(url=url, valor=valor):
                     resp = self.client.get(url, {"almacen_id": valor})
                     self.assertEqual(resp.status_code, 400, resp.content)
-                    self.assertEqual(resp.json(), {"almacen_id": "Debe ser un id numérico mayor a 0."})
+                    self.assertEqual(resp.json(), {"almacen_id": ["Debe ser un id numérico mayor a 0."]})
             with self.subTest(url=url, caso="vacío"):
                 self.assertEqual(self._get(url, almacen_id="")["catalogos"]["ubicaciones"], [])
 
@@ -8912,7 +9017,7 @@ class OnboardingRecepcionesEC987Tests(TestCase):
                 with self.subTest(url=url, **params):
                     resp = self.client.get(url, {"q": "a\x00b", **params})
                     self.assertEqual(resp.status_code, 400, resp.content)
-                    self.assertEqual(resp.json(), {"q": "No se permiten caracteres nulos."})
+                    self.assertEqual(resp.json(), {"q": ["No se permiten caracteres nulos."]})
 
     # ── una orden por id (#1578) ──────────────────────────────────────
     def test_orden_produccion_id_trae_solo_esa_op_y_sus_sm(self):

@@ -5614,7 +5614,7 @@ class EntregarDespacho1433Tests(TestCase):
             with self.subTest(entregado=valor):
                 resp = self._api().get(f"{self.URL}?entregado={valor}")
                 self.assertEqual(resp.status_code, 400, resp.content)
-                self.assertEqual(resp.json(), {"entregado": "Usa true o false."})
+                self.assertEqual(resp.json(), {"entregado": ["Usa true o false."]})
 
     def test_recibio_admite_hasta_150_caracteres(self):
         despacho = self._despacho()
@@ -7471,7 +7471,7 @@ class DespachosListadoEC986Tests(_ListadoWmsEC986Mixin, TestCase):
             with self.subTest(**params):
                 self._assert_filtra(esperados, **params)
         resp = _api_de(self.d["usuario"]).get(self.URL, {"entregado": "x"})
-        self.assertEqual((resp.status_code, resp.json()), (400, {"entregado": "Usa true o false."}))
+        self.assertEqual((resp.status_code, resp.json()), (400, {"entregado": ["Usa true o false."]}))
 
     def test_mes_en_hora_de_mexico(self):
         """Las 05:59:59 UTC del 1 de noviembre todavía son octubre en México."""
@@ -7940,7 +7940,7 @@ class ExclusionesOnboardingEC987Tests(_OnboardingsEC987Fixture):
                     self.assertEqual(resp.json()[param]["id"], documento.pk)
                 else:
                     self.assertEqual(resp.status_code, 400, resp.content)
-                    self.assertEqual(resp.json(), {param: mensaje})
+                    self.assertEqual(resp.json(), {param: [mensaje]})
 
     # ── packing ───────────────────────────────────────────────────────
     def test_packing_totales_por_picking(self):
@@ -8151,7 +8151,7 @@ class OnboardingIdInvalidoEC987Tests(_OnboardingsEC987Fixture):
                     with self.subTest(url=url, param=param, valor=valor):
                         resp = self.api.get(url, {param: valor})
                         self.assertEqual(resp.status_code, 400, resp.content)
-                        self.assertEqual(resp.json(), {params[0]: "Debe ser un id numérico mayor a 0."})
+                        self.assertEqual(resp.json(), {params[0]: ["Debe ser un id numérico mayor a 0."]})
             with self.subTest(url=url, caso="fuera de rango"):
                 self.assertEqual(self.api.get(url, {params[0]: "9" * 25}).status_code, 400)
 
@@ -8297,7 +8297,7 @@ class VistaDetalleOnboardingEC987Tests(_OnboardingsEC987Fixture):
                         {"vista": "detalle", "pedido": self.por_surtir.pk, param: valor},
                     )
                     self.assertEqual(resp.status_code, 400, resp.content)
-                    self.assertEqual(resp.json(), {param: mensaje})
+                    self.assertEqual(resp.json(), {param: [mensaje]})
         self._get_ok(  # el admin sí alcanza el almacén de la otra sucursal
             f"{self.PICKINGS}onboarding/", vista="detalle", pedido=self.por_surtir.pk, almacen_destino=del_norte.pk,
         )
@@ -8549,7 +8549,7 @@ class SelectoresEC987Tests(_OnboardingsEC987Fixture):
                 with self.subTest(url=url, valor=valor):
                     resp = self.api.get(url, {"q": valor})
                     self.assertEqual(resp.status_code, 400, resp.content)
-                    self.assertEqual(resp.json(), {"q": "No se permiten caracteres nulos."})
+                    self.assertEqual(resp.json(), {"q": ["No se permiten caracteres nulos."]})
             with self.subTest(url=url, caso="con ids no se lee q"):
                 self.assertEqual(self._ids(url, ids=documento.pk, q="\x00"), [documento.pk])
 

@@ -13,7 +13,7 @@ from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_sche
 from rest_framework import serializers as drf_serializers
 from rest_framework import status, viewsets, permissions
 from rest_framework.decorators import action
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.renderers import BaseRenderer, JSONRenderer
 from rest_framework.response import Response
@@ -887,7 +887,8 @@ class OperacionInventarioViewSet(viewsets.ViewSet):
     def _error_item(campo, idx, subcampo, mensaje):
         """#1590: error de un renglón con la forma de DRF 3.18,
         ``{campo: {"<idx>": {subcampo: ["msg"]}}}`` (índice desde 0, como el del payload).
-        ``subcampo`` es ``non_field_errors`` cuando el error es de la combinación."""
+        ``subcampo`` es ``non_field_errors`` cuando el error es de la combinación. El
+        mensaje no repite el renglón («Item #N:», #1628): el índice ya va en la llave."""
         return ValidationError({campo: {idx: {subcampo: [mensaje]}}})
 
     def _get_items(self, request, almacen):
@@ -904,7 +905,7 @@ class OperacionInventarioViewSet(viewsets.ViewSet):
         muestra_ids, muestra_skus = set(), set()
         for idx, it in enumerate(items):
             if not isinstance(it, dict):
-                raise error(campo, idx, GENERAL, f"Item #{idx+1} inválido.")
+                raise error(campo, idx, GENERAL, "Debe ser un objeto.")
             producto_id = self._to_int(it.get("producto") or it.get("producto_id"))
             pv_id = self._to_int(it.get("producto_variante") or it.get("producto_variante_id"))
             # SKU de muestra (``VarianteProductoProduccion``): por id o por SKU.
@@ -912,12 +913,12 @@ class OperacionInventarioViewSet(viewsets.ViewSet):
             sku_muestra = (it.get("sku_muestra") or "").strip() or None
             es_muestra = bool(vp_id or sku_muestra)
             if es_muestra and (producto_id or pv_id):
-                raise error(campo, idx, GENERAL, f"Item #{idx+1}: un SKU de muestra no lleva producto ni producto_variante.")
+                raise error(campo, idx, GENERAL, "Un SKU de muestra no lleva producto ni producto_variante.")
             if not producto_id and not pv_id and not es_muestra:
-                raise error(campo, idx, GENERAL, f"Item #{idx+1}: producto, producto_variante o variante_produccion es requerido.")
+                raise error(campo, idx, GENERAL, "producto, producto_variante o variante_produccion es requerido.")
             qty = self._to_decimal(it.get("cantidad"))
             if qty is None:
-                raise error(campo, idx, "cantidad", f"Item #{idx+1}: cantidad inválida.")
+                raise error(campo, idx, "cantidad", "Cantidad inválida.")
             ubicacion_id = self._to_int(it.get("ubicacion") or it.get("ubicacion_id"))
             lote_id = self._to_int(it.get("lote") or it.get("lote_id"))
             serie_id = self._to_int(it.get("serie") or it.get("serie_id"))
@@ -985,7 +986,7 @@ class OperacionInventarioViewSet(viewsets.ViewSet):
                 )
                 if not muestra:
                     raise error(campo, idx, "variante_produccion" if item["variante_produccion_id"] else "sku_muestra",
-                                f"Item #{idx+1}: SKU de muestra no encontrado.")
+                                "SKU de muestra no encontrado.")
                 item["variante_produccion_id"] = muestra.pk
                 item["ubicacion"] = None
                 if item["ubicacion_id"]:
@@ -997,19 +998,19 @@ class OperacionInventarioViewSet(viewsets.ViewSet):
             if variante_id:
                 variante = variantes.get(variante_id)
                 if not variante:
-                    raise error(campo, idx, "producto_variante", f"Item #{idx+1}: producto_variante no encontrado.")
+                    raise error(campo, idx, "producto_variante", "producto_variante no encontrado.")
                 if producto_id and variante.producto_id != producto_id:
-                    raise error(campo, idx, GENERAL, f"Item #{idx+1}: producto y producto_variante no coinciden.")
+                    raise error(campo, idx, GENERAL, "producto y producto_variante no coinciden.")
                 # Aislamiento multi-tenant, para TODOS (superusuario incluido).
                 if variante.empresa_id != almacen.empresa_id:
                     raise error(campo, idx, "producto_variante",
-                                f"Item #{idx+1}: producto_variante no pertenece a la empresa del almacén.")
+                                "producto_variante no pertenece a la empresa del almacén.")
                 item["producto_id"] = variante.producto_id
 
             if not item["producto_id"] or item["producto_id"] not in productos:
-                raise error(campo, idx, "producto", f"Item #{idx+1}: producto no encontrado.")
+                raise error(campo, idx, "producto", "producto no encontrado.")
             if productos[item["producto_id"]].empresa_id != almacen.empresa_id:
-                raise error(campo, idx, "producto", f"Item #{idx+1}: producto no pertenece a la empresa del almacén.")
+                raise error(campo, idx, "producto", "producto no pertenece a la empresa del almacén.")
 
             item["ubicacion"] = None
             if item["ubicacion_id"]:
@@ -1742,9 +1743,14 @@ class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModel
 
     @action(detail=True, methods=["get"], url_path="detalles")
     def detalles(self, request, pk=None):
-        movimiento = self.get_queryset().filter(id_evento=pk).first()
+        # #1633: "no encontrado" es 404, como ``formal/{id}/detalles/`` y el detalle: id
+        # inexistente o no numérico, de otra empresa o sin empresa (antes 400).
+        try:
+            movimiento = self.get_queryset().filter(id_evento=pk).first()
+        except (TypeError, ValueError):
+            movimiento = None
         if not movimiento:
-            raise ValidationError({"movimiento": "Movimiento no encontrado."})
+            raise NotFound({"movimiento": "Movimiento no encontrado."})
 
         before_items = (movimiento.antes_json or {}).get("items") or []
         after_items = (movimiento.despues_json or {}).get("items") or []

@@ -57,10 +57,10 @@ from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import mixins
 from rest_framework.decorators import action
-from rest_framework.exceptions import ValidationError
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 from rest_framework.viewsets import GenericViewSet
+from nucleo.kpis import error_de_parametro
 
 from inventarios.models import MovimientoInventarioDetalle
 from nucleo.listados import OrdenamientoPorColumnas
@@ -302,7 +302,7 @@ def _id_param(params, nombre):
     if not valor:
         return None
     if not (valor.isascii() and valor.isdecimal()):
-        raise ValidationError({nombre: "Debe ser un número entero."})
+        raise error_de_parametro(nombre, "Debe ser un número entero.")
     return int(valor)
 
 
@@ -318,7 +318,7 @@ def poblacion(qs, params):
             try:
                 qs = qs.filter(estatus__in=[int(x) for x in estatus.split(",") if x.strip()])
             except ValueError:
-                raise ValidationError({"estatus": "Lista de enteros (p. ej. 3,4) o 'todos'."})
+                raise error_de_parametro("estatus", "Lista de enteros (p. ej. 3,4) o 'todos'.")
     qs = anotar_avance(qs, "pedido")
     if _bandera(params, "pendientes"):
         qs = qs.filter(comprometidas__gt=0)

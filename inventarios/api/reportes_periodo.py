@@ -25,7 +25,7 @@ from auditoria.models import AuditoriaEvento
 from catalogo.models import Producto, ProductoVariante
 from inventarios.models import Almacen, Existencia, MovimientoInventarioDetalle
 from inventarios.services.costeo import costos_promedio_al
-from nucleo.kpis import entero_estricto, vacio
+from nucleo.kpis import entero_estricto, error_de_parametro, vacio
 
 TIPOS_MOVIMIENTO = ("ENTRADA", "SALIDA", "AJUSTE", "TRANSFERENCIA")
 
@@ -62,9 +62,9 @@ def _fecha(query_params, nombre):
         # ``parse_date`` lanza ``ValueError`` con una fecha bien formada que no
         # existe (2026-02-30): era un 500 (EC-822). El formato sí es el pedido,
         # así que el mensaje no es el de "requerida".
-        raise ValidationError({nombre: f"{nombre} no es una fecha válida: ese día no existe."})
+        raise error_de_parametro(nombre, f"{nombre} no es una fecha válida: ese día no existe.")
     if not fecha:
-        raise ValidationError({nombre: f"{nombre} es requerida con formato YYYY-MM-DD."})
+        raise error_de_parametro(nombre, f"{nombre} es requerida con formato YYYY-MM-DD.")
     return fecha
 
 
@@ -74,7 +74,7 @@ def parse_fechas(query_params):
     fecha_final = _fecha(query_params, "fecha_final")
 
     if fecha_final < fecha_inicio:
-        raise ValidationError({"fecha_final": "fecha_final no puede ser menor a fecha_inicio."})
+        raise error_de_parametro("fecha_final", "fecha_final no puede ser menor a fecha_inicio.")
 
     tz = timezone.get_current_timezone()
     inicio_dt = timezone.make_aware(datetime.combine(fecha_inicio, time.min), tz)
@@ -101,7 +101,7 @@ def almacen_requerido(query_params):
     """``almacen``/``almacen_id`` obligatorio (exportación de existencias)."""
     almacen_id = almacen_del_query(query_params)
     if almacen_id is None:
-        raise ValidationError({"almacen": "almacen es requerido para exportar el reporte de existencias."})
+        raise error_de_parametro("almacen", "almacen es requerido para exportar el reporte de existencias.")
     return almacen_id
 
 

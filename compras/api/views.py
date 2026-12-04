@@ -53,8 +53,13 @@ from compras.services.kpi_criterios import (
     porcentaje,
     rechazos_oc,
 )
-from nucleo.permisos import LecturaPorCodigo, permisos_de_la_peticion
-from nucleo.kpis import TOPE_DRILL_DOWN, entero_param, marcar_tope, rango_fechas, validar_parametros
+from nucleo.permisos import (
+    CODIGOS_RECEPCION_DETALLE,
+    CODIGOS_RECEPCIONES,
+    LecturaPorCodigo,
+    permisos_de_la_peticion,
+)
+from nucleo.kpis import entero_param, error_de_parametro, marcar_tope, rango_fechas, TOPE_DRILL_DOWN, validar_parametros
 from nucleo.listados import (
     OrdenamientoEstableFilter,
     OrdenamientoNullsAlFinal,
@@ -177,20 +182,11 @@ def _error_detalle(errores):
 def _error_renglon(idx, subcampo, mensaje):
     """400 de un renglón de ``detalle`` con la forma de DRF 3.18 (#1590):
     ``{"detalle": {"<idx>": {"<subcampo>": ["msg"]}}}``, índice desde 0 como el del
-    payload, igual que cuando falla la validación de un campo del renglón. El mensaje
-    conserva su referencia (#1188) para quien lo muestre suelto. Los errores del campo
-    completo (sin renglones, orden sin productos) siguen como lista de mensajes."""
+    payload, igual que cuando falla la validación de un campo del renglón. El mensaje no
+    repite el renglón (#1628): el índice ya va en la llave y quien lo muestra lo pinta
+    junto al renglón. Los errores del campo completo (sin renglones, orden sin productos)
+    siguen como lista de mensajes."""
     return ValidationError({"detalle": {idx: {subcampo: [mensaje]}}})
-
-
-def _ref_renglon(idx, detalle):
-    """``#N (orden_compra_detalle 4812, SKU X)``: posición en el payload más una referencia
-    estable que el usuario reconoce (#1188). Sin consultas: el renglón ya viene cargado."""
-    campo = "orden_compra_detalle" if isinstance(detalle, OrdenCompraDetalle) else "orden_produccion_detalle"
-    variante = getattr(detalle, "producto_variante", None) if campo == "orden_produccion_detalle" else None
-    etiqueta = (f"SKU {variante.sku}" if variante is not None and variante.sku
-                else getattr(getattr(detalle, "producto", None), "nombre", None))
-    return f"#{idx + 1} ({campo} {detalle.pk}" + (f", {etiqueta}" if etiqueta else "") + ")"
 
 class OrdenamientoSinMontosFilter(OrdenamientoEstableFilter):
     """``?ordering=`` sin los importes que el usuario no puede ver (#837).
@@ -252,7 +248,7 @@ def _tipo_compra_param(request):
     """``?tipo_compra=`` de los listados: MP (serie OC) / PT (serie O); otro valor → 400."""
     tipo_compra = (request.query_params.get("tipo_compra") or "").strip().upper()
     if tipo_compra and tipo_compra not in OrdenCompra.TipoCompra.values:
-        raise ValidationError({"tipo_compra": "Valor inválido. Usa MP (OC) o PT (O)."})
+        raise error_de_parametro("tipo_compra", "Valor inválido. Usa MP (OC) o PT (O).")
     return tipo_compra
 
 
@@ -1862,6 +1858,15 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
     )
     serializer_class = RecepcionSerializer
     http_method_names = ["get", "post"]
+    # #1510: leer exige uno de los códigos de las pantallas que leen recepciones; antes
+    # bastaba la sesión. ``onboarding/`` exige el suyo según el método (#1295) y
+    # ``cancelar/`` sigue con su propia regla.
+    permission_classes = [IsAuthenticated, LecturaPorCodigo]
+    codigos_lectura = {
+        **{accion: CODIGOS_RECEPCIONES for accion in ("list", "filtros", "resumen", "kpis")},
+        "retrieve": CODIGOS_RECEPCION_DETALLE,
+    }
+    acciones_sin_codigo = ("onboarding",)
     # ``?search=`` se publicaba en el schema y se ignoraba sin esto (#839).
     # ``BusquedaRecepcionesFilter`` agrega el folio de los pedidos ligados (EC-1017).
     search_fields = [
@@ -2203,19 +2208,17 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
         acumulado = {}
         for idx, item in enumerate(detalle_raw):
             smd_id = item.get("salida_maquila_detalle")
-            ref = f"#{idx + 1}" + (f" (salida_maquila_detalle {smd_id})" if smd_id else "")
             if item.get("orden_compra_detalle") or item.get("orden_produccion_detalle") or not smd_id:
-                raise _error_renglon(idx, "salida_maquila_detalle", f"El renglón {ref} de una SM de OB/OR va con salida_maquila_detalle.")
+                raise _error_renglon(idx, "salida_maquila_detalle", "En una SM de OB/OR el renglón va con salida_maquila_detalle.")
             if smd_id not in pendientes:
-                raise _error_renglon(idx, "salida_maquila_detalle", f"El renglón {ref} no va en la SM {sm.folio}.")
+                raise _error_renglon(idx, "salida_maquila_detalle", f"No va en la SM {sm.folio}.")
             cantidad = Decimal(str(item["cantidad_recibida"]))
             if explicito and cantidad != cantidad.quantize(CENTAVO):
-                raise _error_renglon(idx, "cantidad_recibida", f"El renglón {ref} admite hasta 2 decimales, como la SM {sm.folio}.")
+                raise _error_renglon(idx, "cantidad_recibida", f"Admite hasta 2 decimales, como la SM {sm.folio}.")
             acumulado[smd_id] = acumulado.get(smd_id, Decimal("0")) + cantidad
             if acumulado[smd_id] > pendientes[smd_id]:
                 raise _error_renglon(idx, "cantidad_recibida", (
-                    f"El renglón {ref} excede lo pendiente de la SM {sm.folio} "
-                    f"({pendientes[smd_id].normalize():f} pzas)."))
+                    f"Excede lo pendiente de la SM {sm.folio} ({pendientes[smd_id].normalize():f} pzas)."))
         almacen = Almacen.objects.filter(pk=header["almacen"], empresa_id=sm.empresa_id,
                                          sucursal_id=sm.sucursal_id).first()
         if almacen is None:
@@ -2897,28 +2900,27 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                         detalle_id = item.get("orden_compra_detalle")
                         if not detalle_id:
                             raise _error_renglon(
-                                idx, "orden_compra_detalle", f"El renglón #{idx + 1} requiere orden_compra_detalle."
+                                idx, "orden_compra_detalle", "Requiere orden_compra_detalle."
                             )
                         if item.get("orden_produccion_detalle"):
                             raise _error_renglon(
                                 idx, "orden_produccion_detalle",
-                                f"El renglón #{idx + 1} (orden_compra_detalle {detalle_id}) no debe enviar orden_produccion_detalle para una OC.",
+                                "No debe enviar orden_produccion_detalle para una OC.",
                             )
 
                         oc_detalle = origen_detalle = detalles_oc.get(detalle_id)
                         if not oc_detalle:
                             raise _error_renglon(
                                 idx, "orden_compra_detalle",
-                                f"El renglón #{idx + 1} (orden_compra_detalle {detalle_id}) no pertenece a la orden de compra.",
+                                "No pertenece a la orden de compra.",
                             )
 
-                        ref = _ref_renglon(idx, origen_detalle)
                         cantidad = Decimal(str(item["cantidad_recibida"]))
                         # Defensa en profundidad: ``RecepcionOnboardingSerializer``
                         # ya rechaza esto con el mismo mensaje (EC-894).
                         if cantidad <= 0:
                             raise _error_renglon(
-                                idx, "cantidad_recibida", f"El renglón {ref} debe tener cantidad_recibida > 0."
+                                idx, "cantidad_recibida", "Debe ser mayor a 0."
                             )
 
                         recibido = self._cantidad_recibida_oc(oc_detalle.pk)
@@ -2927,14 +2929,14 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                         if pendiente <= 0:
                             raise _error_renglon(
                                 idx, "orden_compra_detalle",
-                                f"El producto del renglón {ref} ya fue recibido completamente.",
+                                "El producto ya fue recibido completamente.",
                             )
                         # El mismo renglón puede venir varias veces (otra ubicación o lote):
                         # la suma de la petición, no cada copia, es la que se compara (#1173).
                         acumulado[oc_detalle.pk] = acumulado.get(oc_detalle.pk, Decimal("0")) + cantidad
                         if acumulado[oc_detalle.pk] > pendiente:
                             raise _error_renglon(
-                                idx, "cantidad_recibida", f"El renglón {ref} excede la cantidad pendiente por recibir."
+                                idx, "cantidad_recibida", "Excede la cantidad pendiente por recibir."
                             )
                         detalle_payload.append(
                             {
@@ -2971,19 +2973,19 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                         detalle_id = item.get("orden_produccion_detalle")
                         if not detalle_id:
                             raise _error_renglon(
-                                idx, "orden_produccion_detalle", f"El renglón #{idx + 1} requiere orden_produccion_detalle."
+                                idx, "orden_produccion_detalle", "Requiere orden_produccion_detalle."
                             )
                         if item.get("orden_compra_detalle"):
                             raise _error_renglon(
                                 idx, "orden_compra_detalle",
-                                f"El renglón #{idx + 1} (orden_produccion_detalle {detalle_id}) no debe enviar orden_compra_detalle para una OP.",
+                                "No debe enviar orden_compra_detalle para una OP.",
                             )
 
                         op_detalle = origen_detalle = detalles_op.get(detalle_id)
                         if not op_detalle:
                             raise _error_renglon(
                                 idx, "orden_produccion_detalle",
-                                f"El renglón #{idx + 1} (orden_produccion_detalle {detalle_id}) no pertenece a la orden de producción.",
+                                "No pertenece a la orden de producción.",
                             )
 
                         producto_variante = op_detalle.producto_variante
@@ -2993,16 +2995,15 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                         if not muestra and (not producto_variante or not producto):
                             raise _error_renglon(
                                 idx, "orden_produccion_detalle",
-                                f"El renglón #{idx + 1} (orden_produccion_detalle {detalle_id}) no tiene producto terminado configurado.",
+                                "No tiene producto terminado configurado.",
                             )
 
-                        ref = _ref_renglon(idx, origen_detalle)
                         cantidad = Decimal(str(item["cantidad_recibida"]))
                         # Defensa en profundidad: ``RecepcionOnboardingSerializer``
                         # ya rechaza esto con el mismo mensaje (EC-894).
                         if cantidad <= 0:
                             raise _error_renglon(
-                                idx, "cantidad_recibida", f"El renglón {ref} debe tener cantidad_recibida > 0."
+                                idx, "cantidad_recibida", "Debe ser mayor a 0."
                             )
 
                         recibido = self._cantidad_recibida_op(op_detalle.pk)
@@ -3012,30 +3013,30 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                         if pendiente_sm is not None:
                             if op_detalle.pk not in pendiente_sm:
                                 raise _error_renglon(
-                                    idx, "orden_produccion_detalle", f"El renglón {ref} no va en la SM {sm.folio}."
+                                    idx, "orden_produccion_detalle", f"No va en la SM {sm.folio}."
                                 )
                             if pendiente_sm[op_detalle.pk] <= 0:
                                 raise _error_renglon(
-                                    idx, "orden_produccion_detalle", f"El renglón {ref} ya se recibió completo en la SM {sm.folio}."
+                                    idx, "orden_produccion_detalle", f"Ya se recibió completo en la SM {sm.folio}."
                                 )
                             pendiente = min(pendiente, pendiente_sm[op_detalle.pk])
                         if pendiente <= 0 and apartado > 0:
                             raise _error_renglon(
                                 idx, "orden_produccion_detalle",
-                                f"El renglón {ref} tiene {apartado.normalize():f} pzas en maquila "
+                                f"Tiene {apartado.normalize():f} pzas en maquila "
                                 f"({', '.join(folios_sm)}): recíbelas con su SM.",
                             )
                         if pendiente <= 0:
                             raise _error_renglon(
                                 idx, "orden_produccion_detalle",
-                                f"El producto del renglón {ref} ya fue recibido completamente.",
+                                "El producto ya fue recibido completamente.",
                             )
                         # El mismo renglón puede venir varias veces (otra ubicación o lote):
                         # la suma de la petición, no cada copia, es la que se compara (#1173).
                         acumulado[op_detalle.pk] = acumulado.get(op_detalle.pk, Decimal("0")) + cantidad
                         if acumulado[op_detalle.pk] > pendiente:
                             raise _error_renglon(
-                                idx, "cantidad_recibida", f"El renglón {ref} excede la cantidad pendiente por recibir."
+                                idx, "cantidad_recibida", "Excede la cantidad pendiente por recibir."
                             )
                         detalle_payload.append(
                             {
@@ -4457,12 +4458,12 @@ class RecepcionRFIDEncuadreViewSet(viewsets.ModelViewSet):
         if estatus:
             lista = [parte.strip().upper() for parte in estatus.split(",") if parte.strip()]
             if not lista or any(e not in RecepcionRFIDEncuadre.Estatus.values for e in lista):
-                raise ValidationError({"estatus": "Estatus inexistente. Usa PENDIENTE, ACEPTADO o CANCELADO."})
+                raise error_de_parametro("estatus", "Estatus inexistente. Usa PENDIENTE, ACEPTADO o CANCELADO.")
             qs = qs.filter(estatus__in=lista)
         tipo_origen = (request.query_params.get("tipo_origen") or "").strip().upper()
         if tipo_origen:
             if tipo_origen not in (Recepcion.TipoOrigen.ORDEN_COMPRA, Recepcion.TipoOrigen.ORDEN_PRODUCCION):
-                raise ValidationError({"tipo_origen": "Valor inválido. Usa OC u OP."})
+                raise error_de_parametro("tipo_origen", "Valor inválido. Usa OC u OP.")
             qs = qs.filter(tipo_origen=tipo_origen)
         for nombre in ("proveedor", "almacen", "sucursal", "orden_compra", "op"):
             valor = entero_param(request, nombre)

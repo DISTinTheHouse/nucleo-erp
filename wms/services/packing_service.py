@@ -6,6 +6,7 @@ from django.db import transaction
 from django.db.models import F, Q, Sum
 from django.db.models.expressions import RawSQL
 from rest_framework.exceptions import ValidationError
+from nucleo.kpis import error_de_parametro
 
 from ventas.services.retencion_service import bloquear_pedido_vivo
 from ventas.models import Pedido
@@ -217,7 +218,7 @@ class PackingService:
             .first()
         )
         if picking is None:
-            raise ValidationError({"picking": "Picking no encontrado o sin acceso."})
+            raise error_de_parametro("picking", "Picking no encontrado o sin acceso.")
 
         detalle_rows = [
             row

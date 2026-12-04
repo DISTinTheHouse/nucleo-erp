@@ -1,4 +1,3 @@
-from collections import Counter
 from decimal import Decimal
 
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -7,6 +6,7 @@ from rest_framework import serializers
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema_field
 from rest_framework.exceptions import ValidationError
+from rest_framework.settings import api_settings
 
 from nucleo.listados import nombre_para_mostrar_usuario
 from nucleo.models import Sucursal
@@ -51,6 +51,7 @@ from finanzas.services.factura_service import FacturaService
 from finanzas.services.factura_vendedor import vendedor_anotado
 from finanzas.services.poliza_origen_service import folios_de_origen
 from finanzas.services.poliza_service import PolizaService
+from finanzas.services.cuentas_en_mensajes import ids_repetidos, mensaje_cuentas_repetidas, nombre_de_cuenta
 from finanzas.services.cuenta_por_pagar_service import (
     CuentaPorPagarService,
     DUPLICATE_INVOICE_MESSAGE,
@@ -300,6 +301,13 @@ class CuentaPorCobrarSerializer(serializers.ModelSerializer):
     factura_cfdi_cancelacion_solicitada = serializers.BooleanField(
         source="factura.cfdi_cancelacion_solicitada", read_only=True, default=False)
     factura_cfdi_pendiente = serializers.BooleanField(source="factura.cfdi_pendiente", read_only=True, default=False)
+    # #1622: la sucursal de la factura; un cobro es de una sola (EC-874). ``factura__sucursal``
+    # viene en ``select_related``.
+    sucursal_id = serializers.IntegerField(source="factura.sucursal_id", read_only=True, allow_null=True, default=None)
+    sucursal_nombre = serializers.CharField(
+        source="factura.sucursal.nombre", read_only=True, allow_null=True, default=None)
+    sucursal_codigo = serializers.CharField(
+        source="factura.sucursal.codigo", read_only=True, allow_null=True, default=None)
     cobrable = serializers.SerializerMethodField()
     # #1328: por qué no es cobrable (null si lo es), con su texto para mostrar.
     motivo_no_cobrable = serializers.SerializerMethodField()
@@ -350,6 +358,9 @@ class CuentaPorCobrarSerializer(serializers.ModelSerializer):
             "factura_cfdi_cancelado",
             "factura_cfdi_cancelacion_solicitada",
             "factura_cfdi_pendiente",
+            "sucursal_id",
+            "sucursal_nombre",
+            "sucursal_codigo",
             "cobrable",
             "motivo_no_cobrable",
             "motivo_no_cobrable_display",
@@ -360,7 +371,8 @@ class CuentaPorCobrarSerializer(serializers.ModelSerializer):
 
     #: #1518: datos que salen de la factura; ``null`` si la factura es de otra empresa.
     CAMPOS_FACTURA_AJENA = ("factura_folio", "moneda_id", "moneda_codigo", "factura_cfdi_cancelado",
-                            "factura_cfdi_cancelacion_solicitada", "factura_cfdi_pendiente", "factura")
+                            "factura_cfdi_cancelacion_solicitada", "factura_cfdi_pendiente", "factura",
+                            "sucursal_id", "sucursal_nombre", "sucursal_codigo")
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
@@ -756,6 +768,14 @@ class CuentaContableSerializer(EmpresaResueltaEnServidorMixin, serializers.Model
         # que la unicidad hable siempre por ``codigo``, la mande quien la mande:
         # de eso se encarga ``_validar_codigo_unico_en_la_empresa``.
         validators = []
+        # #1609: ``POST {}`` daba de alta una cuenta sin nombre. El modelo lo conserva
+        # con ``default=""`` para las cuentas viejas: un PATCH que no lo manda no obliga
+        # a capturarlo. ``codigo`` sigue opcional: el código en blanco es válido y no
+        # choca con otro en blanco (EC-139). ``nivel`` arranca en 1 (#1607).
+        extra_kwargs = {
+            "nombre": {"required": True, "allow_blank": False},
+            "nivel": {"min_value": 1},
+        }
 
     def validate(self, attrs):
         req = self.context.get("request")
@@ -769,7 +789,71 @@ class CuentaContableSerializer(EmpresaResueltaEnServidorMixin, serializers.Model
         if padre is not None and emp_id and padre.empresa_id != emp_id:
             raise _no_existe("cuenta_padre", padre)
         self._validar_codigo_unico_en_la_empresa(attrs)
+        self._validar_arbol(attrs, emp_id)
         return attrs
+
+    def _validar_arbol(self, attrs, empresa_id):
+        """#1607: el plan de cuentas es un árbol y ``nivel`` es la profundidad.
+
+        - ``cuenta_padre`` no puede ser la propia cuenta ni una de sus subcuentas
+          (quedaban en ciclo).
+        - Con padre, ``nivel`` es el de la padre más uno: si no se manda, se deriva; si
+          se manda otro, 400. Sin padre, cualquier nivel desde 1 (el front captura el
+          nivel de las cuentas sin padre).
+        - Una cuenta con subcuentas no cambia de nivel si ellas dejan de quedar un nivel
+          abajo: se responde 400 en vez de mover en silencio otras filas.
+
+        Solo se revisa al crear o cuando cambian ``cuenta_padre`` o ``nivel``: editar el
+        nombre de una cuenta vieja con el árbol incoherente no se bloquea.
+        """
+        cuenta = self.instance
+        if cuenta is None:
+            cambia_padre, cambia_nivel = True, True
+            padre = attrs.get("cuenta_padre")
+        else:
+            padre = attrs.get("cuenta_padre", cuenta.cuenta_padre)
+            cambia_padre = "cuenta_padre" in attrs and getattr(padre, "pk", None) != cuenta.cuenta_padre_id
+            cambia_nivel = "nivel" in attrs and attrs["nivel"] != cuenta.nivel
+        if not (cambia_padre or cambia_nivel):
+            return
+        if cuenta is not None and cambia_padre and padre is not None:
+            self._exigir_sin_ciclo(cuenta, padre, empresa_id)
+        if padre is not None:
+            esperado = padre.nivel + 1
+            if "nivel" not in attrs:
+                attrs["nivel"] = esperado
+            elif attrs["nivel"] != esperado:
+                raise ValidationError({"nivel": (
+                    f"Debe ser {esperado}: la cuenta padre {padre.codigo or padre.pk} es de nivel {padre.nivel}."
+                )})
+        nivel = attrs.get("nivel", cuenta.nivel if cuenta is not None else 1)
+        if cuenta is not None and nivel != cuenta.nivel:
+            niveles = sorted(set(
+                CuentaContable.objects.filter(cuenta_padre=cuenta).values_list("nivel", flat=True)
+            ))
+            if niveles and niveles != [nivel + 1]:
+                requerido = f" Debe ser {niveles[0] - 1}." if len(niveles) == 1 else ""
+                raise ValidationError({"nivel": (
+                    f"Tiene subcuentas de nivel {', '.join(map(str, niveles))}: quedarían fuera de su "
+                    f"nivel.{requerido}"
+                )})
+
+    @staticmethod
+    def _exigir_sin_ciclo(cuenta, padre, empresa_id):
+        """La nueva padre no puede ser la cuenta ni descender de ella: se sube por sus
+        ancestros (una consulta con las padres de la empresa; el plan de cuentas es
+        chico). El conjunto ``vistos`` corta un ciclo viejo en vez de girar en él."""
+        padres = dict(
+            CuentaContable.objects.filter(empresa_id=empresa_id).values_list("id", "cuenta_padre_id")
+        )
+        actual, vistos = padre.pk, set()
+        while actual is not None and actual not in vistos:
+            if actual == cuenta.pk:
+                raise ValidationError({"cuenta_padre": (
+                    "Una cuenta no puede quedar bajo sí misma ni bajo una de sus subcuentas."
+                )})
+            vistos.add(actual)
+            actual = padres.get(actual)
 
     def _validar_codigo_unico_en_la_empresa(self, attrs):
         """Devuelve un 400 por campo donde la constraint daría un 500.
@@ -821,7 +905,8 @@ class _ValidaCuentaDeLaEmpresaMixin:
         if cuenta is None or empresa_id is None:
             return
         if cuenta.empresa_id != empresa_id:
-            raise ValidationError({campo: "La cuenta contable no pertenece a la empresa."})
+            # La de otra empresa responde igual que una inexistente (#1611, #893).
+            raise _no_existe(campo, cuenta)
         if not cuenta.activo:
             raise ValidationError({campo: "La cuenta contable está dada de baja."})
         if not cuenta.acepta_movimientos:
@@ -861,7 +946,7 @@ class ConfiguracionContableSerializer(
 
         centro = attrs.get("centro_costo", getattr(self.instance, "centro_costo", None))
         if centro is not None and empresa_id is not None and centro.empresa_id != empresa_id:
-            raise ValidationError({"centro_costo": "El centro de costo no pertenece a la empresa."})
+            raise _no_existe("centro_costo", centro)  # como la cuenta (#1611)
 
         self._validar_concepto_unico(attrs, empresa_id)
         return attrs
@@ -922,6 +1007,9 @@ class CentroCostoSerializer(EmpresaResueltaEnServidorMixin, serializers.ModelSer
         # único que se agregue al modelo no se validará aquí y su violación
         # saldrá como 500 hasta que se le escriba su propia comprobación.
         validators = []
+        # #1609: ``POST {}`` daba de alta un centro de costo sin nombre. El código
+        # sigue opcional (la constraint deja fuera el código en blanco a propósito).
+        extra_kwargs = {"nombre": {"required": True, "allow_blank": False}}
 
     def validate(self, attrs):
         req = self.context.get("request")
@@ -1215,6 +1303,9 @@ class BancoSerializer(EmpresaResueltaEnServidorMixin, serializers.ModelSerialize
     class Meta:
         model = Banco
         fields = "__all__"
+        # #1609: ``POST {}`` daba de alta un banco sin nombre (``__str__`` devolvía None).
+        # La columna admite null por los bancos viejos; la API ya no lo acepta.
+        extra_kwargs = {"nombre": {"required": True, "allow_blank": False, "allow_null": False}}
 
     def validate(self, attrs):
         req = self.context.get("request")
@@ -1252,7 +1343,7 @@ class CuentaBancariaSerializer(
             emp_id = emp_id or (getattr(emp, "pk", emp) if emp else getattr(user_empresa, "pk", None))
             banco = attrs.get("banco")
             if banco and emp_id and banco.empresa_id != emp_id:
-                raise ValidationError({"banco": "Banco no pertenece a la empresa."})
+                raise _no_existe("banco", banco)  # igual que un id inexistente (#1611)
         moneda = attrs.get("moneda")
         if moneda is not None and emp_id and moneda.empresa_id and moneda.empresa_id != emp_id:
             raise _no_existe("moneda", moneda)
@@ -1272,6 +1363,13 @@ class CuentaPorPagarSerializer(
     factura_proveedor_folio = serializers.CharField(source="factura_proveedor.folio", read_only=True)
     moneda_id = serializers.IntegerField(source="factura_proveedor.moneda_id", read_only=True)
     moneda_codigo = serializers.CharField(source="factura_proveedor.moneda.codigo_iso", read_only=True)
+    # #1622: la sucursal de la factura de proveedor; un pago es de una sola (EC-874).
+    sucursal_id = serializers.IntegerField(
+        source="factura_proveedor.sucursal_id", read_only=True, allow_null=True, default=None)
+    sucursal_nombre = serializers.CharField(
+        source="factura_proveedor.sucursal.nombre", read_only=True, allow_null=True, default=None)
+    sucursal_codigo = serializers.CharField(
+        source="factura_proveedor.sucursal.codigo", read_only=True, allow_null=True, default=None)
     total_pagado = serializers.SerializerMethodField()
     # EC-974: si el ``DELETE`` la borra (``false``) o la cancela con motivo (``true``).
     tiene_pagos = serializers.SerializerMethodField()
@@ -1280,7 +1378,9 @@ class CuentaPorPagarSerializer(
         data = super().to_representation(instance)
         fp = instance.factura_proveedor if instance.factura_proveedor_id else None
         if fp is not None and fp.empresa_id != instance.empresa_id:
-            data.update(dict.fromkeys(("factura_proveedor_folio", "moneda_id", "moneda_codigo")))  # #1518
+            data.update(dict.fromkeys((  # #1518
+                "factura_proveedor_folio", "moneda_id", "moneda_codigo", "sucursal_id", "sucursal_nombre", "sucursal_codigo",
+            )))
         return data
     class Meta:
         model = CuentaPorPagar
@@ -1404,15 +1504,26 @@ class CuentaPorPagarLecturaSerializer(ResponsableFacturaProveedorMixin, CuentaPo
         return data
 
 
-def _exigir_lineas_sin_repetir(lineas, campo, documento, etiqueta):
+def _empresa_del_documento(serializer):
+    """Empresa del pago o cobro: la de la instancia al editar; al crear, la del usuario."""
+    instancia = serializer.instance
+    if instancia is not None and not hasattr(instancia, "__iter__"):
+        return instancia.empresa_id
+    return getattr(getattr(serializer.context.get("request"), "user", None), "empresa_id", None)
+
+
+def _exigir_lineas_sin_repetir(lineas, campo, documento, etiqueta, empresa_id, campo_factura):
     """#1556: la misma CxC/CxP en dos líneas del documento → 400 al validar, antes de
     escribir nada (un PATCH conserva las líneas anteriores). El servicio lo vuelve a
-    revisar al aplicar, para los borradores que ya existan (#586, #1546)."""
-    veces = Counter(getattr(l.get(campo), "pk", None) for l in lineas or ())
-    repetidos = sorted(i for i, n in veces.items() if i is not None and n > 1)
-    if repetidos:
-        lista = ", ".join(str(i) for i in repetidos)
-        raise ValidationError(f"La {etiqueta} {lista} aparece más de una vez en el {documento}.")
+    revisar al aplicar, para los borradores que ya existan (#586, #1546), con el mismo
+    texto (#1625) y nombrando cada cuenta por el folio de su factura (#1623): el
+    queryset de la línea ya la trae en ``select_related``."""
+    cuentas = {c.pk: c for c in (linea.get(campo) for linea in lineas or ()) if c is not None}
+    repetidas = ids_repetidos(getattr(linea.get(campo), "pk", None) for linea in lineas or ())
+    if repetidas:
+        raise ValidationError(mensaje_cuentas_repetidas([
+            nombre_de_cuenta(etiqueta, i, getattr(cuentas[i], campo_factura), empresa_id) for i in repetidas
+        ], documento))
     return lineas
 
 
@@ -1468,11 +1579,7 @@ class CobroSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin, Crea
     def get_fields(self):
         # #570: una CxC de otra empresa responde igual que una inexistente.
         fields = super().get_fields()
-        if self.instance is not None and not hasattr(self.instance, "__iter__"):
-            empresa_id = self.instance.empresa_id
-        else:
-            request = self.context.get("request")
-            empresa_id = getattr(getattr(request, "user", None), "empresa_id", None)
+        empresa_id = _empresa_del_documento(self)
         fields["cliente"].queryset = Cliente.objects.filter(empresa_id=empresa_id, activo=True)
         fields["cuenta_bancaria"].queryset = CuentaBancaria.objects.filter(empresa_id=empresa_id, activo=True).select_related("moneda")
         # EC-874: la sucursal es la de las facturas de las líneas; la enviada nunca se
@@ -1484,13 +1591,14 @@ class CobroSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin, Crea
             "Sin líneas: null (la enviada se ignora). Al editar las líneas de un Borrador se recalcula; "
             "sin líneas nuevas, mandar otra responde 400."
         )
-        cxcs = CuentaPorCobrar.objects.filter(CuentaPorCobrar.q_de_la_empresa(empresa_id))
+        # #1623: la factura en la misma consulta de cada línea, para nombrarla por su folio.
+        cxcs = CuentaPorCobrar.objects.filter(CuentaPorCobrar.q_de_la_empresa(empresa_id)).select_related("factura")
         user = getattr(self.context.get("request"), "user", None)
         fields["cobro_detalles"].child.fields["cxc"].queryset = por_sucursal(cxcs, user, "factura__sucursal") if user else cxcs
         return fields
 
     def validate_cobro_detalles(self, value):
-        return _exigir_lineas_sin_repetir(value, "cxc", "cobro", "CxC")
+        return _exigir_lineas_sin_repetir(value, "cxc", "cobro", "CxC", _empresa_del_documento(self), "factura")
 
     def validate(self, attrs):
         # EC-874: con líneas nuevas (Borrador) la vista recalcula la sucursal y compara
@@ -1567,11 +1675,7 @@ class PagoSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin, Creat
         # #1077: sucursal, proveedor y cuenta de otra empresa responden igual que
         # un id inexistente (mismo patrón que cobros, #570).
         fields = super().get_fields()
-        if self.instance is not None and not hasattr(self.instance, "__iter__"):
-            empresa_id = self.instance.empresa_id
-        else:
-            request = self.context.get("request")
-            empresa_id = getattr(getattr(request, "user", None), "empresa_id", None)
+        empresa_id = _empresa_del_documento(self)
         # EC-874: la sucursal es la de las facturas de proveedor de las líneas; la enviada
         # nunca se asigna, solo se compara, así que se acepta inactiva. Las líneas solo
         # se escriben al crear, así que al editar no cambia (#1096).
@@ -1581,15 +1685,23 @@ class PagoSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin, Creat
             "Sin líneas: null (la enviada se ignora). Al editar, mandar otra responde 400."
         )
         fields["proveedor"].queryset = Proveedor.objects.filter(empresa_id=empresa_id)
-        fields["cuenta_bancaria"].queryset = CuentaBancaria.objects.filter(empresa_id=empresa_id).select_related("moneda")
+        # #1621: una cuenta inactiva responde como inexistente, igual que en cobros.
+        fields["cuenta_bancaria"].queryset = CuentaBancaria.objects.filter(
+            empresa_id=empresa_id, activo=True,
+        ).select_related("moneda")
         # EC-874: una CxP de otra empresa responde igual que un id inexistente (#570).
+        # #1623: con su factura en la misma consulta, para nombrarla por su folio.
         detalles = fields.get("pago_detalles")
         if detalles is not None and not detalles.read_only:
-            detalles.child.fields["cxp"].queryset = CuentaPorPagar.objects.filter(empresa_id=empresa_id)
+            detalles.child.fields["cxp"].queryset = CuentaPorPagar.objects.filter(
+                empresa_id=empresa_id,
+            ).select_related("factura_proveedor")
         return fields
 
     def validate_pago_detalles(self, value):
-        return _exigir_lineas_sin_repetir(value, "cxp", "pago", "CxP")
+        return _exigir_lineas_sin_repetir(
+            value, "cxp", "pago", "CxP", _empresa_del_documento(self), "factura_proveedor",
+        )
 
     def validate(self, attrs):
         if self.instance is not None:
@@ -1680,14 +1792,32 @@ class NotaCreditoDetalleSerializer(serializers.ModelSerializer):
         }
 
 
-def validar_desglose_nota_credito(subtotal, impuestos, total):
-    """#1537: ``subtotal + impuestos`` debe dar ``total`` (±0.01), en cualquier moneda y
-    con o sin contabilización. Una nota con solo ``total`` se rechaza."""
-    subtotal, impuestos, total = (Decimal(str(v or 0)) for v in (subtotal, impuestos, total))
+IMPORTES_NOTA_CREDITO = ("subtotal", "impuestos", "total")
+TOTAL_NOTA_CREDITO_EN_CERO = "El total debe ser mayor a 0 para emitir la nota."
+
+
+def validar_importes_nota_credito(subtotal, impuestos, total, *, emite):
+    """Los importes de una nota de crédito, en cualquier moneda y con o sin contabilización.
+
+    - Ninguno negativo, y ``total`` mayor a 0 para emitirla (#1620): con importes
+      negativos la póliza llevaba un cargo negativo (500 por ``ck_poliza_detalle_cargo_xor_abono``)
+      y una nota Emitida en 0 no acreditaba nada. El error va en el campo.
+    - ``subtotal + impuestos`` igual a ``total`` ±0.01 (#1537): una nota con solo
+      ``total`` se rechaza. Es una regla entre los tres importes y sale en
+      ``non_field_errors`` (#1618): con la clave ``total`` el formulario marcaba ese
+      campo aunque el usuario hubiera cambiado otro.
+    """
+    valores = dict(zip(IMPORTES_NOTA_CREDITO, (Decimal(str(v or 0)) for v in (subtotal, impuestos, total))))
+    errores = {campo: ["No puede ser negativo."] for campo, valor in valores.items() if valor < 0}
+    if emite and "total" not in errores and valores["total"] <= 0:
+        errores["total"] = [TOTAL_NOTA_CREDITO_EN_CERO]
+    if errores:
+        raise ValidationError(errores)
+    subtotal, impuestos, total = valores.values()
     if abs(subtotal + impuestos - total) > Decimal("0.01"):
-        raise ValidationError({
-            "total": f"subtotal ({subtotal}) + impuestos ({impuestos}) debe ser igual a total ({total}).",
-        })
+        raise ValidationError({api_settings.NON_FIELD_ERRORS_KEY: [
+            f"subtotal ({subtotal}) + impuestos ({impuestos}) debe ser igual a total ({total})."
+        ]})
 
 
 class NotaCreditoSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin, CreateOnlyNestedLinesMixin, serializers.ModelSerializer):
@@ -1715,11 +1845,9 @@ class NotaCreditoSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin
                 cliente = cliente or self.instance.cliente
             if cliente and factura and cliente.pk != getattr(factura, "cliente_id", None):
                 raise ValidationError({"cliente": "Cliente no coincide con la factura."})
-        if {"subtotal", "impuestos", "total", "estatus"} & attrs.keys() or self.instance is None:
-            validar_desglose_nota_credito(*(
-                attrs[c] if c in attrs else getattr(self.instance, c, 0)
-                for c in ("subtotal", "impuestos", "total")
-            ))
+        # Los importes los valida la vista (``validar_importes_nota_credito``) con la nota
+        # ya bloqueada: si la petición la emite se decide contra la fila, no contra esta
+        # instancia leída antes del lock (#1619).
         return attrs
 
 

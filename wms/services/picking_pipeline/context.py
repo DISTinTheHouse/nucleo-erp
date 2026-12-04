@@ -1,4 +1,5 @@
 from rest_framework.exceptions import ValidationError
+from nucleo.kpis import error_de_parametro
 from ventas.services.retencion_service import exigir_no_retenido
 
 
@@ -28,7 +29,7 @@ def parse_pk_estricto(raw, campo):
     except (TypeError, ValueError):
         valor = 0
     if valor <= 0:
-        raise ValidationError({campo: "Debe ser un id numérico mayor a 0."})
+        raise error_de_parametro(campo, "Debe ser un id numérico mayor a 0.")
     return valor
 
 

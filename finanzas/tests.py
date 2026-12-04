@@ -2178,7 +2178,8 @@ class Defecto9NotaCreditoFechaEmisionYCxCFaltante(FinanzasBase):
                     "estatus": NotaCredito.Estatus.EMITIDA.value, "total": "116.00", **extra,
                 }, format="json")
                 self.assertEqual(resp.status_code, 400, resp.data)
-                self.assertIn("total", resp.data)
+                # Regla entre los tres importes: ``non_field_errors``, no ``total`` (#1618).
+                self.assertEqual(list(resp.data), ["non_field_errors"], resp.data)
         cxc.refresh_from_db()
         self.assertEqual(cxc.saldo, Decimal("1000.00"))
         # Un Borrador viejo sin desglose tampoco se puede emitir.
@@ -5720,7 +5721,7 @@ class EstatusDeListadosFinanzasTests(FinanzasBase):
                 with self.subTest(ruta=ruta, valor=valor):
                     resp = client.get(f"{self.BASE}{ruta}", {"estatus": valor})
                     self.assertEqual(resp.status_code, 400, resp.content[:300])
-                    self.assertEqual(resp.json(), {"estatus": mensaje})
+                    self.assertEqual(resp.json(), {"estatus": [mensaje]})
             for valor in ("", "  ", validos[0], ",".join(validos[:2]), f" {validos[0]} , {validos[1]} "):
                 with self.subTest(ruta=ruta, valor=valor):
                     self.assertEqual(client.get(f"{self.BASE}{ruta}", {"estatus": valor}).status_code, 200)
@@ -5773,16 +5774,44 @@ class OpenApiFiltrosFinanzasTests(TestCase):
         casos = {
             "/api/v1/finanzas/cuentas-por-cobrar/": {
                 "fecha_inicio", "fecha_fin", "cliente", "vendedor", "estatus", "saldo_pendiente", "vencidas",
-                "cobrable", "folio", "moneda", "factura", "ordering",
+                "cobrable", "folio", "moneda", "factura", "sucursal", "ordering",
             },
             "/api/v1/finanzas/facturas-proveedor/": {
-                "ligero", "responsable", "proveedor", "moneda", "oc", "recepcion", "salida_maquila", "estatus",
-                "folio", "fecha_inicio", "fecha_fin", "ordering",
+                "ligero", "responsable", "proveedor", "moneda", "oc", "recepcion", "salida_maquila", "sin_cxp",
+                "estatus", "folio", "fecha_inicio", "fecha_fin", "ordering",
             },
         }
         for ruta, esperados in casos.items():
             with self.subTest(ruta=ruta):
                 self.assertEqual(self._parametros(ruta), esperados)
+
+    def test_filtros_de_catalogos_polizas_y_cxp(self):
+        """#1612, #1631: los listados publican los filtros que leen a mano."""
+        casos = {
+            "/api/v1/finanzas/bancos/": {"nombre", "codigo", "swift", "activo", "ordering"},
+            "/api/v1/finanzas/cuentas-bancarias/": {"banco", "moneda", "alias", "numero_cuenta", "activo", "ordering"},
+            "/api/v1/finanzas/cuentas-contables/": {
+                "codigo", "nombre", "tipo", "nivel", "acepta_movimientos", "activo", "ordering",
+            },
+            "/api/v1/finanzas/centros-costo/": {"codigo", "nombre", "activo", "ordering"},
+            "/api/v1/finanzas/clientes-contabilidad/": {"nombre", "activo", "ordering"},
+            "/api/v1/finanzas/polizas/": {
+                "ligero", "usuario_creacion", "fecha_inicio", "fecha_fin", "tipo", "estatus", "folio", "sucursal",
+                "centro_costo", "origen_tipo", "origen_id", "cuenta_contable", "ordering",
+            },
+            "/api/v1/finanzas/cuentas-por-pagar/": {
+                "responsable", "fecha_inicio", "fecha_fin", "proveedor", "estatus", "saldo_pendiente", "vencidas",
+                "folio", "moneda", "factura_proveedor", "sucursal", "ordering",
+            },
+        }
+        for ruta, esperados in casos.items():
+            with self.subTest(ruta=ruta):
+                self.assertEqual(self._parametros(ruta), esperados)
+        tipo = next(
+            p for p in self.schema["paths"]["/api/v1/finanzas/cuentas-contables/"]["get"]["parameters"]
+            if p["name"] == "tipo"
+        )
+        self.assertCountEqual(tipo["schema"]["enum"], ["Activo", "Pasivo", "Capital", "Ingreso", "Gasto", "Costo"])
 
     def test_search_solo_donde_busca(self):
         self.assertNotIn("search", self._parametros("/api/v1/finanzas/facturas/"))
@@ -5814,12 +5843,12 @@ class ConciliacionFiltroFechasTests(FinanzasBase):
                 with self.subTest(nombre=nombre, valor=valor):
                     resp = self.client_a.get(self.URL, {nombre: valor})
                     self.assertEqual(resp.status_code, 400, resp.data)
-                    self.assertEqual(resp.json(), {clave: "Usa el formato AAAA-MM-DD."})
+                    self.assertEqual(resp.json(), {clave: ["Usa el formato AAAA-MM-DD."]})
 
     def test_rango_invertido_es_400(self):
         resp = self.client_a.get(self.URL, {"fecha_inicio": "2026-03-01", "fecha_fin": "2026-01-01"})
         self.assertEqual(resp.status_code, 400, resp.data)
-        self.assertEqual(resp.json(), {"fecha_fin": "No puede ser anterior a fecha_inicio."})
+        self.assertEqual(resp.json(), {"fecha_fin": ["No puede ser anterior a fecha_inicio."]})
         resp = self.client_a.get(self.URL, {"fecha_desde": "2026-03-01", "fecha_hasta": "2026-01-01"})
         self.assertEqual(resp.status_code, 400, resp.data)
 
@@ -7562,6 +7591,7 @@ class F0CobroEstatusYGuardsTests(FinanzasBase):
         """#1328-#1330: cada causa con su motivo en la CxC, su mensaje al cobrar
         (factura cancelada incluida) y el filtro ``cobrable`` con la misma regla."""
         from finanzas.services.cobro_service import _mensaje_no_cobrable
+        from finanzas.services.cuentas_en_mensajes import nombre_de_cuenta
 
         M = CuentaPorCobrar.MotivoNoCobrable
         casos = [
@@ -7592,7 +7622,8 @@ class F0CobroEstatusYGuardsTests(FinanzasBase):
                 if motivo != M.SALDO_CERO:
                     resp = self._cobrar(cxc)
                     self.assertEqual(resp.status_code, 400, resp.data)
-                    self.assertIn(_mensaje_no_cobrable(motivo, cxc.pk), str(resp.data["cobro_detalles"]))
+                    nombre = nombre_de_cuenta("CxC", cxc.pk, cxc.factura, self.a["empresa"].pk)  # #1623
+                    self.assertIn(_mensaje_no_cobrable(motivo, nombre), str(resp.data["cobro_detalles"]))
         fila = cliente.get(f"{CXC_URL}{cobrable.pk}/").data
         self.assertEqual((fila["cobrable"], fila["motivo_no_cobrable"]), (True, None))
 
@@ -11571,7 +11602,7 @@ class CobrosResumenTests(LecturaJerarquicaBase):
                     with self.subTest(user=user.username, url=url, query=query):
                         resp = client.get(f"{url}{query}")
                         self.assertEqual(resp.status_code, 400)
-                        self.assertEqual(str(resp.data[campo]), mensaje)
+                        self.assertEqual(resp.json()[campo], [mensaje])
             # Válidos: mismo día y una moneda numérica (la de A filtra; inexistente, en cero).
             mismo_dia = client.get(f"{self.DASHBOARD_URL}?fecha_inicio={self.hoy}&fecha_fin={self.hoy}")
             self.assertEqual(mismo_dia.status_code, 200)
@@ -11605,7 +11636,7 @@ class CobrosResumenTests(LecturaJerarquicaBase):
             with self.subTest(url=url):
                 resp = client.get(f"{url}?fecha_inicio=20260101")
                 self.assertEqual(resp.status_code, 400)
-                self.assertEqual(resp.json(), {"fecha_inicio": "Usa el formato AAAA-MM-DD."})
+                self.assertEqual(resp.json(), {"fecha_inicio": ["Usa el formato AAAA-MM-DD."]})
 
     def _superusuario_y_admin_de_a(self, sufijo):
         root = Usuario.objects.create(
@@ -12338,7 +12369,7 @@ class FacturaProveedorLigeroEC1015Tests(DatosPdfBase):
             for valor in ("quizas", "2", "-1"):
                 with self.subTest(valor=valor):
                     resp = client.get(FACTURAS_PROVEEDOR_URL, {"ligero": valor})
-                    self.assertEqual((resp.status_code, resp.json()), (400, {"ligero": "Debe ser true o false."}))
+                    self.assertEqual((resp.status_code, resp.json()), (400, {"ligero": ["Debe ser true o false."]}))
 
     def test_el_detalle_ignora_ligero(self):
         url = f"{FACTURAS_PROVEEDOR_URL}{self.con_tres.pk}/"
@@ -12622,7 +12653,8 @@ class LineasCobroPagoEC1005Tests(FinanzasBase):
         cxc = self._cxc("F-1")
         resp = self._post_cobro([cxc, cxc])
         self.assertEqual(resp.status_code, 400, resp.data)
-        self.assertIn(str(cxc.pk), str(resp.data["cobro_detalles"]))
+        # Por el folio de la factura (#1623), con el texto del servicio (#1625).
+        self.assertEqual(resp.data["cobro_detalles"], ["La CxC de la factura F-1 aparece más de una vez en el cobro."])
         self.assertFalse(Cobro.objects.exists())
 
     def test_patch_con_cxc_repetida_conserva_las_lineas(self):
@@ -12647,7 +12679,8 @@ class LineasCobroPagoEC1005Tests(FinanzasBase):
             "pago_detalles": [{"cxp": cxp.pk, "importe_aplicado": "10.00"}] * 2,
         }, format="json")
         self.assertEqual(resp.status_code, 400, resp.data)
-        self.assertIn(str(cxp.pk), str(resp.data["pago_detalles"]))
+        # Factura sin folio: el id de la CxP de respaldo (#1623).
+        self.assertEqual(resp.data["pago_detalles"], [f"La CxP {cxp.pk} aparece más de una vez en el pago."])
         self.assertFalse(Pago.objects.exists())
 
 
@@ -14654,8 +14687,8 @@ class FiltrosInvalidosEC1016Tests(VendedorEnListadosBase):
     def _assert_400(self, client, url, params, campo, mensaje):
         resp = client.get(url, params)
         self.assertEqual(resp.status_code, 400, resp.data)
-        # Texto, no lista.
-        self.assertEqual(resp.json(), {campo: mensaje})
+        # Un mensaje en lista, la forma de DRF (#1627).
+        self.assertEqual(resp.json(), {campo: [mensaje]})
 
     def test_ids_invalidos(self):
         invalidos = ("abc", "1.5", "-1", "+1", "1_0", "٣", "1,2", "9" * 20, str(2**63))
@@ -15371,7 +15404,7 @@ class FiltroResponsableEC1021Tests(ResponsableProveedorBase):
                     with self.subTest(usuario=usuario, url=url, extra=extra, valor=valor):
                         resp = client.get(url, {"responsable": valor, **extra})
                         self.assertEqual(resp.status_code, 400, resp.data)
-                        self.assertEqual(resp.json(), {"responsable": "Debe ser un entero válido."})
+                        self.assertEqual(resp.json(), {"responsable": ["Debe ser un entero válido."]})
 
     def test_vacio_no_filtra(self):
         cxp, otra = self._cxp(oc=self._oc(self._usuario())), self._cxp()
@@ -15465,7 +15498,7 @@ class FiltroUsuarioCreacionPolizaEC1021Tests(RelacionesEnListadosBase):
                     with self.subTest(extra=extra, valor=valor):
                         resp = client.get(POLIZAS_URL, {"usuario_creacion": valor, **extra})
                         self.assertEqual(resp.status_code, 400, resp.data)
-                        self.assertEqual(resp.json(), {"usuario_creacion": "Debe ser un entero válido."})
+                        self.assertEqual(resp.json(), {"usuario_creacion": ["Debe ser un entero válido."]})
 
     def test_vacio_no_filtra_y_el_detalle_lo_ignora(self):
         polizas = sorted(p.pk for p in (self._poliza(self._usuario()), self._poliza()))
@@ -15629,7 +15662,7 @@ class FiltrosIdEC1005Tests(FinanzasBase):
     def test_banco_no_numerico_responde_400(self):
         resp = self.client_a.get(CUENTAS_BANCARIAS_URL, {"banco": "abc"})
         self.assertEqual(resp.status_code, 400, resp.content)
-        self.assertEqual(resp.json(), {"banco": "Debe ser un entero válido."})  # mensaje de #1517
+        self.assertEqual(resp.json(), {"banco": ["Debe ser un entero válido."]})  # mensaje de #1517
         self.assertEqual(self._ids(CUENTAS_BANCARIAS_URL, {"banco": self.cuenta.banco_id}), [self.cuenta.pk])
 
     def test_dashboard_usa_el_alias_si_moneda_va_con_espacios(self):
@@ -15839,6 +15872,576 @@ class MonedaCuentaBancariaEC1005Tests(FinanzasBase):
         self.assertEqual((por_codigo["MXN"]["cantidad"], por_codigo["MXN"]["monto_total"]), (1, "5.00"))
         self.assertIsNotNone(cuenta_usd.pk)
         self.assertEqual(dashboard_usd["cobros_periodo"]["cantidad"], 1)
+
+
+class CatalogosFinanzasContratoTests(FinanzasBase):
+    """EC-1011: contrato de los catálogos de Finanzas y del filtro de pólizas por cuenta
+    (#1605, #1606, #1607, #1608, #1609, #1610, #1611, #1612, #1614)."""
+
+    BANCOS = "/api/v1/finanzas/bancos/"
+    CENTROS = "/api/v1/finanzas/centros-costo/"
+    CLIENTES = "/api/v1/finanzas/clientes-contabilidad/"
+
+    def setUp(self):
+        self.api = self._client(self.a["usuario"])
+
+    @staticmethod
+    def _filas(data):
+        return data["results"] if isinstance(data, dict) and "results" in data else data
+
+    def _ids(self, url, **params):
+        resp = self.api.get(url, params)
+        self.assertEqual(resp.status_code, 200, resp.data)
+        return [fila["id"] for fila in self._filas(resp.data)]
+
+    def _cuenta(self, codigo, **extra):
+        return CuentaContable.objects.create(empresa=self.a["empresa"], codigo=codigo, nombre=f"Cuenta {codigo}", **extra)
+
+    # --- Filtros de cuentas contables y de los catálogos (#1606, #1608) ---
+
+    def test_nivel_no_entero_responde_400_y_el_entero_filtra(self):
+        uno = self._cuenta("1")
+        dos = self._cuenta("11", nivel=2, cuenta_padre=uno)
+        for valor in ("abc", "1.5", "-1", "٢"):
+            with self.subTest(nivel=valor):
+                resp = self.api.get(CUENTAS_CONTABLES_URL, {"nivel": valor})
+                self.assertEqual((resp.status_code, resp.json()), (400, {"nivel": ["Debe ser un entero válido."]}))
+        self.assertEqual(self._ids(CUENTAS_CONTABLES_URL, nivel="2"), [dos.pk])
+        self.assertCountEqual(self._ids(CUENTAS_CONTABLES_URL, nivel=" "), [uno.pk, dos.pk])
+
+    def test_tipo_fuera_del_catalogo_responde_400(self):
+        caja = self._cuenta("1101", tipo="Activo")
+        self._cuenta("4000", tipo="Ingreso")
+        for valor in ("xyz", "activo"):
+            with self.subTest(tipo=valor):
+                resp = self.api.get(CUENTAS_CONTABLES_URL, {"tipo": valor})
+                self.assertEqual(resp.status_code, 400, resp.data)
+                self.assertEqual(list(resp.json()), ["tipo"])
+                self.assertIn("Activo, Pasivo, Capital, Ingreso, Gasto, Costo", resp.json()["tipo"][0])
+        self.assertEqual(self._ids(CUENTAS_CONTABLES_URL, tipo="Activo"), [caja.pk])
+        self.assertEqual(len(self._ids(CUENTAS_CONTABLES_URL, tipo=" ")), 2)
+
+    def test_activo_de_solo_espacios_no_filtra_en_los_cinco_catalogos(self):
+        e = self.a["empresa"]
+        self._cuenta("1")
+        self._cuenta("2", activo=False)
+        CentroCosto.objects.create(empresa=e, codigo="CC1", nombre="Vivo")
+        CentroCosto.objects.create(empresa=e, codigo="CC2", nombre="De baja", activo=False)
+        banco = Banco.objects.create(empresa=e, nombre="Vivo")
+        Banco.objects.create(empresa=e, nombre="De baja", activo=False)
+        CuentaBancaria.objects.create(empresa=e, banco=banco, moneda=self.moneda, alias="Viva")
+        CuentaBancaria.objects.create(empresa=e, banco=banco, moneda=self.moneda, alias="De baja", activo=False)
+        Cliente.objects.create(empresa=e, nombre="Cliente de baja", activo=False)
+        for url in (CUENTAS_CONTABLES_URL, self.CENTROS, self.BANCOS, CUENTAS_BANCARIAS_URL, self.CLIENTES):
+            with self.subTest(url=url):
+                sin_filtro = self._ids(url)
+                bajas = self._ids(url, activo="false")
+                self.assertTrue(bajas)
+                if url == self.CLIENTES:  # sin ``activo``, solo activos
+                    self.assertFalse(set(bajas) & set(sin_filtro))
+                else:
+                    self.assertLessEqual(set(bajas), set(sin_filtro))
+                for valor in (" ", "  \t"):
+                    self.assertEqual(self._ids(url, activo=valor), sin_filtro)
+        # ``acepta_movimientos`` sigue la misma regla.
+        self.assertEqual(
+            self._ids(CUENTAS_CONTABLES_URL, acepta_movimientos=" "), self._ids(CUENTAS_CONTABLES_URL),
+        )
+
+    # --- Altas vacías y ``created_at`` (#1609, #1610) ---
+
+    def test_alta_sin_nombre_responde_400_en_bancos_cuentas_y_centros(self):
+        for url in (self.BANCOS, CUENTAS_CONTABLES_URL, self.CENTROS):
+            for cuerpo in ({}, {"nombre": ""}, {"nombre": "   "}):
+                with self.subTest(url=url, cuerpo=cuerpo):
+                    resp = self.api.post(url, cuerpo, format="json")
+                    self.assertEqual(resp.status_code, 400, resp.data)
+                    self.assertEqual(list(resp.data), ["nombre"])
+        resp = self.api.post(self.BANCOS, {"nombre": None}, format="json")
+        self.assertEqual((resp.status_code, list(resp.data)), (400, ["nombre"]))
+        self.assertFalse(Banco.objects.filter(empresa=self.a["empresa"]).exists())
+        self.assertFalse(CuentaContable.objects.filter(empresa=self.a["empresa"]).exists())
+        self.assertFalse(CentroCosto.objects.filter(empresa=self.a["empresa"]).exists())
+
+    def test_banco_viejo_sin_nombre_se_edita_y_su_str_es_texto(self):
+        viejo = Banco.objects.create(empresa=self.a["empresa"], nombre=None, codigo="002")
+        resp = self.api.patch(f"{self.BANCOS}{viejo.pk}/", {"swift": "BNMXMXMM"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(str(viejo), "002")
+        sin_nada = Banco.objects.create(empresa=self.a["empresa"])
+        self.assertEqual(str(sin_nada), f"Banco {sin_nada.pk}")
+        self.assertEqual(str(Banco()), "Banco")
+
+    def test_created_at_no_se_escribe_desde_el_cliente(self):
+        antiguo = "2001-01-01T00:00:00Z"
+        resp = self.api.post(self.BANCOS, {"nombre": "Banorte", "created_at": antiguo}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        banco = Banco.objects.get(pk=resp.data["id"])
+        self.assertNotEqual(banco.created_at.year, 2001)
+        cuenta = CuentaBancaria.objects.create(empresa=self.a["empresa"], banco=banco, moneda=self.moneda, alias="Op")
+        original = cuenta.created_at
+        resp = self.api.patch(f"{CUENTAS_BANCARIAS_URL}{cuenta.pk}/", {"created_at": antiguo}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        cuenta.refresh_from_db()
+        self.assertEqual(cuenta.created_at, original)
+
+    def test_ningun_serializer_de_finanzas_escribe_created_at(self):
+        """#1610: la regla vive en el modelo (``editable=False``), así que la cumple
+        cualquier serializer, también uno nuevo con ``fields = "__all__"``."""
+        import finanzas.api.serializers as modulo
+        from rest_framework import serializers as drf
+
+        revisados = 0
+        for nombre, clase in inspect.getmembers(modulo, inspect.isclass):
+            modelo = getattr(getattr(clase, "Meta", None), "model", None)
+            if not (issubclass(clase, drf.ModelSerializer) and clase.__module__ == modulo.__name__ and modelo):
+                continue
+            campo = clase().fields.get("created_at")
+            if campo is None:
+                continue
+            revisados += 1
+            with self.subTest(serializer=nombre):
+                self.assertTrue(campo.read_only)
+        self.assertGreater(revisados, 10)
+
+    # --- Otra empresa = inexistente (#1611) ---
+
+    def test_banco_o_cuenta_contable_de_otra_empresa_responden_como_inexistentes(self):
+        banco_a = Banco.objects.create(empresa=self.a["empresa"], nombre="Propio")
+        banco_b = Banco.objects.create(empresa=self.b["empresa"], nombre="Ajeno")
+        cuenta_b = CuentaContable.objects.create(empresa=self.b["empresa"], codigo="1102", nombre="Bancos")
+
+        def error(campo, valor, **cuerpo):
+            resp = self.api.post(
+                CUENTAS_BANCARIAS_URL, {"moneda": self.moneda.pk, "alias": "x", campo: valor, **cuerpo}, format="json",
+            )
+            self.assertEqual(resp.status_code, 400, resp.data)
+            self.assertEqual(list(resp.data), [campo])
+            return resp.data[campo][0].replace(str(valor), "<id>")
+
+        self.assertEqual(error("banco", banco_b.pk), error("banco", 999999999))
+        self.assertEqual(
+            error("cuenta_contable", cuenta_b.pk, banco=banco_a.pk),
+            error("cuenta_contable", 999999999, banco=banco_a.pk),
+        )
+        self.assertFalse(CuentaBancaria.objects.filter(empresa=self.a["empresa"]).exists())
+
+    # --- Árbol del plan de cuentas (#1607) ---
+
+    def test_cuenta_padre_no_admite_ciclos(self):
+        a = self._cuenta("1")
+        b = self._cuenta("11", nivel=2, cuenta_padre=a)
+        c = self._cuenta("111", nivel=3, cuenta_padre=b)
+        for padre in (a, c):  # ella misma y una subcuenta de su subcuenta
+            with self.subTest(padre=padre.codigo):
+                resp = self.api.patch(f"{CUENTAS_CONTABLES_URL}{a.pk}/", {"cuenta_padre": padre.pk}, format="json")
+                self.assertEqual(resp.status_code, 400, resp.data)
+                self.assertEqual(list(resp.data), ["cuenta_padre"])
+        a.refresh_from_db()
+        self.assertIsNone(a.cuenta_padre_id)
+
+    def test_nivel_coherente_con_la_cuenta_padre(self):
+        a = self._cuenta("1")
+        b = self._cuenta("11", nivel=2, cuenta_padre=a)
+        # Sin ``nivel``, se deriva de la padre; uno distinto responde 400.
+        resp = self.api.post(CUENTAS_CONTABLES_URL, {"codigo": "112", "nombre": "D", "cuenta_padre": b.pk}, format="json")
+        self.assertEqual((resp.status_code, resp.data["nivel"]), (201, 3))
+        resp = self.api.post(
+            CUENTAS_CONTABLES_URL, {"codigo": "113", "nombre": "E", "cuenta_padre": b.pk, "nivel": 1}, format="json",
+        )
+        self.assertEqual((resp.status_code, list(resp.data)), (400, ["nivel"]))
+        self.assertIn("Debe ser 3", resp.data["nivel"][0])
+        # Moverla bajo otra padre sin mandar nivel lo recalcula.
+        suelta = self._cuenta("9", nivel=4)
+        resp = self.api.patch(f"{CUENTAS_CONTABLES_URL}{suelta.pk}/", {"cuenta_padre": a.pk}, format="json")
+        self.assertEqual((resp.status_code, resp.data["nivel"]), (200, 2))
+        # Una cuenta con subcuentas no cambia de nivel si ellas quedan fuera del suyo.
+        resp = self.api.patch(f"{CUENTAS_CONTABLES_URL}{a.pk}/", {"nivel": 3}, format="json")
+        self.assertEqual((resp.status_code, list(resp.data)), (400, ["nivel"]))
+        self.assertIn("Debe ser 1", resp.data["nivel"][0])
+        # Sin padre ni subcuentas, cualquier nivel desde 1 (el front lo captura).
+        hoja = self._cuenta("8")
+        self.assertEqual(self.api.patch(f"{CUENTAS_CONTABLES_URL}{hoja.pk}/", {"nivel": 4}, format="json").status_code, 200)
+        self.assertEqual(self.api.patch(f"{CUENTAS_CONTABLES_URL}{hoja.pk}/", {"nivel": 0}, format="json").status_code, 400)
+
+    def test_cuenta_vieja_con_nivel_incoherente_se_edita_si_no_toca_el_arbol(self):
+        padre = self._cuenta("1", nivel=5)
+        hija = self._cuenta("11", nivel=1, cuenta_padre=padre)
+        # El formulario del front reenvía el nivel que ya tenía: no cambia, no se revisa.
+        resp = self.api.patch(f"{CUENTAS_CONTABLES_URL}{hija.pk}/", {"nombre": "B2", "nivel": 1}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+
+    # --- Borrado protegido (#1605) ---
+
+    def test_borrar_una_cuenta_usada_en_polizas_responde_409_y_no_toca_las_lineas(self):
+        usada = self._cuenta("5101")
+        libre = self._cuenta("5102")
+        poliza = Poliza.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], folio="POL-1", folio_consecutivo=1,
+        )
+        linea = PolizaDetalle.objects.create(
+            poliza=poliza, cuenta_contable=usada, cargo=Decimal("10.00"), abono=Decimal("0"), orden=0,
+        )
+        resp = self.api.delete(f"{CUENTAS_CONTABLES_URL}{usada.pk}/")
+        self.assertEqual(resp.status_code, 409, resp.data)
+        self.assertIn("renglones de póliza", str(resp.data["detail"]))
+        linea.refresh_from_db()
+        self.assertEqual(linea.cuenta_contable_id, usada.pk)
+        self.assertEqual(self.api.delete(f"{CUENTAS_CONTABLES_URL}{libre.pk}/").status_code, 204)
+
+    # --- Orden de clientes-contabilidad (#1612) ---
+
+    def test_clientes_contabilidad_ordena_por_nombre_con_desempate_por_id(self):
+        e = self.a["empresa"]
+        for nombre in ("Zeta", "Alfa", "Alfa", "Beta"):
+            Cliente.objects.create(empresa=e, nombre=nombre)
+        with CaptureQueriesContext(connection) as ctx:
+            ids = self._ids(self.CLIENTES)
+        esperados = list(
+            Cliente.objects.filter(empresa=e, activo=True).order_by("nombre", "id").values_list("id", flat=True)
+        )
+        self.assertEqual(ids, esperados)
+        listado = [q["sql"] for q in ctx.captured_queries if 'FROM "clientes"' in q["sql"] and "COUNT(" not in q["sql"]]
+        self.assertTrue(listado)
+        self.assertIn('ORDER BY "clientes"."nombre" ASC, "clientes"."id" ASC', listado[0])
+
+    # --- Pólizas por cuenta contable (#1614) ---
+
+    def test_polizas_filtran_por_cuenta_contable_de_sus_lineas(self):
+        e, s = self.a["empresa"], self.a["sucursal"]
+        caja, ventas, nueva = self._cuenta("1101"), self._cuenta("4000"), self._cuenta("9999")
+        con_dos = Poliza.objects.create(empresa=e, sucursal=s, folio="POL-1", folio_consecutivo=1)
+        for orden in (0, 1):
+            PolizaDetalle.objects.create(
+                poliza=con_dos, cuenta_contable=caja, cargo=Decimal("5.00"), abono=Decimal("0"), orden=orden,
+            )
+        PolizaDetalle.objects.create(
+            poliza=con_dos, cuenta_contable=ventas, cargo=Decimal("0"), abono=Decimal("10.00"), orden=2,
+        )
+        otra = Poliza.objects.create(empresa=e, sucursal=s, folio="POL-2", folio_consecutivo=2)
+        PolizaDetalle.objects.create(
+            poliza=otra, cuenta_contable=ventas, cargo=Decimal("1.00"), abono=Decimal("0"), orden=0,
+        )
+        # Una vez cada póliza, aunque tenga dos líneas en la cuenta; también en el listado ligero.
+        self.assertEqual(self._ids(POLIZAS_URL, cuenta_contable=caja.pk), [con_dos.pk])
+        self.assertEqual(self._ids(POLIZAS_URL, cuenta_contable_id=caja.pk, ligero="true"), [con_dos.pk])
+        self.assertCountEqual(self._ids(POLIZAS_URL, cuenta_contable=ventas.pk), [con_dos.pk, otra.pk])
+        self.assertEqual(self._ids(POLIZAS_URL, cuenta_contable=nueva.pk), [])
+        resp = self.api.get(POLIZAS_URL, {"cuenta_contable": "abc"})
+        self.assertEqual((resp.status_code, resp.json()), (400, {"cuenta_contable": ["Debe ser un entero válido."]}))
+        # El filtro no agrega consultas: es una subconsulta de la misma.
+        with CaptureQueriesContext(connection) as sin_filtro:
+            self.api.get(POLIZAS_URL)
+        with CaptureQueriesContext(connection) as con_filtro:
+            self.api.get(POLIZAS_URL, {"cuenta_contable": ventas.pk})
+        self.assertEqual(len(con_filtro.captured_queries), len(sin_filtro.captured_queries))
+
+
+class NotaCreditoImportesTests(FinanzasBase):
+    """Importes de la nota de crédito: el error del desglose sale en ``non_field_errors``
+    (#1618), solo se revalida si algo cambia o se emite (#1619) y ninguno puede ser
+    negativo ni el total cero al emitir (#1620)."""
+
+    def setUp(self):
+        self.factura = Factura.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"],
+            cliente=self.a["cliente"], moneda=self.moneda, total=Decimal("1000.00"),
+        )
+        self.cxc = CuentaPorCobrar.objects.create(
+            empresa=self.a["empresa"], cliente=self.a["cliente"], factura=self.factura,
+            total=Decimal("1000.00"), saldo=Decimal("1000.00"),
+        )
+        self.client_a = self._client(self.a["usuario"])
+
+    def _nota(self, subtotal, impuestos, total, estatus=NotaCredito.Estatus.BORRADOR):
+        return NotaCredito.objects.create(
+            factura=self.factura, cliente=self.a["cliente"], subtotal=Decimal(subtotal),
+            impuestos=Decimal(impuestos), total=Decimal(total), estatus=estatus,
+        )
+
+    def _post(self, subtotal, impuestos, total, estatus=NotaCredito.Estatus.EMITIDA):
+        return self.client_a.post(NOTAS_CREDITO_URL, {
+            "factura": self.factura.pk, "cliente": self.a["cliente"].pk, "estatus": estatus,
+            "subtotal": subtotal, "impuestos": impuestos, "total": total,
+        }, format="json")
+
+    def _patch(self, nota, cuerpo):
+        return self.client_a.patch(f"{NOTAS_CREDITO_URL}{nota.pk}/", cuerpo, format="json")
+
+    def _saldo(self):
+        self.cxc.refresh_from_db()
+        return self.cxc.saldo
+
+    def test_desglose_que_no_cuadra_sale_en_non_field_errors(self):
+        nota = self._nota("100.00", "16.00", "116.00")
+
+        resp = self._patch(nota, {"impuestos": "10.00"})
+
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(resp.data, {"non_field_errors": [
+            "subtotal (100.00) + impuestos (10.00) debe ser igual a total (116.00)."
+        ]})
+        nota.refresh_from_db()
+        self.assertEqual(nota.impuestos, Decimal("16.00"))
+        # Corregir los dos importes juntos sí pasa.
+        resp = self._patch(nota, {"impuestos": "10.00", "total": "110.00"})
+        self.assertEqual(resp.status_code, 200, resp.data)
+
+    def test_timbrar_una_nota_vieja_que_no_cuadra_responde_non_field_errors(self):
+        nota = self._nota("0.00", "0.00", "100.00", estatus=NotaCredito.Estatus.EMITIDA)
+
+        resp = self.client_a.post(f"{NOTAS_CREDITO_URL}{nota.pk}/timbrar/", {}, format="json")
+
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(list(resp.data), ["non_field_errors"], resp.data)
+
+    def test_reenviar_estatus_o_importes_sin_cambio_no_revalida_el_desglose(self):
+        # Emitida antes de #1549, sin desglose: sus importes ya no se corrigen (#615).
+        nota = self._nota("0.00", "0.00", "100.00", estatus=NotaCredito.Estatus.EMITIDA)
+        for cuerpo in (
+            {"observaciones": "uno", "estatus": "Emitida"},
+            {"observaciones": "dos", "estatus": "Emitida", "subtotal": "0.00", "impuestos": "0", "total": "100"},
+        ):
+            with self.subTest(cuerpo=cuerpo):
+                resp = self._patch(nota, cuerpo)
+                self.assertEqual(resp.status_code, 200, resp.data)
+                nota.refresh_from_db()
+                self.assertEqual(nota.observaciones, cuerpo["observaciones"])
+        # Cambiar un importe de una Emitida sigue siendo el error de #615, no el del desglose.
+        resp = self._patch(nota, {"impuestos": "16.00"})
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(list(resp.data), ["impuestos"], resp.data)
+
+    def test_borrador_viejo_se_edita_pero_no_se_emite_sin_cuadrar(self):
+        nota = self._nota("0.00", "0.00", "50.00")
+
+        self.assertEqual(self._patch(nota, {"observaciones": "x", "estatus": "Borrador"}).status_code, 200)
+        resp = self._patch(nota, {"estatus": "Emitida"})
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(list(resp.data), ["non_field_errors"], resp.data)
+        nota.refresh_from_db()
+        self.assertEqual(nota.estatus, NotaCredito.Estatus.BORRADOR)
+        self.assertEqual(self._saldo(), Decimal("1000.00"))
+        # Con el desglose corregido se emite.
+        resp = self._patch(nota, {"subtotal": "50.00", "estatus": "Emitida"})
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(self._saldo(), Decimal("950.00"))
+
+    def test_importe_negativo_responde_400_en_su_campo(self):
+        for estatus in (NotaCredito.Estatus.BORRADOR, NotaCredito.Estatus.EMITIDA):
+            with self.subTest(estatus=estatus):
+                # Cuadra (-10 + 126 = 116), pero el subtotal es negativo.
+                resp = self._post("-10.00", "126.00", "116.00", estatus=estatus)
+                self.assertEqual(resp.status_code, 400, resp.data)
+                self.assertEqual(resp.data, {"subtotal": ["No puede ser negativo."]})
+
+        resp = self._post("-100.00", "-16.00", "-116.00")
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(resp.data, {c: ["No puede ser negativo."] for c in ("subtotal", "impuestos", "total")})
+        self.assertFalse(NotaCredito.objects.filter(factura=self.factura).exists())
+        self.assertEqual(self._saldo(), Decimal("1000.00"))
+
+        nota = self._nota("100.00", "16.00", "116.00")
+        resp = self._patch(nota, {"impuestos": "-16.00", "total": "84.00"})
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(resp.data, {"impuestos": ["No puede ser negativo."]})
+
+    def test_total_cero_se_guarda_en_borrador_pero_no_se_emite(self):
+        resp = self._post("0.00", "0.00", "0.00", estatus=NotaCredito.Estatus.BORRADOR)
+        self.assertEqual(resp.status_code, 201, resp.data)
+
+        resp = self._post("0.00", "0.00", "0.00")
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(resp.data, {"total": ["El total debe ser mayor a 0 para emitir la nota."]})
+        resp = self._patch(NotaCredito.objects.get(factura=self.factura), {"estatus": "Emitida"})
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(list(resp.data), ["total"], resp.data)
+        self.assertEqual(self._saldo(), Decimal("1000.00"))
+
+
+class PagosYCobrosEC1013Tests(FinanzasBase):
+    """Pagos con cuenta inactiva (#1621), sucursal en CxP y CxC (#1622), errores por el
+    folio de la factura (#1623), facturas de proveedor sin CxP (#1624) y un solo texto
+    para la cuenta repetida (#1625)."""
+
+    def setUp(self):
+        self.client_a = self._client(self.a["usuario"])
+        self.cuenta = self._crear_cuenta_bancaria(self.a["empresa"])
+
+    def _cxp(self, folio="FP-1", total="100.00", tenant=None):
+        tenant = tenant or self.a
+        proveedor, *_, factura = self._crear_oc_recepcion_y_factura_proveedor(
+            tenant["empresa"], tenant["sucursal"], tenant["usuario"])
+        FacturaProveedor.objects.filter(pk=factura.pk).update(
+            folio=folio, total=Decimal(total), estatus=FacturaProveedor.FacturaProveedorStatus.REGISTRADA,
+        )
+        return CuentaPorPagar.objects.create(
+            empresa=self.a["empresa"], proveedor=proveedor, factura_proveedor_id=factura.pk,
+            total=Decimal(total), saldo=Decimal(total),
+        )
+
+    def _cxc(self, folio="F-1", total="100.00"):
+        factura = Factura.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], cliente=self.a["cliente"],
+            moneda=self.moneda, folio=folio, total=Decimal(total),
+        )
+        return CuentaPorCobrar.objects.create(
+            empresa=self.a["empresa"], cliente=self.a["cliente"], factura=factura,
+            total=Decimal(total), saldo=Decimal(total),
+        )
+
+    def _pago(self, cxps, importe="10.00", estatus="Aplicado", cuenta=None):
+        return self.client_a.post(PAGOS_URL, {
+            "proveedor": cxps[0].proveedor_id, "cuenta_bancaria": (cuenta or self.cuenta).pk, "estatus": estatus,
+            "total_pagado": str(Decimal(importe) * len(cxps)), "fecha_pago": "2026-03-06",
+            "pago_detalles": [{"cxp": c.pk, "importe_aplicado": importe} for c in cxps],
+        }, format="json")
+
+    def _cobro(self, cxcs, importe="10.00", estatus="Aplicado"):
+        return self.client_a.post(COBROS_URL, {
+            "cliente": self.a["cliente"].pk, "cuenta_bancaria": self.cuenta.pk, "estatus": estatus,
+            "total_cobrado": str(Decimal(importe) * len(cxcs)), "fecha_cobro": "2026-03-06",
+            "cobro_detalles": [{"cxc": c.pk, "importe_aplicado": importe} for c in cxcs],
+        }, format="json")
+
+    @staticmethod
+    def _filas(data):
+        return data["results"] if isinstance(data, dict) and "results" in data else data
+
+    # -- #1621 ---------------------------------------------------------------
+    def test_1621_pago_con_cuenta_inactiva_responde_400(self):
+        cxp = self._cxp()
+        inactiva = CuentaBancaria.objects.create(
+            empresa=self.a["empresa"], banco=self.cuenta.banco, moneda=self.moneda, alias="Cuenta dada de baja",
+            activo=False,
+        )
+
+        resp = self._pago([cxp], cuenta=inactiva)
+
+        # Como una cuenta de otra empresa o inexistente (igual que en cobros).
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(list(resp.data), ["cuenta_bancaria"], resp.data)
+        self.assertFalse(Pago.objects.exists())
+
+    def test_1621_borrador_cuya_cuenta_se_desactivo_no_se_aplica(self):
+        cxp = self._cxp()
+        creado = self._pago([cxp], estatus="Borrador")
+        self.assertEqual(creado.status_code, 201, creado.data)
+        CuentaBancaria.objects.filter(pk=self.cuenta.pk).update(activo=False)
+        saldo_banco = CuentaBancaria.objects.get(pk=self.cuenta.pk).saldo_actual
+
+        resp = self.client_a.patch(f"{PAGOS_URL}{creado.data['id']}/", {"estatus": "Aplicado"}, format="json")
+
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(resp.data, {"cuenta_bancaria": ["La cuenta bancaria está inactiva."]})
+        cxp.refresh_from_db()
+        self.assertEqual(cxp.saldo, Decimal("100.00"))
+        self.assertEqual(CuentaBancaria.objects.get(pk=self.cuenta.pk).saldo_actual, saldo_banco)
+        self.assertFalse(MovimientoBancario.objects.filter(pago_id=creado.data["id"]).exists())
+        self.assertEqual(Pago.objects.get(pk=creado.data["id"]).estatus, Pago.Estatus.BORRADOR)
+
+    # -- #1622 ---------------------------------------------------------------
+    def test_1622_cxp_y_cxc_traen_la_sucursal_de_su_factura(self):
+        cxp, cxc = self._cxp(), self._cxc()
+        sucursal = self.a["sucursal"]
+        esperado = {"sucursal_id": sucursal.pk, "sucursal_nombre": sucursal.nombre, "sucursal_codigo": sucursal.codigo}
+        for url, obj in ((CUENTAS_POR_PAGAR_URL, cxp), (CXC_URL, cxc)):
+            with self.subTest(url=url):
+                fila = self._filas(self.client_a.get(url).data)[0]
+                detalle = self.client_a.get(f"{url}{obj.pk}/").data
+                for datos in (fila, detalle):
+                    self.assertEqual({c: datos[c] for c in esperado}, esperado)
+                # ``?sucursal=``: la de la factura; otra no trae nada; no entero → 400.
+                self.assertEqual(len(self._filas(self.client_a.get(url, {"sucursal": sucursal.pk}).data)), 1)
+                self.assertEqual(self._filas(self.client_a.get(url, {"sucursal": self.b["sucursal"].pk}).data), [])
+                resp = self.client_a.get(url, {"sucursal": "abc"})
+                self.assertEqual(resp.status_code, 400, resp.data)
+                self.assertEqual(resp.json(), {"sucursal": ["Debe ser un entero válido."]})
+
+    def test_1622_factura_de_otra_empresa_deja_la_sucursal_en_null(self):
+        cxp = self._cxp(tenant=self.b)  # #1518: CxP de A con factura de B
+        fila = self._filas(self.client_a.get(CUENTAS_POR_PAGAR_URL).data)[0]
+        self.assertEqual(fila["id"], cxp.pk)
+        self.assertEqual(
+            (fila["sucursal_id"], fila["sucursal_nombre"], fila["sucursal_codigo"]), (None, None, None))
+
+    def test_1622_listado_de_cxp_sin_consultas_por_fila(self):
+        self._cxp("FP-1")
+        self.client_a.get(CUENTAS_POR_PAGAR_URL)  # calienta sesión y permisos
+        with CaptureQueriesContext(connection) as una:
+            self.client_a.get(CUENTAS_POR_PAGAR_URL)
+        self._cxp("FP-2")
+        self._cxp("FP-3")
+        with CaptureQueriesContext(connection) as tres:
+            data = self._filas(self.client_a.get(CUENTAS_POR_PAGAR_URL).data)
+        self.assertEqual(len(data), 3)
+        self.assertGreater(len(una), 0)
+        self.assertEqual(len(tres), len(una))
+
+    # -- #1623 y #1625 -------------------------------------------------------
+    def test_1623_importe_excedido_nombra_la_factura(self):
+        resp = self._pago([self._cxp("FP-7")], importe="150.00")
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(resp.data, {"pago_detalles": ["Importe 150.00 excede saldo 100.00 de la CxP de la factura FP-7."]})
+
+        resp = self._cobro([self._cxc("F-7")], importe="150.00")
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(resp.data, {"cobro_detalles": ["Importe 150.00 excede saldo 100.00 de la CxC de la factura F-7."]})
+
+    def test_1625_cuenta_repetida_con_el_mismo_texto_al_validar_y_al_aplicar(self):
+        uno, dos = self._cxc("F-1"), self._cxc("F-2")
+        creado = self._cobro([uno, dos], estatus="Borrador")
+        self.assertEqual(creado.status_code, 201, creado.data)
+        al_validar = self._cobro([uno, uno], estatus="Borrador").data["cobro_detalles"]
+        # Un Borrador anterior a #1556 con la CxC repetida: lo detecta el servicio al aplicar.
+        CobroDetalle.objects.filter(cobro_id=creado.data["id"], cxc=dos).update(cxc=uno)
+
+        resp = self.client_a.patch(f"{COBROS_URL}{creado.data['id']}/", {"estatus": "Aplicado"}, format="json")
+
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(resp.data["cobro_detalles"], al_validar)
+        self.assertEqual(al_validar, ["La CxC de la factura F-1 aparece más de una vez en el cobro."])
+
+        cxp = self._cxp("FP-1")
+        resp = self._pago([cxp, cxp])
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(resp.data["pago_detalles"], ["La CxP de la factura FP-1 aparece más de una vez en el pago."])
+
+    def test_1625_varias_repetidas_se_enumeran(self):
+        uno, dos = self._cxc("F-1"), self._cxc("F-2")
+        resp = self._cobro([uno, dos, uno, dos], estatus="Borrador")
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(resp.data["cobro_detalles"], [
+            "La CxC de la factura F-1 y la CxC de la factura F-2 aparecen más de una vez en el cobro."
+        ])
+
+    # -- #1624 ---------------------------------------------------------------
+    def test_1624_facturas_de_proveedor_sin_cxp(self):
+        con_cxp = self._cxp("FP-1").factura_proveedor
+        cancelada = self._cxp("FP-2")
+        CuentaPorPagar.objects.filter(pk=cancelada.pk).update(estatus=CuentaPorPagar.EstatusCxP.CANCELADA)
+        sin_cxp = self._cxp("FP-3").factura_proveedor
+        CuentaPorPagar.objects.filter(factura_proveedor=sin_cxp).delete()
+
+        def ids(**params):
+            resp = self.client_a.get(FACTURAS_PROVEEDOR_URL, params)
+            self.assertEqual(resp.status_code, 200, resp.data)
+            return sorted(f["id"] for f in self._filas(resp.data))
+
+        # Una CxP Cancelada también cuenta: el alta de otra se rechaza (``uq_cxp_factura_proveedor``).
+        self.assertEqual(ids(sin_cxp="true"), [sin_cxp.pk])
+        self.assertEqual(ids(sin_cxp="false"), sorted([con_cxp.pk, cancelada.factura_proveedor_id]))
+        self.assertEqual(ids(sin_cxp=" "), ids())
+        resp = self.client_a.get(FACTURAS_PROVEEDOR_URL, {"sin_cxp": "quizas"})
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(resp.json(), {"sin_cxp": ["Debe ser true o false."]})
+        # Una sola consulta más barata o igual: el filtro es un ``NOT EXISTS`` en la misma.
+        with CaptureQueriesContext(connection) as sin_filtro:
+            self.client_a.get(FACTURAS_PROVEEDOR_URL)
+        with CaptureQueriesContext(connection) as con_filtro:
+            self.client_a.get(FACTURAS_PROVEEDOR_URL, {"sin_cxp": "true"})
+        self.assertGreater(len(con_filtro), 0)
+        self.assertLessEqual(len(con_filtro), len(sin_filtro))
 
 
 class IdempotencyKeyAltasEC1031Tests(FinanzasBase):

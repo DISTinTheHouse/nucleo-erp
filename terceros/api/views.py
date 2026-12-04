@@ -27,7 +27,7 @@ from terceros.api.serializers import (
     ProveedorSerializer,
     verificar_rfc_cliente,
 )
-from nucleo.kpis import TOPE_DRILL_DOWN, entero_param, rango_fechas, validar_parametros
+from nucleo.kpis import entero_param, error_de_parametro, rango_fechas, TOPE_DRILL_DOWN, validar_parametros
 from nucleo.listados import (
     OrdenamientoEstableFilter,
     OrdenamientoNullsAlFinal,
@@ -561,7 +561,7 @@ def _fecha_param(request, nombre):
     except ValueError:
         fecha = None
     if fecha is None:
-        raise ValidationError({nombre: "Fecha inválida; formato YYYY-MM-DD."})
+        raise error_de_parametro(nombre, "Fecha inválida; formato YYYY-MM-DD.")
     return fecha
 
 
@@ -655,15 +655,15 @@ class ProveedorViewSet(viewsets.ModelViewSet):
             try:
                 estatus = int(estatus)
             except ValueError:
-                raise ValidationError({"estatus": "Debe ser un entero válido."})
+                raise error_de_parametro("estatus", "Debe ser un entero válido.")
             if estatus not in OrdenCompra.EstatusOrdenCompra.values:
-                raise ValidationError({"estatus": "Estatus de OC inexistente."})
+                raise error_de_parametro("estatus", "Estatus de OC inexistente.")
             qs = qs.filter(estatus=estatus)
 
         fecha_inicio = _fecha_param(request, "fecha_inicio")
         fecha_final = _fecha_param(request, "fecha_final")
         if fecha_inicio and fecha_final and fecha_inicio > fecha_final:
-            raise ValidationError({"fecha_inicio": "No puede ser posterior a `fecha_final`."})
+            raise error_de_parametro("fecha_inicio", "No puede ser posterior a `fecha_final`.")
         if fecha_inicio:
             qs = qs.filter(fecha_oc__gte=fecha_inicio)
         if fecha_final:
@@ -913,7 +913,7 @@ class VerificarRfcView(APIView):
     def get(self, request):
         rfc = (request.query_params.get("rfc") or "").strip().upper()
         if not rfc:
-            raise ValidationError({"rfc": "Este parámetro es obligatorio."})
+            raise error_de_parametro("rfc", "Este parámetro es obligatorio.")
         try:
             data = FacturamaClient().get("customers/status", params={"rfc": rfc}) or {}
         except FacturamaAPIException as exc:
