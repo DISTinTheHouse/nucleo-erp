@@ -15,7 +15,8 @@ de rango → 404 "Página inválida.":
 
 - ``?q=`` SKU, nombre de la variante o del producto.
 - ``?producto=``, ``?categoria=``, ``?color=``, ``?talla=`` (ids).
-- ``?variantes=1,2,3``: esos SKUs (hasta 200), aunque estén inactivos.
+- ``?variantes=1,2,3``: esos SKUs (hasta 200 distintos), aunque estén inactivos.
+  Presente y vacío (``?variantes=``) → ninguno, no el catálogo (#1651).
 - ``?sucursal=``: solo existencias, pedidos, OP y OC de esa sucursal.
 - ``?solo=disponibles|faltantes|comprometidos|entradas|existencia``.
 
@@ -107,13 +108,16 @@ class StockDigitalViewSet(GenericViewSet):
         return sucursal_id
 
     def _variantes(self):
-        texto = (self.request.query_params.get("variantes") or "").strip()
-        if not texto:
+        """Ids de ``?variantes=``; ``None`` solo si el parámetro no viene. Presente y
+        vacío es el conjunto vacío, como ``?variantes=,,`` (#1651). El tope es sobre
+        los ids distintos, no sobre las partes repetidas (#1652)."""
+        if "variantes" not in self.request.query_params:
             return None
-        partes = [x for x in texto.split(",") if x.strip()]
-        if len(partes) > MAX_VARIANTES:
+        texto = self.request.query_params.get("variantes") or ""
+        ids = {entero_estricto(x, "variantes", positivo=True) for x in texto.split(",") if x.strip()}
+        if len(ids) > MAX_VARIANTES:
             raise error_de_parametro("variantes", f"Máximo {MAX_VARIANTES} ids.")
-        return {entero_estricto(x, "variantes", positivo=True) for x in partes}
+        return ids
 
     def _filtrar(self, qs):
         variantes = self._variantes()

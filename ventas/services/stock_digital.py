@@ -13,12 +13,18 @@ OC. Por variante de catálogo (SKU):
   compromiso a la vez, así que no se descuenta dos veces. Cancelar el pedido lo
   libera.
 - **En producción**: OP activas y abiertas (Pendiente, Preparación, En
-  producción, Revisión, Detenido); por renglón ``max(cantidad − recibido, 0)``.
+  producción, Revisión, Detenido); por renglón ``max(cantidad − recibido, en
+  calidad)``. De una OP Completada, solo lo que sigue en Calidad.
 - **En compra**: OC activas Autorizadas o Parcialmente recibidas; por renglón
-  ``max(cantidad − recibido, 0)``.
-  "Recibido" = renglones de recepciones activas y no canceladas menos lo que
-  Calidad rechazó en ellas (sin inspecciones anuladas), como en compras e
-  inventarios (#1424): lo rechazado no entró y la OC/OP lo sigue debiendo.
+  ``max(cantidad − recibido, en calidad)``. De una OC Recibida, solo lo que sigue
+  en Calidad.
+  "Recibido" = lo que ya entró al inventario: renglones de recepciones activas,
+  no canceladas y ya liberadas por Calidad, menos lo que Calidad rechazó en ellas
+  (sin inspecciones anuladas), como en compras e inventarios (#1424): lo
+  rechazado no entró y la OC/OP lo sigue debiendo. "En calidad" = renglones de
+  recepciones en Borrador o En calidad: llegaron pero aún no tienen
+  ``Existencia`` (solo la inspección de Calidad la abona), así que siguen
+  contando como por entrar aunque la OC/OP ya se haya dado por recibida (#1649).
 - **Disponible hoy** = real − comprometido.
 - **Disponibilidad digital** = real + en producción + en compra − comprometido.
   Negativa = faltante: lo comprometido no alcanza ni con lo que viene.
@@ -35,7 +41,7 @@ from datetime import date
 from decimal import Decimal
 from types import SimpleNamespace
 
-from django.db.models import DecimalField, F, Min, Q, Sum, Value
+from django.db.models import Case, DecimalField, F, Min, Q, Sum, Value, When
 from django.db.models.functions import Greatest
 
 from compras.models import (
@@ -70,23 +76,52 @@ CERO = Decimal("0")
 _CERO = Value(CERO, output_field=NUM)
 
 
+#: Recepciones que todavía no meten nada al inventario: el onboarding las deja En
+#: calidad (pasan por Borrador en la misma transacción) y solo la inspección de
+#: Calidad abona ``Existencia`` y las cierra; anularla las regresa a En calidad (#1649).
+ESTATUS_RECEPCION_EN_CALIDAD = (Recepcion.EstatusRecepcion.BORRADOR, Recepcion.EstatusRecepcion.EN_CALIDAD)
+
+
 def _recepciones_vivas():
     return RecepcionDetalle.objects.filter(recepcion__activo=True).exclude(
         recepcion__estatus=Recepcion.EstatusRecepcion.CANCELADA)
 
 
+def _recepciones_en_calidad():
+    return _recepciones_vivas().filter(recepcion__estatus__in=ESTATUS_RECEPCION_EN_CALIDAD)
+
+
 def _rechazos_vivos():
-    """Rechazos de Calidad de esas mismas recepciones, sin inspecciones anuladas."""
+    """Rechazos de Calidad de las recepciones liberadas, sin inspecciones anuladas."""
     return CalidadInspeccionDetalle.objects.filter(recepcion_detalle__recepcion__activo=True).exclude(
         recepcion_detalle__recepcion__estatus=Recepcion.EstatusRecepcion.CANCELADA).exclude(
+        recepcion_detalle__recepcion__estatus__in=ESTATUS_RECEPCION_EN_CALIDAD).exclude(
         calidad_inspeccion__estado=CalidadInspeccion.ESTADO_ANULADA)
 
 
 def _recibido_neto(campo):
     """Recibido − rechazado del renglón (``campo``: FK de ``RecepcionDetalle`` al
-    renglón de la OP/OC), en subconsultas por FK indexada (#1424)."""
-    return (_suma(_recepciones_vivas(), "cantidad_recibida", campo)
+    renglón de la OP/OC), en subconsultas por FK indexada (#1424). Solo
+    recepciones liberadas por Calidad: lo que ya entró al inventario (#1649)."""
+    liberadas = _recepciones_vivas().exclude(recepcion__estatus__in=ESTATUS_RECEPCION_EN_CALIDAD)
+    return (_suma(liberadas, "cantidad_recibida", campo)
             - _suma(_rechazos_vivos(), "cantidad_rechazada", f"recepcion_detalle__{campo}"))
+
+
+def _con_pendiente(qs, campo, abierta):
+    """``recibido``, ``en_calidad`` y ``pendiente`` > 0 de cada renglón (``campo``:
+    FK de ``RecepcionDetalle`` al renglón). De una orden ``abierta`` (``Q``): lo
+    que falta por entrar, nunca menos de lo que está en Calidad. De una cerrada:
+    solo lo que sigue en Calidad, así que solo se miran las que tienen algo ahí
+    (#1649)."""
+    con_calidad = _recepciones_en_calidad().filter(**{f"{campo}__isnull": False}).values(campo)
+    return qs.filter(abierta | Q(pk__in=con_calidad)).annotate(
+        recibido=_recibido_neto(campo),
+        en_calidad=_suma(_recepciones_en_calidad(), "cantidad_recibida", campo),
+    ).annotate(pendiente=Case(
+        When(abierta, then=Greatest(F("cantidad") - F("recibido"), F("en_calidad"), output_field=NUM)),
+        default=F("en_calidad"), output_field=NUM,
+    )).filter(pendiente__gt=0)
 
 
 #: ``estatus_display`` del detalle en tipo oración y con acentos (#1426): los
@@ -139,30 +174,28 @@ def tallas_comprometidas(empresa_id, sucursal_id=None):
 
 
 def renglones_op(empresa_id, sucursal_id=None):
-    """Renglones con SKU de OP abiertas con ``recibido`` y ``pendiente`` > 0."""
+    """Renglones con SKU de OP abiertas (o Completadas con algo en Calidad) con
+    ``recibido``, ``en_calidad`` y ``pendiente`` > 0."""
     qs = OrdenProduccionDetalle.objects.filter(
         producto_variante__isnull=False, activo=True,
-        op__empresa_id=empresa_id, op__activo=True, op__estatus_op__in=ESTATUS_OP_ABIERTAS,
+        op__empresa_id=empresa_id, op__activo=True, op__estatus_op__in=ESTATUS_OP_ABIERTAS + (_EOP.COMPLETADO,),
     )
     if sucursal_id:
         qs = qs.filter(op__sucursal_id=sucursal_id)
-    return qs.annotate(
-        recibido=_recibido_neto("orden_produccion_detalle_id"),
-    ).annotate(pendiente=Greatest(F("cantidad") - F("recibido"), _CERO, output_field=NUM)).filter(pendiente__gt=0)
+    return _con_pendiente(qs, "orden_produccion_detalle_id", Q(op__estatus_op__in=ESTATUS_OP_ABIERTAS))
 
 
 def renglones_oc(empresa_id, sucursal_id=None):
-    """Renglones con SKU de OC autorizadas/parciales con ``recibido`` y ``pendiente`` > 0."""
+    """Renglones con SKU de OC autorizadas/parciales (o Recibidas con algo en
+    Calidad) con ``recibido``, ``en_calidad`` y ``pendiente`` > 0."""
     qs = OrdenCompraDetalle.objects.filter(
         producto_variante__isnull=False,
         orden_compra__empresa_id=empresa_id, orden_compra__activo=True,
-        orden_compra__estatus__in=ESTATUS_OC_ABIERTAS,
+        orden_compra__estatus__in=ESTATUS_OC_ABIERTAS + (_EOC.RECIBIDA,),
     )
     if sucursal_id:
         qs = qs.filter(orden_compra__sucursal_id=sucursal_id)
-    return qs.annotate(
-        recibido=_recibido_neto("orden_compra_detalle_id"),
-    ).annotate(pendiente=Greatest(F("cantidad") - F("recibido"), _CERO, output_field=NUM)).filter(pendiente__gt=0)
+    return _con_pendiente(qs, "orden_compra_detalle_id", Q(orden_compra__estatus__in=ESTATUS_OC_ABIERTAS))
 
 
 def _totales(real=CERO, comprometido=CERO, en_produccion=CERO, en_compra=CERO, fechas=(), transito_interno=CERO):
@@ -267,12 +300,14 @@ def detalle(empresa_id, variante_id, sucursal_id=None):
             "op_id": r["op_id"], "folio": r["op__folio_op"], "sucursal_id": r["op__sucursal_id"],
             "estatus": r["op__estatus_op"], "estatus_display": _etiqueta(_EOP(r["op__estatus_op"]).label),
             "pedido_folio": r["op__pedido__folio"], "fecha_entrega_estimada": r["op__fecha_entrega_estimada"],
-            "cantidad": r["piezas"], "recibido": r["recibidas"], "pendiente": r["pendientes"],
+            "cantidad": r["piezas"], "recibido": r["recibidas"], "en_calidad": r["en_calidades"],
+            "pendiente": r["pendientes"],
         }
         for r in renglones_op(empresa_id, sucursal_id).filter(producto_variante_id=variante_id).order_by()
         .values("op_id", "op__folio_op", "op__sucursal_id", "op__estatus_op", "op__pedido__folio",
                 "op__fecha_entrega_estimada")
-        .annotate(piezas=Sum("cantidad"), recibidas=Sum("recibido"), pendientes=Sum("pendiente"))
+        .annotate(piezas=Sum("cantidad"), recibidas=Sum("recibido"), en_calidades=Sum("en_calidad"),
+                  pendientes=Sum("pendiente"))
     ]
     entradas_oc = [
         {
@@ -280,12 +315,14 @@ def detalle(empresa_id, variante_id, sucursal_id=None):
             "sucursal_id": r["orden_compra__sucursal_id"], "proveedor": r["orden_compra__proveedor__nombre"],
             "estatus": r["orden_compra__estatus"], "estatus_display": _etiqueta(_EOC(r["orden_compra__estatus"]).label),
             "fecha_entrega_estimada": r["orden_compra__fecha_entrega_estimada"],
-            "cantidad": Decimal(r["piezas"] or 0), "recibido": r["recibidas"], "pendiente": r["pendientes"],
+            "cantidad": Decimal(r["piezas"] or 0), "recibido": r["recibidas"], "en_calidad": r["en_calidades"],
+            "pendiente": r["pendientes"],
         }
         for r in renglones_oc(empresa_id, sucursal_id).filter(producto_variante_id=variante_id).order_by()
         .values("orden_compra_id", "orden_compra__folio", "orden_compra__sucursal_id",
                 "orden_compra__proveedor__nombre", "orden_compra__estatus", "orden_compra__fecha_entrega_estimada")
-        .annotate(piezas=Sum("cantidad"), recibidas=Sum("recibido"), pendientes=Sum("pendiente"))
+        .annotate(piezas=Sum("cantidad"), recibidas=Sum("recibido"), en_calidades=Sum("en_calidad"),
+                  pendientes=Sum("pendiente"))
     ]
     for lista in (entradas_op, entradas_oc):
         lista.sort(key=lambda e: (e["fecha_entrega_estimada"] or date.max, e["folio"] or ""))
