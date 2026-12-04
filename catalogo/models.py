@@ -178,6 +178,13 @@ class Producto(models.Model):
                 OpClass(Upper("nombre"), name="gin_trgm_ops"),
                 name="productos_nombre_upper_trgm",
             ),
+            # - ``cod_proscai`` (subcadena): GIN trigram para ``producto-variante/?q=`` y
+            #   ``selector/?q=``, que buscan también por el código del producto en una
+            #   subconsulta propia de ``productos``.
+            GinIndexSoloPostgres(
+                OpClass(Upper("cod_proscai"), name="gin_trgm_ops"),
+                name="productos_codpro_upper_trgm",
+            ),
         ]
     
     def __str__(self):
@@ -222,6 +229,19 @@ class ProductoVariante(models.Model):
             GinIndexSoloPostgres(
                 OpClass(Upper("nombre"), name="gin_trgm_ops"),
                 name="variantes_nombre_upper_trgm",
+            ),
+            # - ``sku`` y ``cod_proscai`` (subcadena): GIN trigram para
+            #   ``producto-variante/?q=`` y ``selector/?q=``. Con el catálogo oficial
+            #   (~53 mil variantes) recorrer la tabla con ``UPPER(...) LIKE`` costaba
+            #   ~0.3 s por consulta; con estos índices y los de ``nombre``, milisegundos
+            #   a partir de 3 caracteres (con menos, pg_trgm no tiene trigramas que usar).
+            GinIndexSoloPostgres(
+                OpClass(Upper("sku"), name="gin_trgm_ops"),
+                name="variantes_sku_upper_trgm",
+            ),
+            GinIndexSoloPostgres(
+                OpClass(Upper("cod_proscai"), name="gin_trgm_ops"),
+                name="variantes_codpro_upper_trgm",
             ),
         ]
 

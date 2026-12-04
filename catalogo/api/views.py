@@ -629,15 +629,40 @@ class ProductoVarianteViewSet(viewsets.ModelViewSet):
             qs = _filtrar_por_ids(qs, self.request, nombre)
         q = q_param(self.request)
         if q:
+            # Cada tabla en su propia subconsulta sin correlación, que PostgreSQL resuelve
+            # una vez y con los índices trigram de ``UPPER(...)`` (catalogo/0025 y 0038).
+            # Un solo OR que cruzaba variante y producto obligaba a recorrer todas las
+            # variantes con cinco ``UPPER(...) LIKE`` por fila (~0.3 s por consulta con el
+            # catálogo oficial, dos por petición: ``count`` y página).
             qs = qs.filter(
-                Q(sku__icontains=q)
-                | Q(cod_proscai__icontains=q)
-                | Q(producto__cod_proscai__icontains=q)
-                | Q(nombre__icontains=q)
-                | Q(producto__nombre__icontains=q)
-                | Q(sku_produccion__icontains=q)
+                Q(pk__in=ProductoVariante.objects.filter(
+                    Q(sku__icontains=q) | Q(cod_proscai__icontains=q) | Q(nombre__icontains=q)
+                ).values("pk"))
+                | Q(producto__in=Producto.objects.filter(
+                    Q(cod_proscai__icontains=q) | Q(nombre__icontains=q)
+                ).values("pk"))
+                | Q(pk__in=self._con_sku_produccion(q))
             )
         return qs
+
+    @staticmethod
+    def _con_sku_produccion(q):
+        """Variantes cuyo SKU de producción contiene ``q``: las que tienen una
+        ``VarianteProductoProduccion`` activa y promovida a catálogo con su mismo
+        producto, color y talla (lo que anota ``sku_produccion``).
+
+        Va como subconsulta sin correlación (``pk IN (...)``), que PostgreSQL resuelve
+        una sola vez. Filtrar por la anotación ``sku_produccion`` evaluaba su
+        subconsulta por cada variante del alcance: con el catálogo oficial (~53 mil
+        variantes) ``selector/?q=`` tardaba 5 s. Si una variante tiene varios SKU de
+        producción, basta con que uno coincida (la anotación sólo publica uno)."""
+        return ProductoVariante.objects.filter(
+            producto__variantes_produccion__activo=True,
+            producto__variantes_produccion__aplica_catalogo=True,
+            producto__variantes_produccion__color=F("color"),
+            producto__variantes_produccion__talla=F("talla"),
+            producto__variantes_produccion__sku__icontains=q,
+        ).values("pk")
 
     def _filtrar_listado(self, qs):
         """Filtros sólo del listado (EC-896): ``activo`` (sin él, activas e inactivas,
