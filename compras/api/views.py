@@ -2489,6 +2489,8 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                 activo=True,
                 empresa=empresa,
                 estatus__in=self.ESTATUS_OC_RECIBIBLES,
+                # #1643: el POST rechaza siempre una OC sin proveedor; no se ofrece.
+                proveedor__isnull=False,
             )
             # #1540: con algo por recibir, antes del tope, como las OP (EC-987).
             .filter(oc_por_recibir())
