@@ -30,11 +30,11 @@ ENCABEZADO = "Idempotency-Key"
 LOCK_TIMEOUT_RESERVA_MS = 5000
 CAMPO_ERROR = "idempotency_key"
 
-MENSAJE_FORMATO = "El encabezado Idempotency-Key debe ser un UUID válido."
-MENSAJE_OTRO_BODY = (
-    "Esta Idempotency-Key ya se usó con otros datos. Genera una clave nueva para registrar otro documento."
-)
-MENSAJE_YA_NO_EXISTE = "El documento creado con esta Idempotency-Key ya no existe."
+# El front muestra estos textos tal cual: lenguaje de negocio, sin "clave", "UUID" ni
+# el nombre del encabezado. ``{documento}`` es "cobro" o "pago".
+MENSAJE_FORMATO = "No se pudo registrar el {documento}. Recarga la página e inténtalo de nuevo."
+MENSAJE_OTRO_BODY = "Este {documento} ya se registró con otros datos. Revisa el listado antes de registrar otro."
+MENSAJE_YA_NO_EXISTE = "El {documento} registrado con este envío ya fue eliminado."
 
 PARAMETRO_IDEMPOTENCY_KEY = OpenApiParameter(
     ENCABEZADO, OpenApiTypes.UUID, OpenApiParameter.HEADER, required=False,
@@ -57,7 +57,7 @@ class DocumentoIdempotenteYaNoExiste(APIException):
     """La clave ya creó un documento que después se borró: no se recrea."""
 
     status_code = status.HTTP_409_CONFLICT
-    default_detail = MENSAJE_YA_NO_EXISTE
+    default_detail = MENSAJE_YA_NO_EXISTE.format(documento="documento")
     default_code = "idempotency_conflict"
 
 
@@ -73,7 +73,7 @@ def huella_del_body(data):
     return hashlib.sha256(texto.encode("utf-8")).hexdigest()
 
 
-def clave_del_encabezado(request):
+def clave_del_encabezado(request, documento="documento"):
     """El UUID del encabezado, ``None`` si no viene; 400 si viene mal formado."""
     valor = request.headers.get(ENCABEZADO)
     if valor is None:
@@ -81,7 +81,7 @@ def clave_del_encabezado(request):
     try:
         return uuid.UUID(valor.strip())
     except (ValueError, AttributeError):
-        raise ValidationError({CAMPO_ERROR: [MENSAJE_FORMATO]}, code="invalid")
+        raise ValidationError({CAMPO_ERROR: [MENSAJE_FORMATO.format(documento=documento)]}, code="invalid")
 
 
 class AltaIdempotenteMixin:
@@ -108,6 +108,7 @@ class AltaIdempotenteMixin:
     """
 
     idempotencia_endpoint = None
+    idempotencia_documento = "documento"  # para los mensajes: "cobro", "pago"
     lock_timeout_reserva_ms = LOCK_TIMEOUT_RESERVA_MS
 
     @staticmethod
@@ -123,7 +124,7 @@ class AltaIdempotenteMixin:
         raise NotImplementedError
 
     def create(self, request, *args, **kwargs):
-        clave = clave_del_encabezado(request)
+        clave = clave_del_encabezado(request, self.idempotencia_documento)
         empresa_id = getattr(request.user, "empresa_id", None)
         if clave is None or empresa_id is None:
             # Sin empresa el alta responde su 400 de siempre: no hay nada que reservar.
@@ -153,7 +154,10 @@ class AltaIdempotenteMixin:
 
     def _repetir_alta(self, registro, huella):
         if registro.huella != huella:
-            raise ValidationError({CAMPO_ERROR: [MENSAJE_OTRO_BODY]}, code="idempotency_mismatch")
+            raise ValidationError(
+                {CAMPO_ERROR: [MENSAJE_OTRO_BODY.format(documento=self.idempotencia_documento)]},
+                code="idempotency_mismatch",
+            )
         # El mismo alcance que ``GET {id}/``: si el usuario ya no ve el documento
         # (p. ej. perdió la sucursal, #753), 404 como ese detalle, sin revelar que existe.
         instancia = self.visibles_para_repetir().filter(pk=registro.objeto_id).first()
@@ -163,6 +167,6 @@ class AltaIdempotenteMixin:
                 pk=registro.objeto_id, empresa_id=registro.empresa_id, activo=True,
             ).exists():
                 get_object_or_404(self.visibles_para_repetir(), pk=registro.objeto_id)  # el 404 del detalle
-            raise DocumentoIdempotenteYaNoExiste()
+            raise DocumentoIdempotenteYaNoExiste(MENSAJE_YA_NO_EXISTE.format(documento=self.idempotencia_documento))
         data = self.get_serializer(instancia).data
         return Response(data, status=registro.status_code, headers=self.get_success_headers(data))

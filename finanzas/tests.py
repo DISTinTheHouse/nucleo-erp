@@ -15978,8 +15978,30 @@ class IdempotencyKeyAltasEC1031Tests(FinanzasBase):
         resp = self._post(COBROS_URL, self._body_cobro(cxc, "50.00", Cobro.Estatus.BORRADOR), clave)
 
         self.assertEqual(resp.status_code, 400, resp.data)
-        self.assertIn("ya se usó con otros datos", str(resp.data["idempotency_key"][0]))
+        self.assertEqual(resp.json(), {"idempotency_key": [
+            "Este cobro ya se registró con otros datos. Revisa el listado antes de registrar otro."]})
         self.assertEqual(Cobro.objects.filter(empresa=self.a["empresa"]).count(), 1)
+
+    def test_mensajes_del_pago_hablan_de_pago(self):
+        cxp = self._cxp()
+        clave = uuid.uuid4()
+        body = {
+            "proveedor": cxp.proveedor_id, "cuenta_bancaria": self.cuenta.pk, "total_pagado": "30.00",
+            "estatus": Pago.Estatus.BORRADOR, "pago_detalles": [{"cxp": cxp.pk, "importe_aplicado": "30.00"}],
+        }
+        primero = self._post(PAGOS_URL, body, clave)
+
+        otro_body = self._post(PAGOS_URL, {**body, "total_pagado": "31.00"}, clave)
+        mal_formada = self._post(PAGOS_URL, body, "no-es-uuid")
+        Pago.objects.filter(pk=primero.data["id"]).delete()
+        borrado = self._post(PAGOS_URL, body, clave)
+
+        self.assertEqual((otro_body.status_code, otro_body.json()), (400, {"idempotency_key": [
+            "Este pago ya se registró con otros datos. Revisa el listado antes de registrar otro."]}))
+        self.assertEqual((mal_formada.status_code, mal_formada.json()), (400, {"idempotency_key": [
+            "No se pudo registrar el pago. Recarga la página e inténtalo de nuevo."]}))
+        self.assertEqual((borrado.status_code, borrado.json()), (409, {
+            "detail": "El pago registrado con este envío ya fue eliminado."}))
 
     def test_clave_que_no_es_uuid_es_400_y_no_crea(self):
         cxc = self._cxc()
@@ -15988,7 +16010,7 @@ class IdempotencyKeyAltasEC1031Tests(FinanzasBase):
         self.assertEqual(resp.status_code, 400, resp.data)
         self.assertEqual(
             [str(m) for m in resp.data["idempotency_key"]],
-            ["El encabezado Idempotency-Key debe ser un UUID válido."],
+            ["No se pudo registrar el cobro. Recarga la página e inténtalo de nuevo."],
         )
         self.assertFalse(Cobro.objects.exists())
 
@@ -16013,7 +16035,8 @@ class IdempotencyKeyAltasEC1031Tests(FinanzasBase):
 
         resp = self._post(COBROS_URL, body, clave)
 
-        self.assertEqual(resp.status_code, 409, resp.data)
+        self.assertEqual((resp.status_code, resp.json()), (409, {
+            "detail": "El cobro registrado con este envío ya fue eliminado."}))
         self.assertFalse(Cobro.objects.exists())
 
     # -- alcance ---------------------------------------------------------------

@@ -2449,6 +2449,7 @@ def _validar_transicion_estatus_cobro_pago(Estatus, anterior, nuevo, documento):
 @extend_schema_view(create=extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY]))  # EC-1031
 class CobroViewSet(AltaIdempotenteMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
     idempotencia_endpoint = "finanzas.cobros"
+    idempotencia_documento = "cobro"
     filtros_id = ("cliente", "cuenta_bancaria", "sucursal", "moneda", "factura", "cuenta_por_cobrar")
     codigo_lectura_seccion = "R-CONTABILIDAD-CXC"  # EC-746: CxC y Cobros son una sección
     queryset = Cobro.objects.all()
@@ -2751,6 +2752,7 @@ class CobroViewSet(AltaIdempotenteMixin, LecturaConDatosPdfMixin, FinanzasBaseVi
 @extend_schema_view(destroy=_DESTROY_CON_MOTIVO, create=extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY]))  # #1399, EC-1031
 class PagoViewSet(AltaIdempotenteMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
     idempotencia_endpoint = "finanzas.pagos"
+    idempotencia_documento = "pago"
     filtros_id = ("proveedor", "cuenta_bancaria")
     queryset = Pago.objects.all()
     serializer_class = PagoSerializer
