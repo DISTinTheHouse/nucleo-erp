@@ -2308,7 +2308,7 @@ Por SKU: cuánto hay, cuánto está comprometido y cuánto viene en camino. **So
   | `comprometido` | Pedidos activos Autorizados (3) o En proceso (4): por talla, `pedida − surtida por picking` (nunca negativo). Se libera al surtir o al cancelar el pedido. |
   | `en_produccion` | OP activas abiertas (Pendiente, Preparación, En producción, Revisión, Detenido): `max(cantidad − recibido, en calidad)`; de una OP Completada, solo lo que sigue en Calidad. Recibido = lo que ya entró al inventario: recepciones activas no canceladas **ya liberadas por Calidad**, **menos lo que Calidad rechazó** en ellas (sin inspecciones anuladas), como en compras (#1424). En calidad = recepciones en Borrador o En calidad: llegaron pero aún no tienen existencia, así que siguen contando aquí (#1649). |
   | `en_compra` | OC activas Autorizadas o Parcialmente recibidas: `max(cantidad − recibido, en calidad)`; de una OC Recibida, solo lo que sigue en Calidad (misma regla que en OP). |
-  | `en_transito_interno` | **Informativo**: existencia con SKU en almacenes activos de producto terminado o cuarentena distintos de `ALM-00` (EC-983, #1425). No entra en `existencia_real`, `disponible_hoy` ni `disponible_digital`. |
+  | `en_transito_interno` | **Informativo**: lo recibido fuera de `ALM-00` que todavía no pasa al almacén de surtido (EC-983; regla de #1648 y #1650). Por almacén activo distinto de `ALM-00`: `min(existencia, recibido ahí)`, donde recibido = recepciones de OC u OP activas, no canceladas y ya liberadas por Calidad, menos lo que Calidad rechazó. Un almacén de tipo Tránsito cuenta completo. Lo que el picking pasó a apartados, bordado, reflejante o corte de manga ya es de su pedido y no cuenta. No entra en `existencia_real`, `disponible_hoy` ni `disponible_digital`. |
   | `disponible_hoy` | `existencia_real − comprometido`. |
   | `disponible_digital` | `existencia_real + en_produccion + en_compra − comprometido`. Negativa = faltante. |
   | `proxima_entrada` | La `fecha_entrega_estimada` más cercana de esas OP/OC (`null` si no se capturó). |
@@ -2331,7 +2331,7 @@ Por SKU: cuánto hay, cuánto está comprometido y cuánto viene en camino. **So
   ```
 - **Detalle** (`200`): la misma fila, más:
   - `existencias[]`: `almacen_id`, `almacen`, `sucursal_id`, `sucursal`, `cantidad`.
-  - `transito_interno[]`: lo que suma `en_transito_interno`, por almacén, con la misma forma que `existencias[]`.
+  - `transito_interno[]`: lo que suma `en_transito_interno`, por almacén (solo los que tienen algo en tránsito), con la misma forma que `existencias[]`.
   - `compromisos[]` (primero el que se entrega antes): `pedido_id`, `folio`, `cliente_nombre`, `vendedor`, `sucursal_id`, `estatus`, `estatus_display`, `clasificacion`, `retenido`, `fecha_confirmacion`, `entrega_desde`, `entrega_hasta`, `pedida`, `surtida`, `pendiente`.
   - `entradas_produccion[]`: `op_id`, `folio`, `sucursal_id`, `estatus`, `estatus_display`, `pedido_folio`, `fecha_entrega_estimada`, `cantidad`, `recibido`, `en_calidad`, `pendiente`.
   - `entradas_compra[]`: `orden_compra_id`, `folio`, `sucursal_id`, `proveedor`, `estatus`, `estatus_display`, `fecha_entrega_estimada`, `cantidad`, `recibido`, `en_calidad`, `pendiente`.
