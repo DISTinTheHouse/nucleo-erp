@@ -551,6 +551,12 @@ class CuentaBancaria(models.Model):
     # proximamente Open Banking ---
     api_provider = models.CharField(max_length=50, null=True, blank=True)
     # #850: cifrados en reposo (``nucleo.cifrado``); la API y el admin no los exponen.
+    # Cada instancia que los carga los descifra. Mientras Open Banking no se use
+    # (tokens nulos) los listados no los difieren: ``.defer()`` costaría ~5 µs por
+    # fila sin ahorrar nada. Cuando se pueblen, los que traen la cuenta por
+    # ``select_related`` (cobros, pagos, movimientos, conciliaciones) deben diferir
+    # ``cuenta_bancaria__token`` y ``cuenta_bancaria__refresh_token``: ~37 µs menos
+    # por fila (medido en EC-1025).
     token = TextoCifradoField(null=True, blank=True)
     refresh_token = TextoCifradoField(null=True, blank=True)
     ultima_sincronizacion = models.DateTimeField(null=True, blank=True)

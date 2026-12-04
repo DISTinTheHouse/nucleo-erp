@@ -1794,16 +1794,16 @@ class OrdenReflejanteListShapeTests(TestCase):
             self.assertEqual(fila["sucursal_nombre"], "Monterrey")
 
     #: 1 query de órdenes (con los ``select_related`` en el JOIN) + 1 del
-    #: ``Prefetch`` de ``detalles`` + las 2 agrupadas de la cobertura
-    #: (``cobertura_por_orden``: suma por ``orden_r_id`` y contratado por
-    #: pedido). No incluye las 2-3 queries de auth/sesión del request, que se
+    #: ``Prefetch`` de ``detalles`` + 1 agrupada de la cobertura (lo contratado
+    #: por pedido; lo cubierto sale de los ``detalles`` ya precargados desde
+    #: EC-1025). No incluye las 2-3 queries de auth/sesión del request, que se
     #: aíslan usando ``CaptureQueriesContext`` sólo sobre el GET ya autenticado.
     #:
-    #: Era 2 antes de exponer la cobertura en el listado. Las 2 nuevas son
-    #: CONSTANTES —no crecen con el nº de órdenes ni de renglones, que es lo que
-    #: sigue aseverando ``test_list_sin_n_mas_1_constante`` comparando 3 contra
-    #: 12 órdenes— y son el mismo costo que ya paga el listado de Bordado.
-    QUERIES_LIST = 4
+    #: Era 2 antes de exponer la cobertura en el listado y 4 con sus dos
+    #: agrupadas. La que queda es CONSTANTE —no crece con el nº de órdenes ni de
+    #: renglones, que es lo que sigue aseverando ``test_list_sin_n_mas_1_constante``
+    #: comparando 3 contra 12 órdenes—, el mismo costo que el listado de Bordado.
+    QUERIES_LIST = 3
 
     def test_list_sin_n_mas_1_constante(self):
         """El N+1 del serializer queda cortado: el nº de queries no crece con
@@ -1839,10 +1839,11 @@ class OrdenReflejanteListShapeTests(TestCase):
         self.assertEqual(queries_con_3, queries_con_12)
         # Y además fija el número exacto. Con ``force_authenticate`` no hay
         # queries de auth, así que el total es el del ORM del list: 1 de
-        # órdenes + 1 del ``Prefetch`` de ``detalles``. Se asevera directo (no
-        # restando un "overhead" derivado de la propia medición) para que una
-        # query constante de más —un ``.count()`` colado, un prefetch sin
-        # batch— haga fallar el test en vez de absorberse.
+        # órdenes + 1 del ``Prefetch`` de ``detalles`` + 1 de lo contratado.
+        # Se asevera directo (no restando un "overhead" derivado de la propia
+        # medición) para que una query constante de más —un ``.count()``
+        # colado, un prefetch sin batch— haga fallar el test en vez de
+        # absorberse.
         self.assertEqual(queries_con_3, self.QUERIES_LIST)
         self.assertEqual(queries_con_12, self.QUERIES_LIST)
 
@@ -10911,3 +10912,269 @@ class CantidadRenglonOpTests(SimpleTestCase):
         detalle = _errores_con_renglon(drf.ValidationError(s.errors).detail, fabricados)
         self.assertEqual([(r["renglon"], r["sku"]) for r in detalle["renglones"]], [(2, "SKU-2")])
         self.assertIn("cantidad", detalle["renglones"][0]["errores"])
+
+
+class VelocidadSinPerderInformacionProduccionEC1025Tests(_OpRealEC880Base):
+    """EC-1025: los endpoints de producción responden lo mismo con menos trabajo.
+    Fija la paginación opcional de los listados, el resumen de pre-órdenes en una
+    consulta, la cobertura del listado de OB/OR desde sus renglones precargados, el
+    gate de programación del onboarding en SQL y el alcance por sucursal de avances e
+    incidencias sin viaje aparte."""
+
+    BASE = "/api/v1/produccion/"
+    PAGINABLES = (
+        "orden-bordado/", "orden-reflejante/", "orden-corte-manga/", "pedidos-especiales/", "pre-ordenes/",
+        "salidas-maquila/",
+    )
+    CODIGOS = ("R-PRODUCCION", "R-PRODUCCION-OP", "R-PRODUCCION-OB", "R-PRODUCCION-OR", "R-PRODUCCION-CM")
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        from terceros.models import Proveedor
+
+        cls.operador = Usuario.objects.create(
+            username="ec1025-operador@acme.test", email="ec1025-operador@acme.test", empresa=cls.empresa,
+            sucursal_default=cls.sucursal,
+        )
+        _conceder_permisos(cls.operador, cls.empresa, cls.CODIGOS)
+        cls.norte = Sucursal.objects.create(empresa=cls.empresa, codigo="E88N", nombre="Norte")
+        cls.proveedor = Proveedor.objects.create(
+            empresa=cls.empresa, nombre="Maquila 1025", moneda=cls.moneda,
+            sat_regimen_fiscal=SatRegimenFiscal.objects.create(codigo="601", descripcion="General"),
+            sat_forma_pago=SatFormaPago.objects.create(codigo="03", descripcion="Transferencia"),
+            sat_metodo_pago=SatMetodoPago.objects.create(codigo="PUE", descripcion="PUE"),
+            codigo=Proveedor.siguiente_codigo(cls.empresa), razon_social="Maquila 1025 SA", rfc="XAXX010101000",
+            es_maquilero=True,
+        )
+
+    def _cliente(self, user):
+        client = APIClient()
+        client.force_authenticate(user=user)
+        return client
+
+    def _get_con_sql(self, client, url):
+        """``(respuesta, [sql])`` del GET, después de una petición de calentamiento."""
+        client.get(self.BASE + url)
+        with CaptureQueriesContext(connection) as ctx:
+            resp = client.get(self.BASE + url)
+        self.assertEqual(resp.status_code, 200, (url, resp.content[:300]))
+        return resp, [q["sql"] for q in ctx.captured_queries]
+
+    def _pedido_con_tallas(self, **extra):
+        """Pedido con una línea de catálogo (M=13, G=7) que lleva bordado, reflejante
+        y corte de manga."""
+        pedido = self._pedido(**extra)
+        detalle = PedidoDetalle.objects.create(pedido=pedido, producto=self.var_m.producto,
+                                               precio_unitario=Decimal("100"))
+        lleva = {"lleva_bordado": True, "lleva_reflejante": True, "lleva_corte_manga": True}
+        for talla, cantidad in ((self.talla_m, 13), (self.talla_g, 7)):
+            PedidoDetalleTalla.objects.create(pedido_detalle=detalle, talla=talla, cantidad=cantidad, **lleva)
+        return pedido, detalle
+
+    def _especial(self):
+        """Pedido especial: confirmado, clasificado y con una línea de muestra."""
+        pedido = self._pedido(clasificacion="B", fecha_confirmacion=timezone.now())
+        muestra = PedidoDetalle.objects.create(pedido=pedido, producto_nombre_externo="Muestra 1025",
+                                               precio_unitario=Decimal("50"))
+        PedidoDetalleTalla.objects.create(pedido_detalle=muestra, talla=self.talla_m, cantidad=2)
+        return pedido
+
+    def _pre_orden(self, estatus, *, faltantes=0, compromiso=None, pedido=None):
+        from produccion.models import PreOrdenProduccion
+
+        # Una pre-orden abierta por pedido (``uq_pre_orden_abierta_por_pedido``).
+        return PreOrdenProduccion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, pedido=pedido or self._pedido(), estatus=estatus,
+            materiales_faltantes=faltantes, fecha_compromiso=compromiso, usuario_crea=self.usuario,
+        )
+
+    def _material_en_oc(self, pre, entrega):
+        """Necesidad de la pre-orden ya en una OC que llega ``entrega``."""
+        from compras.models import NecesidadCompra, OrdenCompra
+
+        oc = OrdenCompra.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, proveedor=self.proveedor, moneda=self.moneda,
+            usuario=self.usuario, fecha_oc=date.today(), fecha_entrega_estimada=entrega,
+        )
+        NecesidadCompra.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, producto=self.tela, cantidad=Decimal("5"), pre_orden=pre,
+            pedido=pre.pedido, estatus=NecesidadCompra.Estatus.EN_OC, orden_compra=oc,
+        )
+
+    def _salida_maquila(self, folio):
+        salida = SalidaMaquila.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, op=self.op_real, centro_confeccion=self.proveedor,
+            folio=folio, fecha_envio=date.today(), total_piezas=Decimal("20"), total=Decimal("200"),
+            usuario=self.usuario,
+        )
+        for renglon in OrdenProduccionDetalle.objects.filter(op=self.op_real):
+            SalidaMaquilaDetalle.objects.create(
+                salida=salida, op_detalle=renglon, descripcion="Confección", cantidad=renglon.cantidad,
+                precio_unitario=Decimal("10"), importe=renglon.cantidad * Decimal("10"),
+            )
+        return salida
+
+    def test_listados_paginan_con_limit_y_sin_el_responden_igual(self):
+        from produccion.models import PreOrdenProduccion
+
+        self._especial()
+        self._especial()
+        self._pre_orden(PreOrdenProduccion.Estatus.PENDIENTE_VALIDAR)
+        self._pre_orden(PreOrdenProduccion.Estatus.LISTA)
+        self._salida_maquila("SM-1025-1")
+        self._salida_maquila("SM-1025-2")
+        for url in self.PAGINABLES:
+            with self.subTest(url=url):
+                completo, sql_completo = self._get_con_sql(self.client, url)
+                filas = completo.json()
+                self.assertIsInstance(filas, list)
+                self.assertGreaterEqual(len(filas), 2)
+                pagina, sql_pagina = self._get_con_sql(self.client, f"{url}?limit=1")
+                pagina = pagina.json()
+                self.assertEqual((pagina["count"], pagina["results"], pagina["previous"]), (len(filas), filas[:1], None))
+                self.assertIsNotNone(pagina["next"])
+                self.assertLessEqual(len(sql_pagina), len(sql_completo) + 1)  # + el COUNT
+                self.assertEqual(self.client.get(f"{self.BASE}{url}?limit=1&offset=1").json()["results"], filas[1:2])
+                for malo in ("limit=0", "limit=abc", "limit=1&offset=-1"):
+                    self.assertEqual(self.client.get(f"{self.BASE}{url}?{malo}").status_code, 400, malo)
+        # Las acciones que no son el listado no paginan.
+        for url in ("orden-bordado/onboarding/", "pre-ordenes/resumen/"):
+            with self.subTest(url=url):
+                self.assertEqual(self.client.get(f"{self.BASE}{url}?limit=1").json(), self.client.get(self.BASE + url).json())
+
+    def test_resumen_de_pre_ordenes_en_una_consulta_y_cuadra_con_el_listado(self):
+        # Antes: la consulta del listado con sus anotaciones, JOIN y los 4 prefetch
+        # del detalle (5 consultas). Ahora sólo lo que leen los badges.
+        from produccion.models import PreOrdenProduccion
+
+        E, hoy = PreOrdenProduccion.Estatus, timezone.localdate()
+        # Rojo con la fecha compromiso capturada: el material llega después.
+        rojo = self._pre_orden(E.EN_COMPRA, faltantes=2, compromiso=hoy + timedelta(days=2))
+        self._material_en_oc(rojo, hoy + timedelta(days=10))
+        # Rojo con la fecha compromiso del pedido (clasificación B: 8 días).
+        clasificado = self._pedido(clasificacion="B", fecha_confirmacion=timezone.now())
+        Pedido.objects.filter(pk=clasificado.pk).update(fecha_clasificacion=hoy - timedelta(days=30))
+        rojo_del_pedido = self._pre_orden(E.FALTAN_MATERIALES, faltantes=1, pedido=clasificado)
+        self._material_en_oc(rojo_del_pedido, hoy + timedelta(days=1))
+        self._pre_orden(E.EN_COMPRA, faltantes=1)  # sin fecha del material: amarillo
+        self._pre_orden(E.PENDIENTE_VALIDAR)
+        self._pre_orden(E.LISTA)
+        self._pre_orden(E.CONVERTIDA)
+        self._pre_orden(E.CANCELADA)
+
+        url = self.BASE + "pre-ordenes/resumen/"
+        self.client.get(url)
+        with self.assertNumQueries(1):
+            resumen = self.client.get(url).json()
+        self.assertEqual(resumen, {"urgentes": 2, "por_validar": 1, "en_compra": 2, "listas": 1})
+
+        filas = self.client.get(self.BASE + "pre-ordenes/").json()
+        abiertas = [f for f in filas if f["estatus"] in (E.PENDIENTE_VALIDAR, E.FALTAN_MATERIALES, E.EN_COMPRA, E.LISTA)]
+        self.assertEqual(resumen, {
+            "urgentes": sum(f["semaforo"] == "rojo" for f in abiertas),
+            "por_validar": sum(f["estatus"] == E.PENDIENTE_VALIDAR for f in abiertas),
+            "en_compra": sum(f["estatus"] == E.EN_COMPRA for f in abiertas),
+            "listas": sum(f["estatus"] == E.LISTA for f in abiertas),
+        })
+        # ``?origen=`` sigue filtrando el resumen.
+        self.assertEqual(self.client.get(url, {"origen": "pedido"}).json(), resumen)
+        self.assertEqual(
+            self.client.get(url, {"origen": "resurtido"}).json(),
+            {"urgentes": 0, "por_validar": 0, "en_compra": 0, "listas": 0},
+        )
+
+    def test_cobertura_del_listado_de_ob_y_or_igual_a_la_del_detalle(self):
+        # Lo cubierto del listado sale de los renglones precargados (todos, como la
+        # suma agrupada que reemplaza); debe dar lo mismo que el detalle.
+        pedido, detalle = self._pedido_con_tallas()
+        casos = (
+            ("orden-bordado/", OrdenesBordado, "folio_bordado", OrdenBordadoDetalle, "ob"),
+            ("orden-reflejante/", OrdenesReflejante, "folio_reflejante", OrdenReflejanteDetalle, "orden_r"),
+        )
+        campos = ("cantidad_cubierta", "cantidad_contratada", "cobertura_completa")
+        for url, modelo, folio, modelo_detalle, fk in casos:
+            parcial = modelo.objects.create(empresa=self.empresa, sucursal=self.sucursal, pedido=pedido,
+                                            **{folio: f"{url[:2]}-1025-P"})
+            completa = modelo.objects.create(empresa=self.empresa, sucursal=self.sucursal, pedido=pedido,
+                                             **{folio: f"{url[:2]}-1025-C"})
+            for orden, cantidades in ((parcial, (5, 4)), (completa, (13, 7))):
+                for talla, cantidad in zip((self.talla_m, self.talla_g), cantidades):
+                    modelo_detalle.objects.create(**{fk: orden}, pedido_detalle=detalle, producto=self.var_m.producto,
+                                                  cantidad=cantidad, talla=talla)
+            filas = {f["id"]: f for f in self.client.get(self.BASE + url).json()}
+            for orden, esperado in ((parcial, (9, 20, False)), (completa, (20, 20, True))):
+                with self.subTest(url=url, orden=getattr(orden, folio)):
+                    del_listado = tuple(filas[orden.pk][c] for c in campos)
+                    del_detalle = self.client.get(f"{self.BASE}{url}{orden.pk}/").json()
+                    self.assertEqual(del_listado, esperado)
+                    self.assertEqual(del_listado, tuple(del_detalle[c] for c in campos))
+
+    def test_onboarding_solo_ofrece_lo_programado_a_cada_destino(self):
+        # El gate de programación va en SQL (JSONB ``@>``, misma igualdad exacta de
+        # ``destino``): lo no programado ya no se trae con sus líneas para descartarse
+        # en Python. Debe ofrecer exactamente lo mismo.
+        todos, _ = self._pedido_con_tallas()
+        _programar(todos)
+        solo_bordado, _ = self._pedido_con_tallas()
+        _programar(solo_bordado, ("BORDADO",))
+        self._pedido_con_tallas()  # sin programar
+        en_minusculas, _ = self._pedido_con_tallas()
+        en_minusculas.programacion_conf = {"programaciones": [{"destino": "bordado", "cantidad": 20}]}
+        en_minusculas.save(update_fields=["programacion_conf"])
+        sin_arreglo, _ = self._pedido_con_tallas()
+        sin_arreglo.programacion_conf = {"programaciones": {"destino": "BORDADO", "cantidad": 20}}
+        sin_arreglo.save(update_fields=["programacion_conf"])
+        esperados = {
+            "orden-bordado/onboarding/": {todos.pk, solo_bordado.pk},
+            "orden-reflejante/onboarding/": {todos.pk},
+            "orden-corte-manga/onboarding/": {todos.pk},
+        }
+        for url, ids in esperados.items():
+            with self.subTest(url=url):
+                resp, sql = self._get_con_sql(self.client, url)
+                pedidos = {p["id"]: p for p in resp.json()["pedidos"]}
+                self.assertEqual(set(pedidos), ids)
+                self.assertEqual(pedidos[todos.pk]["programado"]["cantidad"], 20.0)
+                self.assertTrue(any('"programacion_conf" @>' in q for q in sql))
+
+    def test_avances_e_incidencias_quien_no_es_admin_solo_paga_sus_permisos(self):
+        # El alcance por sucursal de la orden padre va como subconsulta: quien no es
+        # admin ya no hace un viaje aparte por sus sucursales. Sigue sin ver los de
+        # otra sucursal.
+        ahora = timezone.now()
+        propios, ajenos = {}, {}
+        for sucursal, destino in ((self.sucursal, propios), (self.norte, ajenos)):
+            comun = {"empresa": self.empresa, "sucursal": sucursal, "pedido": self.pedido_vivo}
+            ob = OrdenesBordado.objects.create(folio_bordado=f"OB-1025-{sucursal.codigo}", **comun)
+            orr = OrdenesReflejante.objects.create(folio_reflejante=f"OR-1025-{sucursal.codigo}", **comun)
+            ocm = OrdenesCorteManga.objects.create(folio_ocm=f"OCM-1025-{sucursal.codigo}", **comun)
+            destino["bordado-avances/"] = BordadoAvances.objects.create(ob=ob, cantidad_bordada=3, usuario=self.usuario)
+            destino["bordado-incidencias/"] = BordadoIncidencias.objects.create(
+                ob=ob, tipo_incidencia=1, descripcion="Hilo roto", fecha=ahora, usuario=self.usuario)
+            destino["reflejante-avances/"] = ReflejanteAvances.objects.create(
+                orden_r=orr, fecha=ahora, cantidad_aplicada=3, usuario=self.usuario)
+            destino["reflejante-incidencias/"] = ReflejanteIncidencias.objects.create(
+                orden_r=orr, descripcion="Falta cinta", fecha=ahora, usuario=self.usuario)
+            destino["corte-manga-avances/"] = CorteMangaAvances.objects.create(
+                ocm=ocm, fecha=ahora, cantidad=3, usuario=self.usuario)
+        operador = self._cliente(self.operador)
+        for url in propios:
+            with self.subTest(url=url):
+                admin, sql_admin = self._get_con_sql(self.client, url)
+                resp, sql_operador = self._get_con_sql(operador, url)
+                self.assertEqual(len(sql_operador), len(sql_admin) + 1)
+                self.assertEqual({f["id"] for f in resp.json()}, {propios[url].pk})
+                self.assertEqual({f["id"] for f in admin.json()}, {propios[url].pk, ajenos[url].pk})
+                self.assertEqual(operador.get(f"{self.BASE}{url}{ajenos[url].pk}/").status_code, 404)
+                self.assertEqual(operador.get(f"{self.BASE}{url}{propios[url].pk}/").status_code, 200)
+
+    def test_detalle_de_pedido_especial_sin_los_contadores_del_listado(self):
+        # Los contadores de tallas son del listado; el detalle ya no paga sus
+        # subconsultas y responde lo mismo.
+        pedido = self._especial()
+        fila = next(f for f in self.client.get(self.BASE + "pedidos-especiales/").json() if f["id"] == pedido.pk)
+        self.assertEqual(fila["tallas_total"], 1)
+        resp, sql = self._get_con_sql(self.client, f"pedidos-especiales/{pedido.pk}/")
+        self.assertEqual([q for q in sql if '"tallas_total"' in q or '"tallas_con_sku"' in q], [])
+        self.assertEqual(resp.json()["id"], pedido.pk)

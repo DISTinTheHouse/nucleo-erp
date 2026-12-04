@@ -1454,7 +1454,8 @@ class OrdenBordadoListSerializer(_ResumenAvanceBordadoListadoMixin, OrdenBordado
     # añaden los tres campos de cobertura.
     #
     # La cobertura NO se calcula aquí por fila: el ``ViewSet`` la resuelve para
-    # toda la página en 2 queries agrupadas y la deja en el contexto bajo
+    # toda la página (lo cubierto, de los ``detalles`` prefetcheados; lo
+    # contratado, en 1 query agrupada) y la deja en el contexto bajo
     # ``cobertura`` (ver ``OrdenBordadoService.cobertura_por_orden``). Si cada
     # fila la calculara sola volveríamos al N+1 que este listado acaba de
     # quitarse de encima.
@@ -2454,7 +2455,8 @@ class OrdenReflejanteListSerializer(_ResumenAvancePiezasListadoMixin, OrdenRefle
     # añaden los tres campos de cobertura.
     #
     # La cobertura NO se calcula aquí por fila: el ``ViewSet`` la resuelve para
-    # todo el conjunto en 2 queries agrupadas y la deja en el contexto bajo
+    # todo el conjunto (lo cubierto, de los ``detalles`` prefetcheados; lo
+    # contratado, en 1 query agrupada) y la deja en el contexto bajo
     # ``cobertura`` (ver ``OrdenReflejanteService.cobertura_por_orden``). Si
     # cada fila la calculara sola volveríamos al N+1 que este listado ya se
     # quitó de encima. Mismo patrón que ``OrdenBordadoListSerializer``.

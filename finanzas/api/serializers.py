@@ -1695,7 +1695,7 @@ class PagoSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin, Creat
         if detalles is not None and not detalles.read_only:
             detalles.child.fields["cxp"].queryset = CuentaPorPagar.objects.filter(
                 empresa_id=empresa_id,
-            ).select_related("factura_proveedor")
+            ).select_related("factura_proveedor").defer("factura_proveedor__pdf_adjunto")  # EC-1025
         return fields
 
     def validate_pago_detalles(self, value):

@@ -95,8 +95,8 @@ class MovimientoBancarioService:
         total_cargos = Decimal(totales["cargos"] or 0).quantize(Decimal("0.01"))
         total_abonos = Decimal(totales["abonos"] or 0).quantize(Decimal("0.01"))
         ultimos = list(
+            # Sin ``select_related("cobro", "pago")``: solo se publican sus ids (EC-1025).
             MovimientoBancario.objects.filter(cuenta_bancaria=cuenta)
-            .select_related("cobro", "pago")
             .order_by("-fecha", "-id")[:10]
         )
         ultimos_data = [

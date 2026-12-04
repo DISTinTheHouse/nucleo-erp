@@ -5774,11 +5774,11 @@ class OpenApiFiltrosFinanzasTests(TestCase):
         casos = {
             "/api/v1/finanzas/cuentas-por-cobrar/": {
                 "fecha_inicio", "fecha_fin", "cliente", "vendedor", "estatus", "saldo_pendiente", "vencidas",
-                "cobrable", "folio", "moneda", "factura", "sucursal", "ordering",
+                "cobrable", "folio", "moneda", "factura", "sucursal", "ordering", "limit", "offset",
             },
             "/api/v1/finanzas/facturas-proveedor/": {
                 "ligero", "responsable", "proveedor", "moneda", "oc", "recepcion", "salida_maquila", "sin_cxp",
-                "estatus", "folio", "fecha_inicio", "fecha_fin", "ordering",
+                "estatus", "folio", "fecha_inicio", "fecha_fin", "ordering", "limit", "offset",
             },
         }
         for ruta, esperados in casos.items():
@@ -5794,14 +5794,14 @@ class OpenApiFiltrosFinanzasTests(TestCase):
                 "codigo", "nombre", "tipo", "nivel", "acepta_movimientos", "activo", "ordering",
             },
             "/api/v1/finanzas/centros-costo/": {"codigo", "nombre", "activo", "ordering"},
-            "/api/v1/finanzas/clientes-contabilidad/": {"nombre", "activo", "ordering"},
+            "/api/v1/finanzas/clientes-contabilidad/": {"nombre", "activo", "ordering", "limit", "offset"},
             "/api/v1/finanzas/polizas/": {
                 "ligero", "usuario_creacion", "fecha_inicio", "fecha_fin", "tipo", "estatus", "folio", "sucursal",
-                "centro_costo", "origen_tipo", "origen_id", "cuenta_contable", "ordering",
+                "centro_costo", "origen_tipo", "origen_id", "cuenta_contable", "ordering", "limit", "offset",
             },
             "/api/v1/finanzas/cuentas-por-pagar/": {
                 "responsable", "fecha_inicio", "fecha_fin", "proveedor", "estatus", "saldo_pendiente", "vencidas",
-                "folio", "moneda", "factura_proveedor", "sucursal", "ordering",
+                "folio", "moneda", "factura_proveedor", "sucursal", "ordering", "limit", "offset",
             },
         }
         for ruta, esperados in casos.items():
@@ -5817,6 +5817,50 @@ class OpenApiFiltrosFinanzasTests(TestCase):
         self.assertNotIn("search", self._parametros("/api/v1/finanzas/facturas/"))
         self.assertIn("search", self._parametros("/api/v1/produccion/variantes-produccion/"))
         self.assertIn("search", self._parametros("/api/v1/terceros/clientes/"))
+
+    def test_limit_y_offset_solo_en_los_listados_paginables(self):
+        """EC-1025: ``?limit=&offset=`` opcional en los listados largos de finanzas y
+        producción, documentado como arreglo (sin ``limit``) o página (con él). Las
+        acciones que responden arreglos, el detalle y los demás listados no paginan, y
+        el mixin no cambia la descripción de ninguna operación."""
+        paginables = [f"/api/v1/finanzas/{r}/" for r in (
+            "clientes-contabilidad", "cuentas-por-cobrar", "facturas", "polizas", "facturas-proveedor",
+            "cuentas-por-pagar", "cobros", "pagos", "movimientos-bancarios", "conciliaciones-bancarias",
+            "notas-credito",
+        )] + [f"/api/v1/produccion/{r}/" for r in (
+            "orden-bordado", "orden-reflejante", "orden-corte-manga", "pedidos-especiales", "pre-ordenes",
+            "salidas-maquila",
+        )]
+        for ruta in paginables:
+            with self.subTest(ruta=ruta):
+                self.assertLessEqual({"limit", "offset"}, self._parametros(ruta))
+        for ruta in (
+            "/api/v1/finanzas/facturas/onboarding/", "/api/v1/finanzas/cobros/resumen/",
+            "/api/v1/finanzas/cobros/{id}/", "/api/v1/finanzas/alertas-mora/", "/api/v1/finanzas/bancos/",
+            "/api/v1/produccion/pre-ordenes/resumen/", "/api/v1/produccion/orden-bordado/onboarding/",
+            "/api/v1/produccion/pedidos-especiales/{id}/", "/api/v1/produccion/salidas-maquila/{id}/",
+        ):
+            with self.subTest(ruta=ruta):
+                self.assertFalse({"limit", "offset"} & self._parametros(ruta))
+        # Una POST que responde un arreglo (variantes dadas de alta) no se documenta como página.
+        alta = self.schema["paths"]["/api/v1/produccion/pedidos-especiales/{id}/alta-catalogo/"]["post"]
+        self.assertFalse({"limit", "offset"} & {p["name"] for p in alta.get("parameters", [])})
+        self.assertNotIn("Paginated", str(alta["responses"]))
+
+        componentes = self.schema["components"]["schemas"]
+        respuesta = self.schema["paths"]["/api/v1/finanzas/cobros/"]["get"]["responses"]["200"]
+        arreglo, pagina = componentes[respuesta["content"]["application/json"]["schema"]["$ref"].rsplit("/", 1)[-1]]["oneOf"]
+        self.assertEqual(arreglo["type"], "array")
+        self.assertEqual(set(pagina["properties"]), {"count", "next", "previous", "results"})
+        self.assertEqual(pagina["properties"]["results"], arreglo)
+        # La explicación del mixin es un comentario: como docstring, drf-spectacular la
+        # tomaba como descripción de cada operación de esos viewsets (PATCH incluidos).
+        con_texto_del_mixin = [
+            (ruta, metodo) for ruta, operaciones in self.schema["paths"].items()
+            for metodo, operacion in operaciones.items()
+            if isinstance(operacion, dict) and "opcional en el listado" in operacion.get("description", "")
+        ]
+        self.assertEqual(con_texto_del_mixin, [])
 
 
 class ConciliacionFiltroFechasTests(FinanzasBase):
@@ -12541,14 +12585,20 @@ class FacturaProveedorLigeroEC1015Tests(DatosPdfBase):
         self.assertNotIn("ligero", parametros(FACTURAS_PROVEEDOR_URL, "post"))
         self.assertNotIn("ligero", parametros(f"{FACTURAS_PROVEEDOR_URL}{{id}}/", "get"))
 
-        # La respuesta es un arreglo de filas completas o uno de filas ligeras.
+        # La respuesta son filas completas o ligeras, cada una como arreglo (sin ``limit``)
+        # o como página ``{count, next, previous, results}`` (con ``limit``, EC-1025).
         respuesta = rutas[FACTURAS_PROVEEDOR_URL]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
         formas = componente(respuesta)["oneOf"]
-        self.assertEqual([f["type"] for f in formas], ["array", "array"])
-        completa, ligera = (componente(f["items"])["properties"] for f in formas)
+        arreglos = [f for f in formas if f.get("type") == "array"]
+        paginas = [componente(f) for f in formas if "$ref" in f]
+        self.assertEqual((len(arreglos), len(paginas)), (2, 2))
+        completa, ligera = (componente(f["items"])["properties"] for f in arreglos)
         self.assertEqual(set(completa) - set(ligera), {self.LINEAS})
         self.assertEqual(set(ligera) - set(completa), {"num_partidas"})
         self.assertEqual(ligera["num_partidas"]["type"], "integer")
+        for pagina, filas in zip(paginas, arreglos):
+            self.assertEqual(set(pagina["properties"]), {"count", "next", "previous", "results"})
+            self.assertEqual(pagina["properties"]["results"], filas)
 
 
 class LineasCobroPagoEC1005Tests(FinanzasBase):
@@ -16863,3 +16913,314 @@ class IdempotencyKeyConcurrenciaEC1031Tests(TransactionTestCase):
         api.force_authenticate(self.usuario)
         otra = api.post(COBROS_URL, self.body, format="json", headers={"Idempotency-Key": self.clave})
         self.assertEqual((otra.status_code, otra.json()), (201, a.json()))
+
+
+# -- EC-1025: velocidad sin perder información -------------------------------------------
+
+
+class VelocidadSinPerderInformacionEC1025Tests(FinanzasBase):
+    """EC-1025: los endpoints responden lo mismo con menos consultas. Fija lo que la
+    optimización garantiza: consultas que no crecen con los renglones, columnas pesadas
+    (el PDF de la factura de proveedor, los tokens cifrados de la cuenta) que no se leen,
+    el alcance por sucursal sin viaje aparte, la regla de empresa de las CxC en el
+    dashboard y la paginación opcional de los listados."""
+
+    BASE = "/api/v1/finanzas/"
+    PAGINABLES = (
+        "clientes-contabilidad/", "cuentas-por-cobrar/", "facturas/", "polizas/", "polizas/?ligero=true",
+        "facturas-proveedor/", "facturas-proveedor/?ligero=true", "cuentas-por-pagar/", "cobros/", "pagos/",
+        "movimientos-bancarios/", "conciliaciones-bancarias/", "notas-credito/",
+    )
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        t = cls.a
+        cls.admin = Usuario.objects.create(
+            username="ec1025-admin@acme.test", email="ec1025-admin@acme.test", empresa=t["empresa"],
+            sucursal_default=t["sucursal"], is_admin_empresa=True,
+        )
+        cls.centro = CentroCosto.objects.create(empresa=t["empresa"], codigo="CC1025", nombre="General")
+        cls.cuenta_contable = CuentaContable.objects.create(
+            empresa=t["empresa"], codigo="1050-1025", nombre="Clientes", tipo=CuentaContable.CuentaTipo.ACTIVO,
+        )
+
+    def _documentos(self, i, renglones=1, sucursal=None):
+        """Una cadena completa de la empresa A en ``sucursal`` (por omisión la de A):
+        factura con ``renglones``, su CxC, cobro, nota de crédito, póliza y alerta;
+        factura de proveedor con PDF, su CxP y pago; los movimientos del banco (cuenta
+        con tokens) y su conciliación."""
+        t, D, hoy = self.a, Decimal, date.today()
+        e, s, u = t["empresa"], sucursal or t["sucursal"], t["usuario"]
+        cuenta = CuentaBancaria.objects.create(
+            empresa=e, banco=Banco.objects.create(empresa=e, nombre=f"Banco {i}"), moneda=self.moneda,
+            alias=f"Cuenta {i}", token=f"tok-{i}", refresh_token=f"ref-{i}",
+        )
+        factura = Factura.objects.create(
+            empresa=e, sucursal=s, cliente=t["cliente"], moneda=self.moneda, pedido=t["pedido"],
+            fecha_emision=hoy - timedelta(days=40), fecha_vencimiento=hoy - timedelta(days=10),
+            folio=f"F1025-{i}", subtotal=D(100 * renglones), impuestos=D(16 * renglones),
+            total=D(116 * renglones), estatus="Emitida",
+        )
+        detalles = [
+            FacturaDetalle.objects.create(
+                factura=factura, producto=t["producto"], pedido_detalle=t["detalle"],
+                pedido_detalle_talla=t["talla_pedido"], cantidad=D("1"), precio_unitario=D("100"),
+                porcentaje_impuesto=D("16"), impuesto=D("16"), subtotal=D("100"), total=D("116"),
+            )
+            for _ in range(renglones)
+        ]
+        cxc = CuentaPorCobrar.objects.create(
+            empresa=e, cliente=t["cliente"], factura=factura, fecha_emision=factura.fecha_emision,
+            fecha_vencimiento=factura.fecha_vencimiento, total=factura.total, saldo=factura.total - D("50"),
+            estatus="Parcial",
+        )
+        cobro = Cobro.objects.create(
+            empresa=e, cliente=t["cliente"], cuenta_bancaria=cuenta, sucursal=s, fecha_cobro=hoy,
+            metodo_pago="Transferencia", total_cobrado=D("50"), moneda=self.moneda, folio=f"COB1025-{i}",
+            estatus="Aplicado",
+        )
+        CobroDetalle.objects.create(cobro=cobro, cxc=cxc, importe_aplicado=D("50"))
+        mov_cobro = MovimientoBancario.objects.create(
+            cuenta_bancaria=cuenta, cobro=cobro, fecha=hoy, concepto=f"Cobro {i}", importe=D("50"),
+            tipo_movimiento="Abono", estatus="Conciliado",
+        )
+        poliza = Poliza.objects.create(
+            empresa=e, sucursal=s, centro_costo=self.centro, folio=f"I-1025-{i}", folio_consecutivo=1025 + i,
+            tipo="Ingreso", fecha=hoy, concepto=f"Cobro {i}", estatus="Contabilizada", usuario_creacion=u,
+            origen_tipo="cobro", origen_id=cobro.pk,
+        )
+        for orden, (cargo, abono) in enumerate(((D("50"), D("0")), (D("0"), D("50"))), start=1):
+            PolizaDetalle.objects.create(
+                poliza=poliza, cuenta_contable=self.cuenta_contable, centro_costo=self.centro, factura=factura,
+                cobro=cobro, cargo=cargo, abono=abono, orden=orden,
+            )
+        nc = NotaCredito.objects.create(
+            factura=factura, cliente=t["cliente"], fecha_emision=hoy, folio=f"NC1025-{i}", motivo="01",
+            subtotal=D("100"), impuestos=D("16"), total=D("116"), estatus="Emitida",
+        )
+        NotaCreditoDetalle.objects.create(
+            nota_credito=nc, factura_detalle=detalles[0], cantidad=D("1"), precio_unitario=D("100"),
+            impuesto=D("16"), subtotal=D("100"), total=D("116"),
+        )
+        AlertaMora.objects.create(empresa=e, tipo_cuenta="Cobrar", cuenta_por_cobrar=cxc, dias_mora=10, nivel="Leve")
+
+        proveedor, insumo, _, oc_detalle, _, recepcion_detalle, fp = self._crear_oc_recepcion_y_factura_proveedor(
+            e, s, u)
+        FacturaProveedor.objects.filter(pk=fp.pk).update(
+            folio=f"FP1025-{i}", subtotal=D("500"), impuestos=D("80"), total=D("580"), estatus="Registrada",
+            fecha_emision=hoy - timedelta(days=30), fecha_vencimiento=hoy - timedelta(days=5),
+            pdf_adjunto=b"%PDF-1.4 " + b"x" * 4096,
+        )
+        FacturaProveedorDetalle.objects.create(
+            factura_proveedor=fp, oc_detalle=oc_detalle, recepcion_detalle=recepcion_detalle, producto=insumo,
+            descripcion="Insumo", cantidad=D("5"), precio_unitario=D("100"), impuesto=D("80"),
+            subtotal=D("500"), total=D("580"),
+        )
+        cxp = CuentaPorPagar.objects.create(
+            empresa=e, proveedor=proveedor, factura_proveedor=fp, fecha_emision=hoy - timedelta(days=30),
+            fecha_vencimiento=hoy - timedelta(days=5), total=D("580"), saldo=D("280"), estatus="Parcial",
+        )
+        pago = Pago.objects.create(
+            empresa=e, proveedor=proveedor, cuenta_bancaria=cuenta, sucursal=s, fecha_pago=hoy,
+            total_pagado=D("300"), estatus="Aplicado",
+        )
+        PagoDetalle.objects.create(pago=pago, cxp=cxp, importe_aplicado=D("300"))
+        mov_pago = MovimientoBancario.objects.create(
+            cuenta_bancaria=cuenta, pago=pago, fecha=hoy, concepto=f"Pago {i}", importe=D("300"),
+            tipo_movimiento="Cargo", estatus="Conciliado",
+        )
+        conciliacion = ConciliacionBancaria.objects.create(
+            cuenta_bancaria=cuenta, fecha_inicio=hoy - timedelta(days=30), fecha_final=hoy,
+            saldo_estado_cuenta=D("-250"), saldo_libros=D("-250"), estatus="Cerrada",
+        )
+        for mov in (mov_cobro, mov_pago):
+            ConciliacionDetalle.objects.create(conciliacion=conciliacion, movimiento_bancario=mov)
+        return {
+            "cuenta": cuenta, "factura": factura, "cxc": cxc, "cobro": cobro, "nc": nc, "poliza": poliza,
+            "fp": fp, "cxp": cxp, "pago": pago, "mov_cobro": mov_cobro, "conciliacion": conciliacion,
+        }
+
+    def _get_con_sql(self, client, url):
+        """``(respuesta, [sql])`` del GET, después de una petición de calentamiento."""
+        client.get(self.BASE + url)
+        with CaptureQueriesContext(connection) as ctx:
+            resp = client.get(self.BASE + url)
+        self.assertEqual(resp.status_code, 200, (url, resp.content[:300]))
+        return resp, [q["sql"] for q in ctx.captured_queries]
+
+    def test_detalle_de_cxc_no_crece_con_los_renglones_de_la_factura(self):
+        # La factura anidada lee su pedido, y cada renglón su producto o servicio y su
+        # talla, en bloque: antes ~3 consultas por renglón (13 con tres renglones).
+        uno, cinco = self._documentos(1, renglones=1), self._documentos(2, renglones=5)
+        for user in (self.admin, self.a["usuario"]):
+            client = self._client(user)
+            resp_uno, sql_uno = self._get_con_sql(client, f"cuentas-por-cobrar/{uno['cxc'].pk}/")
+            resp_cinco, sql_cinco = self._get_con_sql(client, f"cuentas-por-cobrar/{cinco['cxc'].pk}/")
+            with self.subTest(user=user.email):
+                self.assertEqual(len(sql_uno), len(sql_cinco))
+                self.assertLessEqual(len(sql_cinco), 4)
+                renglones = resp_cinco.data["factura"]["factura_detalles"]
+                self.assertEqual((len(resp_uno.data["factura"]["factura_detalles"]), len(renglones)), (1, 5))
+                self.assertEqual(
+                    {(r["producto_nombre"], r["talla_nombre"]) for r in renglones},
+                    {(self.a["producto"].nombre, self.talla.nombre)},
+                )
+                self.assertEqual(resp_cinco.data["factura"]["cliente_nombre"], self.a["cliente"].nombre)
+
+    def test_pagos_no_leen_el_pdf_de_la_factura_de_proveedor(self):
+        # La línea del pago sólo publica el folio de su factura de proveedor: el PDF
+        # (``bytea``, hasta 10 MB) no se lee. Los tokens de la cuenta bancaria sí:
+        # mientras sean nulos, diferirlos cuesta más de lo que ahorra (ver
+        # ``CuentaBancaria.token``). Lo que se publica sigue igual.
+        docs = self._documentos(1)
+        client = self._client(self.admin)
+        for url in ("pagos/", f"pagos/{docs['pago'].pk}/"):
+            _, sql = self._get_con_sql(client, url)
+            with self.subTest(url=url):
+                self.assertEqual([q for q in sql if '."pdf_adjunto"' in q], [])
+        pago = client.get(f"{self.BASE}pagos/{docs['pago'].pk}/").data
+        self.assertEqual(pago["cuenta_bancaria_alias"], "Cuenta 1")
+        self.assertEqual(pago["pago_detalles"][0]["factura_proveedor_folio"], "FP1025-1")
+        self.assertEqual(client.get(f"{self.BASE}pagos/").data[0]["pago_detalles"][0]["factura_proveedor_folio"], "FP1025-1")
+
+    def test_quien_no_es_admin_solo_paga_sus_permisos_y_no_ve_otra_sucursal(self):
+        # El alcance por sucursal va como subconsulta (``sucursales_permitidas_q``): quien
+        # no es admin ya no hace un viaje aparte por sus sucursales; su única consulta de
+        # más es la de sus permisos. Y sigue sin ver lo de otra sucursal.
+        propios = self._documentos(1)
+        otra = Sucursal.objects.create(empresa=self.a["empresa"], codigo="OTRA", nombre="Otra")
+        ajenos = self._documentos(2, sucursal=otra)
+        admin, usuario = self._client(self.admin), self._client(self.a["usuario"])
+        casos = {
+            "facturas/": "factura", "cuentas-por-cobrar/": "cxc", "cobros/": "cobro", "notas-credito/": "nc",
+            "alertas-mora/": None, "cobros/resumen/": None,
+        }
+        for url, clave in casos.items():
+            _, sql_admin = self._get_con_sql(admin, url)
+            resp, sql_usuario = self._get_con_sql(usuario, url)
+            with self.subTest(url=url):
+                self.assertEqual(len(sql_usuario), len(sql_admin) + 1)
+                if clave:
+                    ids = {fila["id"] for fila in resp.data}
+                    self.assertIn(propios[clave].pk, ids)
+                    self.assertNotIn(ajenos[clave].pk, ids)
+                    self.assertIn(ajenos[clave].pk, {fila["id"] for fila in admin.get(self.BASE + url).data})
+        alertas = {fila["cuenta_por_cobrar"] for fila in usuario.get(f"{self.BASE}alertas-mora/").data}
+        self.assertEqual(alertas, {propios["cxc"].pk})
+        for clave, url in (("cxc", "cuentas-por-cobrar/{}/"), ("cobro", "cobros/{}/"), ("factura", "facturas/{}/")):
+            with self.subTest(detalle=clave):
+                self.assertEqual(usuario.get(self.BASE + url.format(ajenos[clave].pk)).status_code, 404)
+                self.assertEqual(usuario.get(self.BASE + url.format(propios[clave].pk)).status_code, 200)
+
+    def test_alcance_de_cobros_por_subconsulta_es_el_de_los_ids(self):
+        # ``cobros_por_sucursal`` arma la regla de #1078/EC-874 con la subconsulta; debe
+        # dar exactamente lo mismo que con los ids de ``sucursales_permitidas()``.
+        from finanzas.scope import cobros_de_sucursales, cobros_por_sucursal
+
+        e, mty = self.a["empresa"], self.a["sucursal"]
+        slt = Sucursal.objects.create(empresa=e, codigo="SLT", nombre="SLT")
+        cuenta = self._crear_cuenta_bancaria(e)
+
+        def cxc(sucursal):
+            factura = Factura.objects.create(empresa=e, sucursal=sucursal, cliente=self.a["cliente"], moneda=self.moneda)
+            return CuentaPorCobrar.objects.create(
+                empresa=e, cliente=self.a["cliente"], factura=factura, total=Decimal("10"), saldo=Decimal("10"),
+            )
+
+        def cobro(sucursal, *lineas, estatus="Aplicado"):
+            c = Cobro.objects.create(
+                empresa=e, cliente=self.a["cliente"], cuenta_bancaria=cuenta, sucursal=sucursal,
+                total_cobrado=Decimal("10") * len(lineas), estatus=estatus,
+            )
+            for linea in lineas:
+                CobroDetalle.objects.create(cobro=c, cxc=cxc(linea), importe_aplicado=Decimal("10"))
+            return c.pk
+
+        cobros = {
+            "mty": cobro(mty, mty), "slt": cobro(slt, slt), "mty_con_linea_slt": cobro(mty, mty, slt),
+            "borrador_vacio": cobro(None, estatus="Borrador"), "sin_sucursal_con_lineas": cobro(None, mty),
+            "slt_con_linea_mty": cobro(slt, mty),
+        }
+
+        def usuario(nombre, default, m2m=()):
+            u = Usuario.objects.create(username=f"{nombre}@acme.test", email=f"{nombre}@acme.test", empresa=e,
+                                       sucursal_default=default)
+            u.sucursales.set(m2m)
+            return u
+
+        esperados = {
+            usuario("solo-mty", mty): {"mty", "borrador_vacio"},
+            usuario("ambas", mty, [mty, slt]): {"mty", "slt", "mty_con_linea_slt", "borrador_vacio", "slt_con_linea_mty"},
+            usuario("solo-slt", slt): {"slt", "borrador_vacio"},
+            usuario("sin-default", None, [mty]): {"mty", "borrador_vacio"},
+            usuario("sin-sucursales", None): {"borrador_vacio"},
+            self.admin: set(cobros),
+        }
+        todos = Cobro.objects.filter(pk__in=cobros.values())
+        for user, esperado in esperados.items():
+            with self.subTest(user=user.email):
+                with self.assertNumQueries(1):
+                    por_subconsulta = set(cobros_por_sucursal(todos, user).values_list("pk", flat=True))
+                ids = None if user.is_admin_empresa else user.sucursales_permitidas()
+                self.assertEqual(por_subconsulta, set(cobros_de_sucursales(todos, ids).values_list("pk", flat=True)))
+                self.assertEqual(por_subconsulta, {cobros[n] for n in esperado})
+
+    def test_dashboard_cuenta_las_cxc_por_su_empresa_como_el_listado(self):
+        # Regla del listado de CxC (``q_de_la_empresa``, EC-846): la CxC es de su empresa;
+        # la de su factura sólo cuenta si la CxC no tiene (datos antiguos). Antes el
+        # dashboard también sumaba en B la CxC de A cuya factura era de B (y su cliente
+        # salía en el ``top_clientes`` de B).
+        D = Decimal
+        admin_b = Usuario.objects.create(
+            username="ec1025-admin@globex.test", email="ec1025-admin@globex.test", empresa=self.b["empresa"],
+            sucursal_default=self.b["sucursal"], is_admin_empresa=True,
+        )
+
+        def factura_b():
+            return Factura.objects.create(
+                empresa=self.b["empresa"], sucursal=self.b["sucursal"], cliente=self.b["cliente"], moneda=self.moneda,
+            )
+
+        de_a = CuentaPorCobrar.objects.create(
+            empresa=self.a["empresa"], cliente=self.a["cliente"], factura=factura_b(), total=D("70"), saldo=D("70"),
+        )
+        antigua_de_b = CuentaPorCobrar.objects.create(
+            empresa=None, cliente=self.b["cliente"], factura=factura_b(), total=D("30"), saldo=D("30"),
+        )
+        casos = ((self.admin, de_a, self.a["cliente"], "70.00"), (admin_b, antigua_de_b, self.b["cliente"], "30.00"))
+        for user, cxc, cliente, saldo in casos:
+            client = self._client(user)
+            with self.subTest(empresa=user.empresa.codigo):
+                dashboard = client.get(f"{self.BASE}dashboard/").json()["cuentas_por_cobrar"]
+                self.assertEqual((dashboard["total_documentos"], dashboard["saldo_total"]), (1, saldo))
+                self.assertEqual(
+                    dashboard["top_clientes"],
+                    [{"cliente_id": cliente.pk, "cliente_nombre": cliente.nombre, "saldo": saldo, "cantidad": 1}],
+                )
+                self.assertEqual([f["id"] for f in client.get(f"{self.BASE}cuentas-por-cobrar/").data], [cxc.pk])
+
+    def test_listados_paginan_con_limit_y_sin_el_responden_igual(self):
+        self._documentos(1)
+        self._documentos(2)
+        Cliente.objects.create(empresa=self.a["empresa"], nombre="Cliente 1025", correo="c1025@acme.test")
+        client = self._client(self.admin)
+        for url in self.PAGINABLES:
+            sep = "&" if "?" in url else "?"
+            with self.subTest(url=url):
+                completo, sql_completo = self._get_con_sql(client, url)
+                filas = completo.json()
+                self.assertIsInstance(filas, list)
+                self.assertGreaterEqual(len(filas), 2)
+                pagina, sql_pagina = self._get_con_sql(client, f"{url}{sep}limit=1")
+                pagina = pagina.json()
+                self.assertEqual((pagina["count"], pagina["results"], pagina["previous"]), (len(filas), filas[:1], None))
+                self.assertIsNotNone(pagina["next"])
+                self.assertLessEqual(len(sql_pagina), len(sql_completo) + 1)  # + el COUNT
+                self.assertEqual(client.get(f"{self.BASE}{url}{sep}limit=1&offset=1").json()["results"], filas[1:2])
+                for malo in ("limit=0", "limit=abc", "limit=1&offset=-1"):
+                    self.assertEqual(client.get(f"{self.BASE}{url}{sep}{malo}").status_code, 400, malo)
+        # Las acciones que responden arreglos no paginan.
+        for url in ("facturas/onboarding/", "cobros/resumen/", "alertas-mora/"):
+            with self.subTest(url=url):
+                self.assertEqual(client.get(f"{self.BASE}{url}?limit=1").json(), client.get(self.BASE + url).json())

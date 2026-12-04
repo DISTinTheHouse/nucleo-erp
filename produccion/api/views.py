@@ -19,6 +19,7 @@ from ventas.models import CotizacionDetalle, Pedido, PedidoDetalle, PedidoDetall
 from ventas.services.sku_produccion_service import detalles_de_muestra, nombre_es_muestra, variantes_produccion_activas
 from usuarios.models import Usuario
 from nucleo.models import Sucursal
+from nucleo.scope import sucursales_permitidas_q
 from seguridad.role_identity import (
     CLAVE_DEPARTAMENTO_PRODUCCION,
     usuario_tiene_clave_departamento,
@@ -26,7 +27,7 @@ from seguridad.role_identity import (
 
 from nucleo.kpis import entero_param, error_de_parametro, rango_fechas, TOPE_DRILL_DOWN, validar_parametros
 from nucleo.errores import errores_por_renglon
-from nucleo.listados import nombre_para_mostrar_usuario
+from nucleo.listados import ListadoPaginableMixin, nombre_para_mostrar_usuario
 from nucleo.permisos import (
     CODIGOS_PRODUCCION_CM,
     CODIGOS_PRODUCCION_OB,
@@ -214,7 +215,17 @@ def _payload_pedidos_onboarding(pedidos_qs, config_attr, cantidades_asignadas_fn
     ``existencias``: se ahorra la query agregada, que sólo usa Bordado.
     """
     # Retenido por mesa de control: no se ofrece (el alta lo rechazaría).
-    pedidos_lista = list(pedidos_qs.filter(retenido=False))
+    pedidos_qs = pedidos_qs.filter(retenido=False)
+    if destino_programacion:
+        # El gate de ``_programado_para_destino`` (abajo), ya en SQL: sin una
+        # fila de ``programaciones`` hacia este destino el pedido se descartaba
+        # en Python DESPUÉS de traer sus líneas, tallas, productos y colores.
+        # JSONB ``@>`` con la misma igualdad exacta de ``destino``; el gate de
+        # Python se queda para lo demás (cantidad, fecha, usuario) (EC-1025).
+        pedidos_qs = pedidos_qs.filter(
+            programacion_conf__contains={"programaciones": [{"destino": destino_programacion}]}
+        )
+    pedidos_lista = list(pedidos_qs)
     por_linea, sin_talla = cantidades_asignadas_fn([p.id for p in pedidos_lista])
     # Lo asignado por ``pedido_detalle`` con TODAS sus tallas, elegibles o no:
     # el tope del POST (``exigir_tope_programado``) suma todo lo que hay en
@@ -1328,7 +1339,9 @@ class OrdenProduccionViewSet(viewsets.ModelViewSet):
         }
 
 class ConsumoProduccionViewSet(viewsets.ModelViewSet):
-    queryset = ConsumoProduccion.objects.all().select_related('op').prefetch_related('detalles__producto')
+    # Sin ``select_related('op')``: el serializer sólo publica ``op`` como id
+    # (``op_id``) y el filtro por empresa ya hace su JOIN (EC-1025).
+    queryset = ConsumoProduccion.objects.all().prefetch_related('detalles__producto')
     serializer_class = ConsumoProduccionSerializer
     http_method_names = ['get', 'post']
 
@@ -1379,7 +1392,7 @@ def _suma_avances(modelo, fk, campo, **filtro):
     )
 
 
-class OrdenBordadoViewSet(_EscrituraConCodigoMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.CreateModelMixin, mixins.UpdateModelMixin, mixins.DestroyModelMixin, GenericViewSet):
+class OrdenBordadoViewSet(ListadoPaginableMixin, _EscrituraConCodigoMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.CreateModelMixin, mixins.UpdateModelMixin, mixins.DestroyModelMixin, GenericViewSet):
     queryset = OrdenesBordado.objects.filter()
     serializer_class = OrdenBordadoSerializer
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
@@ -1509,15 +1522,20 @@ class OrdenBordadoViewSet(_EscrituraConCodigoMixin, mixins.ListModelMixin, mixin
     def _serializar_pagina(self, ordenes):
         """Serializa un conjunto de órdenes con la cobertura ya resuelta.
 
-        La cobertura se calcula para el conjunto ENTERO antes de serializar: 2
-        queries agrupadas, constantes, en vez de dos por fila.
+        La cobertura se calcula para el conjunto ENTERO antes de serializar, en
+        vez de dos queries por fila. Lo cubierto sale de los ``detalles`` ya
+        prefetcheados (todos los renglones, como la suma agrupada que
+        reemplaza, igual que ``retrieve``); sólo lo contratado cuesta 1 query
+        agrupada (EC-1025).
         """
+        ordenes = list(ordenes)
+        cubierto = {o.pk: sum(float(d.cantidad or 0) for d in o.detalles.all()) for o in ordenes}
         return self.get_serializer(
             ordenes,
             many=True,
             context={
                 **self.get_serializer_context(),
-                "cobertura": OrdenBordadoService.cobertura_por_orden(ordenes),
+                "cobertura": OrdenBordadoService.cobertura_por_orden(ordenes, cubierto_override=cubierto),
             },
         )
 
@@ -1736,9 +1754,9 @@ class _OrdenPadreTenantScopedMixin:
         qs = qs.filter(**{f"{self.orden_padre_field}__empresa": empresa})
         if getattr(user, "is_superuser", False) or getattr(user, "is_admin_empresa", False):
             return qs
-        return qs.filter(
-            **{f"{self.orden_padre_field}__sucursal_id__in": user.sucursales_permitidas()}
-        )
+        # Mismo conjunto que ``sucursales_permitidas()``, como subconsulta en la
+        # misma consulta: sin el viaje aparte por petición (EC-1025).
+        return qs.filter(sucursales_permitidas_q(user, campo=f"{self.orden_padre_field}__sucursal_id"))
 
 
 def _estatus_por_avance(orden, avance_model, fk, campo, estatus_field, parcial, completo, intocables):
@@ -1890,6 +1908,7 @@ class _OrdenServicioEditableMixin:
 
 
 class OrdenReflejanteViewSet(
+    ListadoPaginableMixin,
     _OrdenServicioEditableMixin,
     mixins.ListModelMixin,
     mixins.RetrieveModelMixin,
@@ -1959,15 +1978,17 @@ class OrdenReflejanteViewSet(
     def _serializar_pagina(self, ordenes):
         """Serializa un conjunto de órdenes con la cobertura ya resuelta.
 
-        La cobertura se calcula para el conjunto ENTERO antes de serializar: 2
-        queries agrupadas, constantes, en vez de dos por fila.
+        Lo cubierto sale de los ``detalles`` prefetcheados; sólo lo contratado
+        cuesta 1 query agrupada. Ver ``OrdenBordadoViewSet._serializar_pagina``.
         """
+        ordenes = list(ordenes)
+        cubierto = {o.pk: sum(float(d.cantidad or 0) for d in o.detalles.all()) for o in ordenes}
         return self.get_serializer(
             ordenes,
             many=True,
             context={
                 **self.get_serializer_context(),
-                "cobertura": OrdenReflejanteService.cobertura_por_orden(ordenes),
+                "cobertura": OrdenReflejanteService.cobertura_por_orden(ordenes, cubierto_override=cubierto),
             },
         )
 
@@ -2331,6 +2352,7 @@ class ReflejanteIncidenciasViewSet(_EscrituraConCodigoMixin, _OrdenPadreTenantSc
         instance.soft_delete()
 
 class OrdenesCorteMangaViewSet(
+    ListadoPaginableMixin,
     _OrdenServicioEditableMixin,
     mixins.RetrieveModelMixin,
     mixins.ListModelMixin,
@@ -3070,7 +3092,7 @@ class VarianteProduccionViewSet(mixins.ListModelMixin, GenericViewSet):
         return super().list(request, *args, **kwargs)
 
 
-class PedidoEspecialViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet):
+class PedidoEspecialViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet):
     """Pedidos con produccion especial (muestras sin SKU de catalogo).
 
     Especial = al menos una linea con ``producto_nombre_externo`` (ver
@@ -3102,7 +3124,9 @@ class PedidoEspecialViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, Ge
             # entrega real sobre el que producción pueda planear.
             .filter(clasificacion__isnull=False, fecha_confirmacion__isnull=False)
             .only("id", "folio", "cliente_nombre", "clasificacion", "fecha_confirmacion", "fecha_clasificacion", "activo", "estatus", "created_at", "empresa", "cotizacion")
-            .annotate(**_contadores_tallas_especiales())
+            # Contadores y resumen sólo los lee el listado: el detalle y el alta
+            # de variantes no pagan sus subconsultas (EC-1025).
+            .annotate(**(_contadores_tallas_especiales() if self.action == "list" else {}))
             .annotate(**(_resumen_pedido_especial() if self.action == "list" else {}))
             .order_by("-fecha_confirmacion", "-id")
         )
@@ -3420,7 +3444,7 @@ class PedidoEspecialViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, Ge
         return Response(VarianteProduccionSerializer(variantes, many=True).data, status=status.HTTP_201_CREATED)
 
 
-class PreOrdenProduccionViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet):
+class PreOrdenProduccionViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet):
     """Pre-órdenes de producción de Fabricación especial (``pre_orden_service``).
 
     Alcance: ``user.empresa`` (superusuario incluido, como el resto de OP/BOM).
@@ -3437,6 +3461,23 @@ class PreOrdenProduccionViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin
         empresa = getattr(self.request.user, "empresa", None)
         if empresa is None:
             return PreOrdenProduccion.objects.none()
+        origen = (self.request.query_params.get("origen") or "").strip()
+        if self.action == "resumen":
+            # Los badges sólo leen estatus, faltantes, la fecha estimada del
+            # material y la fecha compromiso (la capturada o la del pedido): 1
+            # consulta, sin las anotaciones, los JOIN y los 4 prefetch del
+            # detalle, que aquí no se usaban (EC-1025).
+            qs = (
+                PreOrdenProduccion.objects.filter(empresa=empresa)
+                .select_related("pedido")
+                .only("id", "estatus", "materiales_faltantes", "fecha_compromiso", "pedido",
+                      "pedido__clasificacion", "pedido__fecha_clasificacion",
+                      "pedido__fecha_confirmacion", "pedido__created_at")
+                .annotate(fem=_fecha_estimada_material(OuterRef("pk")))
+            )
+            if origen:
+                qs = qs.filter(origen__in=[o for o in origen.split(",") if o])
+            return qs.order_by("-id")
         piezas = (
             PreOrdenProduccionDetalle.objects.filter(pre_orden_id=OuterRef("pk")).order_by()
             .values("pre_orden_id").annotate(t=Sum("cantidad")).values("t")[:1]
@@ -3471,8 +3512,7 @@ class PreOrdenProduccionViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin
                 ),
             )
         )
-        origen = (self.request.query_params.get("origen") or "").strip()
-        if origen and self.action in ("list", "resumen"):
+        if origen and self.action == "list":
             qs = qs.filter(origen__in=[o for o in origen.split(",") if o])
         if self.action == "list":
             pedido = entero_param(self.request, "pedido")

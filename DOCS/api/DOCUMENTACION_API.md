@@ -3714,6 +3714,7 @@ La forma más simple de integrar este módulo es pensar en 4 flujos:
 7. **Movimientos bancarios generados por cobros/pagos no se editan**. Se cancelan desde el origen o con su acción de cancelar.
 8. **Líneas hijas solo en `POST`.** `poliza_detalles`, `cobro_detalles`, `pago_detalles`, `nota_credito_detalles`, `factura_proveedor_detalles`: van anidadas al crear el padre. En `PATCH`/`PUT` se ignoran (sin edición de renglones todavía). Para corregir, cancela y crea de nuevo.
 9. **Alcance por sucursal (#753).** Facturas, notas de crédito, CxC, cobros y alertas de mora de CxC se filtran por las sucursales del usuario (`sucursales` + `sucursal_default`). Admin de empresa y superusuario ven toda la empresa. Lo de otra sucursal no aparece en listas ni en la búsqueda, el detalle da `404` y usarlo al crear da `400`. Un cobro con líneas de otra sucursal no aparece. Pólizas, bancos, CxP, conciliaciones y reportes siguen por empresa. Regla en `finanzas/scope.py`.
+10. **Paginación opcional de los listados (EC-1025).** `clientes-contabilidad`, `cuentas-por-cobrar`, `facturas`, `polizas`, `facturas-proveedor`, `cuentas-por-pagar`, `cobros`, `pagos`, `movimientos-bancarios`, `conciliaciones-bancarias` y `notas-credito` aceptan `?limit=&offset=`. Sin `limit` responden el arreglo de siempre (mismas filas, mismo orden, mismos campos); con él, `{count, next, previous, results}` con los mismos filtros y orden (`limit` tope 500; `limit` u `offset` inválidos → `400`). Se combina con `?ligero=true` de pólizas y facturas de proveedor. `?ordering=` desempata por `id`, para que las páginas no repitan ni pierdan filas. Las acciones (`facturas/onboarding/`, `cobros/resumen/`, `dashboard/`…) y `alertas-mora/` no paginan.
 
 ### Mapa de trazabilidad por id
 
@@ -3804,6 +3805,7 @@ Los cobros aplicados del periodo, agrupados por el código de la moneda de la cu
 - **Parámetros**: `fecha_inicio` / `fecha_fin` (solo `AAAA-MM-DD`; alias `fecha_desde` / `fecha_hasta`, que solo se leen si el nombre principal va vacío o con solo espacios). Por omisión, del día 1 del mes en curso a hoy, igual que el dashboard. Fecha mal formada → `400 {"<parámetro>": ["Usa el formato AAAA-MM-DD."]}`, con la clave `fecha_inicio` / `fecha_fin` aunque llegue por su alias; `fecha_inicio` posterior a `fecha_fin` → `400 {"fecha_fin": ["No puede ser anterior a fecha_inicio."]}` (mismo mensaje que `reportes-contables/`). Sin `fecha_fin`, un `fecha_inicio` futuro también es rango invertido.
 - **Mismas reglas en `dashboard/`** (EC-849): sus fechas se validan igual (alias, valores por omisión y los mismos `400`), y `moneda_id` (alias `moneda`) que no es un entero no negativo → `400 {"moneda_id": ["Debe ser un entero válido."]}`. Antes esos casos daban `500` y el rango invertido `200`. En ambos endpoints los parámetros se validan antes de mirar la empresa, así que los `400` aplican también sin empresa.
 - **Empresa** (EC-849): siempre la empresa activa del usuario, superusuario incluido. `empresa_id` / `empresa` ya no se leen (se ignoran, sin `400`): aquí, en `dashboard/`, en `reportes-contables/` y en `POST alertas-mora/generar/` (ni en el body ni en el query). Sin empresa activa, `cobros/resumen/` responde `200` con `por_moneda: []` y `dashboard/` `200` con su forma de siempre en cero (`cantidad`/`total_documentos` en `0`, montos en `"0.00"`, `top_clientes`, `top_proveedores`, `cuentas` y `saldos_por_moneda` vacíos, `por_dia: {}`, `alertas_mora` en `0`); antes el dashboard daba `403`. `reportes-contables/` y `alertas-mora/generar/` siguen respondiendo `403` sin empresa.
+- **CxC del `dashboard/` (EC-1025)**: el bloque `cuentas_por_cobrar` (totales, vencidas, por vencer y `top_clientes`) cuenta las CxC con la regla del listado `cuentas-por-cobrar/`: una CxC es de su `empresa`; sólo la antigua sin `empresa` cuenta por la de su factura. Antes también sumaba la CxC de otra empresa cuya factura era de la activa (y su cliente salía en `top_clientes`).
 - **Respuesta**:
 
 ```json
@@ -4886,6 +4888,8 @@ Siguen siendo baja lógica (`activo=false`), pensadas para errores de captura. A
 ## 🏭 Producción - Lista de Materiales (BOM)
 
 **Base URL**: `/api/v1/produccion/`
+
+**Paginación opcional de los listados (EC-1025)**: `orden-bordado/`, `orden-reflejante/`, `orden-corte-manga/`, `pedidos-especiales/`, `pre-ordenes/` y `salidas-maquila/` aceptan `?limit=&offset=`. Sin `limit` responden el arreglo de siempre (mismas filas, orden y campos); con él, `{count, next, previous, results}` (`limit` tope 500; `limit` u `offset` inválidos → `400`). Las acciones (`onboarding/`, `pre-ordenes/resumen/`…) no paginan. `orden-produccion/` y `variantes-produccion/` conservan su `?page=&page_size=`.
 
 ### 1) Listar BOM
 
