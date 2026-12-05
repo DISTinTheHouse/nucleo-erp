@@ -10760,6 +10760,69 @@ class PreOrdenResurtidoErroresDeRenglonTests(TestCase):
         self.assertEqual(resp.json(), {"lineas": ["Indica al menos un SKU."]})
 
 
+class CatalogoResurtidoSkusTests(TestCase):
+    """``GET pre-ordenes/catalogo-resurtido/?skus=``: los SKU pegados en el alta de
+    resurtido se resuelven en una sola consulta, sin bajar el catálogo (EC-1035).
+    Mismo criterio que el alta: SKU exacto, variante activa de un producto de la empresa."""
+
+    URL = "/api/v1/produccion/pre-ordenes/catalogo-resurtido/"
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="res1035", razon_social="Resurtido 1035 SA")
+        cls.usuario = Usuario.objects.create(
+            username="res1035@example.com", email="res1035@example.com", empresa=cls.empresa,
+            is_admin_empresa=True,
+        )
+        ajena = Empresa.objects.create(codigo="res1035b", razon_social="Otra 1035 SA")
+        color = Color.objects.create(nombre="Marino/Rojo", codigo="470", codigo_hex="#000080")
+        tallas = [Talla.objects.create(nombre=n) for n in ("2XCH", "CH", "M")]
+
+        def producto(empresa, cod, skus, activo=True):
+            p = Producto.objects.create(tipo=_tipo_producto(), empresa=empresa, nombre=f"Camisola {cod}", cod_proscai=cod)
+            for sku, talla in zip(skus, tallas):
+                ProductoVariante.objects.create(
+                    producto=p, empresa=empresa, color=color, talla=talla, sku=sku, precio_base=1, activo=activo,
+                )
+            return p
+
+        cls.camisola = producto(cls.empresa, "B00066", ["B00066M/R2XC", "B00066M/RCH", "B00066M/RM"])
+        cls.pantalon = producto(cls.empresa, "A00007", ["A00007M/R2XC"])
+        producto(cls.empresa, "A00008", ["A00008M/R2XC"], activo=False)
+        producto(ajena, "Z00001", ["Z00001M/R2XC"])
+
+    def _get(self, **params):
+        client = APIClient()
+        client.force_authenticate(self.usuario)
+        resp = client.get(self.URL, params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    def test_solo_los_skus_pedidos_y_los_no_encontrados(self):
+        data = self._get(skus="B00066M/R2XC, A00007M/R2XC\nB00066M/RM;NO-EXISTE A00008M/R2XC Z00001M/R2XC")
+        self.assertEqual(data["count"], 2)
+        self.assertEqual(
+            {r["codigo"]: [v["sku"] for v in r["variantes"]] for r in data["results"]},
+            {"B00066": ["B00066M/R2XC", "B00066M/RM"], "A00007": ["A00007M/R2XC"]},
+        )
+        # Inactiva o de otra empresa: igual que el alta, no se encuentra.
+        self.assertEqual(data["no_encontrados"], ["NO-EXISTE", "A00008M/R2XC", "Z00001M/R2XC"])
+
+    def test_sin_skus_la_respuesta_no_cambia(self):
+        data = self._get(q="B00066")
+        self.assertNotIn("no_encontrados", data)
+        self.assertEqual([v["sku"] for v in data["results"][0]["variantes"]], ["B00066M/R2XC", "B00066M/RCH", "B00066M/RM"])
+
+    def test_consultas_constantes_sin_importar_cuantos_skus(self):
+        client = APIClient()
+        client.force_authenticate(self.usuario)
+        with CaptureQueriesContext(connection) as uno:
+            client.get(self.URL, {"skus": "B00066M/R2XC"})
+        with CaptureQueriesContext(connection) as varios:
+            client.get(self.URL, {"skus": "B00066M/R2XC,B00066M/RCH,A00007M/R2XC,NO-EXISTE"})
+        self.assertEqual(len(varios.captured_queries), len(uno.captured_queries))
+
+
 class SalidaMaquilaPermisoBordadoTests(SalidaMaquilaOrigenServicioTests):
     """Almacén de bordados (R/C-PRODUCCION-OB, sin O.P. ni departamento Producción):
     ve, genera y cancela SM de OB y OR, nunca de OP. Al crear desde OB, el

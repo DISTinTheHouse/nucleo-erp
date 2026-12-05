@@ -18,6 +18,7 @@ from ventas.services.sku_produccion_service import (
     cargar_variantes_produccion,
     skus_produccion_por_talla,
 )
+from catalogo.codigos import sku_base_proscai
 from catalogo.compatibilidad import exigir_compatibilidad
 from nucleo.models import SatClaveProdServ, SatClaveUnidad
 from nucleo.utils import exigir_codigos_postales, validate_telefono
@@ -643,8 +644,9 @@ class PedidoDetalleReadSerializer(serializers.ModelSerializer):
 
     ``sku_base`` es el SKU del renglón sin talla (``producto.codigo`` +
     ``color.codigo``, p. ej. ``6003703``); en el catálogo real es el prefijo
-    de los ``variante_sku`` de sus ``tallas``. ``None`` cuando falta alguno de
-    los dos códigos (muestras, renglones sin color).
+    de los ``variante_sku`` de sus ``tallas``. Con el catálogo oficial de
+    Proscai, sin ``producto.codigo``, sale de esos SKU: ``cod_proscai`` + color
+    (``B00066ARE``). ``None`` en muestras, renglones sin color o sin códigos.
     """
 
     producto_nombre = serializers.CharField(source="producto.nombre", read_only=True)
@@ -672,9 +674,18 @@ class PedidoDetalleReadSerializer(serializers.ModelSerializer):
         producto, color = obj.producto, obj.color
         codigo_producto = (getattr(producto, "codigo", None) or "").strip()
         codigo_color = (getattr(color, "codigo", None) or "").strip()
-        if not codigo_producto or not codigo_color:
+        if codigo_producto and codigo_color:
+            return f"{codigo_producto}{codigo_color}".replace(" ", "").upper()
+        if codigo_producto or color is None:
             return None
-        return f"{codigo_producto}{codigo_color}".replace(" ", "").upper()
+        # Catálogo oficial de Proscai: el producto no tiene ``codigo`` y el color del
+        # SKU no es ``color.codigo``, así que sale de los SKU de sus tallas
+        # (``cod_proscai`` + color). Las variantes ya vienen en el prefetch de las
+        # tallas (``select_related("variante")``): 0 consultas.
+        return sku_base_proscai(
+            getattr(producto, "cod_proscai", None),
+            [t.variante.sku for t in obj.tallas.all() if t.variante_id],
+        )
 
     def get_tallas(self, obj):
         # Reusamos la clase PedidoDetalleTallaReadSerializer pero le inyectamos

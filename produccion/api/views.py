@@ -1,6 +1,7 @@
 from django.db.models.functions import JSONObject
 from django.contrib.postgres.expressions import ArraySubquery
 import math
+import re
 from decimal import ROUND_HALF_UP, Decimal
 
 from django.db.models import Sum, Count, Exists, F, IntegerField, OuterRef, Prefetch, Q, Subquery, Value, prefetch_related_objects
@@ -3735,7 +3736,12 @@ class PreOrdenProduccionViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mi
         """Buscador paginado para el alta de resurtido: ``?q=`` (nombre, código,
         clave Proscai o SKU), ``?tipo=MP,PT,COMPRAS``, ``?limit=`` (50, tope 200)
         y ``?offset=``. Un renglón por producto con sus variantes activas y el
-        ``tipo_linea`` de cada una (``fabricado``/``compra``/``null``). 4 consultas."""
+        ``tipo_linea`` de cada una (``fabricado``/``compra``/``null``). 4 consultas.
+
+        ``?skus=`` (separados por coma o espacio, hasta 200) resuelve de una vez los
+        SKU pegados de Excel, sin bajar el catálogo: cada producto trae solo esas
+        variantes, con el mismo criterio que el alta (SKU exacto, variante activa de
+        la empresa), y ``no_encontrados`` lista los que no existen."""
         from catalogo.models import Producto, ProductoVariante
         from produccion.services.pre_orden_service import clasificar_variantes, es_comprable
         empresa = getattr(request.user, "empresa", None)
@@ -3752,15 +3758,20 @@ class PreOrdenProduccionViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mi
                 Q(nombre__icontains=q) | Q(codigo__icontains=q) | Q(cod_proscai__icontains=q)
                 | Exists(ProductoVariante.objects.filter(producto_id=OuterRef("pk"), activo=True, sku__icontains=q))
             )
+        skus = list(dict.fromkeys(s for s in re.split(r"[\s,;]+", p.get("skus") or "") if s))[:200]
+        variantes_qs = ProductoVariante.objects.filter(activo=True)
+        if skus:
+            variantes_qs = variantes_qs.filter(sku__in=skus)
+            qs = qs.filter(Exists(variantes_qs.filter(producto_id=OuterRef("pk"))))
         try:
-            limit = min(max(int(p.get("limit", 50)), 1), 200)
+            limit = min(max(int(p.get("limit", 200 if skus else 50)), 1), 200)
             offset = max(int(p.get("offset", 0)), 0)
         except ValueError:
             raise error_de_parametro("limit", "limit/offset deben ser enteros.")
         total = qs.count()
         pagina = list(
             qs.select_related("tipo", "unidad_medida").order_by("nombre", "pk")[offset:offset + limit]
-            .prefetch_related(Prefetch("variantes", queryset=ProductoVariante.objects.filter(activo=True)
+            .prefetch_related(Prefetch("variantes", queryset=variantes_qs
                                        .select_related("talla", "color").order_by("sku"), to_attr="vars_activas"))
         )
         variantes = [v for pr in pagina for v in pr.vars_activas]
@@ -3782,7 +3793,11 @@ class PreOrdenProduccionViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mi
                     for v in pr.vars_activas
                 ],
             })
-        return Response({"count": total, "results": resultados})
+        respuesta = {"count": total, "results": resultados}
+        if skus:
+            encontrados = {v.sku for v in variantes}
+            respuesta["no_encontrados"] = [s for s in skus if s not in encontrados]
+        return Response(respuesta)
 
     def create(self, request, *args, **kwargs):
         """Alta de resurtido de planeación (sin pedido), muchos SKUs de una sucursal:

@@ -2092,6 +2092,50 @@ class MesaControlListScopeTests(TestCase):
         self.assertEqual(self._ids(self.vendedor), set())
 
 
+class CotizacionOnboardingCodProscaiTests(TestCase):
+    """GET onboarding: cada producto trae su ``cod_proscai`` y ``producto_q`` también busca
+    por él. Los nombres del catálogo oficial no traen el código y se repiten."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="acme", razon_social="acme SA")
+        cls.admin = Usuario.objects.create(
+            username="admin@acme.test", email="admin@acme.test", empresa=cls.empresa, is_admin_empresa=True,
+        )
+        talla = Talla.objects.create(nombre="CH")
+        color = Color.objects.create(nombre="Arena", codigo="204", codigo_hex="#ccc")
+        cls.oficial, cls.homonimo = (
+            Producto.objects.create(tipo=_tipo_producto(), empresa=cls.empresa, nombre="PANTALON DAMA", cod_proscai=cod)
+            for cod in ("B00066", "B00067")
+        )
+        for producto in (cls.oficial, cls.homonimo):
+            ProductoVariante.objects.create(
+                producto=producto, empresa=cls.empresa, color=color, talla=talla,
+                sku=f"{producto.cod_proscai}ARECH", precio_base=1,
+            )
+
+    def _productos(self, **params):
+        client = APIClient()
+        client.force_authenticate(user=self.admin)
+        resp = client.get(COTIZACION_ONBOARDING_URL, params)
+        self.assertEqual(resp.status_code, 200)
+        return resp.json()["busqueda"]["productos"]
+
+    def test_cada_producto_trae_su_cod_proscai(self):
+        self.assertEqual(
+            {p["id"]: p["cod_proscai"] for p in self._productos()},
+            {self.oficial.pk: "B00066", self.homonimo.pk: "B00067"},
+        )
+
+    def test_producto_q_busca_por_cod_proscai_sin_importar_mayusculas(self):
+        self.assertEqual([p["id"] for p in self._productos(producto_q="b00066")], [self.oficial.pk])
+
+    def test_producto_q_sigue_buscando_por_nombre(self):
+        self.assertEqual(
+            sorted(p["id"] for p in self._productos(producto_q="pantalon")), sorted([self.oficial.pk, self.homonimo.pk]),
+        )
+
+
 class CotizacionOnboardingOrdenTallasTests(TestCase):
     """GET onboarding: dentro de cada producto/color las tallas de ``variantes``
     siguen el orden canónico (``catalogo.tallas.talla_sort_key``), no ``talla_id``;
@@ -6572,6 +6616,60 @@ class PedidoDetalleSkuBaseTests(TestCase):
     def test_color_con_codigo_vacio_es_none(self):
         detalle = self._detalle(producto=self.producto, color=self.color_sin_codigo)
         self.assertIsNone(self._sku_base(detalle))
+
+    # --- Catálogo oficial de Proscai: sin ``producto.codigo`` ---
+
+    def _detalle_oficial(self, skus, cod_proscai="B00066", color_codigo="204"):
+        """Renglón de un PT oficial (``codigo`` nulo) con una talla y su variante por SKU.
+        El color conserva su código propio, que no es el del SKU (``204`` vs ``ARE``)."""
+        producto = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=self.empresa, nombre="Camisola", cod_proscai=cod_proscai,
+        )
+        color = Color.objects.create(nombre=f"Color {len(skus)}{skus[0]}", codigo=color_codigo, codigo_hex="#000000")
+        detalle = PedidoDetalle.objects.create(pedido=self.pedido, producto=producto, color=color)
+        for sku in skus:
+            talla = Talla.objects.create(nombre=f"T-{sku}")
+            variante = ProductoVariante.objects.create(
+                producto=producto, empresa=self.empresa, color=color, talla=talla, sku=sku, precio_base=1,
+            )
+            PedidoDetalleTalla.objects.create(pedido_detalle=detalle, talla=talla, cantidad=1, variante=variante)
+        return detalle
+
+    def test_catalogo_oficial_sale_de_los_sku_de_sus_tallas(self):
+        detalle = self._detalle_oficial(["B00066ARE2XC", "B00066ARECH"])
+        self.assertEqual(self._sku_base(detalle), "B00066ARE")
+
+    def test_catalogo_oficial_color_con_diagonal(self):
+        detalle = self._detalle_oficial(["B00066M/R2XC"], color_codigo="470")
+        self.assertEqual(self._sku_base(detalle), "B00066M/R")
+
+    def test_catalogo_oficial_sku_de_otro_color_o_codigo_es_none(self):
+        self.assertIsNone(self._sku_base(self._detalle_oficial(["B00066ARE2XC", "B00066BLACH"])))
+        self.assertIsNone(self._sku_base(self._detalle_oficial(["X00001ARECH"], cod_proscai="B00069")))
+
+    def test_catalogo_oficial_sin_variante_o_sin_color_es_none(self):
+        producto = Producto.objects.create(tipo=_tipo_producto(), empresa=self.empresa, nombre="Oficial", cod_proscai="A00007")
+        self.assertIsNone(self._sku_base(self._detalle(producto=producto, color=self.color)))
+        self.assertIsNone(self._sku_base(self._detalle(producto=producto)))
+
+    def test_catalogo_oficial_no_suma_consultas_por_renglon(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        client = APIClient()
+        client.force_authenticate(user=self.admin)
+        self._detalle_oficial(["B00066ARE2XC"])
+        with CaptureQueriesContext(connection) as uno:
+            self.assertEqual(client.get(f"{PEDIDOS_URL}{self.pedido.pk}/").status_code, 200)
+        self._detalle_oficial(["B00067BLA2XC", "B00067BLACH"], cod_proscai="B00067")
+        self._detalle_oficial(["B00068M/R2XC"], cod_proscai="B00068")
+        with CaptureQueriesContext(connection) as tres:
+            resp = client.get(f"{PEDIDOS_URL}{self.pedido.pk}/")
+        self.assertEqual(
+            sorted(d["sku_base"] for d in resp.json()["detalles"]), ["B00066ARE", "B00067BLA", "B00068M/R"],
+        )
+        self.assertEqual(len(tres.captured_queries), len(uno.captured_queries))
+
 
     def test_no_consulta_producto_ni_color_por_su_cuenta(self):
         """Con las FK ya cargadas, ``get_sku_base`` no hace ninguna consulta.
