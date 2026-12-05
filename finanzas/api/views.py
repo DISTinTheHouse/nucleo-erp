@@ -530,7 +530,7 @@ FILTROS_ID = {grupo[0]: grupo for grupo in (
 def _param_filtro_id(grupo, descripcion):
     nombre, *alias = FILTROS_ID[grupo]
     texto = descripcion + (" Alias: " + ", ".join(f"`{a}`" for a in alias) + "." if alias else "")
-    return OpenApiParameter(nombre, OpenApiTypes.INT, description=texto + " Vacío no filtra; no entero → 400.")
+    return OpenApiParameter(nombre, OpenApiTypes.INT, description=texto + " Vacío no filtra; `0` filtra (lista vacía, #1646); no entero → 400.")
 
 
 def _params_fecha(campo):
@@ -813,7 +813,7 @@ class CuentaPorCobrarViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
 
         if cliente_id is not None:
             qs = qs.filter(cliente_id=cliente_id)
-        if sucursal:  # #1622: la de la factura, la que exige el cobro (EC-874)
+        if sucursal is not None:  # #1622: la de la factura, la que exige el cobro (EC-874)
             qs = qs.filter(factura__sucursal_id=sucursal)
         if estatus:
             qs = qs.filter(estatus__in=estatus)
@@ -827,9 +827,9 @@ class CuentaPorCobrarViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
             ).exclude(estatus=CuentaPorCobrar.EstatusCxC.CANCELADA)
         if folio:
             qs = qs.filter(factura__folio__icontains=folio)
-        if moneda:
+        if moneda is not None:
             qs = qs.filter(factura__moneda_id=moneda)
-        if factura_id:
+        if factura_id is not None:
             qs = qs.filter(factura_id=factura_id)
         if _bool_param(qp.get('cobrable'), "cobrable"):  # lazzar-erp#353: para el selector de cobros
             qs = qs.filter(CuentaPorCobrar.q_cobrable())
@@ -934,9 +934,9 @@ class FacturaViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
             qs = qs.filter(estatus__in=estatus)
         if folio:
             qs = qs.filter(folio__icontains=folio)
-        if moneda:
+        if moneda is not None:
             qs = qs.filter(moneda_id=moneda)
-        if pedido:
+        if pedido is not None:
             qs = qs.filter(pedido_id=pedido)
         if _bool_param(saldo_pendiente, "saldo_pendiente"):
             # Una CxC cancelada conserva su saldo: no es pendiente (#734, como en CxC #591).
@@ -1756,22 +1756,22 @@ class PolizaViewSet(ListadoPaginableMixin, LecturaConDatosPdfMixin, FinanzasBase
             qs = qs.filter(estatus__in=estatus)
         if folio:
             qs = qs.filter(folio__icontains=folio)
-        if sucursal:
+        if sucursal is not None:
             qs = qs.filter(sucursal_id=sucursal)
-        if centro_costo:
+        if centro_costo is not None:
             qs = qs.filter(centro_costo_id=centro_costo)
         # Rastro de un documento: sus pólizas, con la contrapóliza si se canceló.
         origen_tipo = (qp.get("origen_tipo") or "").strip()
         origen_id = self.id_filtro("origen_id")
         if origen_tipo:
             qs = qs.filter(origen_tipo=origen_tipo)
-        if origen_id:
+        if origen_id is not None:
             qs = qs.filter(origen_id=origen_id)
         # #1614: las pólizas con al menos una línea en esa cuenta (antes el parámetro se
         # ignoraba y salían todas). ``Exists`` sobre ``poliza_detalle`` (índices de sus FK
         # ``poliza_id`` y ``cuenta_contable_id``): ni filas repetidas ni ``DISTINCT``.
         cuenta_contable = self.id_filtro("cuenta_contable")
-        if cuenta_contable:
+        if cuenta_contable is not None:
             qs = qs.filter(Exists(PolizaDetalle.objects.filter(
                 poliza=OuterRef("pk"), cuenta_contable_id=cuenta_contable,
             )))
@@ -1996,23 +1996,23 @@ class FacturaProveedorViewSet(ListadoPaginableMixin, LecturaConDatosPdfMixin, Fi
         recepcion = self.id_filtro("recepcion")
         salida_maquila = self.id_filtro("salida_maquila")
         sin_cxp = _bool_opcional(qp, "sin_cxp")
-        if salida_maquila:
+        if salida_maquila is not None:
             qs = qs.filter(salida_maquila_id=salida_maquila)
         if sin_cxp is not None:
             # #1624: cualquier CxP cuenta, también una Cancelada (``uq_cxp_factura_proveedor``).
             con_cxp = Exists(CuentaPorPagar.objects.filter(factura_proveedor=OuterRef("pk")))
             qs = qs.filter(~con_cxp if sin_cxp else con_cxp)
-        if proveedor:
+        if proveedor is not None:
             qs = qs.filter(proveedor_id=proveedor)
         if estatus:
             qs = qs.filter(estatus__in=estatus)
         if folio:
             qs = qs.filter(folio__icontains=folio)
-        if moneda:
+        if moneda is not None:
             qs = qs.filter(moneda_id=moneda)
-        if oc:
+        if oc is not None:
             qs = qs.filter(oc_id=oc)
-        if recepcion:
+        if recepcion is not None:
             qs = qs.filter(recepcion_id=recepcion)
         return _aplicar_ordering(qs, qp, ["-fecha_emision", "-id"])
 
@@ -2322,9 +2322,9 @@ class CuentaBancariaViewSet(FinanzasBaseViewSet):
         alias = (qp.get("alias") or "").strip()
         numero = (qp.get("numero_cuenta") or qp.get("numero") or "").strip()
         activo = _bool_opcional(qp, "activo")
-        if banco:
+        if banco is not None:
             qs = qs.filter(banco_id=banco)
-        if moneda:
+        if moneda is not None:
             qs = qs.filter(moneda_id=moneda)
         if alias:
             qs = qs.filter(alias__icontains=alias)
@@ -2419,9 +2419,9 @@ class CuentaPorPagarViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
         moneda = self.id_filtro("moneda")
         factura_proveedor = self.id_filtro("factura_proveedor")
         sucursal = self.id_filtro("sucursal")
-        if proveedor:
+        if proveedor is not None:
             qs = qs.filter(proveedor_id=proveedor)
-        if sucursal:  # #1622: la de la factura, la que exige el pago (EC-874)
+        if sucursal is not None:  # #1622: la de la factura, la que exige el pago (EC-874)
             qs = qs.filter(factura_proveedor__sucursal_id=sucursal)
         if estatus:
             qs = qs.filter(estatus__in=estatus)
@@ -2436,9 +2436,9 @@ class CuentaPorPagarViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
             ).exclude(estatus=CuentaPorPagar.EstatusCxP.CANCELADA)
         if folio:
             qs = qs.filter(factura_proveedor__folio__icontains=folio)
-        if moneda:
+        if moneda is not None:
             qs = qs.filter(factura_proveedor__moneda_id=moneda)
-        if factura_proveedor:
+        if factura_proveedor is not None:
             qs = qs.filter(factura_proveedor_id=factura_proveedor)
         return _aplicar_ordering(qs, qp, ["-fecha_emision", "-id"])
 
@@ -2644,13 +2644,13 @@ class CobroViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, LecturaConDatosP
         estatus = _estatus_param(qp, Cobro)
         cuenta_bancaria = self.id_filtro("cuenta_bancaria")
         referencia = (qp.get("referencia_operacion") or qp.get("referencia") or "").strip()
-        if cliente:
+        if cliente is not None:
             qs = qs.filter(cliente_id=cliente)
         if metodo_pago:
             qs = qs.filter(metodo_pago=metodo_pago)
         if estatus:
             qs = qs.filter(estatus__in=estatus)
-        if cuenta_bancaria:
+        if cuenta_bancaria is not None:
             qs = qs.filter(cuenta_bancaria_id=cuenta_bancaria)
         # #1555: se validaban pero no filtraban. Sucursal del cobro (dentro del alcance
         # de ``_cobros_visibles``); moneda guardada del cobro o, sin ella, la de su cuenta
@@ -2659,13 +2659,13 @@ class CobroViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, LecturaConDatosP
         moneda = self.id_filtro("moneda")
         factura = self.id_filtro("factura")
         cxc = self.id_filtro("cuenta_por_cobrar")
-        if sucursal:
+        if sucursal is not None:
             qs = qs.filter(sucursal_id=sucursal)
-        if moneda:
+        if moneda is not None:
             qs = qs.filter(Q(moneda_id=moneda) | Q(moneda__isnull=True, cuenta_bancaria__moneda_id=moneda))
-        if factura:
+        if factura is not None:
             qs = qs.filter(Exists(CobroDetalle.objects.filter(cobro=OuterRef("pk"), cxc__factura_id=factura)))
-        if cxc:
+        if cxc is not None:
             qs = qs.filter(Exists(CobroDetalle.objects.filter(cobro=OuterRef("pk"), cxc_id=cxc)))
         if referencia:
             qs = qs.filter(
@@ -2947,13 +2947,13 @@ class PagoViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, LecturaConDatosPd
         estatus = _estatus_param(qp, Pago)
         cuenta_bancaria = self.id_filtro("cuenta_bancaria")
         referencia = (qp.get("referencia_operacion") or qp.get("referencia") or "").strip()
-        if proveedor:
+        if proveedor is not None:
             qs = qs.filter(proveedor_id=proveedor)
         if metodo_pago:
             qs = qs.filter(metodo_pago=metodo_pago)
         if estatus:
             qs = qs.filter(estatus__in=estatus)
-        if cuenta_bancaria:
+        if cuenta_bancaria is not None:
             qs = qs.filter(cuenta_bancaria_id=cuenta_bancaria)
         if referencia:
             qs = qs.filter(
@@ -3065,7 +3065,7 @@ class MovimientoBancarioViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
         referencia = (qp.get("referencia") or "").strip()
         cobro = self.id_filtro("cobro")
         pago = self.id_filtro("pago")
-        if cuenta_bancaria:
+        if cuenta_bancaria is not None:
             qs = qs.filter(cuenta_bancaria_id=cuenta_bancaria)
         if tipo_movimiento:
             qs = qs.filter(tipo_movimiento=tipo_movimiento)
@@ -3077,9 +3077,9 @@ class MovimientoBancarioViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
             qs = qs.filter(concepto__icontains=concepto)
         if referencia:
             qs = qs.filter(referencia__icontains=referencia)
-        if cobro:
+        if cobro is not None:
             qs = qs.filter(cobro_id=cobro)
-        if pago:
+        if pago is not None:
             qs = qs.filter(pago_id=pago)
         return _aplicar_ordering(qs, qp, ["-fecha", "-id"])
 
@@ -3163,7 +3163,7 @@ class ConciliacionBancariaViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
         )
         cuenta_bancaria = self.id_filtro("cuenta_bancaria")
         estatus = _estatus_param(qp, ConciliacionBancaria)
-        if cuenta_bancaria:
+        if cuenta_bancaria is not None:
             qs = qs.filter(cuenta_bancaria_id=cuenta_bancaria)
         if estatus:
             qs = qs.filter(estatus__in=estatus)
@@ -3357,7 +3357,7 @@ class NotaCreditoViewSet(ListadoPaginableMixin, LecturaConDatosPdfMixin, Finanza
             qs = qs.filter(estatus__in=estatus)
         if folio:
             qs = qs.filter(folio__icontains=folio)
-        if factura:
+        if factura is not None:
             qs = qs.filter(factura_id=factura)
         # #1397: sólo en el listado; en DELETE y ``cancelar/`` ``?motivo=`` es el de la cancelación.
         if motivo and self.action == "list":
@@ -3604,9 +3604,9 @@ class AlertaMoraViewSet(FinanzasBaseReadOnlyViewSet):
             qs = qs.filter(tipo_cuenta=tipo_cuenta)
         if nivel:
             qs = qs.filter(nivel=nivel)
-        if cxc:
+        if cxc is not None:
             qs = qs.filter(cuenta_por_cobrar_id=cxc)
-        if cxp:
+        if cxp is not None:
             qs = qs.filter(cuenta_por_pagar_id=cxp)
         if notificado is not None:
             qs = qs.filter(notificado=notificado)

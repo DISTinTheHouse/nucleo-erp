@@ -70,7 +70,7 @@ class DashboardFinancieroService:
         # una condición en cada tabla, obligaba a recorrer las CxC de todas las empresas
         # en vez de usar el índice de ``empresa`` (EC-1025).
         cxc_qs = _de_la_empresa(cxc_qs, empresa, q=CuentaPorCobrar.q_de_la_empresa)
-        if moneda_id:
+        if moneda_id is not None:
             cxc_qs = cxc_qs.filter(factura__moneda_id=moneda_id)
 
         vencida = Q(saldo__gt=0, fecha_vencimiento__isnull=False, fecha_vencimiento__lt=hoy)
@@ -92,7 +92,7 @@ class DashboardFinancieroService:
             estatus__in=[CuentaPorPagar.EstatusCxP.CANCELADA]
         )
         cxp_qs = _de_la_empresa(cxp_qs, empresa)
-        if moneda_id:
+        if moneda_id is not None:
             cxp_qs = cxp_qs.filter(factura_proveedor__moneda_id=moneda_id)
 
         t = _totales(cxp_qs, n=(None, None), saldo_t=("saldo", None), n_venc=(None, vencida), m_venc=("saldo", vencida))
@@ -107,7 +107,7 @@ class DashboardFinancieroService:
             estatus=Cobro.Estatus.APLICADO,
         )
         cobros_periodo = _de_la_empresa(cobros_periodo, empresa)
-        if moneda_id:
+        if moneda_id is not None:
             cobros_periodo = cobros_periodo.filter(Cobro.q_moneda(moneda_id))  # #1552, como cobros/resumen/
         t = _totales(cobros_periodo, s=("total_cobrado", None), n=(None, None))
         total_cobros, cantidad_cobros = _quantize(t["s"] or 0), t["n"]
@@ -118,7 +118,7 @@ class DashboardFinancieroService:
             estatus=Pago.Estatus.APLICADO,
         )
         pagos_periodo = _de_la_empresa(pagos_periodo, empresa)
-        if moneda_id:
+        if moneda_id is not None:
             pagos_periodo = pagos_periodo.filter(cuenta_bancaria__moneda_id=moneda_id)
         t = _totales(pagos_periodo, s=("total_pagado", None), n=(None, None))
         total_pagos, cantidad_pagos = _quantize(t["s"] or 0), t["n"]
@@ -132,7 +132,7 @@ class DashboardFinancieroService:
 
         cuentas_qs = CuentaBancaria.objects.filter(activo=True)
         cuentas_qs = _de_la_empresa(cuentas_qs, empresa)
-        if moneda_id:
+        if moneda_id is not None:
             cuentas_qs = cuentas_qs.filter(moneda_id=moneda_id)
         cuentas = list(
             cuentas_qs.select_related("banco", "moneda")
