@@ -427,6 +427,14 @@ class CalendarioViewSet(
         return qs.filter(turno__empresa=empresa)
 
 
+def _asistencias_para_checar():
+    """Asistencias bloqueadas para una checada, con el empleado y el autorizador que
+    pinta la respuesta (``empleado_nombre``, ``autorizado_por_nombre``, EC-1036): sin
+    el ``select_related`` cada uno era una consulta más. ``of=("self",)`` bloquea
+    sólo la asistencia, como antes, y no las filas de empleado y usuario del JOIN."""
+    return Asistencia.objects.select_for_update(of=("self",)).select_related("empleado", "autorizado_por")
+
+
 class AsistenciaViewSet(
     SoftDeleteDestroyMixin,
     mixins.ListModelMixin,
@@ -519,7 +527,7 @@ class AsistenciaViewSet(
         ``select_for_update`` serializa dos checadas simultáneas en Postgres
         (SQLite lo ignora).
         """
-        return Asistencia.objects.select_for_update().filter(empleado=empleado, fecha=fecha).first()
+        return _asistencias_para_checar().filter(empleado=empleado, fecha=fecha).first()
 
     @action(detail=False, methods=['POST'])
     def registrar_entrada(self, request):
@@ -546,10 +554,7 @@ class AsistenciaViewSet(
                     # de responder que ya estaba registrada. Consulta directa y no
                     # ``_asistencia_del_dia``: es una segunda lectura, tras la
                     # colisión, de una fila que ya se sabe que existe.
-                    asistencia = (
-                        Asistencia.objects.select_for_update()
-                        .filter(empleado=empleado, fecha=fecha).first()
-                    )
+                    asistencia = _asistencias_para_checar().filter(empleado=empleado, fecha=fecha).first()
                     if asistencia is None:
                         raise
                     self._poner_entrada(asistencia, turno, ahora)

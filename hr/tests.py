@@ -2513,3 +2513,46 @@ class NombresEnRespuestasHrTests(_ConsultasMixin, HrBase):
         )
         self.assertEqual(resp.status_code, 200, resp.content)
         self.assertEqual(resp.json()["puesto_nombre"], "Operador")
+
+
+class ChecadorConsultasTests(AsistenciaBase):
+    """Las respuestas del checador no suman consultas por los ``*_nombre`` (EC-1036):
+    la asistencia se lee con su empleado y su autorizador. Los números son los de
+    antes de EC-1036 (b33a9d7d), con ``autorizado_por`` para que su nombre también
+    se resuelva."""
+
+    def setUp(self):
+        super().setUp()
+        self.usuario = self.a["usuario"]
+        self.usuario.empresa  # en caché en el usuario de ``force_authenticate``
+
+    def _checar(self, url, hora, consultas):
+        with self.assertNumQueries(consultas):
+            resp = self._client(self.usuario).post(
+                url, {"empleado_id": self.empleado.pk, "fecha": DIA.isoformat(), "hora": hora}, format="json",
+            )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json()["empleado_nombre"], "Empleado E-001 Pérez")
+        return resp.json()
+
+    def test_entrada_nueva(self):
+        fila = self._checar(ENTRADA_URL, "2026-09-28 08:12:00", 8)
+        self.assertIsNone(fila["autorizado_por_nombre"])
+
+    def test_entrada_sobre_registro_existente(self):
+        self._asistencia(estado="justificada", autorizado_por=self.usuario)
+        fila = self._checar(ENTRADA_URL, "2026-09-28 08:12:00", 6)
+        self.assertEqual(fila["autorizado_por_nombre"], "rh@acme.test")
+
+    def test_entrada_que_pierde_la_carrera(self):
+        self._asistencia(estado="justificada", autorizado_por=self.usuario)
+        with patch("hr.api.views.AsistenciaViewSet._asistencia_del_dia", return_value=None):
+            fila = self._checar(ENTRADA_URL, "2026-09-28 08:12:00", 10)
+        self.assertEqual(fila["autorizado_por_nombre"], "rh@acme.test")
+
+    def test_salida(self):
+        self._asistencia(
+            hora_entrada=timezone.make_aware(datetime(2026, 9, 28, 8, 0)), autorizado_por=self.usuario,
+        )
+        fila = self._checar(SALIDA_URL, "2026-09-28 17:30:00", 6)
+        self.assertEqual(fila["autorizado_por_nombre"], "rh@acme.test")
