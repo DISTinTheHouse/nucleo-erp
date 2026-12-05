@@ -28,6 +28,7 @@ from datetime import date
 from datetime import timedelta
 from email.message import EmailMessage
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import binascii
 import urllib.parse
 from ia.models import CloudIntegration
@@ -1370,6 +1371,36 @@ def _gmail_decode_body(payload: dict) -> tuple[str, str]:
     return text_body, html_body
 
 
+#: Detalles de Gmail pedidos a la vez (#1658): antes, uno tras otro (~21 llamadas
+#: en serie, ~4 s por página). Acotado para no rebasar la cuota por usuario de Gmail.
+GMAIL_DETALLES_EN_PARALELO = 8
+
+
+def _gmail_resumen(msg_id, access_token):
+    """Asunto, remitente, destinatario, fecha y extracto de un mensaje; solo ``id``
+    si Gmail falla. Corre en un hilo: no toca la base."""
+    try:
+        msg_detail = _http_json(
+            f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{msg_id}?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=Date&metadataHeaders=To",
+            headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
+        )
+        headers = _gmail_headers_dict((msg_detail.get("payload") or {}))
+        from_header = headers.get("From") or ""
+        from_name = from_header.split("<")[0].strip().strip('"\'') if "<" in from_header else from_header
+        return {
+            "id": msg_detail.get("id") or msg_id,
+            "threadId": msg_detail.get("threadId"),
+            "snippet": msg_detail.get("snippet", ""),
+            "subject": headers.get("Subject", "(Sin asunto)"),
+            "from": from_name,
+            "from_full": from_header,
+            "to": headers.get("To", ""),
+            "date": headers.get("Date", ""),
+        }
+    except Exception:
+        return {"id": msg_id}
+
+
 class GoogleGmailMessagesAPIView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
@@ -1408,34 +1439,12 @@ class GoogleGmailMessagesAPIView(APIView):
         except Exception:
             return Response({"ok": False, "error": "Error inesperado al consultar Gmail."}, status=status.HTTP_502_BAD_GATEWAY)
 
-        messages_list = response.get("messages") or []
+        # Detalles en paralelo y en el orden de la lista de Gmail (``map`` lo conserva).
+        ids = [msg.get("id") for msg in response.get("messages") or [] if msg.get("id")]
         items = []
-        for msg in messages_list:
-            msg_id = msg.get("id")
-            if not msg_id:
-                continue
-            try:
-                msg_detail = _http_json(
-                    f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{msg_id}?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=Date&metadataHeaders=To",
-                    headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
-                )
-                headers = _gmail_headers_dict((msg_detail.get("payload") or {}))
-                from_header = headers.get("From") or ""
-                from_name = from_header.split("<")[0].strip().strip('"\'') if "<" in from_header else from_header
-                items.append(
-                    {
-                        "id": msg_detail.get("id") or msg_id,
-                        "threadId": msg_detail.get("threadId"),
-                        "snippet": msg_detail.get("snippet", ""),
-                        "subject": headers.get("Subject", "(Sin asunto)"),
-                        "from": from_name,
-                        "from_full": from_header,
-                        "to": headers.get("To", ""),
-                        "date": headers.get("Date", ""),
-                    }
-                )
-            except Exception:
-                items.append({"id": msg_id})
+        if ids:
+            with ThreadPoolExecutor(max_workers=min(GMAIL_DETALLES_EN_PARALELO, len(ids))) as pool:
+                items = list(pool.map(lambda msg_id: _gmail_resumen(msg_id, access_token), ids))
 
         return Response(
             {
