@@ -1357,8 +1357,8 @@ class BusquedaVariantesTests(CatalogoSelectorBase):
 class SelectorProductosTests(CatalogoSelectorBase):
 
     CAMPOS = {
-        "id", "nombre", "codigo", "descripcion", "activo", "unidad_id", "unidad_nombre",
-        "unidad_abreviatura", "tipo", "categoria_producto",
+        "id", "nombre", "codigo", "cod_proscai", "descripcion", "activo", "unidad_id",
+        "unidad_nombre", "unidad_abreviatura", "tipo", "categoria_producto",
     }
 
     def test_siempre_paginado_con_campos_ligeros(self):
@@ -1380,6 +1380,31 @@ class SelectorProductosTests(CatalogoSelectorBase):
     def test_q_busca_tambien_en_descripcion(self):
         self.assertEqual(self._ids(self._ok(SELECTOR_PRODUCTOS_URL, q="peinada")), [self.p_activo.pk])
         self.assertEqual(self._ids(self._ok(SELECTOR_PRODUCTOS_URL, q="PL001")), [self.p_otro.pk])
+
+    def test_q_busca_por_cod_proscai(self):
+        # Catálogo oficial (EC-1055): sin ``codigo``, sólo ``cod_proscai`` lo distingue.
+        oficial = Producto.objects.create(
+            empresa=self.empresa_a, nombre="Playera", codigo=None, cod_proscai="A00007",
+            precio_base="10.00", tipo=self.tipo_pt,
+        )
+        data = self._ok(SELECTOR_PRODUCTOS_URL, q="a0000")
+        self.assertEqual(self._ids(data), [oficial.pk])
+        fila = data["results"][0]
+        self.assertEqual((fila["codigo"], fila["cod_proscai"]), (None, "A00007"))
+
+    def test_sin_cod_proscai_es_cadena_vacia(self):
+        fila = {f["id"]: f for f in self._ok(SELECTOR_PRODUCTOS_URL)["results"]}[self.p_activo.pk]
+        self.assertEqual(fila["cod_proscai"], "")
+        # También al resolver lo ya elegido por ``?ids=``.
+        fila = self._ok(SELECTOR_PRODUCTOS_URL, ids=self.p_activo.pk)["results"][0]
+        self.assertEqual(fila["cod_proscai"], "")
+
+    def test_cod_proscai_recortado(self):
+        # Una carga masiva no pasa por el recorte de DRF: sólo espacios es "sin código".
+        blanco = Producto.objects.create(empresa=self.empresa_a, nombre="Blanco", cod_proscai="   ")
+        rodeado = Producto.objects.create(empresa=self.empresa_a, nombre="Rodeado", cod_proscai=" B00066 ")
+        filas = {f["id"]: f for f in self._ok(SELECTOR_PRODUCTOS_URL, ids=f"{blanco.pk},{rodeado.pk}")["results"]}
+        self.assertEqual((filas[blanco.pk]["cod_proscai"], filas[rodeado.pk]["cod_proscai"]), ("", "B00066"))
 
     def test_ids_regresa_inactivos_pero_no_ajenos(self):
         data = self._ok(SELECTOR_PRODUCTOS_URL, ids=f"{self.p_inactivo.pk},{self.p_b.pk},{self.p_otro.pk}")
@@ -1472,6 +1497,13 @@ class SchemaCatalogoSelectorTests(SimpleTestCase):
                 self.assertEqual(sobre["properties"]["results"]["items"]["$ref"], f"#/components/schemas/{componente}")
                 self.assertLessEqual(parametros, self._parametros(path))
         self.assertIn("tiene_bom", self.schema["components"]["schemas"]["ProductoVarianteSelector"]["properties"])
+
+    def test_selector_de_productos_documenta_cod_proscai(self):
+        # EC-1055: cadena, ``""`` sin código, nunca ``null``.
+        cod_proscai = self.schema["components"]["schemas"]["ProductoSelector"]["properties"]["cod_proscai"]
+        self.assertEqual(cod_proscai["type"], "string")
+        self.assertFalse(cod_proscai.get("nullable", False))
+        self.assertTrue(cod_proscai.get("readOnly"))
 
     def test_listas_documentan_arreglo_plano_o_sobre(self):
         for path, componente in (
