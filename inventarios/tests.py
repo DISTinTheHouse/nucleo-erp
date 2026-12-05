@@ -3061,3 +3061,170 @@ class SuperusuarioAlmacenesUbicacionesTests(TestCase):
             self.assertEqual(resp.status_code, 200, url)
             datos = resp.json()
             self.assertEqual(datos["results"] if isinstance(datos, dict) else datos, [], url)
+
+
+class OperacionInventarioEnBloqueTests(TestCase):
+    """Entrada, salida y ajuste con las existencias en bloque: un solo bloqueo y un
+    INSERT/UPDATE para todos los renglones, con la misma cuenta renglón por renglón que
+    cuando cada uno consultaba su existencia (artículo repetido, salida sin existencia
+    en la ubicación, la de menor id si hay dos, muestra/producto/variante aparte)."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="bloque-op", razon_social="Bloque SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="BLQ", nombre="bloque-op")
+        cls.almacen = Almacen.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, codigo="BLQ-1", nombre="Bloque 1",
+        )
+        cls.u1, cls.u2, cls.u3 = (Ubicacion.objects.create(almacen=cls.almacen, pasillo=str(n)) for n in (1, 2, 3))
+        color = Color.objects.create(nombre="Rojo bloque", codigo="RBQ", codigo_hex="#FF0000")
+        cls.producto = Producto.objects.create(tipo=_tipo_producto(), empresa=cls.empresa, nombre="Playera bloque")
+        cls.variantes = [
+            ProductoVariante.objects.create(
+                producto=cls.producto, empresa=cls.empresa, color=color, sku=f"BLQ-{n:03}", precio_base="1",
+            )
+            for n in range(30)
+        ]
+        cls.v0, cls.v1 = cls.variantes[:2]
+        cls.muestra = VarianteProductoProduccion.objects.create(
+            empresa=cls.empresa, nombre="Muestra bloque", sku="BLQ-MUE-01", color=color,
+        )
+        cls.admin = Usuario.objects.create(
+            username="a@bloque-op.test", email="a@bloque-op.test", empresa=cls.empresa, is_admin_empresa=True,
+        )
+        cls.admin.sucursales.add(cls.sucursal)
+
+    def _post(self, tipo, items, status=200, **extra):
+        client = APIClient()
+        client.force_authenticate(user=self.admin)
+        resp = client.post(
+            f"{OPERACIONES_URL}{tipo}/", {"almacen": self.almacen.pk, "items": items, **extra}, format="json",
+        )
+        self.assertEqual(resp.status_code, status, resp.content)
+        return resp.json()
+
+    def _renglon(self, variante, cantidad, ubicacion=None):
+        renglon = {"producto": self.producto.pk, "producto_variante": variante.pk, "cantidad": str(cantidad)}
+        if ubicacion:
+            renglon["ubicacion"] = ubicacion.pk
+        return renglon
+
+    def _existencia(self, variante, ubicacion, cantidad):
+        return Existencia.objects.create(
+            producto=self.producto, producto_variante=variante, almacen=self.almacen, ubicacion=ubicacion,
+            cantidad=Decimal(cantidad), stock=int(cantidad),
+        )
+
+    def _cantidad(self, ex):
+        ex.refresh_from_db()
+        return ex.cantidad, ex.stock
+
+    def _detalles(self, data):
+        return MovimientoInventarioDetalle.objects.filter(
+            movimiento_inventario_id=data["movimiento_inventario_id"],
+        ).order_by("id")
+
+    def _consultas(self, tipo, items):
+        with CaptureQueriesContext(connection) as ctx:
+            self._post(tipo, items)
+        return len(ctx.captured_queries)
+
+    def test_consultas_constantes_sin_importar_los_renglones(self):
+        # Calienta cachés y da de alta el costo de los 30 artículos (el costeo agrega dos
+        # consultas fijas cuando hay artículos sin costo, sin importar cuántos).
+        self._post("entrada", [self._renglon(v, 1, self.u3) for v in self.variantes])
+        for tipo, lugar_uno, lugar_treinta in (
+            ("entrada", self.u1, self.u2),  # existencias nuevas: un INSERT
+            ("entrada", self.u1, self.u2),  # ya existen: un UPDATE
+            ("salida", self.u1, self.u2),
+            ("ajuste", self.u1, self.u2),
+        ):
+            una = self._consultas(tipo, [self._renglon(self.v0, 1, lugar_uno)])
+            treinta = self._consultas(tipo, [self._renglon(v, 1, lugar_treinta) for v in self.variantes])
+            self.assertEqual(una, treinta, tipo)
+        self.assertEqual(Existencia.objects.filter(almacen=self.almacen, ubicacion=self.u2).count(), 30)
+
+    def test_articulo_repetido_suma_sobre_la_misma_existencia(self):
+        data = self._post("entrada", [self._renglon(self.v0, 2, self.u1), self._renglon(self.v0, 3, self.u1)])
+        ex = Existencia.objects.get(almacen=self.almacen, producto_variante=self.v0, ubicacion=self.u1)
+        self.assertEqual(self._cantidad(ex), (Decimal("5"), 5))
+        self.assertEqual(
+            [(r["id"], r["cantidad"], r["stock"]) for r in data["result"]],
+            [(ex.pk, "2", 2), (ex.pk, "5.0000", 5)],
+        )
+        self.assertEqual(
+            [(d.cantidad_antes, d.cantidad_despues, d.ubicacion_destino_id) for d in self._detalles(data)],
+            [(Decimal("0"), Decimal("2"), self.u1.pk), (Decimal("2"), Decimal("5"), self.u1.pk)],
+        )
+
+    def test_entrada_actualiza_la_existente_y_crea_la_que_falta(self):
+        ex = self._existencia(self.v0, self.u1, "10")
+        antes = ex.fecha_actualizacion
+        data = self._post("entrada", [self._renglon(self.v0, 4, self.u1), self._renglon(self.v1, 6, self.u1)])
+        self.assertEqual(self._cantidad(ex), (Decimal("14"), 14))
+        self.assertGreater(ex.fecha_actualizacion, antes)
+        nueva = Existencia.objects.get(almacen=self.almacen, producto_variante=self.v1, ubicacion=self.u1)
+        self.assertEqual((nueva.cantidad, nueva.stock, nueva.producto_id), (Decimal("6"), 6, self.producto.pk))
+        self.assertIsNotNone(nueva.fecha_actualizacion)
+        self.assertEqual([r["id"] for r in data["result"]], [ex.pk, nueva.pk])
+
+    def test_dos_existencias_del_mismo_lugar_usa_la_de_menor_id(self):
+        primera = self._existencia(self.v0, self.u1, "1")
+        segunda = self._existencia(self.v0, self.u1, "1")
+        self._post("entrada", [self._renglon(self.v0, 5, self.u1)])
+        self.assertEqual((self._cantidad(primera), self._cantidad(segunda)), ((Decimal("6"), 6), (Decimal("1"), 1)))
+
+    def test_salida_sin_existencia_en_la_ubicacion_sale_de_la_de_mayor_cantidad(self):
+        en_u1 = self._existencia(self.v0, self.u1, "5")
+        en_u2 = self._existencia(self.v0, self.u2, "8")
+        # u3 no tiene: la primera sale de u2 (8 > 5); la segunda ya ve 5 y 5 y toma la de menor id.
+        data = self._post("salida", [self._renglon(self.v0, 3, self.u3), self._renglon(self.v0, 1, self.u3)])
+        self.assertEqual((self._cantidad(en_u1), self._cantidad(en_u2)), ((Decimal("4"), 4), (Decimal("5"), 5)))
+        self.assertEqual([d.ubicacion_origen_id for d in self._detalles(data)], [self.u2.pk, self.u1.pk])
+        self.assertFalse(Existencia.objects.filter(almacen=self.almacen, ubicacion=self.u3).exists())
+
+    def test_salida_sin_ninguna_existencia_o_que_deja_negativo_no_escribe_nada(self):
+        ex = self._existencia(self.v0, self.u1, "2")
+        movimientos = MovimientoInventario.objects.count()
+        self.assertEqual(
+            self._post("salida", [self._renglon(self.v0, 1, self.u1), self._renglon(self.v0, 2, self.u1)], status=400),
+            {"cantidad": "La operación deja stock negativo."},
+        )
+        self.assertEqual(
+            self._post("salida", [self._renglon(self.v0, 1, self.u1), self._renglon(self.v1, 1, self.u1)], status=400),
+            {"cantidad": "No hay existencia para realizar la salida."},
+        )
+        self.assertEqual(self._cantidad(ex), (Decimal("2"), 2))
+        self.assertEqual(MovimientoInventario.objects.count(), movimientos)
+
+    def test_ajuste_fija_la_cantidad_y_crea_la_que_falta(self):
+        ex = self._existencia(self.v0, self.u1, "7")
+        data = self._post(
+            "ajuste", [self._renglon(self.v0, 3, self.u1), self._renglon(self.v1, 4, self.u1)],
+            motivo="Conteo", motivo_clave="CONTEO",
+        )
+        self.assertEqual(self._cantidad(ex), (Decimal("3"), 3))
+        nueva = Existencia.objects.get(almacen=self.almacen, producto_variante=self.v1, ubicacion=self.u1)
+        self.assertEqual(nueva.cantidad, Decimal("4"))
+        self.assertEqual(
+            [(d.cantidad, d.cantidad_antes, d.cantidad_despues) for d in self._detalles(data)],
+            [(Decimal("3"), Decimal("7"), Decimal("3")), (Decimal("4"), Decimal("0"), Decimal("4"))],
+        )
+
+    def test_muestra_producto_y_variante_llevan_existencias_aparte(self):
+        renglones = [
+            {"variante_produccion": self.muestra.pk, "cantidad": "2"},
+            {"producto": self.producto.pk, "cantidad": "3"},
+            self._renglon(self.v0, 4),
+        ]
+        self._post("entrada", renglones)
+        self._post("entrada", renglones)
+        filas = Existencia.objects.filter(almacen=self.almacen).order_by("id")
+        self.assertEqual(
+            [(e.variante_produccion_id, e.producto_variante_id, e.producto_id, e.cantidad) for e in filas],
+            [
+                (self.muestra.pk, None, None, Decimal("4")),
+                (None, None, self.producto.pk, Decimal("6")),
+                (None, self.v0.pk, self.producto.pk, Decimal("8")),
+            ],
+        )
