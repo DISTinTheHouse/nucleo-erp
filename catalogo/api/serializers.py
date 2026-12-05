@@ -2,7 +2,7 @@ from django.db.models import F
 from rest_framework import serializers
 from catalogo.models import TipoProducto, CategoriaProducto, Color, Talla, Producto, ProductoVariante, CategoriaProductoProceso
 from catalogo.compatibilidad import normalizar_ubicacion
-from catalogo.validaciones import talla_permitida_para_producto
+from catalogo.validaciones import mensaje_variante_existente, talla_permitida_para_producto
 from finanzas.api.serializers import EmpresaResueltaEnServidorMixin
 
 # Mismo 400 para el chequeo del serializer y para la carrera que llega al
@@ -66,12 +66,37 @@ class CategoriaProductoSerializer(EmpresaValidadaEnCreateMixin, serializers.Mode
         model = CategoriaProducto
         exclude = ['activo', 'created_at', 'updated_at']
 
-class ColorSerializer(serializers.ModelSerializer):
+class ClaveProscaiUnicaMixin:
+    """``cod_proscai`` de color y talla (EC-1057): sin espacios, en mayúsculas, vacío =
+    ``null`` (sin clave) y única entre las filas del modelo, con 400 en vez del
+    ``IntegrityError`` de ``uq_color_cod_proscai``/``uq_talla_cod_proscai``."""
+
+    def validate_cod_proscai(self, value):
+        clave = (value or "").strip().upper() or None
+        if clave is None:
+            return None
+        otras = self.Meta.model.objects.filter(cod_proscai=clave)
+        if self.instance is not None:
+            otras = otras.exclude(pk=self.instance.pk)
+        duena = otras.values_list("nombre", flat=True).first()
+        if duena is not None:
+            raise serializers.ValidationError(f"La clave Proscai '{clave}' ya la tiene '{duena}'.")
+        return clave
+
+
+class ColorSerializer(ClaveProscaiUnicaMixin, serializers.ModelSerializer):
+    # Declarado: el automático pondría su propio ``UniqueValidator`` sobre el valor sin normalizar.
+    cod_proscai = serializers.CharField(
+        min_length=3, max_length=3, required=False, allow_null=True, allow_blank=True,
+    )
+
     class Meta:
         model = Color
         exclude = ['activo']
 
-class TallaSerializer(serializers.ModelSerializer):
+class TallaSerializer(ClaveProscaiUnicaMixin, serializers.ModelSerializer):
+    cod_proscai = serializers.CharField(max_length=10, required=False, allow_null=True, allow_blank=True)
+
     class Meta:
         model = Talla
         exclude = ['activo']
@@ -207,6 +232,15 @@ class ProductoVarianteSerializer(EmpresaValidadaEnCreateMixin, serializers.Model
             raise serializers.ValidationError(
                 {"talla": "Esta talla no esta permitida para la categoria de este producto."}
             )
+        # Una variante por producto, color y talla (EC-1057), como el onboarding. En
+        # update sólo si cambia alguno de los tres: editar el precio no la revisa.
+        if self.instance is None or any(c in attrs for c in ('producto', 'color', 'talla')):
+            color = attrs['color'] if 'color' in attrs else getattr(self.instance, 'color', None)
+            mensaje = mensaje_variante_existente(
+                producto, color, talla, excluir_pk=getattr(self.instance, 'pk', None),
+            )
+            if mensaje:
+                raise serializers.ValidationError({"sku": mensaje})
         return attrs
 
 

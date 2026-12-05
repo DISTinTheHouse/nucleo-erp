@@ -1281,9 +1281,13 @@ Flujo guiado para que producción dé de alta un Producto y su(s) variante(s) (S
 
 **Paso 2 — Variante (SKU)**: `POST /api/v1/catalogo/producto-variante/onboarding/`
 - Body: `{ "producto", "color", "talla", "precio_base" }`.
-- El servidor arma el SKU: `codigo_producto-codigo_color-talla.nombre` (ej. `"10000-70-CH"`).
+- El servidor arma el SKU:
+  - Producto con `codigo` (desarrollo): `codigo_producto-codigo_color-talla.nombre` (ej. `"10000-70-CH"`).
+  - Producto sin `codigo` y con `cod_proscai` (catálogo oficial, EC-1057): `cod_proscai` + `color.cod_proscai` + `talla.cod_proscai`, sin separador, igual que los SKU cargados de Proscai (ej. `"A00007MAR2XC"`, `"B00066M/RM"`). La variante guarda ese SKU también en `cod_proscai`. Si el color o la talla no tienen clave Proscai, `400` bajo `color`/`talla`.
+  - Sin `codigo` ni `cod_proscai`: `400` bajo `producto`.
 - Valida que la `talla` esté permitida para la categoría del `producto` (tabla puente `CategoriaProductoTalla`, ver abajo) — si no está permitida, `400`. Si la categoría no tiene ninguna talla configurada, **cualquier** talla se rechaza hasta que se configure.
-- Rechaza si el SKU resultante ya existe (`400`).
+- Rechaza (`400` bajo `sku`) si ya hay una variante del producto con ese color y talla (en cualquier formato de SKU) o si el SKU resultante ya existe, también cuando otra alta lo gana a la vez.
+- Las claves Proscai de color y talla (`cod_proscai` en `/catalogo/color/` y `/catalogo/talla/`) las llenó `catalogo/0040` desde los SKU oficiales; un color nuevo del catálogo oficial necesita la suya antes de su primera variante.
 - `empresa` se toma de `producto.empresa` (no del usuario que hace la petición).
 - `producto` debe pertenecer a la empresa del usuario (`400` si no, salvo superusuario).
 

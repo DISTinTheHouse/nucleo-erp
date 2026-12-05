@@ -12,7 +12,7 @@ from rest_framework.permissions import SAFE_METHODS, BasePermission, IsAuthentic
 from rest_framework.response import Response
 from catalogo.codigos import siguiente_codigo_producto
 from catalogo.tallas import talla_sort_key
-from catalogo.validaciones import talla_permitida_para_producto
+from catalogo.validaciones import mensaje_variante_existente, talla_permitida_para_producto
 from catalogo.models import TipoProducto, CategoriaProducto, Color, Talla, Producto, ProductoVariante, CategoriaProductoProceso, VarianteProductoProduccion
 from catalogo.api.serializers import ANOTACIONES_PRODUCTO, ANOTACIONES_UNIDAD, REGLA_DUPLICADA, CategoriaProductoProcesoSerializer, TipoProductoSerializer, CategoriaProductoSerializer, ColorSerializer, TallaSerializer, ProductoSerializer, ProductoOnboardingSerializer, ProductoSelectorSerializer,ProductoVarianteSerializer, ProductoVarianteOnboardingSerializer, ProductoVarianteSelectorSerializer
 from nucleo.kpis import error_de_parametro, vacio
@@ -728,8 +728,9 @@ class ProductoVarianteViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['post'])
     def onboarding(self, request):
-        # Alta simplificada de variante: producto + color + talla + precio.
-        # El SKU se calcula en el server: codigo_producto-codigo_color-talla.nombre.
+        # Alta simplificada de variante: producto + color + talla + precio. El SKU se
+        # calcula en el server (``_sku_onboarding``): formato de desarrollo
+        # ``codigo-color-talla`` o, sin ``codigo``, el oficial de Proscai (EC-1057).
         user = request.user
         empresa = getattr(user, "empresa", None)
 
@@ -745,8 +746,11 @@ class ProductoVarianteViewSet(viewsets.ModelViewSet):
         if (empresa is None or producto.empresa_id != empresa.pk):
             raise ValidationError({"producto": "No pertenece a tu empresa."})
 
-        if not producto.codigo:
-            raise ValidationError({"producto": "El producto no tiene codigo asignado; no se puede generar el SKU."})
+        cod_proscai = (producto.cod_proscai or "").strip().upper()
+        if not producto.codigo and not cod_proscai:
+            raise ValidationError({"producto": (
+                "El producto no tiene codigo ni cod_proscai; no se puede generar el SKU."
+            )})
 
         # Solo Producto Terminado exige talla -- materia prima, compras, etc. no.
         es_producto_terminado = producto.tipo is not None and producto.tipo.codigo == CODIGO_PRODUCTO_TERMINADO
@@ -756,14 +760,62 @@ class ProductoVarianteViewSet(viewsets.ModelViewSet):
         if talla is not None and not talla_permitida_para_producto(producto, talla):
             raise ValidationError({"talla": "Esta talla no esta permitida para la categoria de este producto."})
 
-        partes_sku = [producto.codigo, color.codigo] + ([talla.nombre] if talla else [])
-        sku = "-".join(partes_sku).strip().upper()
+        sku = self._sku_onboarding(producto, cod_proscai, color, talla)
         if len(sku) > 50:
             raise ValidationError({"sku": "El SKU generado excede el largo maximo permitido."})
-        if ProductoVariante.objects.filter(empresa=producto.empresa, sku=sku).exists():
+        # Una variante por producto, color y talla: el SKU oficial no usa
+        # ``color.codigo``, así que sólo revisar el SKU no detecta la combinación.
+        mensaje = mensaje_variante_existente(producto, color, talla)
+        if mensaje:
+            raise ValidationError({"sku": mensaje})
+        # ``empresa`` es la del producto (guarda de arriba); usarla ahorra leer ``producto.empresa``.
+        if ProductoVariante.objects.filter(empresa=empresa, sku=sku).exists():
             raise ValidationError({"sku": f"El SKU '{sku}' ya existe."})
 
-        variante = serializer.save(sku=sku, empresa=producto.empresa, talla=talla)
+        extra = {} if producto.codigo else {"cod_proscai": sku}
+        try:
+            # Savepoint: si otra alta ganó el mismo SKU entre el ``exists`` y el
+            # INSERT, se responde el mismo 400 en vez de un 500 (como #782).
+            with transaction.atomic():
+                variante = serializer.save(sku=sku, empresa=empresa, talla=talla, **extra)
+        except IntegrityError as error:
+            if not self._choca_el_sku(error, empresa, sku):
+                raise
+            raise ValidationError({"sku": f"El SKU '{sku}' ya existe."})
         return Response(ProductoVarianteSerializer(variante).data, status=201)
+
+    @staticmethod
+    def _choca_el_sku(error, empresa, sku):
+        """¿El ``IntegrityError`` del alta es ``uq_variante_empresa_sku``? En PostgreSQL lo
+        dice ``diag.constraint_name`` de psycopg; sin él (otro motor), se vuelve a buscar
+        el SKU, ya fuera del savepoint revertido. Cualquier otro error se propaga."""
+        nombre = getattr(getattr(error.__cause__, "diag", None), "constraint_name", None)
+        if nombre is not None:
+            return nombre == "uq_variante_empresa_sku"
+        return ProductoVariante.objects.filter(empresa=empresa, sku=sku).exists()
+
+    @staticmethod
+    def _sku_onboarding(producto, cod_proscai, color, talla):
+        """Con ``codigo``: formato de desarrollo ``CODIGO-COLOR[-TALLA]``, sin cambios.
+
+        Sin ``codigo`` (catálogo oficial, EC-1057): ``cod_proscai`` + clave Proscai del
+        color + clave Proscai de la talla, sin separador, igual que los SKU cargados
+        (``A00007MARM``, ``B00066M/R2XC``). Sin clave, 400: no se inventan códigos."""
+        if producto.codigo:
+            partes_sku = [producto.codigo, color.codigo] + ([talla.nombre] if talla else [])
+            return "-".join(partes_sku).strip().upper()
+        clave_color = (color.cod_proscai or "").strip().upper()
+        if not clave_color:
+            raise ValidationError({"color": (
+                f"El color '{color.nombre}' no tiene clave Proscai; no se puede generar el SKU oficial."
+            )})
+        clave_talla = ""
+        if talla is not None:
+            clave_talla = (talla.cod_proscai or "").strip().upper()
+            if not clave_talla:
+                raise ValidationError({"talla": (
+                    f"La talla '{talla.nombre}' no tiene clave Proscai; no se puede generar el SKU oficial."
+                )})
+        return f"{cod_proscai}{clave_color}{clave_talla}"
 
 
