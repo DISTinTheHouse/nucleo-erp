@@ -9209,3 +9209,26 @@ class PackingEstadoPorEnvioTests(DespachoPaqueteriaOtraYGuiasPorCajaTests):
         self.assertEqual(fila["despachos"][0]["guias"], [
             {"caja": self.caja1.pk, "caja_numero": 1, "guia": "G-A"},
             {"caja": self.caja2.pk, "caja_numero": 2, "guia": "G-B"}])
+
+
+class EtiquetasRfidIdNoNumericoTests(TestCase):
+    """#1662: ``etiquetas-rfid/onboarding|preview/?variante=undefined`` respondía 500."""
+
+    @classmethod
+    def setUpTestData(cls):
+        from nucleo.models import Empresa
+        from usuarios.models import Usuario
+
+        empresa = Empresa.objects.create(codigo="r1662", razon_social="R1662 SA")
+        cls.usuario = Usuario.objects.create(
+            username="r1662@acme.test", email="r1662@acme.test", empresa=empresa, is_admin_empresa=True,
+        )
+
+    def test_ids_no_numericos_dan_400_con_la_llave(self):
+        api = _api_de(self.usuario)
+        for accion in ("onboarding", "preview"):
+            for llave in ("variante", "variante_id", "producto", "producto_id"):
+                with self.subTest(accion=accion, llave=llave):
+                    resp = api.get(f"/api/v1/wms/etiquetas-rfid/{accion}/?{llave}=undefined")
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(resp.json(), {llave: ["Debe ser un id numérico mayor a 0."]})

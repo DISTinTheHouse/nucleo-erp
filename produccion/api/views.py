@@ -505,14 +505,9 @@ class ListaMaterialBomViewSet(viewsets.ModelViewSet):
             'materia_prima_detalle__unidad',
         )
 
-        producto_variante_id = self.request.query_params.get('producto_variante_id')
-
+        # Misma forma que el resto de los filtros: ``{"producto_variante_id": ["..."]}`` (#1627).
+        producto_variante_id = entero_param(self.request, 'producto_variante_id', positivo=True)
         if producto_variante_id is not None:
-            try:
-                producto_variante_id = int(producto_variante_id)
-            except ValueError:
-                raise ValidationError({"producto_variante_id": "Must be an integer."})
-
             queryset = queryset.filter(producto_variante_id=producto_variante_id)
 
         return queryset
@@ -826,7 +821,9 @@ class OrdenProduccionViewSet(viewsets.ModelViewSet):
         return self._crear_op_desde_request(request)
     
     def get_op_detalle(self, request):
-        op_id = request.query_params.get('op_id', None)
+        # ``?op_id=undefined`` (o cualquier no numérico) llegaba al ``filter(pk=...)``
+        # del servicio y respondía 500 (#1662): 400 ``{"op_id": [...]}`` como los demás filtros.
+        op_id = entero_param(request, 'op_id', positivo=True)
         if op_id is None:
             return Response({'msg': 'No se proporcionó orden de producción'}, status=status.HTTP_400_BAD_REQUEST)
         # Aislamiento multi-tenant: esta acción es ``detail=False`` y NO pasa por
