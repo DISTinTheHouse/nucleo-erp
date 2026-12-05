@@ -160,3 +160,75 @@ class UltimaCompraVentaRealTests(ChatUltimaCompraMixin, ImportesPedidoFixture, T
 
         Pedido.objects.filter(empresa=self.empresa).update(estatus=Pedido.ESTATUS_BORRADOR)
         self.assertIsNone(self._ultima())
+
+
+class GmailMensajesEnParaleloTests(TestCase):
+    """#1658: ``gmail/messages/`` pide los detalles en paralelo (acotado), en el orden
+    de la lista de Gmail y con el mismo payload; un detalle que falla deja solo su ``id``."""
+
+    URL = "/api/v1/ai/google/gmail/messages/"
+
+    def setUp(self):
+        from rest_framework.test import APIClient
+
+        from ia.models import CloudIntegration
+        from usuarios.models import Usuario
+
+        user = Usuario.objects.create(username="gmail-1658", email="gmail-1658@test.local")
+        CloudIntegration.objects.create(
+            user=user, provider=CloudIntegration.PROVIDER_GOOGLE_DRIVE, access_token="tok",
+            metadata={"scope": "https://www.googleapis.com/auth/gmail.readonly"},
+        )
+        self.api = APIClient()
+        self.api.force_authenticate(user=user)
+
+    @staticmethod
+    def _gmail(ids, barrera=None, fallan=()):
+        import urllib.error
+
+        def http_json(url, **kwargs):
+            if "/messages?" in url:
+                mensajes = [{"id": i} for i in ids] + [{"threadId": "sin-id"}]
+                return {"messages": mensajes, "nextPageToken": "sig", "resultSizeEstimate": 99}
+            msg_id = url.split("/messages/")[1].split("?")[0]
+            if barrera:
+                barrera.wait(timeout=5)
+            if msg_id in fallan:
+                raise urllib.error.URLError("caído")
+            return {"id": msg_id, "threadId": f"t-{msg_id}", "snippet": f"hola {msg_id}", "payload": {"headers": [
+                {"name": "Subject", "value": f"Asunto {msg_id}"},
+                {"name": "From", "value": f'"Ana {msg_id}" <ana-{msg_id}@x.mx>'},
+                {"name": "To", "value": "yo@x.mx"},
+                {"name": "Date", "value": "Fri, 4 Dec 2026"},
+            ]}}
+
+        return http_json
+
+    def _get(self, http_json):
+        with patch("ia.api.views._http_json", side_effect=http_json), \
+                patch("ia.api.views._google_drive_refresh_token", return_value="tok"):
+            resp = self.api.get(self.URL)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    def test_mismo_payload_en_el_orden_de_gmail(self):
+        ids = [f"m{i}" for i in range(12)]
+        data = self._get(self._gmail(ids, fallan={"m5"}))
+        self.assertEqual([m["id"] for m in data["messages"]], ids)
+        self.assertEqual(data["messages"][5], {"id": "m5"})
+        self.assertEqual(data["messages"][0], {
+            "id": "m0", "threadId": "t-m0", "snippet": "hola m0", "subject": "Asunto m0", "from": "Ana m0",
+            "from_full": '"Ana m0" <ana-m0@x.mx>', "to": "yo@x.mx", "date": "Fri, 4 Dec 2026",
+        })
+        self.assertEqual((data["ok"], data["nextPageToken"], data["resultSizeEstimate"]), (True, "sig", 99))
+
+    def test_los_detalles_van_al_mismo_tiempo(self):
+        import threading
+
+        # Si fueran uno tras otro, el primero esperaría a los demás hasta el timeout.
+        data = self._get(self._gmail(["a", "b", "c"], barrera=threading.Barrier(3)))
+        self.assertEqual([m.get("subject") for m in data["messages"]], ["Asunto a", "Asunto b", "Asunto c"])
+
+    def test_sin_mensajes(self):
+        data = self._get(self._gmail([]))
+        self.assertEqual(data["messages"], [])
