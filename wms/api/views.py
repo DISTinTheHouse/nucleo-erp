@@ -70,6 +70,7 @@ from nucleo.selectores import PaginacionSelector, q_param
 from wms.api.lectores_rfid import lectores_visibles
 from wms.api import despachos_listado, etiquetas_rfid_listado, packings_listado, pickings_listado, selectores
 from wms.scope import documentos_wms_visibles
+from wms.services.picking_pipeline.context import parse_pk_estricto
 from wms.services import cancelacion_service
 from wms.services.despacho_service import DespachoService
 from wms.services.rfid_scan_service import (
@@ -97,6 +98,17 @@ class _ReleerAltaMixin:
 
     def _releer(self, documento):
         return self.get_queryset().get(pk=documento.pk)
+
+
+def _ids_etiqueta(request):
+    """``(variante, producto)`` de ``etiquetas-rfid/onboarding|preview/`` (o sus alias
+    ``*_id``). Un valor no numérico (``undefined``) respondía 500 (#1662): 400 con
+    la llave que se mandó."""
+    ids = []
+    for nombre in ("variante", "producto"):
+        campo = nombre if request.query_params.get(nombre) else f"{nombre}_id"
+        ids.append(parse_pk_estricto(request.query_params.get(campo), campo))
+    return tuple(ids)
 
 
 def _vista_detalle(request):
@@ -1061,8 +1073,7 @@ class EtiquetaRFIDViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, Gene
             # inválida responde 400 con su motivo, como el POST (EC-989).
             cantidad = self._cantidad_query(request)
             q = q_param(request)
-            variante_id = request.query_params.get("variante") or request.query_params.get("variante_id")
-            producto_id = request.query_params.get("producto") or request.query_params.get("producto_id")
+            variante_id, producto_id = _ids_etiqueta(request)
             rfid_mode_raw = request.query_params.get("rfid_mode", "true")
             rfid_mode = str(rfid_mode_raw).lower() not in {"0", "false", "no", "off"}
 
@@ -1135,12 +1146,7 @@ class EtiquetaRFIDViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, Gene
     )
     def preview(self, request):
         cantidad = self._cantidad_query(request)
-        variante_id = request.query_params.get("variante") or request.query_params.get(
-            "variante_id"
-        )
-        producto_id = request.query_params.get("producto") or request.query_params.get(
-            "producto_id"
-        )
+        variante_id, producto_id = _ids_etiqueta(request)
         rfid_mode_raw = request.query_params.get("rfid_mode", "true")
         rfid_mode = str(rfid_mode_raw).lower() not in {"0", "false", "no", "off"}
 

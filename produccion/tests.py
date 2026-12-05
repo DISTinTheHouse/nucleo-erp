@@ -11178,3 +11178,37 @@ class VelocidadSinPerderInformacionProduccionEC1025Tests(_OpRealEC880Base):
         resp, sql = self._get_con_sql(self.client, f"pedidos-especiales/{pedido.pk}/")
         self.assertEqual([q for q in sql if '"tallas_total"' in q or '"tallas_con_sku"' in q], [])
         self.assertEqual(resp.json()["id"], pedido.pk)
+
+
+class IdNoNumericoEnQueryTests(TestCase):
+    """#1662: ``?op_id=undefined`` respondía 500 (llegaba crudo al ``filter(pk=...)``).
+    Ahora 400 ``{"op_id": [...]}``, igual que ``lista-material/?producto_variante_id=``."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="i1662", razon_social="I1662 SA")
+        cls.usuario = Usuario.objects.create(
+            username="i1662@acme.test", email="i1662@acme.test", empresa=cls.empresa, is_admin_empresa=True,
+        )
+
+    def _get(self, url):
+        client = APIClient()
+        client.force_authenticate(user=self.usuario)
+        return client.get(url)
+
+    def test_ids_no_numericos_dan_400_con_la_llave(self):
+        casos = {
+            "/api/v1/produccion/orden-produccion/onboarding/?op_id=undefined": "op_id",
+            "/api/v1/produccion/orden-produccion/onboarding/?op_id=0": "op_id",
+            "/api/v1/produccion/lista-material/?producto_variante_id=undefined": "producto_variante_id",
+        }
+        for url, llave in casos.items():
+            with self.subTest(url=url):
+                resp = self._get(url)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(list(resp.json()), [llave])
+                self.assertIsInstance(resp.json()[llave], list)
+
+    def test_sin_op_id_sigue_igual(self):
+        resp = self._get("/api/v1/produccion/orden-produccion/onboarding/")
+        self.assertEqual((resp.status_code, resp.json()), (400, {"msg": "No se proporcionó orden de producción"}))
