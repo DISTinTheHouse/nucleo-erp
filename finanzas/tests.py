@@ -3343,6 +3343,94 @@ class FacturaProveedorMontosDerivadosTests(FinanzasBase):
         )
 
 
+class FacturaProveedorRecepcionFacturableTests(FinanzasBase):
+    """#1659: no se registra factura de proveedor sobre una recepción cancelada ni sobre
+    una que Calidad ya revisó sin aprobar nada (RC-00079: todo rechazado, factura 201).
+    Mientras la recepción está en Calidad se puede, como hasta ahora."""
+
+    def setUp(self):
+        (
+            self.proveedor, self.producto, self.oc, self.oc_detalle, self.recepcion, self.recepcion_detalle,
+            self.factura,
+        ) = self._crear_oc_recepcion_y_factura_proveedor(self.a["empresa"], self.a["sucursal"], self.a["usuario"])
+        self.client_api = self._client(self.a["usuario"])
+
+    def _post(self):
+        return self.client_api.post(FACTURAS_PROVEEDOR_URL, {
+            "sucursal": self.a["sucursal"].pk, "proveedor": self.proveedor.pk, "oc": self.oc.pk,
+            "recepcion": self.recepcion.pk, "moneda": self.moneda.pk,
+            "factura_proveedor_detalles": [{
+                "oc_detalle": self.oc_detalle.pk, "recepcion_detalle": self.recepcion_detalle.pk,
+                "producto": self.producto.pk, "cantidad": "2.00", "precio_unitario": "100.00",
+                "impuesto": "0", "descuento": "0",
+            }],
+        }, format="json")
+
+    def _estatus(self, estatus):
+        Recepcion.objects.filter(pk=self.recepcion.pk).update(estatus=estatus)
+
+    def _inspeccion(self, rechazada, estado="rechazada"):
+        from compras.models import CalidadInspeccion, CalidadInspeccionDetalle
+        from hr.models import Empleado, Puesto
+        from nucleo.models import Departamento
+
+        empresa, sucursal = self.a["empresa"], self.a["sucursal"]
+        inspector = Empleado.objects.create(
+            empresa=empresa, sucursal=sucursal,
+            departamento=Departamento.objects.create(empresa=empresa, sucursal=sucursal, codigo="CAL", nombre="Calidad"),
+            puesto=Puesto.objects.create(empresa=empresa, nombre="Inspector"),
+            numero_empleado="EMP-1659", nombre="Ana", apellido_paterno="Lopez", fecha_ingreso=timezone.localdate(),
+        )
+        inspeccion = CalidadInspeccion.objects.create(
+            recepcion=self.recepcion, inspector=inspector, fecha=timezone.localdate(), estado=estado,
+        )
+        recibida = self.recepcion_detalle.cantidad_recibida
+        CalidadInspeccionDetalle.objects.create(
+            calidad_inspeccion=inspeccion, recepcion_detalle=self.recepcion_detalle, cantidad_inspeccionada=recibida,
+            cantidad_aprobada=recibida - rechazada, cantidad_rechazada=rechazada, resultado="rechazo",
+        )
+        return inspeccion
+
+    def test_calidad_rechazo_todo_responde_400_en_recepcion(self):
+        self._inspeccion(rechazada=self.recepcion_detalle.cantidad_recibida)
+        self._estatus(Recepcion.EstatusRecepcion.CERRADA)
+        antes = FacturaProveedor.objects.count()
+        resp = self._post()
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"recepcion": [
+            "Calidad no aprobó ninguna pieza de esta recepción; no hay nada por facturar."]})
+        self.assertEqual(FacturaProveedor.objects.count(), antes)
+
+    def test_recepcion_cancelada_responde_400(self):
+        self._estatus(Recepcion.EstatusRecepcion.CANCELADA)
+        resp = self._post()
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"recepcion": ["La recepción está cancelada; no se puede facturar."]})
+
+    def test_con_algo_aprobado_se_registra(self):
+        self._inspeccion(rechazada=self.recepcion_detalle.cantidad_recibida - 1)
+        self._estatus(Recepcion.EstatusRecepcion.CERRADA)
+        self.assertEqual(self._post().status_code, 201)
+
+    def test_en_calidad_se_registra_como_hasta_ahora(self):
+        for estatus in (Recepcion.EstatusRecepcion.BORRADOR, Recepcion.EstatusRecepcion.EN_CALIDAD):
+            with self.subTest(estatus=estatus):
+                self._estatus(estatus)
+                self.assertEqual(self._post().status_code, 201)
+
+    def test_una_inspeccion_anulada_no_cuenta_como_rechazo(self):
+        self._inspeccion(rechazada=self.recepcion_detalle.cantidad_recibida, estado="anulada")
+        self._estatus(Recepcion.EstatusRecepcion.CERRADA)
+        self.assertEqual(self._post().status_code, 201)
+
+    def test_editar_una_factura_ya_registrada_no_revalida_su_recepcion(self):
+        self._inspeccion(rechazada=self.recepcion_detalle.cantidad_recibida)
+        self._estatus(Recepcion.EstatusRecepcion.CERRADA)
+        url = f"{FACTURAS_PROVEEDOR_URL}{self.factura.pk}/"
+        resp = self.client_api.patch(url, {"recepcion": self.recepcion.pk, "folio": "F-EDIT"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+
+
 class AccountsPayableOriginationAndGuardsTests(FinanzasBase):
     """EC-133: la CxP nace del registro de la factura de proveedor, el alta
     manual ya no la descuadra, y con pagos aplicados no se edita ni se borra."""
