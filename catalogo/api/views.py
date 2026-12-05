@@ -472,7 +472,7 @@ class ProductoViewSet(viewsets.ModelViewSet):
         50 por defecto, tope 500). Mismo alcance, filtros (``tipo_id``,
         ``categoria_producto``, ``linea``, ``es_compras``; no los de precio ni
         ``con_cod_proscai``) y ``?ordering=`` que el listado; ``q`` busca además en
-        ``descripcion``. Publica ``id, nombre, codigo, descripcion, activo, unidad_id,
+        ``descripcion``. Publica ``id, nombre, codigo, cod_proscai, descripcion, activo, unidad_id,
         unidad_nombre, unidad_abreviatura, tipo, categoria_producto``.
 
         Sólo productos activos, salvo con ``?ids=1,2``: entonces regresa esos, activos o

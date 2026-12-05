@@ -165,7 +165,9 @@ class ProductoSerializer(EmpresaResueltaEnServidorMixin, serializers.ModelSerial
 class ProductoSelectorSerializer(serializers.ModelSerializer):
     """Fila de ``producto/selector/`` (EC-886): lo que leen los selectores. ``tipo`` y
     ``categoria_producto`` son ids, como en ``ProductoSerializer``; ``unidad_*`` con
-    la misma forma (``ANOTACIONES_UNIDAD``)."""
+    la misma forma (``ANOTACIONES_UNIDAD``). ``cod_proscai`` (EC-1055) tal cual la
+    columna: ``""`` sin código, nunca ``null``; el catálogo oficial no trae ``codigo``
+    y sin él los homónimos no se distinguen."""
     unidad_id = serializers.IntegerField(source='unidad_medida_id', read_only=True, allow_null=True)
     unidad_nombre = serializers.CharField(read_only=True, allow_null=True, default=None)
     unidad_abreviatura = serializers.CharField(read_only=True, allow_null=True, default=None)
@@ -173,8 +175,8 @@ class ProductoSelectorSerializer(serializers.ModelSerializer):
     class Meta:
         model = Producto
         fields = [
-            'id', 'nombre', 'codigo', 'descripcion', 'activo', 'unidad_id', 'unidad_nombre',
-            'unidad_abreviatura', 'tipo', 'categoria_producto',
+            'id', 'nombre', 'codigo', 'cod_proscai', 'descripcion', 'activo', 'unidad_id',
+            'unidad_nombre', 'unidad_abreviatura', 'tipo', 'categoria_producto',
         ]
         read_only_fields = fields
 
