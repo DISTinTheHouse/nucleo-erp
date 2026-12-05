@@ -34,15 +34,18 @@ from drf_spectacular.utils import extend_schema_field
 from nucleo.listados import nombre_para_mostrar_usuario
 
 
-@extend_schema_field({"type": "string", "nullable": True})
+@extend_schema_field({"type": "string"})
 class _NombreRelacionado(serializers.Field):
     """Nombre de solo lectura de la relación ``source`` (EC-1036), para que el front
     no cruce catálogos. Una FK nula responde ``null``: DRF no llama a
     ``to_representation`` con ``None``. Lee la fila de ``select_related``; cada
-    viewset ya trae esas relaciones, así que no agrega consultas."""
+    viewset ya trae esas relaciones, así que no agrega consultas.
 
-    def __init__(self, source, **kwargs):
-        super().__init__(source=source, read_only=True, allow_null=True, **kwargs)
+    ``allow_null`` es el ``null`` de la FK: el OpenAPI marca ``nullable`` sólo los
+    nombres de FKs opcionales."""
+
+    def __init__(self, source, *, allow_null, **kwargs):
+        super().__init__(source=source, read_only=True, allow_null=allow_null, **kwargs)
 
 
 class NombreEmpleadoField(_NombreRelacionado):
@@ -151,7 +154,7 @@ class EmpresaScopedSerializerMixin:
 
 class PuestoSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerializer):
     # Nombres de solo lectura (EC-1036).
-    area_nombre = NombreField(source='area')
+    area_nombre = NombreField(source='area', allow_null=True)
     class Meta:
         model = Puesto
         fields = '__all__'
@@ -168,10 +171,10 @@ class PuestoSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerializer
 
 class EmpleadoSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerializer):
     # Nombres de solo lectura (EC-1036).
-    puesto_nombre = NombreField(source='puesto')
-    departamento_nombre = NombreField(source='departamento')
-    sucursal_nombre = NombreField(source='sucursal')
-    turno_nombre = NombreField(source='turno')
+    puesto_nombre = NombreField(source='puesto', allow_null=False)
+    departamento_nombre = NombreField(source='departamento', allow_null=False)
+    sucursal_nombre = NombreField(source='sucursal', allow_null=False)
+    turno_nombre = NombreField(source='turno', allow_null=True)
     class Meta:
         model = Empleado
         fields = '__all__'
@@ -203,8 +206,8 @@ class EmpleadoSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerializ
 
 class AreaSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerializer):
     # Nombres de solo lectura (EC-1036).
-    departamento_nombre = NombreField(source='departamento')
-    responsable_nombre = NombreEmpleadoField(source='responsable')
+    departamento_nombre = NombreField(source='departamento', allow_null=False)
+    responsable_nombre = NombreEmpleadoField(source='responsable', allow_null=True)
     class Meta:
         model = Area
         fields = '__all__'
@@ -215,8 +218,8 @@ class AreaSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerializer):
 
 class ContratoSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerializer):
     # Nombres de solo lectura (EC-1036).
-    empleado_nombre = NombreEmpleadoField(source='empleado')
-    creado_por_nombre = NombreUsuarioField(source='creado_por')
+    empleado_nombre = NombreEmpleadoField(source='empleado', allow_null=False)
+    creado_por_nombre = NombreUsuarioField(source='creado_por', allow_null=True)
     class Meta:
         model = Contrato
         fields = '__all__'
@@ -334,7 +337,7 @@ class TurnoSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerializer)
 
 class CalendarioSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerializer):
     # Nombres de solo lectura (EC-1036).
-    turno_nombre = NombreField(source='turno')
+    turno_nombre = NombreField(source='turno', allow_null=False)
     class Meta:
         model = Calendario
         fields = '__all__'
@@ -351,11 +354,11 @@ class CalendarioSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerial
 
 class AsistenciaSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerializer):
     # Nombres de solo lectura (EC-1036).
-    empleado_nombre = NombreEmpleadoField(source='empleado')
+    empleado_nombre = NombreEmpleadoField(source='empleado', allow_null=False)
     empleado_numero = serializers.CharField(source='empleado.numero_empleado', read_only=True)
     empleado_activo = serializers.BooleanField(source='empleado.activo', read_only=True)
-    turno_nombre = NombreField(source='turno')
-    autorizado_por_nombre = NombreUsuarioField(source='autorizado_por')
+    turno_nombre = NombreField(source='turno', allow_null=False)
+    autorizado_por_nombre = NombreUsuarioField(source='autorizado_por', allow_null=True)
     class Meta:
         model = Asistencia
         fields = '__all__'
@@ -445,7 +448,7 @@ class AsistenciaSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerial
 
 class ControlHorasSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerializer):
     # Nombres de solo lectura (EC-1036).
-    empleado_nombre = NombreEmpleadoField(source='empleado')
+    empleado_nombre = NombreEmpleadoField(source='empleado', allow_null=False)
     class Meta:
         model = ControlHoras
         fields = '__all__'
@@ -478,11 +481,11 @@ class ControlHorasSerializer(EmpresaScopedSerializerMixin, serializers.ModelSeri
 
 class VacacionesSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerializer):
     # Nombres de solo lectura (EC-1036).
-    empleado_nombre = NombreEmpleadoField(source='empleado')
+    empleado_nombre = NombreEmpleadoField(source='empleado', allow_null=False)
     empleado_activo = serializers.BooleanField(source='empleado.activo', read_only=True)
-    solicitado_por_nombre = NombreUsuarioField(source='solicitado_por')
-    autorizado_por_nombre = NombreUsuarioField(source='autorizado_por')
-    rechazado_por_nombre = NombreUsuarioField(source='rechazado_por')
+    solicitado_por_nombre = NombreUsuarioField(source='solicitado_por', allow_null=True)
+    autorizado_por_nombre = NombreUsuarioField(source='autorizado_por', allow_null=True)
+    rechazado_por_nombre = NombreUsuarioField(source='rechazado_por', allow_null=True)
     class Meta:
         model = Vacaciones
         fields = '__all__'
@@ -500,11 +503,11 @@ class VacacionesSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerial
 
 class PermisoAusenciaSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerializer):
     # Nombres de solo lectura (EC-1036).
-    empleado_nombre = NombreEmpleadoField(source='empleado')
+    empleado_nombre = NombreEmpleadoField(source='empleado', allow_null=False)
     empleado_activo = serializers.BooleanField(source='empleado.activo', read_only=True)
-    solicitado_por_nombre = NombreUsuarioField(source='solicitado_por')
-    autorizado_por_nombre = NombreUsuarioField(source='autorizado_por')
-    rechazado_por_nombre = NombreUsuarioField(source='rechazado_por')
+    solicitado_por_nombre = NombreUsuarioField(source='solicitado_por', allow_null=True)
+    autorizado_por_nombre = NombreUsuarioField(source='autorizado_por', allow_null=True)
+    rechazado_por_nombre = NombreUsuarioField(source='rechazado_por', allow_null=True)
     class Meta:
         model = PermisoAusencia
         fields = '__all__'
@@ -522,8 +525,8 @@ class PermisoAusenciaSerializer(EmpresaScopedSerializerMixin, serializers.ModelS
 
 class IncidenciaSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerializer):
     # Nombres de solo lectura (EC-1036).
-    empleado_nombre = NombreEmpleadoField(source='empleado')
-    reportado_por_nombre = NombreUsuarioField(source='reportado_por')
+    empleado_nombre = NombreEmpleadoField(source='empleado', allow_null=False)
+    reportado_por_nombre = NombreUsuarioField(source='reportado_por', allow_null=True)
     class Meta:
         model = Incidencia
         fields = '__all__'
@@ -532,8 +535,8 @@ class IncidenciaSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerial
 
 class EvaluacionSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerializer):
     # Nombres de solo lectura (EC-1036).
-    empleado_nombre = NombreEmpleadoField(source='empleado')
-    evaluador_nombre = NombreEmpleadoField(source='evaluador')
+    empleado_nombre = NombreEmpleadoField(source='empleado', allow_null=False)
+    evaluador_nombre = NombreEmpleadoField(source='evaluador', allow_null=True)
     empleado_activo = serializers.BooleanField(source='empleado.activo', read_only=True)
     class Meta:
         model = Evaluacion
@@ -545,7 +548,7 @@ class EvaluacionSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerial
 
 class CapacitacionSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerializer):
     # Nombres de solo lectura (EC-1036).
-    empleado_nombre = NombreEmpleadoField(source='empleado')
+    empleado_nombre = NombreEmpleadoField(source='empleado', allow_null=False)
     empleado_activo = serializers.BooleanField(source='empleado.activo', read_only=True)
     class Meta:
         model = Capacitacion
@@ -571,10 +574,10 @@ class NominaDetalleSerializer(EmpresaScopedSerializerMixin, serializers.ModelSer
 class NominaSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerializer):
     detalles = NominaDetalleSerializer(many=True, required=False)
     # Nombres de solo lectura (EC-1036).
-    empleado_nombre = NombreEmpleadoField(source='empleado')
+    empleado_nombre = NombreEmpleadoField(source='empleado', allow_null=False)
     empleado_activo = serializers.BooleanField(source='empleado.activo', read_only=True)
-    sucursal_nombre = NombreField(source='sucursal')
-    creado_por_nombre = NombreUsuarioField(source='creado_por')
+    sucursal_nombre = NombreField(source='sucursal', allow_null=False)
+    creado_por_nombre = NombreUsuarioField(source='creado_por', allow_null=True)
 
     class Meta:
         model = Nomina
@@ -754,10 +757,10 @@ class NominaSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerializer
 
 class ProductividadSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerializer):
     # Nombres de solo lectura (EC-1036).
-    empleado_nombre = NombreEmpleadoField(source='empleado')
+    empleado_nombre = NombreEmpleadoField(source='empleado', allow_null=False)
     empleado_activo = serializers.BooleanField(source='empleado.activo', read_only=True)
-    departamento_nombre = NombreField(source='departamento')
-    creado_por_nombre = NombreUsuarioField(source='creado_por')
+    departamento_nombre = NombreField(source='departamento', allow_null=False)
+    creado_por_nombre = NombreUsuarioField(source='creado_por', allow_null=True)
     class Meta:
         model = Productividad
         fields = '__all__'
@@ -811,7 +814,7 @@ class PuestoSelectorSerializer(serializers.ModelSerializer):
     """Fila de ``puestos/selector/`` (EC-1036): sin ``descripcion`` ni ``salario_base``
     (el salario se lee del detalle ``puestos/{id}/``)."""
 
-    area_nombre = NombreField(source='area')
+    area_nombre = NombreField(source='area', allow_null=True)
 
     class Meta:
         model = Puesto

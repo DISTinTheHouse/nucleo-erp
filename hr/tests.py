@@ -15,6 +15,8 @@ from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.test import TestCase
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
+from drf_spectacular.generators import SchemaGenerator
+from rest_framework.serializers import ModelSerializer
 from rest_framework.test import APIClient
 
 from hr.api.serializers import AsistenciaSerializer, ContratoSerializer, NominaSerializer
@@ -2566,3 +2568,40 @@ class ChecadorConsultasTests(AsistenciaBase):
         )
         fila = self._checar(SALIDA_URL, "2026-09-28 17:30:00", 6)
         self.assertEqual(fila["autorizado_por_nombre"], "rh@acme.test")
+
+
+class NombresNullableTests(TestCase):
+    """``*_nombre`` (EC-1036): ``allow_null`` es el ``null`` de su FK y el OpenAPI
+    marca ``nullable`` sólo los de FKs opcionales."""
+
+    def test_allow_null_coincide_con_la_fk(self):
+        from hr.api import serializers as hr_serializers
+
+        revisados = 0
+        for clase in vars(hr_serializers).values():
+            if not (isinstance(clase, type) and issubclass(clase, ModelSerializer) and clase.__module__ == hr_serializers.__name__):
+                continue
+            modelo = clase.Meta.model
+            for nombre, campo in clase().fields.items():
+                if isinstance(campo, hr_serializers._NombreRelacionado):
+                    with self.subTest(serializer=clase.__name__, campo=nombre):
+                        self.assertEqual(campo.allow_null, modelo._meta.get_field(campo.source).null)
+                    revisados += 1
+        self.assertEqual(revisados, 34)
+
+    def test_esquema_nullable_por_campo(self):
+        esquema = SchemaGenerator().get_schema(request=None, public=True)["components"]["schemas"]
+        casos = {
+            ("Vacaciones", "empleado_nombre"): False,
+            ("Vacaciones", "rechazado_por_nombre"): True,
+            ("Empleado", "puesto_nombre"): False,
+            ("Empleado", "turno_nombre"): True,
+            ("PuestoSelector", "area_nombre"): True,
+            ("Calendario", "turno_nombre"): False,
+        }
+        for (componente, campo), nulo in casos.items():
+            with self.subTest(componente=componente, campo=campo):
+                propiedad = esquema[componente]["properties"][campo]
+                self.assertEqual(propiedad["type"], "string")
+                self.assertEqual(propiedad.get("nullable", False), nulo)
+                self.assertTrue(propiedad["readOnly"])
