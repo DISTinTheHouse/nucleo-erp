@@ -11,17 +11,19 @@ from decimal import Decimal
 from unittest.mock import patch
 
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import DatabaseError, IntegrityError, transaction
+from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from hr.api.serializers import AsistenciaSerializer, ContratoSerializer, NominaSerializer
 from hr.api.views import NominaViewSet
 from hr.models import (
-    Asistencia, Contrato, Empleado, Nomina, NominaDetalle, PermisoAusencia, Puesto, Turno, Vacaciones,
+    Area, Asistencia, Calendario, Capacitacion, Contrato, ControlHoras, Empleado, Evaluacion, Incidencia,
+    Nomina, NominaDetalle, PermisoAusencia, Productividad, Puesto, Turno, Vacaciones,
 )
-from nucleo.models import Departamento, Empresa, Sucursal
+from nucleo.models import Departamento, Empresa, Sucursal, UnidadMedida
 from seguridad.models import Permiso, Rol, RolPermiso, UsuarioRol
 from usuarios.models import Usuario
 
@@ -2104,3 +2106,218 @@ class NominaReglasTests(NominaBase):
 
         # Mismo 409 que el periodo duplicado de generar_periodo.
         self.assertEqual(resp.status_code, 409, resp.content)
+
+
+# --- EC-1036: nombres resueltos en las respuestas de RH ---
+
+def _filas(resp):
+    datos = resp.json()
+    return datos["results"] if isinstance(datos, dict) else datos
+
+
+class _ConsultasMixin:
+    def _consultas(self, url, user=None):
+        client = self._client(user)
+        # La primera petición también lee ``user.empresa``, que queda en caché en el
+        # usuario de ``force_authenticate``: no es del endpoint ni crece con las filas.
+        client.get(url)
+        with CaptureQueriesContext(connection) as consultas:
+            resp = client.get(url)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp, len(consultas)
+
+
+class NombresEnRespuestasHrTests(_ConsultasMixin, HrBase):
+    """``*_nombre`` de solo lectura en las respuestas de RH: valores, ``null`` con la FK
+    vacía y un número de consultas que no crece con las filas."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.usuario = cls.a["usuario"]
+        Usuario.objects.filter(pk=cls.usuario.pk).update(first_name="Ana", last_name="Ruiz")
+        cls.usuario.refresh_from_db()
+        cls.sin_nombre = Usuario.objects.create(
+            username="sinnombre@acme.test", email="sinnombre@acme.test", empresa=cls.a["empresa"],
+        )
+        cls.turno = Turno.objects.create(
+            empresa=cls.a["empresa"], nombre="Matutino", hora_entrada=time(8), hora_salida=time(16),
+        )
+        cls.area = Area.objects.create(departamento=cls.a["departamento"], nombre="Bordado")
+        cls.unidad = UnidadMedida.objects.create(clave="PZA-1036", nombre="Pieza")
+        cls.indice = 0
+
+    def _nuevo_empleado(self):
+        type(self).indice += 1
+        return self._empleado(self.a, f"N-{self.indice:03d}")
+
+    def _verifica(self, url, crear, esperado):
+        """Una fila de ``crear()``: ``esperado`` en la respuesta; luego más filas, mismas consultas."""
+        crear()
+        resp, antes = self._consultas(url)
+        fila = _filas(resp)[0]
+        self.assertEqual({k: fila[k] for k in esperado}, esperado)
+        for _ in range(3):
+            crear()
+        resp, despues = self._consultas(url)
+        self.assertEqual(len(_filas(resp)), 4)
+        self.assertEqual(antes, despues)
+
+    def test_empleados(self):
+        Empleado.objects.filter(pk=self.empleado.pk).update(turno=self.turno)
+        resp = self._client().get(f"/api/v1/hr/empleados/{self.empleado.pk}/")
+        self.assertEqual({k: resp.json()[k] for k in ("puesto_nombre", "departamento_nombre", "sucursal_nombre", "turno_nombre")}, {
+            "puesto_nombre": "Operador", "departamento_nombre": "Producción",
+            "sucursal_nombre": "Monterrey", "turno_nombre": "Matutino",
+        })
+        Empleado.objects.filter(pk=self.empleado.pk).delete()
+        self._verifica("/api/v1/hr/empleados/", self._nuevo_empleado, {"turno_nombre": None, "puesto_nombre": "Operador"})
+
+    def test_puestos(self):
+        Puesto.objects.filter(pk=self.a["puesto"].pk).update(area=self.area)
+        resp, antes = self._consultas("/api/v1/hr/puestos/")
+        self.assertEqual(_filas(resp)[0]["area_nombre"], "Bordado")
+        for i in range(3):
+            Puesto.objects.create(empresa=self.a["empresa"], nombre=f"Z{i}")
+        resp, despues = self._consultas("/api/v1/hr/puestos/")
+        self.assertEqual([f["area_nombre"] for f in _filas(resp)], ["Bordado", None, None, None])
+        self.assertEqual(antes, despues)
+
+    def test_areas(self):
+        Area.objects.filter(pk=self.area.pk).delete()
+        self._verifica(
+            "/api/v1/hr/areas/",
+            lambda: Area.objects.create(departamento=self.a["departamento"], nombre=f"Área {Area.objects.count()}"),
+            {"departamento_nombre": "Producción", "responsable_nombre": None},
+        )
+        area = Area.objects.create(departamento=self.a["departamento"], nombre="Corte", responsable=self.empleado)
+        resp = self._client().get(f"/api/v1/hr/areas/{area.pk}/")
+        self.assertEqual(resp.json()["responsable_nombre"], "Empleado E-001 Pérez")
+
+    def test_contratos(self):
+        def crear():
+            Contrato.objects.create(
+                empleado=self._nuevo_empleado(), fecha_inicio=date(2026, 1, 1), salario=Decimal("1000"),
+                creado_por=self.usuario,
+            )
+        self._verifica("/api/v1/hr/contratos/", crear, {"creado_por_nombre": "Ana Ruiz"})
+        fila = _filas(self._client().get("/api/v1/hr/contratos/"))[0]
+        self.assertTrue(fila["empleado_nombre"].startswith("Empleado N-"))
+
+    def test_calendarios(self):
+        self._verifica(
+            "/api/v1/hr/calendarios/",
+            lambda: Calendario.objects.create(turno=self.turno, fecha=date(2026, 1, 1)),
+            {"turno_nombre": "Matutino"},
+        )
+
+    def test_asistencias(self):
+        def crear():
+            Asistencia.objects.create(empleado=self._nuevo_empleado(), turno=self.turno, fecha=date(2026, 1, 5))
+        self._verifica("/api/v1/hr/asistencias/", crear, {
+            "turno_nombre": "Matutino", "autorizado_por_nombre": None, "empleado_activo": True,
+        })
+        asistencia = Asistencia.objects.create(
+            empleado=self.empleado, turno=self.turno, fecha=date(2026, 1, 6), autorizado_por=self.sin_nombre,
+        )
+        fila = self._client().get(f"/api/v1/hr/asistencias/{asistencia.pk}/").json()
+        self.assertEqual(
+            {k: fila[k] for k in ("empleado_nombre", "empleado_numero", "autorizado_por_nombre")},
+            {"empleado_nombre": "Empleado E-001 Pérez", "empleado_numero": "E-001",
+             "autorizado_por_nombre": "sinnombre@acme.test"},
+        )
+
+    def test_control_horas(self):
+        def crear():
+            empleado = self._nuevo_empleado()
+            asistencia = Asistencia.objects.create(empleado=empleado, turno=self.turno, fecha=date(2026, 1, 5))
+            ControlHoras.objects.create(
+                empleado=empleado, asistencia=asistencia, fecha=date(2026, 1, 5),
+                hora_inicio=timezone.make_aware(datetime(2026, 1, 5, 9)),
+            )
+        self._verifica("/api/v1/hr/control-horas/", crear, {})
+        self.assertTrue(_filas(self._client().get("/api/v1/hr/control-horas/"))[0]["empleado_nombre"].startswith("Empleado N-"))
+
+    def _solicitudes(self, url, modelo, extra):
+        def crear():
+            modelo.objects.create(
+                empleado=self._nuevo_empleado(), fecha_inicio=date(2026, 1, 1), fecha_fin=date(2026, 1, 2),
+                solicitado_por=self.usuario, autorizado_por=self.sin_nombre, **extra,
+            )
+        self._verifica(url, crear, {
+            "solicitado_por_nombre": "Ana Ruiz", "autorizado_por_nombre": "sinnombre@acme.test",
+            "rechazado_por_nombre": None, "empleado_activo": True,
+        })
+
+    def test_vacaciones(self):
+        self._solicitudes(VACACIONES_URL, Vacaciones, {"dias_solicitados": 2})
+
+    def test_permisos_ausencias(self):
+        self._solicitudes(PERMISOS_URL, PermisoAusencia, {})
+
+    def test_incidencias(self):
+        def crear():
+            Incidencia.objects.create(empleado=self._nuevo_empleado(), fecha=date(2026, 1, 1))
+        self._verifica("/api/v1/hr/incidencias/", crear, {"reportado_por_nombre": None})
+        incidencia = Incidencia.objects.create(empleado=self.empleado, fecha=date(2026, 2, 1), reportado_por=self.usuario)
+        fila = self._client().get(f"/api/v1/hr/incidencias/{incidencia.pk}/").json()
+        self.assertEqual((fila["empleado_nombre"], fila["reportado_por_nombre"]), ("Empleado E-001 Pérez", "Ana Ruiz"))
+
+    def test_evaluaciones(self):
+        Empleado.objects.filter(pk=self.empleado.pk).update(activo=False)
+        def crear():
+            Evaluacion.objects.create(empleado=self.empleado, evaluador=None, fecha=date(2026, 1, 1))
+        self._verifica("/api/v1/hr/evaluaciones/", crear, {
+            "empleado_nombre": "Empleado E-001 Pérez", "evaluador_nombre": None, "empleado_activo": False,
+        })
+        evaluacion = Evaluacion.objects.create(empleado=self.empleado, evaluador=self._nuevo_empleado(), fecha=date(2026, 2, 1))
+        fila = self._client().get(f"/api/v1/hr/evaluaciones/{evaluacion.pk}/").json()
+        self.assertTrue(fila["evaluador_nombre"].startswith("Empleado N-"))
+
+    def test_capacitaciones(self):
+        def crear():
+            Capacitacion.objects.create(empleado=self.empleado, nombre="Seguridad", fecha_inicio=date(2026, 1, 1))
+        self._verifica("/api/v1/hr/capacitaciones/", crear, {
+            "empleado_nombre": "Empleado E-001 Pérez", "empleado_activo": True,
+        })
+
+    def test_nominas(self):
+        def crear():
+            Nomina.objects.create(
+                empresa=self.a["empresa"], sucursal=self.a["sucursal"], empleado=self._nuevo_empleado(),
+                periodo_inicio=date(2026, 1, 1), periodo_fin=date(2026, 1, 15), creado_por=self.usuario,
+            )
+        self._verifica("/api/v1/hr/nominas/", crear, {
+            "sucursal_nombre": "Monterrey", "creado_por_nombre": "Ana Ruiz", "empleado_activo": True,
+        })
+
+    def test_productividad(self):
+        def crear():
+            Productividad.objects.create(
+                empresa=self.a["empresa"], departamento=self.a["departamento"], empleado=self.empleado,
+                fecha=date(2026, 1, 1), meta_unidad=self.unidad,
+            )
+        self._verifica("/api/v1/hr/productividad/", crear, {
+            "empleado_nombre": "Empleado E-001 Pérez", "empleado_activo": True,
+            "departamento_nombre": "Producción", "creado_por_nombre": None,
+        })
+
+    def test_las_escrituras_responden_con_nombres(self):
+        """Alta y aprobación responden con los nombres, igual que el listado."""
+        resp = self._client().post(VACACIONES_URL, {
+            "empleado": self.empleado.pk, "fecha_inicio": "2026-03-02", "fecha_fin": "2026-03-03",
+            "dias_solicitados": 2,
+        }, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual((resp.json()["empleado_nombre"], resp.json()["solicitado_por_nombre"]), ("Empleado E-001 Pérez", "Ana Ruiz"))
+
+        resp = self._client().post(f"{VACACIONES_URL}{resp.json()['id']}/aprobar/")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json()["autorizado_por_nombre"], "Ana Ruiz")
+
+    def test_los_nombres_son_de_solo_lectura(self):
+        resp = self._client().patch(
+            f"/api/v1/hr/empleados/{self.empleado.pk}/", {"puesto_nombre": "Otro", "telefono": "81"}, format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json()["puesto_nombre"], "Operador")
