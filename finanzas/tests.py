@@ -5866,7 +5866,7 @@ class OpenApiFiltrosFinanzasTests(TestCase):
             },
             "/api/v1/finanzas/facturas-proveedor/": {
                 "ligero", "responsable", "proveedor", "moneda", "oc", "recepcion", "salida_maquila", "sin_cxp",
-                "estatus", "folio", "fecha_inicio", "fecha_fin", "ordering", "limit", "offset",
+                "estatus", "activo", "folio", "fecha_inicio", "fecha_fin", "ordering", "limit", "offset",  # activo: #1664
             },
         }
         for ruta, esperados in casos.items():
@@ -6806,7 +6806,8 @@ class FacturaListadoLigeroTests(FinanzasBase):
 
 
 class FacturasActivoEnListadoYDesgloseTests(FinanzasBase):
-    """#351: el listado ligero y el desglose exponen ``activo``."""
+    """#351: el listado ligero y el desglose exponen ``activo``. Desde #1664 la eliminada
+    solo llega al listado con ``?activo=false``."""
 
     def _filas(self, resp):
         data = resp.data
@@ -6826,7 +6827,8 @@ class FacturasActivoEnListadoYDesgloseTests(FinanzasBase):
 
         for url in (FACTURAS_URL, ONBOARDING_URL):
             with self.subTest(url=url):
-                fila = next(f for f in self._filas(client.get(url)) if f["id"] == factura_id)
+                self.assertNotIn(factura_id, [f["id"] for f in self._filas(client.get(url))])
+                fila = next(f for f in self._filas(client.get(url, {"activo": "false"})) if f["id"] == factura_id)
                 self.assertIs(fila["activo"], False)
         self.assertIs(client.get(f"{FACTURAS_URL}{factura_id}/desglose/").data["activo"], False)
 
@@ -17490,3 +17492,54 @@ class ListadoLigeroCobrosPagosNotasTests(FinanzasBase):
         fila = self.client_a.get(NOTAS_CREDITO_URL, {"ligero": "1"}).json()[0]
         self.assertIn("vendedor", fila)
         self.assertIn("vendedor_nombre", fila)
+
+
+class FacturasEliminadasFueraDelListadoTests(FinanzasBase):
+    """#1664: el listado de facturas (cliente y proveedor) ya no trae las eliminadas
+    (``activo=False``), que el frontend descartaba; ``?activo=false`` las trae y el
+    detalle no se acota."""
+
+    def setUp(self):
+        self.client_a = self._client(self.a["usuario"])
+        self.a["usuario"].sucursales.add(self.a["sucursal"])
+
+    def _ids(self, url, **params):
+        resp = self.client_a.get(url, params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        data = resp.json()
+        return sorted(f["id"] for f in (data["results"] if isinstance(data, dict) else data))
+
+    def _facturas(self):
+        def nueva(folio):
+            return Factura.objects.create(
+                empresa=self.a["empresa"], sucursal=self.a["sucursal"], cliente=self.a["cliente"],
+                moneda=self.moneda, folio=folio, total=Decimal("10.00"),
+            )
+        vigente, eliminada = nueva("F-VIGENTE"), nueva("F-ELIMINADA")
+        eliminada.soft_delete()
+        return vigente, eliminada
+
+    def _facturas_proveedor(self):
+        *_, vigente = self._crear_oc_recepcion_y_factura_proveedor(
+            self.a["empresa"], self.a["sucursal"], self.a["usuario"])
+        *_, eliminada = self._crear_oc_recepcion_y_factura_proveedor(
+            self.a["empresa"], self.a["sucursal"], self.a["usuario"])
+        FacturaProveedor.objects.filter(pk=eliminada.pk).update(activo=False)
+        return vigente, eliminada
+
+    def test_listados_sin_eliminadas_y_con_activo_false_solo_ellas(self):
+        for url, crear in ((FACTURAS_URL, self._facturas), (FACTURAS_PROVEEDOR_URL, self._facturas_proveedor)):
+            with self.subTest(url=url):
+                vigente, eliminada = crear()
+                self.assertEqual(self._ids(url), [vigente.pk])
+                self.assertEqual(self._ids(url, activo="true"), [vigente.pk])
+                self.assertEqual(self._ids(url, activo="false"), [eliminada.pk])
+                self.assertEqual(self._ids(url, activo=" "), [vigente.pk])  # vacío no filtra (#1608)
+                self.assertEqual(self._ids(url, limit=10), [vigente.pk])
+                if url == FACTURAS_PROVEEDOR_URL:
+                    self.assertEqual(self._ids(url, ligero="1"), [vigente.pk])
+                resp = self.client_a.get(url, {"activo": "quizas"})
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIn("activo", resp.json())
+                # El detalle de una eliminada sigue respondiendo.
+                self.assertEqual(self.client_a.get(f"{url}{eliminada.pk}/").status_code, 200)

@@ -2506,6 +2506,24 @@ class NombresEnRespuestasHrTests(_ConsultasMixin, HrBase):
             "departamento_nombre": "Producción", "creado_por_nombre": None,
         })
 
+    def test_productividad_no_lee_sus_lineas(self):
+        """#1664: el serializer no publica ``detalles``; el prefetch era una consulta de más."""
+        from hr.models import ProductividadDetalle
+
+        productividad = Productividad.objects.create(
+            empresa=self.a["empresa"], departamento=self.a["departamento"], empleado=self.empleado,
+            fecha=date(2026, 1, 1), meta_unidad=self.unidad,
+        )
+        ProductividadDetalle.objects.create(productividad=productividad, fecha=date(2026, 1, 1), cantidad=5)
+        client = self._client()
+        client.get("/api/v1/hr/productividad/")
+        with CaptureQueriesContext(connection) as consultas:
+            resp = client.get("/api/v1/hr/productividad/")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(len(_filas(resp)), 1)
+        self.assertNotIn("detalles", _filas(resp)[0])
+        self.assertEqual([q["sql"] for q in consultas.captured_queries if "productividad_detalle" in q["sql"]], [])
+
     def test_las_escrituras_responden_con_nombres(self):
         """Alta y aprobación responden con los nombres, igual que el listado."""
         resp = self._client().post(VACACIONES_URL, {
