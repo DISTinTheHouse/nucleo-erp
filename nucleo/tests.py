@@ -2946,3 +2946,89 @@ class TextoDeBusquedaConByteNuloTests(TestCase):
                 resp = client.get(url, {nombre: "a\x00b"})
                 self.assertEqual(resp.status_code, 400, resp.content)
                 self.assertEqual(resp.json(), {nombre: ["No se permiten caracteres nulos."]})
+
+
+class CatalogosSatPaginacionTests(TestCase):
+    """#1661: ``sat/prod-serv/`` y ``sat/unidades/`` con paginación opcional. Sin
+    ``?limit=`` el arreglo completo de siempre (mismos campos y valores); con él,
+    ``{count, next, previous, results}``. ``?q=`` se conserva, en orden de código."""
+
+    PROD_SERV = "/api/v1/nucleo/sat/prod-serv/"
+    UNIDADES = "/api/v1/nucleo/sat/unidades/"
+
+    @classmethod
+    def setUpTestData(cls):
+        from nucleo.models import SatClaveProdServ, SatClaveUnidad
+
+        empresa = Empresa.objects.create(codigo="sat1661", razon_social="SAT 1661 SA")
+        cls.usuario = Usuario.objects.create(username="sat1661", email="sat1661@sat.test", empresa=empresa)
+        for codigo, descripcion in (("53101600", "Camisas"), ("10101500", "Animales vivos"),
+                                    ("53101500", "Pantalones"), ("43211500", "Computadoras")):
+            SatClaveProdServ.objects.create(codigo=codigo, descripcion=descripcion)
+        SatClaveProdServ.objects.create(codigo="53101601", descripcion="Camisa inactiva", activo=False)
+        for codigo, descripcion in (("H87", "Pieza"), ("E48", "Unidad de servicio"), ("KGM", "Kilogramo")):
+            SatClaveUnidad.objects.create(codigo=codigo, descripcion=descripcion)
+
+    def setUp(self):
+        self.client_api = APIClient()
+        self.client_api.force_authenticate(user=self.usuario)
+
+    def _get(self, url, **params):
+        resp = self.client_api.get(url, params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    def test_sin_limit_regresa_el_arreglo_completo_de_siempre(self):
+        from nucleo.api.serializers import SatClaveProdServSerializer
+        from nucleo.models import SatClaveProdServ
+
+        data = self._get(self.PROD_SERV)
+        esperado = SatClaveProdServSerializer(
+            SatClaveProdServ.objects.filter(activo=True).order_by("codigo"), many=True).data
+        self.assertEqual(data, [dict(fila) for fila in esperado])
+        self.assertEqual([f["codigo"] for f in data], ["10101500", "43211500", "53101500", "53101600"])
+
+    def test_con_limit_pagina_en_orden_de_codigo(self):
+        pagina = self._get(self.PROD_SERV, limit=2, offset=1)
+        self.assertEqual(pagina["count"], 4)
+        self.assertEqual([f["codigo"] for f in pagina["results"]], ["43211500", "53101500"])
+        self.assertIsNotNone(pagina["next"])
+        self.assertIsNotNone(pagina["previous"])
+        self.assertEqual(set(pagina["results"][0]), {"id_sat_prodserv", "codigo", "descripcion", "activo"})
+
+    def test_q_busca_en_codigo_o_descripcion_con_y_sin_limit(self):
+        self.assertEqual([f["descripcion"] for f in self._get(self.PROD_SERV, q="CAMISA")], ["Camisas"])
+        self.assertEqual([f["codigo"] for f in self._get(self.PROD_SERV, q="5310")], ["53101500", "53101600"])
+        pagina = self._get(self.PROD_SERV, q="5310", limit=1)
+        self.assertEqual((pagina["count"], [f["codigo"] for f in pagina["results"]]), (2, ["53101500"]))
+
+    def test_unidades_tambien_pagina(self):
+        self.assertEqual([f["codigo"] for f in self._get(self.UNIDADES)], ["E48", "H87", "KGM"])
+        pagina = self._get(self.UNIDADES, limit=1, q="pieza")
+        self.assertEqual(pagina["count"], 1)
+        self.assertEqual(set(pagina["results"][0]), {"id_sat_unidad", "codigo", "descripcion", "activo"})
+
+    def test_limit_u_offset_invalidos_responden_400(self):
+        for params, campo in (({"limit": "abc"}, "limit"), ({"limit": 0}, "limit"),
+                              ({"limit": 5, "offset": -1}, "offset")):
+            with self.subTest(params=params):
+                resp = self.client_api.get(self.PROD_SERV, params)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIn(campo, resp.json())
+
+    def test_el_listado_es_una_sola_consulta_sin_limit_y_dos_con_el(self):
+        for params, consultas in (({}, 1), ({"limit": 2}, 2), ({"q": "cam", "limit": 2}, 2)):
+            with self.subTest(params=params), CaptureQueriesContext(connection) as ctx:
+                self.client_api.get(self.PROD_SERV, params)
+            self.assertEqual(len([q for q in ctx.captured_queries if "sat_clave_prodserv" in q["sql"]]), consultas)
+
+    def test_ordering_sigue_valiendo(self):
+        data = self._get(self.PROD_SERV, ordering="-descripcion", limit=2)
+        self.assertEqual([f["descripcion"] for f in data["results"]], ["Pantalones", "Computadoras"])
+
+    def test_el_detalle_no_cambia(self):
+        from nucleo.models import SatClaveProdServ
+
+        clave = SatClaveProdServ.objects.get(codigo="53101600")
+        data = self._get(f"{self.PROD_SERV}{clave.pk}/")
+        self.assertEqual(data, {"id_sat_prodserv": clave.pk, "codigo": "53101600", "descripcion": "Camisas", "activo": True})

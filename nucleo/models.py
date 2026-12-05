@@ -1,4 +1,7 @@
+from django.contrib.postgres.indexes import OpClass
 from django.db import models, transaction
+from django.db.models.functions import Upper
+from nucleo.indices import GinIndexSoloPostgres
 from nucleo.choices import StatusChoices
 
 class StatusLifecycleModel(models.Model):
@@ -479,6 +482,14 @@ class SatClaveProdServ(models.Model):
         db_table = "sat_clave_prodserv"
         verbose_name = "SAT Clave Prod/Serv"
         verbose_name_plural = "SAT Claves Prod/Serv"
+        indexes = [
+            # ``sat/prod-serv/?q=`` (#1661): ``icontains`` en código o descripción
+            # recorría las 52 mil filas (~120 ms por consulta, dos con ``?limit=``).
+            # GIN trigram sobre ``UPPER`` de cada columna, como los del catálogo (ver
+            # ``nucleo.indices``): el ``OR`` de las dos usa un ``BitmapOr``.
+            GinIndexSoloPostgres(OpClass(Upper("codigo"), name="gin_trgm_ops"), name="sat_prodserv_codigo_up_trgm"),
+            GinIndexSoloPostgres(OpClass(Upper("descripcion"), name="gin_trgm_ops"), name="sat_prodserv_desc_up_trgm"),
+        ]
 
     def __str__(self):
         return f"{self.codigo} - {self.descripcion}"
