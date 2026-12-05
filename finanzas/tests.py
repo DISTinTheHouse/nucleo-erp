@@ -15751,6 +15751,44 @@ class FiltrosIdEC1005Tests(FinanzasBase):
         self.assertEqual(self.client_a.get(PAGOS_URL, {"sucursal": "abc"}).status_code, 200)
         self.assertEqual(self.client_a.get(COBROS_URL, {"sucursal": "abc"}).status_code, 400)
 
+    # -- #1646 ----------------------------------------------------------------
+
+    def test_un_id_en_cero_filtra_y_devuelve_la_lista_vacia(self):
+        """#1646: ``?sucursal=0`` (o cualquier id en 0) devolvía la lista completa: el
+        ``if sucursal:`` descartaba el 0 que el parámetro sí acepta. Ahora 0 filtra."""
+        self.a["usuario"].sucursales.add(self.a["sucursal"])
+        self._cobro([self._cxc("F-1")])
+        con_datos = {
+            COBROS_URL: ("cliente", "cuenta_bancaria", "sucursal", "moneda", "factura", "cxc"),
+            CXC_URL: ("cliente", "sucursal", "moneda", "factura"),
+            FACTURAS_URL: ("cliente", "moneda", "pedido"),
+            CUENTAS_BANCARIAS_URL: ("banco", "moneda"),
+        }
+        for url, params in con_datos.items():
+            self.assertNotEqual(self._ids(url, {}), [], url)  # sin filtro sí hay filas
+            for param in params:
+                with self.subTest(url=url, param=param):
+                    self.assertEqual(self._ids(url, {param: 0}), [])
+        sin_500 = (
+            (PAGOS_URL, "proveedor"), (CUENTAS_POR_PAGAR_URL, "sucursal"), (CUENTAS_POR_PAGAR_URL, "moneda"),
+            (FACTURAS_PROVEEDOR_URL, "proveedor"), (POLIZAS_URL, "sucursal"), (POLIZAS_URL, "centro_costo"),
+            (MOVIMIENTOS_URL, "cuenta_bancaria"), (NOTAS_CREDITO_URL, "factura"),
+            ("/api/v1/finanzas/conciliaciones-bancarias/", "cuenta_bancaria"),
+            ("/api/v1/finanzas/alertas-mora/", "cuenta_por_cobrar"),
+        )
+        for url, param in sin_500:
+            with self.subTest(url=url, param=param):
+                self.assertEqual(self._ids(url, {param: 0}), [])
+
+    def test_dashboard_con_moneda_en_cero_no_suma_todas_las_monedas(self):  # #1646
+        self._cxc("F-1")
+        url = "/api/v1/finanzas/dashboard/"
+        todas = self.client_a.get(url).json()
+        cero = self.client_a.get(url, {"moneda": 0}).json()
+        self.assertEqual(todas["cuentas_por_cobrar"]["total_documentos"], 1)
+        self.assertEqual(cero["cuentas_por_cobrar"]["total_documentos"], 0)
+        self.assertEqual(cero["bancos"]["cuentas"], [])
+
 
 class FinanzasIssues1517a1529Tests(FinanzasBase):
     """#1517 ids no numéricos → 400; #1518 datos de otra empresa en null; #1519 OC en
