@@ -1399,6 +1399,13 @@ class SelectorProductosTests(CatalogoSelectorBase):
         fila = self._ok(SELECTOR_PRODUCTOS_URL, ids=self.p_activo.pk)["results"][0]
         self.assertEqual(fila["cod_proscai"], "")
 
+    def test_cod_proscai_recortado(self):
+        # Una carga masiva no pasa por el recorte de DRF: sólo espacios es "sin código".
+        blanco = Producto.objects.create(empresa=self.empresa_a, nombre="Blanco", cod_proscai="   ")
+        rodeado = Producto.objects.create(empresa=self.empresa_a, nombre="Rodeado", cod_proscai=" B00066 ")
+        filas = {f["id"]: f for f in self._ok(SELECTOR_PRODUCTOS_URL, ids=f"{blanco.pk},{rodeado.pk}")["results"]}
+        self.assertEqual((filas[blanco.pk]["cod_proscai"], filas[rodeado.pk]["cod_proscai"]), ("", "B00066"))
+
     def test_ids_regresa_inactivos_pero_no_ajenos(self):
         data = self._ok(SELECTOR_PRODUCTOS_URL, ids=f"{self.p_inactivo.pk},{self.p_b.pk},{self.p_otro.pk}")
         self.assertEqual(set(self._ids(data)), {self.p_inactivo.pk, self.p_otro.pk})

@@ -162,12 +162,21 @@ class ProductoSerializer(EmpresaResueltaEnServidorMixin, serializers.ModelSerial
             )
         return attrs
 
+class CodigoRecortadoField(serializers.CharField):
+    """Cadena sin espacios alrededor; vacía (``""``) si no hay valor."""
+
+    def to_representation(self, value):
+        return (value or "").strip()
+
+
 class ProductoSelectorSerializer(serializers.ModelSerializer):
     """Fila de ``producto/selector/`` (EC-886): lo que leen los selectores. ``tipo`` y
     ``categoria_producto`` son ids, como en ``ProductoSerializer``; ``unidad_*`` con
-    la misma forma (``ANOTACIONES_UNIDAD``). ``cod_proscai`` (EC-1055) tal cual la
-    columna: ``""`` sin código, nunca ``null``; el catálogo oficial no trae ``codigo``
-    y sin él los homónimos no se distinguen."""
+    la misma forma (``ANOTACIONES_UNIDAD``). ``cod_proscai`` (EC-1055) recortado:
+    ``""`` sin código o sólo espacios (lo mismo que ``con_cod_proscai``), nunca
+    ``null``; el catálogo oficial no trae ``codigo`` y sin él los homónimos no se
+    distinguen."""
+    cod_proscai = CodigoRecortadoField(read_only=True)
     unidad_id = serializers.IntegerField(source='unidad_medida_id', read_only=True, allow_null=True)
     unidad_nombre = serializers.CharField(read_only=True, allow_null=True, default=None)
     unidad_abreviatura = serializers.CharField(read_only=True, allow_null=True, default=None)
