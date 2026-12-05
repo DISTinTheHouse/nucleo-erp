@@ -5848,11 +5848,23 @@ class OpenApiFiltrosFinanzasTests(TestCase):
         self.assertNotIn("Paginated", str(alta["responses"]))
 
         componentes = self.schema["components"]["schemas"]
-        respuesta = self.schema["paths"]["/api/v1/finanzas/cobros/"]["get"]["responses"]["200"]
-        arreglo, pagina = componentes[respuesta["content"]["application/json"]["schema"]["$ref"].rsplit("/", 1)[-1]]["oneOf"]
+
+        def formas(ruta):
+            respuesta = self.schema["paths"][ruta]["get"]["responses"]["200"]
+            return componentes[respuesta["content"]["application/json"]["schema"]["$ref"].rsplit("/", 1)[-1]]["oneOf"]
+
+        # Movimientos: un solo serializer (cobros tiene además su forma ligera desde #1663).
+        arreglo, pagina = formas("/api/v1/finanzas/movimientos-bancarios/")
         self.assertEqual(arreglo["type"], "array")
         self.assertEqual(set(pagina["properties"]), {"count", "next", "previous", "results"})
         self.assertEqual(pagina["properties"]["results"], arreglo)
+        # #1663: cobros, pagos y notas, completas o ligeras, en arreglo o en página.
+        for ruta, nombre in (("cobros", "Cobros"), ("pagos", "Pagos"), ("notas-credito", "NotasCredito")):
+            with self.subTest(ruta=ruta):
+                self.assertEqual(
+                    [f.get("type") or f["$ref"].rsplit("/", 1)[-1] for f in formas(f"/api/v1/finanzas/{ruta}/")],
+                    ["array", "array", f"{nombre}PaginaCompleta", f"{nombre}PaginaLigera"],
+                )
         # La explicación del mixin es un comentario: como docstring, drf-spectacular la
         # tomaba como descripción de cada operación de esos viewsets (PATCH incluidos).
         con_texto_del_mixin = [
@@ -17262,3 +17274,131 @@ class VelocidadSinPerderInformacionEC1025Tests(FinanzasBase):
         for url in ("facturas/onboarding/", "cobros/resumen/", "alertas-mora/"):
             with self.subTest(url=url):
                 self.assertEqual(client.get(f"{self.BASE}{url}?limit=1").json(), client.get(self.BASE + url).json())
+
+
+class ListadoLigeroCobrosPagosNotasTests(FinanzasBase):
+    """#1663: ``?ligero=1`` en cobros, pagos y notas de crédito, como pólizas (#1566) y
+    facturas de proveedor (EC-1015): cada fila trae ``num_partidas`` en lugar de sus
+    líneas, el resto igual y en el mismo orden; una sola consulta sin importar las filas."""
+
+    CASOS = (
+        (COBROS_URL, "cobro_detalles"),
+        (PAGOS_URL, "pago_detalles"),
+        (NOTAS_CREDITO_URL, "nota_credito_detalles"),
+    )
+
+    def setUp(self):
+        self.client_a = self._client(self.a["usuario"])
+        self.a["usuario"].sucursales.add(self.a["sucursal"])
+        self.cuenta = self._crear_cuenta_bancaria(self.a["empresa"])
+        for lineas in (0, 1, 3):
+            self._cobro(lineas)
+            self._pago(lineas)
+            self._nota(lineas)
+
+    def _factura(self):
+        n = Factura.objects.count() + 1
+        return Factura.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], cliente=self.a["cliente"],
+            moneda=self.moneda, folio=f"F-1663-{n}", total=Decimal("100.00"),
+        )
+
+    def _cobro(self, lineas):
+        cobro = Cobro.objects.create(
+            empresa=self.a["empresa"], cliente=self.a["cliente"], cuenta_bancaria=self.cuenta,
+            sucursal=self.a["sucursal"], total_cobrado=Decimal("10.00") * lineas,
+        )
+        for _ in range(lineas):
+            cxc = CuentaPorCobrar.objects.create(
+                empresa=self.a["empresa"], cliente=self.a["cliente"], factura=self._factura(),
+                total=Decimal("100.00"), saldo=Decimal("100.00"),
+            )
+            CobroDetalle.objects.create(cobro=cobro, cxc=cxc, importe_aplicado=Decimal("10.00"))
+
+    def _pago(self, lineas):
+        proveedor, *_, factura_proveedor = self._crear_oc_recepcion_y_factura_proveedor(
+            self.a["empresa"], self.a["sucursal"], self.a["usuario"])
+        pago = Pago.objects.create(
+            empresa=self.a["empresa"], proveedor=proveedor, cuenta_bancaria=self.cuenta,
+            sucursal=self.a["sucursal"], total_pagado=Decimal("10.00") * lineas,
+        )
+        cxp = CuentaPorPagar.objects.create(
+            empresa=self.a["empresa"], proveedor=proveedor, factura_proveedor=factura_proveedor,
+            total=Decimal("100.00"), saldo=Decimal("100.00"),
+        )
+        for _ in range(lineas):
+            PagoDetalle.objects.create(pago=pago, cxp=cxp, importe_aplicado=Decimal("10.00"))
+
+    def _nota(self, lineas):
+        factura = self._factura()
+        nota = NotaCredito.objects.create(
+            factura=factura, cliente=self.a["cliente"], subtotal=Decimal("50.00"), total=Decimal("50.00"),
+            estatus=NotaCredito.Estatus.BORRADOR.value,
+        )
+        for _ in range(lineas):
+            detalle = FacturaDetalle.objects.create(
+                factura=factura, pedido_detalle=self.a["detalle"], producto=self.a["producto"],
+                cantidad=1, total=Decimal("50.00"),
+            )
+            NotaCreditoDetalle.objects.create(
+                nota_credito=nota, factura_detalle=detalle, cantidad=1, subtotal=Decimal("50.00"),
+                total=Decimal("50.00"),
+            )
+
+    def test_ligero_cambia_las_lineas_por_num_partidas_y_nada_mas(self):
+        for url, lineas in self.CASOS:
+            for params in ({}, {"limit": 2, "offset": 1}, {"ordering": "id"}):
+                with self.subTest(url=url, params=params):
+                    completo = self.client_a.get(url, params)
+                    ligero = self.client_a.get(url, {**params, "ligero": "1"})
+                    self.assertEqual((completo.status_code, ligero.status_code), (200, 200), ligero.content[:300])
+                    filas_c, filas_l = completo.json(), ligero.json()
+                    if "results" in filas_c:
+                        self.assertEqual(filas_l["count"], filas_c["count"])
+                        filas_c, filas_l = filas_c["results"], filas_l["results"]
+                    esperado = []
+                    for fila in filas_c:
+                        esperado.append({**{k: v for k, v in fila.items() if k != lineas},
+                                         "num_partidas": len(fila[lineas])})
+                    self.assertEqual(filas_l, esperado)
+            self.assertEqual(sorted(f["num_partidas"] for f in self.client_a.get(url, {"ligero": "true"}).json()),
+                             [0, 1, 3])
+
+    def test_ligero_es_una_consulta_y_no_crece_con_las_filas(self):
+        for url, _ in self.CASOS:
+            with self.subTest(url=url):
+                with CaptureQueriesContext(connection) as ligero:
+                    self.client_a.get(url, {"ligero": "1"})
+                with CaptureQueriesContext(connection) as completo:
+                    self.client_a.get(url)
+                self.assertLess(len(ligero), len(completo))
+        self._cobro(2)
+        self._pago(2)
+        self._nota(2)
+        for url, _ in self.CASOS:
+            with self.subTest(url=url, filas="más"):
+                with CaptureQueriesContext(connection) as mas:
+                    self.client_a.get(url, {"ligero": "1"})
+                with CaptureQueriesContext(connection) as menos:
+                    self.client_a.get(url, {"ligero": "1", "limit": 1})
+                self.assertEqual(len(mas) + 1, len(menos))  # + el COUNT de la página
+
+    def test_ligero_invalido_responde_400(self):
+        for url, _ in self.CASOS:
+            with self.subTest(url=url):
+                resp = self.client_a.get(url, {"ligero": "quizas"})
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIn("ligero", resp.json())
+
+    def test_el_detalle_ignora_ligero(self):
+        for url, lineas in self.CASOS:
+            with self.subTest(url=url):
+                pk = self.client_a.get(url).json()[0]["id"]
+                data = self.client_a.get(f"{url}{pk}/", {"ligero": "1"}).json()
+                self.assertIn(lineas, data)
+                self.assertNotIn("num_partidas", data)
+
+    def test_notas_ligeras_conservan_el_vendedor(self):
+        fila = self.client_a.get(NOTAS_CREDITO_URL, {"ligero": "1"}).json()[0]
+        self.assertIn("vendedor", fila)
+        self.assertIn("vendedor_nombre", fila)
