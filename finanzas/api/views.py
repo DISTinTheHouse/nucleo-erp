@@ -79,6 +79,7 @@ from finanzas.api.serializers import (
     CancelacionRepInputSerializer,
     CentroCostoSerializer,
     CobroLecturaSerializer,
+    CobroLigeraSerializer,
     CobroSerializer,
     ConciliacionBancariaSerializer,
     ConciliacionPrepararInputSerializer,
@@ -103,8 +104,10 @@ from finanzas.api.serializers import (
     MovimientoBancarioSerializer,
     NotaCreditoLecturaSerializer,
     NotaCreditoListSerializer,
+    NotaCreditoLigeraSerializer,
     NotaCreditoSerializer,
     PagoLecturaSerializer,
+    PagoLigeraSerializer,
     PagoSerializer,
     PolizaLecturaSerializer,
     PolizaLigeraSerializer,
@@ -1671,6 +1674,36 @@ class LecturaConDatosPdfMixin:
         return super().get_serializer_class()
 
 
+class ListadoLigeroMixin:
+    # ``?ligero=1`` del listado (#1566, EC-1015, #1663): ``serializer_ligero`` en lugar
+    # de la lectura con las líneas anidadas; el viewset anota lo que lo reemplaza. Solo
+    # en ``list``; un valor inválido responde 400. (Comentario y no docstring: ver
+    # ``ListadoPaginableMixin``.)
+
+    serializer_ligero = None
+
+    def _es_listado_ligero(self):
+        return self.action == "list" and _bool_param(self.request.query_params.get("ligero"), "ligero")
+
+    def get_serializer_class(self):
+        if self._es_listado_ligero():
+            return self.serializer_ligero
+        return super().get_serializer_class()
+
+
+def _num_partidas(modelo, fk):
+    """Número de líneas de cada documento del listado ligero, por subconsulta sobre el
+    FK indexado de la línea: ni ``GROUP BY`` ni filas repetidas (EC-1015, #1663)."""
+    lineas = modelo.objects.filter(**{fk: OuterRef("pk")}).order_by().values(fk)
+    return Coalesce(Subquery(lineas.annotate(n=Count("pk")).values("n")), 0)
+
+
+def _param_ligero(sustituto, lineas):
+    return OpenApiParameter("ligero", bool, OpenApiParameter.QUERY, required=False, description=(
+        f"Con `true`, cada fila trae {sustituto} en lugar de `{lineas}`; el resto de los campos no "
+        "cambia. Por omisión, `false`. Otro valor → 400."))
+
+
 @extend_schema_view(list=extend_schema(
     parameters=[
         OpenApiParameter(
@@ -1697,20 +1730,12 @@ class LecturaConDatosPdfMixin:
     # Todas las filas completas o todas ligeras; arreglo sin ``limit``, página con él (EC-1025).
     responses=respuesta_listado_paginable("Polizas", PolizaLecturaSerializer, PolizaLigeraSerializer),
 ))
-class PolizaViewSet(ListadoPaginableMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
+class PolizaViewSet(ListadoLigeroMixin, ListadoPaginableMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
     filtros_id = ("sucursal", "centro_costo", "origen_id", "cuenta_contable")
     queryset = Poliza.objects.all()
     serializer_class = PolizaSerializer
     serializer_lectura = PolizaLecturaSerializer
-
-    def _es_listado_ligero(self):
-        """``?ligero=1`` (#1566), solo en el listado; un valor inválido responde 400."""
-        return self.action == "list" and _bool_param(self.request.query_params.get("ligero"), "ligero")
-
-    def get_serializer_class(self):
-        if self._es_listado_ligero():
-            return PolizaLigeraSerializer
-        return super().get_serializer_class()
+    serializer_ligero = PolizaLigeraSerializer  # #1566
 
     # Crear, editar, borrar, contabilizar y cancelar (que genera contrapóliza) son
     # asientos (#826). ``validar-cuadre`` es un POST que solo lee.
@@ -1927,24 +1952,17 @@ def _vacio_como_nulo(value):
     responses=respuesta_listado_paginable(
         "FacturasProveedor", FacturaProveedorLecturaSerializer, FacturaProveedorLigeraSerializer),
 ))
-class FacturaProveedorViewSet(ListadoPaginableMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
+class FacturaProveedorViewSet(ListadoLigeroMixin, ListadoPaginableMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
     filtros_id = ("proveedor", "moneda", "oc", "recepcion", "salida_maquila")
     queryset = FacturaProveedor.objects.all()
     serializer_class = FacturaProveedorSerializer
     serializer_lectura = FacturaProveedorLecturaSerializer
+    serializer_ligero = FacturaProveedorLigeraSerializer  # EC-1015
+
     @property
     def ordering_fields(self):
         """Los de la base, sin las partidas anidadas (#1528), y sin ``num_partidas``."""
         return [c for c in super().ordering_fields if c != "num_partidas"]
-
-    def _es_listado_ligero(self):
-        """``?ligero=1`` (EC-1015), solo en el listado; un valor inválido responde 400."""
-        return self.action == "list" and _bool_param(self.request.query_params.get("ligero"), "ligero")
-
-    def get_serializer_class(self):
-        if self._es_listado_ligero():
-            return FacturaProveedorLigeraSerializer
-        return super().get_serializer_class()
 
     def get_queryset(self):
         user = self.request.user
@@ -1966,12 +1984,7 @@ class FacturaProveedorViewSet(ListadoPaginableMixin, LecturaConDatosPdfMixin, Fi
         if self._es_listado_ligero():
             # EC-1015: por subconsulta, no uniendo partidas: ni ``GROUP BY`` ni filas
             # duplicadas. Cuenta todas, como el prefetch de abajo.
-            partidas = (
-                FacturaProveedorDetalle.objects.filter(factura_proveedor=OuterRef("pk"))
-                .order_by()
-                .values("factura_proveedor")
-            )
-            qs = qs.annotate(num_partidas=Coalesce(Subquery(partidas.annotate(n=Count("pk")).values("n")), 0))
+            qs = qs.annotate(num_partidas=_num_partidas(FacturaProveedorDetalle, "factura_proveedor"))
         elif self.action != "pdf_fusionado":
             # ``pdf-fusionado`` consulta sus partidas con su propio orden: el prefetch
             # era una consulta de más (EC-1025).
@@ -2620,7 +2633,11 @@ def _validar_transicion_estatus_cobro_pago(Estatus, anterior, nuevo, documento):
 
 @extend_schema_view(destroy=_DESTROY_CON_MOTIVO)  # #1399
 @extend_schema_view(create=extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY]))  # EC-1031
-class CobroViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
+@extend_schema_view(list=extend_schema(  # #1663
+    parameters=[_param_ligero("`num_partidas` (entero)", "cobro_detalles")],
+    responses=respuesta_listado_paginable("Cobros", CobroLecturaSerializer, CobroLigeraSerializer),
+))
+class CobroViewSet(ListadoLigeroMixin, ListadoPaginableMixin, AltaIdempotenteMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
     idempotencia_endpoint = "finanzas.cobros"
     idempotencia_documento = "cobro"
     filtros_id = ("cliente", "cuenta_bancaria", "sucursal", "moneda", "factura", "cuenta_por_cobrar")
@@ -2628,6 +2645,7 @@ class CobroViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, LecturaConDatosP
     queryset = Cobro.objects.all()
     serializer_class = CobroSerializer
     serializer_lectura = CobroLecturaSerializer
+    serializer_ligero = CobroLigeraSerializer
 
     def _cobros_visibles(self):
         """Alcance del listado sin sus filtros de ``?``: activos, empresa y sucursal (#753)."""
@@ -2652,9 +2670,13 @@ class CobroViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, LecturaConDatosP
             # EC-874: y la sucursal (``sucursal_nombre``/``sucursal_codigo``).
             # EC-971: ``cancelado_por`` para ``cancelado_por_nombre``.
             # #1552: ``moneda`` para ``moneda_codigo``.
-            qs = qs.select_related("cliente", "cuenta_bancaria__moneda", "moneda", "sucursal", "cancelado_por").prefetch_related(
-                Prefetch("cobro_detalles", queryset=CobroDetalle.objects.select_related("cxc__factura"))
-            )
+            qs = qs.select_related("cliente", "cuenta_bancaria__moneda", "moneda", "sucursal", "cancelado_por")
+            if self._es_listado_ligero():  # #1663: sin las líneas, solo cuántas son
+                qs = qs.annotate(num_partidas=_num_partidas(CobroDetalle, "cobro"))
+            else:
+                qs = qs.prefetch_related(
+                    Prefetch("cobro_detalles", queryset=CobroDetalle.objects.select_related("cxc__factura"))
+                )
         qp = self.request.query_params
         cliente = self.id_filtro("cliente")
         metodo_pago = (qp.get("metodo_pago") or "").strip()
@@ -2923,13 +2945,18 @@ class CobroViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, LecturaConDatosP
 
 
 @extend_schema_view(destroy=_DESTROY_CON_MOTIVO, create=extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY]))  # #1399, EC-1031
-class PagoViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
+@extend_schema_view(list=extend_schema(  # #1663
+    parameters=[_param_ligero("`num_partidas` (entero)", "pago_detalles")],
+    responses=respuesta_listado_paginable("Pagos", PagoLecturaSerializer, PagoLigeraSerializer),
+))
+class PagoViewSet(ListadoLigeroMixin, ListadoPaginableMixin, AltaIdempotenteMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
     idempotencia_endpoint = "finanzas.pagos"
     idempotencia_documento = "pago"
     filtros_id = ("proveedor", "cuenta_bancaria")
     queryset = Pago.objects.all()
     serializer_class = PagoSerializer
     serializer_lectura = PagoLecturaSerializer
+    serializer_ligero = PagoLigeraSerializer
 
     def _pagos_visibles(self):
         """Alcance sin los filtros de ``?``: activos y de la empresa activa, sin acotar por
@@ -2953,12 +2980,16 @@ class PagoViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, LecturaConDatosPd
             # listado. Sólo al leer, como en ``CobroViewSet``.
             # EC-874: y la sucursal (``sucursal_nombre``/``sucursal_codigo``).
             # EC-971: ``cancelado_por`` para ``cancelado_por_nombre``.
-            qs = qs.select_related("proveedor", "cuenta_bancaria__moneda", "sucursal", "cancelado_por").prefetch_related(
-                # Sin el PDF adjunto de la factura de proveedor (``bytea``, hasta 10 MB
-                # por línea): la línea sólo publica su folio (EC-1025), igual que CxP.
-                Prefetch("pago_detalles", queryset=PagoDetalle.objects.select_related(
-                    "cxp__factura_proveedor").defer("cxp__factura_proveedor__pdf_adjunto"))
-            )
+            qs = qs.select_related("proveedor", "cuenta_bancaria__moneda", "sucursal", "cancelado_por")
+            if self._es_listado_ligero():  # #1663: sin las líneas, solo cuántas son
+                qs = qs.annotate(num_partidas=_num_partidas(PagoDetalle, "pago"))
+            else:
+                qs = qs.prefetch_related(
+                    # Sin el PDF adjunto de la factura de proveedor (``bytea``, hasta 10 MB
+                    # por línea): la línea sólo publica su folio (EC-1025), igual que CxP.
+                    Prefetch("pago_detalles", queryset=PagoDetalle.objects.select_related(
+                        "cxp__factura_proveedor").defer("cxp__factura_proveedor__pdf_adjunto"))
+                )
         proveedor = self.id_filtro("proveedor")
         metodo_pago = (qp.get("metodo_pago") or "").strip()
         estatus = _estatus_param(qp, Pago)
@@ -3320,17 +3351,23 @@ class TimbradoNotaCreditoFallido(ValidationError):
         self.detail["nota_credito"] = {"id": nota.pk, "estatus": nota.estatus}
 
 
-class NotaCreditoViewSet(ListadoPaginableMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
+@extend_schema_view(list=extend_schema(  # #1663
+    parameters=[_param_ligero("`num_partidas` (entero)", "nota_credito_detalles")],
+    responses=respuesta_listado_paginable("NotasCredito", NotaCreditoListSerializer, NotaCreditoLigeraSerializer),
+))
+class NotaCreditoViewSet(ListadoLigeroMixin, ListadoPaginableMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
     filtros_id = ("cliente", "factura")
     queryset = NotaCredito.objects.all()
     serializer_class = NotaCreditoSerializer
     serializer_lectura = NotaCreditoLecturaSerializer
+    serializer_ligero = NotaCreditoLigeraSerializer
 
     # Crear, editar, borrar, emitir y cancelar mueven la CxC y la póliza (#752).
     mensaje_sin_permiso_escritura = "No tienes permiso para registrar o cancelar notas de crédito."
 
     def get_serializer_class(self):
-        if self.action == "list":
+        # Ligero lo resuelve ``ListadoLigeroMixin`` (#1663); el resto del listado lleva vendedor.
+        if self.action == "list" and not self._es_listado_ligero():
             return NotaCreditoListSerializer
         return super().get_serializer_class()
 
@@ -3354,16 +3391,20 @@ class NotaCreditoViewSet(ListadoPaginableMixin, LecturaConDatosPdfMixin, Finanza
             # EC-904: cliente, factura (moneda) y líneas con su renglón de factura en
             # bloque. Antes el listado hacía ~3 consultas por nota.
             # EC-971: ``cancelado_por`` para ``cancelado_por_nombre``.
-            qs = qs.select_related("cliente", "factura__moneda", "cancelado_por").prefetch_related(
-                Prefetch(
-                    "nota_credito_detalles",
-                    queryset=NotaCreditoDetalle.objects.select_related(
-                        "factura_detalle__producto",
-                        "factura_detalle__pedido_servicio_extra",
-                        "factura_detalle__pedido_detalle_talla__talla",
-                    ),
+            qs = qs.select_related("cliente", "factura__moneda", "cancelado_por")
+            if self._es_listado_ligero():  # #1663: sin las líneas, solo cuántas son
+                qs = qs.annotate(num_partidas=_num_partidas(NotaCreditoDetalle, "nota_credito"))
+            else:
+                qs = qs.prefetch_related(
+                    Prefetch(
+                        "nota_credito_detalles",
+                        queryset=NotaCreditoDetalle.objects.select_related(
+                            "factura_detalle__producto",
+                            "factura_detalle__pedido_servicio_extra",
+                            "factura_detalle__pedido_detalle_talla__talla",
+                        ),
+                    )
                 )
-            )
         estatus = _estatus_param(qp, NotaCredito)
         folio = (qp.get("folio") or "").strip()
         factura = self.id_filtro("factura")

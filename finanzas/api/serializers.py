@@ -1608,7 +1608,9 @@ class CobroSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin, Crea
         # #1623: la factura en la misma consulta de cada línea, para nombrarla por su folio.
         cxcs = CuentaPorCobrar.objects.filter(CuentaPorCobrar.q_de_la_empresa(empresa_id)).select_related("factura")
         user = getattr(self.context.get("request"), "user", None)
-        fields["cobro_detalles"].child.fields["cxc"].queryset = por_sucursal(cxcs, user, "factura__sucursal") if user else cxcs
+        if "cobro_detalles" in fields:  # el listado ligero no las trae (#1663)
+            fields["cobro_detalles"].child.fields["cxc"].queryset = (
+                por_sucursal(cxcs, user, "factura__sucursal") if user else cxcs)
         return fields
 
     def validate_cobro_detalles(self, value):
@@ -2002,6 +2004,24 @@ class CobroLecturaSerializer(CobroSerializer):
     cobro_detalles = CobroDetalleLecturaSerializer(many=True, read_only=True)
 
 
+class _NumPartidasMixin(serializers.Serializer):
+    """``num_partidas`` (entero) del listado ligero, que anota el viewset por
+    subconsulta. Método y no ``IntegerField``: con ``source`` propio ``?ordering=`` lo
+    aceptaría (como ``FacturaProveedorLigeraSerializer``)."""
+
+    num_partidas = serializers.SerializerMethodField()
+
+    def get_num_partidas(self, obj) -> int:
+        return obj.num_partidas
+
+
+class CobroLigeraSerializer(_NumPartidasMixin, CobroLecturaSerializer):
+    """``GET /cobros/?ligero=1`` (#1663): la lectura con ``num_partidas`` en lugar de
+    ``cobro_detalles``; el resto de los campos no cambia."""
+
+    cobro_detalles = None  # quita el campo heredado
+
+
 class PagoDetalleLecturaSerializer(_FacturaDeLaEmpresaDelDocumentoMixin, PagoDetalleSerializer):
     # Nombre de ``CuentaPorPagarSerializer``.
     factura_proveedor_folio = serializers.CharField(source="cxp.factura_proveedor.folio", read_only=True, default=None)
@@ -2016,6 +2036,13 @@ class PagoLecturaSerializer(PagoSerializer):
     # proveedores no lo registra en ningún documento.
     moneda = serializers.IntegerField(source="cuenta_bancaria.moneda_id", read_only=True)
     moneda_nombre = serializers.CharField(source="cuenta_bancaria.moneda.codigo_iso", read_only=True)
+
+
+class PagoLigeraSerializer(_NumPartidasMixin, PagoLecturaSerializer):
+    """``GET /pagos/?ligero=1`` (#1663): la lectura con ``num_partidas`` en lugar de
+    ``pago_detalles``; el resto de los campos no cambia."""
+
+    pago_detalles = None  # quita el campo heredado
 
 
 class NotaCreditoDetalleLecturaSerializer(NotaCreditoDetalleSerializer):
@@ -2046,6 +2073,13 @@ class NotaCreditoLecturaSerializer(NotaCreditoSerializer):
 class NotaCreditoListSerializer(VendedorAnotadoMixin, NotaCreditoLecturaSerializer):
     """``GET /notas-credito/`` (EC-1016): la lectura más el vendedor de su factura. El
     detalle y las escrituras no cambian."""
+
+
+class NotaCreditoLigeraSerializer(_NumPartidasMixin, NotaCreditoListSerializer):
+    """``GET /notas-credito/?ligero=1`` (#1663): el listado (con vendedor) con
+    ``num_partidas`` en lugar de ``nota_credito_detalles``."""
+
+    nota_credito_detalles = None  # quita el campo heredado
 
 
 class AlertaMoraSerializer(serializers.ModelSerializer):
