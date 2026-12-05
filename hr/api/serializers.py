@@ -780,3 +780,40 @@ class ProductividadDetalleSerializer(EmpresaScopedSerializerMixin, serializers.M
             "La productividad no pertenece a la empresa del usuario.",
         )
         return productividad
+
+
+# Columnas que leen los selectores (EC-1036), para el ``.only()`` de sus querysets.
+CAMPOS_EMPLEADO_SELECTOR = (
+    'id', 'numero_empleado', 'nombre', 'apellido_paterno', 'apellido_materno', 'activo',
+    'sucursal', 'departamento', 'puesto', 'turno',
+)
+CAMPOS_PUESTO_SELECTOR = ('id', 'nombre', 'area', 'activo')
+
+
+class EmpleadoSelectorSerializer(serializers.ModelSerializer):
+    """Fila de ``empleados/selector/`` (EC-1036): lo que leen selectores y filtros, sin
+    datos sensibles (ni identificaciones, banco, salud, domicilio ni contacto).
+    ``sucursal``, ``departamento``, ``puesto`` y ``turno`` son ids, como en
+    ``EmpleadoSerializer``."""
+
+    nombre_completo = serializers.CharField(read_only=True)
+
+    class Meta:
+        model = Empleado
+        fields = [
+            'id', 'numero_empleado', 'nombre', 'apellido_paterno', 'apellido_materno',
+            'nombre_completo', 'activo', 'sucursal', 'departamento', 'puesto', 'turno',
+        ]
+        read_only_fields = fields
+
+
+class PuestoSelectorSerializer(serializers.ModelSerializer):
+    """Fila de ``puestos/selector/`` (EC-1036): sin ``descripcion`` ni ``salario_base``
+    (el salario se lee del detalle ``puestos/{id}/``)."""
+
+    area_nombre = NombreField(source='area')
+
+    class Meta:
+        model = Puesto
+        fields = ['id', 'nombre', 'area', 'area_nombre', 'activo']
+        read_only_fields = fields

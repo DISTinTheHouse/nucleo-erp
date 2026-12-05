@@ -10,7 +10,12 @@ from rest_framework.decorators import action
 from rest_framework.exceptions import APIException, NotFound, PermissionDenied, ValidationError
 from rest_framework.permissions import SAFE_METHODS, BasePermission, IsAuthenticated
 
-from nucleo.listados import BusquedaSoloListadoFilter
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import OpenApiParameter, extend_schema
+
+from nucleo.kpis import entero_param
+from nucleo.listados import BusquedaSoloListadoFilter, booleano_param
+from nucleo.selectores import PARAM_Q, PaginacionSelector, ids_param, q_param, respuesta_selector
 from nucleo.permisos import permisos_efectivos
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -39,6 +44,9 @@ from hr.models import (
 )
 
 from hr.api.serializers import (
+    CAMPOS_EMPLEADO_SELECTOR,
+    EmpleadoSelectorSerializer,
+    PuestoSelectorSerializer,
     PuestoSerializer,
     EmpleadoSerializer,
     AreaSerializer,
@@ -140,6 +148,69 @@ class SoftDeleteDestroyMixin:
         )
 
 
+PARAM_IDS_SELECTOR = OpenApiParameter("ids", OpenApiTypes.STR, description=(
+    "Ids separados por comas (máx. 500), para resolver la etiqueta de lo ya elegido. "
+    "Regresa cada id de la empresa activa, activo o no, sin aplicar `q` ni los demás "
+    "filtros; sin `limit` todos caben en una página."
+))
+PARAM_ACTIVO_SELECTOR = OpenApiParameter("activo", OpenApiTypes.BOOL, description=(
+    "`true` sólo activos, `false` sólo inactivos; sin él, todos."
+))
+
+
+def _selector_de_la_empresa(view, qs, buscar, serializer_class, filtros=()):
+    """``selector/`` de RH (EC-1036) con el contrato de EC-886 (``nucleo.selectores``):
+    ``q``, ``limit``, ``offset`` e ``ids``, siempre paginado.
+
+    Sólo la empresa activa del usuario, también la del superusuario, y vacío sin
+    ella, como el resto de RH. Con ``?ids=`` regresa esos, activos o no, sin aplicar
+    ``q`` ni los demás filtros. ``buscar(q)`` es el ``Q`` de la búsqueda; cada
+    ``lector(request)`` de ``filtros`` lee y valida su parámetro (400 si es inválido)
+    y devuelve el ``dict`` del ``filter``, vacío si no viene. No pasa por
+    ``filter_queryset``: el ``?search=`` del listado busca en más columnas."""
+    request = view.request
+    # Se validan siempre, también con ``ids``: un parámetro inválido es 400.
+    ids = ids_param(request)
+    q = q_param(request)
+    condiciones = {}
+    for lector in filtros:
+        condiciones.update(lector(request))
+    empresa = getattr(request.user, "empresa", None)
+    if not empresa:
+        qs = qs.none()
+    else:
+        qs = qs.filter(empresa=empresa)
+    if ids is not None:
+        qs = qs.filter(pk__in=ids)
+    else:
+        qs = qs.filter(**condiciones)
+        if q:
+            qs = qs.filter(buscar(q))
+    return respuesta_selector(view, qs, serializer_class)
+
+
+def _filtro_activo(request):
+    activo = booleano_param(request, "activo", None)
+    return {} if activo is None else {"activo": activo}
+
+
+def _filtro_sucursal(request):
+    sucursal = entero_param(request, "sucursal", positivo=True)
+    return {} if sucursal is None else {"sucursal_id": sucursal}
+
+
+def _buscar_empleado(q):
+    """Cada palabra de ``q`` en nombre, apellidos o número de empleado (``Juan Pérez``
+    encuentra a Juan Pérez López); nunca en CURP, RFC ni NSS."""
+    filtro = Q()
+    for palabra in q.split():
+        filtro &= (
+            Q(nombre__icontains=palabra) | Q(apellido_paterno__icontains=palabra)
+            | Q(apellido_materno__icontains=palabra) | Q(numero_empleado__icontains=palabra)
+        )
+    return filtro
+
+
 class PuestoViewSet(
     SoftDeleteDestroyMixin,
     mixins.ListModelMixin,
@@ -164,6 +235,27 @@ class PuestoViewSet(
         if not empresa:
             return qs.none()
         return qs.filter(empresa=empresa)
+
+    @extend_schema(
+        summary="Puestos para selectores (ligero y paginado)",
+        description=(
+            "EC-1036. Publica `id, nombre, area, area_nombre, activo`, sin `descripcion` "
+            "ni `salario_base` (el salario se lee de `puestos/{id}/`). `q` busca en `nombre`. "
+            "Siempre paginado: `limit` (50 por defecto, máx. 500) y `offset`."
+        ),
+        parameters=[PARAM_Q, PARAM_IDS_SELECTOR, PARAM_ACTIVO_SELECTOR],
+        responses=PuestoSelectorSerializer(many=True),
+    )
+    @action(detail=False, methods=['get'], pagination_class=PaginacionSelector)
+    def selector(self, request):
+        qs = (
+            Puesto.objects.select_related("area")
+            .only("id", "nombre", "activo", "area__nombre")
+            .order_by("nombre", "id")
+        )
+        return _selector_de_la_empresa(
+            self, qs, lambda q: Q(nombre__icontains=q), PuestoSelectorSerializer, filtros=(_filtro_activo,),
+        )
 
 
 class EmpleadoViewSet(
@@ -192,6 +284,27 @@ class EmpleadoViewSet(
         if not empresa:
             return qs.none()
         return qs.filter(empresa=empresa)
+
+    @extend_schema(
+        summary="Empleados para selectores (ligero y paginado)",
+        description=(
+            "EC-1036. Publica `id, numero_empleado, nombre, apellido_paterno, apellido_materno, "
+            "nombre_completo, activo, sucursal, departamento, puesto, turno`, sin datos "
+            "sensibles. `q` busca en nombre, apellidos y número de empleado. Siempre "
+            "paginado: `limit` (50 por defecto, máx. 500) y `offset`."
+        ),
+        parameters=[
+            PARAM_Q, PARAM_IDS_SELECTOR, PARAM_ACTIVO_SELECTOR,
+            OpenApiParameter("sucursal", OpenApiTypes.INT, description="Id de la sucursal."),
+        ],
+        responses=EmpleadoSelectorSerializer(many=True),
+    )
+    @action(detail=False, methods=['get'], pagination_class=PaginacionSelector)
+    def selector(self, request):
+        qs = Empleado.objects.only(*CAMPOS_EMPLEADO_SELECTOR).order_by("apellido_paterno", "nombre", "id")
+        return _selector_de_la_empresa(
+            self, qs, _buscar_empleado, EmpleadoSelectorSerializer, filtros=(_filtro_activo, _filtro_sucursal),
+        )
 
 
 class AreaViewSet(

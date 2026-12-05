@@ -2108,7 +2108,22 @@ class NominaReglasTests(NominaBase):
         self.assertEqual(resp.status_code, 409, resp.content)
 
 
-# --- EC-1036: nombres resueltos en las respuestas de RH ---
+# --- EC-1036: selectores ligeros y nombres resueltos en las respuestas de RH ---
+
+EMPLEADOS_SELECTOR_URL = "/api/v1/hr/empleados/selector/"
+PUESTOS_SELECTOR_URL = "/api/v1/hr/puestos/selector/"
+LLAVES_EMPLEADO_SELECTOR = {
+    "id", "numero_empleado", "nombre", "apellido_paterno", "apellido_materno", "nombre_completo",
+    "activo", "sucursal", "departamento", "puesto", "turno",
+}
+# Valores sensibles que se le ponen al empleado: ninguno debe salir del selector.
+DATOS_SENSIBLES = {
+    "curp": "PEPJ800101HNLRRN09", "rfc": "PEPJ800101AB1", "nss": "12345678901",
+    "clabe": "012345678901234567", "cuenta_bancaria": "1234567890", "banco": "Banco Secreto",
+    "tipo_sangre": "O+", "alergias": "Alergia secreta", "enfermedades_cronicas": "Padecimiento secreto",
+    "telefono": "8110000000", "email": "privado@acme.test", "calle": "Calle Secreta",
+}
+
 
 def _filas(resp):
     datos = resp.json()
@@ -2125,6 +2140,183 @@ class _ConsultasMixin:
             resp = client.get(url)
         self.assertEqual(resp.status_code, 200, resp.content)
         return resp, len(consultas)
+
+
+class EmpleadoSelectorTests(_ConsultasMixin, HrBase):
+    """``empleados/selector/``: contrato de EC-886, empresa activa y sin datos sensibles."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        Empleado.objects.filter(pk=cls.empleado.pk).update(apellido_materno="López", **DATOS_SENSIBLES)
+        cls.turno = Turno.objects.create(
+            empresa=cls.a["empresa"], nombre="Matutino", hora_entrada=time(8), hora_salida=time(16),
+        )
+        cls.otra_sucursal = Sucursal.objects.create(empresa=cls.a["empresa"], codigo="GDL", nombre="Guadalajara")
+        cls.inactivo = cls._empleado(cls.a, "E-002")
+        Empleado.objects.filter(pk=cls.inactivo.pk).update(nombre="Rosa", activo=False, turno=cls.turno)
+        cls.en_gdl = cls._empleado(cls.a, "E-003")
+        Empleado.objects.filter(pk=cls.en_gdl.pk).update(nombre="Luis", apellido_paterno="Zamora", sucursal=cls.otra_sucursal)
+        cls.de_b = cls._empleado(cls.b, "B-001")
+
+    def test_solo_la_empresa_activa_y_paginado(self):
+        resp = self._client().get(EMPLEADOS_SELECTOR_URL)
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        datos = resp.json()
+        self.assertEqual(set(datos), {"count", "next", "previous", "results"})
+        self.assertEqual(datos["count"], 3)
+        self.assertEqual(
+            [f["id"] for f in datos["results"]],
+            [self.empleado.pk, self.inactivo.pk, self.en_gdl.pk],  # apellido_paterno, nombre, id
+        )
+
+    def test_sin_empresa_no_ve_nada(self):
+        sin_empresa = Usuario.objects.create(username="nadie@x.test", email="nadie@x.test")
+
+        resp = self._client(sin_empresa).get(EMPLEADOS_SELECTOR_URL)
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json()["count"], 0)
+
+    def test_campos_sin_datos_sensibles(self):
+        resp = self._client().get(f"{EMPLEADOS_SELECTOR_URL}?ids={self.empleado.pk}")
+
+        fila = _filas(resp)[0]
+        self.assertEqual(set(fila), LLAVES_EMPLEADO_SELECTOR)
+        self.assertEqual(fila, {
+            "id": self.empleado.pk, "numero_empleado": "E-001", "nombre": "Empleado E-001",
+            "apellido_paterno": "Pérez", "apellido_materno": "López",
+            "nombre_completo": "Empleado E-001 Pérez López", "activo": True,
+            "sucursal": self.a["sucursal"].pk, "departamento": self.a["departamento"].pk,
+            "puesto": self.a["puesto"].pk, "turno": None,
+        })
+        texto = resp.content.decode()
+        for valor in DATOS_SENSIBLES.values():
+            self.assertNotIn(valor, texto)
+
+    def test_q_busca_nombre_apellidos_y_numero_por_palabras(self):
+        casos = {
+            "rosa": [self.inactivo.pk],
+            "zamora": [self.en_gdl.pk],
+            "lópez": [self.empleado.pk],
+            "E-00": [self.empleado.pk, self.inactivo.pk, self.en_gdl.pk],
+            "luis zamora": [self.en_gdl.pk],
+            "luis pérez": [],
+        }
+        for q, esperados in casos.items():
+            with self.subTest(q=q):
+                resp = self._client().get(EMPLEADOS_SELECTOR_URL, {"q": q})
+                self.assertEqual([f["id"] for f in _filas(resp)], esperados)
+
+    def test_q_no_busca_en_curp_rfc_ni_nss(self):
+        for campo in ("curp", "rfc", "nss"):
+            with self.subTest(campo=campo):
+                resp = self._client().get(EMPLEADOS_SELECTOR_URL, {"q": DATOS_SENSIBLES[campo]})
+                self.assertEqual(resp.json()["count"], 0)
+
+    def test_filtros_activo_y_sucursal(self):
+        casos = {
+            "activo=true": [self.empleado.pk, self.en_gdl.pk],
+            "activo=false": [self.inactivo.pk],
+            f"sucursal={self.otra_sucursal.pk}": [self.en_gdl.pk],
+            f"activo=true&sucursal={self.a['sucursal'].pk}": [self.empleado.pk],
+        }
+        for params, esperados in casos.items():
+            with self.subTest(params=params):
+                resp = self._client().get(f"{EMPLEADOS_SELECTOR_URL}?{params}")
+                self.assertEqual([f["id"] for f in _filas(resp)], esperados)
+
+    def test_ids_ignora_q_y_filtros_pero_no_la_empresa(self):
+        resp = self._client().get(
+            EMPLEADOS_SELECTOR_URL,
+            {"ids": f"{self.inactivo.pk},{self.de_b.pk}", "q": "zzz", "activo": "true"},
+        )
+
+        self.assertEqual([f["id"] for f in _filas(resp)], [self.inactivo.pk])
+        self.assertEqual(_filas(resp)[0]["turno"], self.turno.pk)
+
+    def test_limit_y_offset(self):
+        resp = self._client().get(EMPLEADOS_SELECTOR_URL, {"limit": 1, "offset": 1})
+
+        datos = resp.json()
+        self.assertEqual(datos["count"], 3)
+        self.assertEqual([f["id"] for f in datos["results"]], [self.inactivo.pk])
+        self.assertIsNotNone(datos["next"])
+
+    def test_parametros_invalidos_son_400(self):
+        for params, clave in (
+            ({"limit": "abc"}, "limit"), ({"offset": "-1"}, "offset"), ({"ids": "1,,2"}, "ids"),
+            ({"activo": "quizas"}, "activo"), ({"sucursal": "abc"}, "sucursal"), ({"sucursal": "0"}, "sucursal"),
+            ({"q": "a\x00b"}, "q"),
+        ):
+            with self.subTest(params=params):
+                resp = self._client().get(EMPLEADOS_SELECTOR_URL, params)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIn(clave, resp.json())
+
+    def test_consultas_constantes(self):
+        _, antes = self._consultas(EMPLEADOS_SELECTOR_URL)
+        for i in range(5):
+            self._empleado(self.a, f"E-1{i}")
+
+        resp, despues = self._consultas(EMPLEADOS_SELECTOR_URL)
+
+        self.assertEqual(resp.json()["count"], 8)
+        self.assertEqual(antes, despues)
+
+
+class PuestoSelectorTests(_ConsultasMixin, HrBase):
+    """``puestos/selector/``: contrato de EC-886, sin ``descripcion`` ni ``salario_base``."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.area = Area.objects.create(departamento=cls.a["departamento"], nombre="Bordado")
+        Puesto.objects.filter(pk=cls.a["puesto"].pk).update(
+            descripcion="Descripción larga del puesto", salario_base=Decimal("12345.67"),
+        )
+        cls.supervisor = Puesto.objects.create(
+            empresa=cls.a["empresa"], nombre="Supervisor", area=cls.area, activo=False,
+        )
+
+    def test_campos_y_empresa_activa(self):
+        resp = self._client().get(PUESTOS_SELECTOR_URL)
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json()["count"], 2)
+        self.assertEqual(_filas(resp), [
+            {"id": self.a["puesto"].pk, "nombre": "Operador", "area": None, "area_nombre": None, "activo": True},
+            {"id": self.supervisor.pk, "nombre": "Supervisor", "area": self.area.pk, "area_nombre": "Bordado", "activo": False},
+        ])
+        self.assertNotIn("12345.67", resp.content.decode())
+        self.assertNotIn("Descripción larga", resp.content.decode())
+
+    def test_q_ids_y_activo(self):
+        casos = (
+            ({"q": "super"}, [self.supervisor.pk]),
+            ({"activo": "true"}, [self.a["puesto"].pk]),
+            ({"ids": f"{self.supervisor.pk},{self.b['puesto'].pk}", "q": "zzz"}, [self.supervisor.pk]),
+        )
+        for params, esperados in casos:
+            with self.subTest(params=params):
+                resp = self._client().get(PUESTOS_SELECTOR_URL, params)
+                self.assertEqual([f["id"] for f in _filas(resp)], esperados)
+
+    def test_parametros_invalidos_son_400(self):
+        for params in ({"limit": "0"}, {"activo": "x"}, {"ids": "a"}):
+            with self.subTest(params=params):
+                self.assertEqual(self._client().get(PUESTOS_SELECTOR_URL, params).status_code, 400)
+
+    def test_consultas_constantes(self):
+        _, antes = self._consultas(PUESTOS_SELECTOR_URL)
+        for i in range(5):
+            Puesto.objects.create(empresa=self.a["empresa"], nombre=f"Puesto {i}", area=self.area)
+
+        resp, despues = self._consultas(PUESTOS_SELECTOR_URL)
+
+        self.assertEqual(resp.json()["count"], 7)
+        self.assertEqual(antes, despues)
 
 
 class NombresEnRespuestasHrTests(_ConsultasMixin, HrBase):
