@@ -43,3 +43,26 @@ def siguiente_codigo_producto(categoria, lock=True):
             "categoria_producto": f"Se agotaron los codigos disponibles para la categoria '{categoria.nombre}'.",
         })
     return f"{prefijo}{siguiente:0{ancho}d}"
+
+
+# SKU del catálogo oficial de Proscai: ``cod_proscai`` + 3 caracteres de color +
+# talla (``B00066ARE2XC``, ``B00066M/R2XC``). Así vienen los 53,411 SKU de la
+# plantilla: los 3 caracteres siguen al código en todos y son uno solo por cada
+# par producto-color. El color del SKU no siempre es ``Color.codigo``: un color
+# que ya existía conserva su código (``204``) y el SKU trae el de Proscai (``ARE``).
+LARGO_COLOR_SKU_PROSCAI = 3
+
+
+def sku_base_proscai(cod_proscai, skus):
+    """Prefijo ``cod_proscai`` + color de los SKU oficiales de un renglón, sin la talla.
+
+    ``None`` si no hay código o SKU, si alguno no empieza con el código o le falta
+    la talla, o si no todos dan el mismo prefijo.
+    """
+    cod = (cod_proscai or "").strip().upper()
+    skus = [s.strip().upper() for s in skus if s and s.strip()]
+    largo = len(cod) + LARGO_COLOR_SKU_PROSCAI
+    if not cod or not skus or any(not s.startswith(cod) or len(s) <= largo for s in skus):
+        return None
+    prefijos = {s[:largo] for s in skus}
+    return prefijos.pop() if len(prefijos) == 1 else None

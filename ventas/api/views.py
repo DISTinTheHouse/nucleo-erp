@@ -1428,7 +1428,13 @@ class CotizacionViewSet(viewsets.ModelViewSet):
             from decimal import Decimal
 
             qtxt = producto_q
-            cond = Q(nombre__icontains=qtxt) | Q(descripcion__icontains=qtxt)
+            # ``cod_proscai`` también: los nombres del catálogo oficial no traen el
+            # código y se repiten entre productos.
+            cond = (
+                Q(nombre__icontains=qtxt)
+                | Q(descripcion__icontains=qtxt)
+                | Q(cod_proscai__icontains=qtxt)
+            )
             if qtxt.isdigit():
                 try:
                     cond = cond | Q(pk=int(qtxt))
@@ -1472,6 +1478,7 @@ class CotizacionViewSet(viewsets.ModelViewSet):
             .order_by("id")
             .values(
                 "id",
+                "cod_proscai",
                 "nombre",
                 "descripcion",
                 "precio_base",

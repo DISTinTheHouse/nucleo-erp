@@ -1619,7 +1619,7 @@ El vendedor realiza el onboarding desde **Cotizaciones**. Al guardar la cotizaci
 - **Endpoint**: `GET /api/v1/ventas/cotizaciones/onboarding/`
 - **Query Params (opcionales)**:
   - `cliente_q`: texto para buscar cliente (nombre / razón social / RFC)
-  - `producto_q`: texto para buscar producto (nombre)
+  - `producto_q`: texto para buscar producto (nombre, descripción o `cod_proscai`)
   - `limit`: máximo 1–50 (default 20)
 - **Respuesta (resumen)**:
   ```json
@@ -1663,6 +1663,7 @@ El vendedor realiza el onboarding desde **Cotizaciones**. Al guardar la cotizaci
       "productos": [
         {
           "id": 50,
+          "cod_proscai": "B00066",
           "nombre": "BATA EJECUTIVA DAMA BLANCO",
           "precio_base": "0.00"
         }
