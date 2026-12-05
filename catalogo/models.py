@@ -1,4 +1,5 @@
 from django.contrib.postgres.indexes import OpClass
+from django.core.validators import MinLengthValidator
 from django.db import models
 from django.db.models.functions import Upper
 from nucleo.indices import GinIndexSoloPostgres, IndexSoloPostgres
@@ -68,12 +69,24 @@ class Color(models.Model):
     codigo = models.CharField(max_length=3)
     codigo_hex = models.CharField(max_length=7)
     pantone = models.CharField(max_length=20, blank=True, default="")
+    # Clave del color en los SKU del catálogo oficial de Proscai (``MAR``, ``M/R``): los
+    # 3 caracteres que siguen al ``cod_proscai`` del producto. Casi nunca es ``codigo``
+    # (``MAR`` contra ``703``). Nula = sin clave: el onboarding no arma SKU oficial (EC-1057).
+    cod_proscai = models.CharField(
+        max_length=3, null=True, blank=True, validators=[MinLengthValidator(3)],
+    )
     activo = models.BooleanField(default=True)
 
     history = HistoricalRecords()
 
     class Meta:
         db_table = "colores"
+        constraints = [
+            # Una clave por color: el SKU oficial se lee de vuelta por ella (``sku_base_proscai``).
+            models.UniqueConstraint(
+                fields=["cod_proscai"], condition=models.Q(cod_proscai__isnull=False), name="uq_color_cod_proscai",
+            ),
+        ]
         verbose_name = "Color"
         verbose_name_plural = "Colores"
     
@@ -82,12 +95,20 @@ class Color(models.Model):
 
 class Talla(models.Model):
     nombre = models.CharField(max_length=50)
+    # Clave de la talla en los SKU del catálogo oficial de Proscai: lo que sigue al color.
+    # Casi siempre es ``nombre``; no en ``2XCH`` (``2XC``). Nula = sin clave (EC-1057).
+    cod_proscai = models.CharField(max_length=10, null=True, blank=True)
     activo = models.BooleanField(default=True)
 
     history = HistoricalRecords()
 
     class Meta:
         db_table = "tallas"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["cod_proscai"], condition=models.Q(cod_proscai__isnull=False), name="uq_talla_cod_proscai",
+            ),
+        ]
         verbose_name = "Talla"
         verbose_name_plural = "Tallas"
 

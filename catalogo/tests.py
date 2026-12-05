@@ -457,11 +457,16 @@ class AislamientoEmpresaCatalogoTests(TestCase):
 
     # --- producto de la variante == empresa de la variante ----------------------
 
-    def _payload_variante(self, producto, empresa, sku):
+    def _payload_variante(self, producto, empresa, sku, color=None):
         return {
-            "producto": producto.pk, "empresa": empresa.pk, "color": self.color.pk,
+            "producto": producto.pk, "empresa": empresa.pk, "color": (color or self.color).pk,
             "talla": self.talla.pk, "sku": sku, "precio_base": "100.00",
         }
+
+    def _color_nuevo(self):
+        # Las altas que deben salir 201 usan otro color: con ``self.color`` y
+        # ``self.talla`` el producto ya tiene variante (una por combinación, EC-1057).
+        return Color.objects.create(nombre="Blanco", codigo="BLA", codigo_hex="#FFFFFF")
 
     def test_create_variante_con_producto_de_otra_empresa_es_rechazado(self):
         resp = self._client(self.user_a).post(
@@ -481,7 +486,8 @@ class AislamientoEmpresaCatalogoTests(TestCase):
         self.assertFalse(ProductoVariante.objects.filter(sku="X-2").exists())
         # Sin cruzar sigue pudiendo crear en cualquier empresa.
         ok = client.post(
-            VARIANTES_URL, self._payload_variante(self.prod_b, self.empresa_b, "X-3"), format="json",
+            VARIANTES_URL, self._payload_variante(self.prod_b, self.empresa_b, "X-3", self._color_nuevo()),
+            format="json",
         )
         self.assertEqual(ok.status_code, 201, ok.content)
         self.assertEqual(ok.json()["empresa"], self.empresa_b.pk)
@@ -508,9 +514,13 @@ class AislamientoEmpresaCatalogoTests(TestCase):
     def test_create_y_update_variante_misma_empresa_siguen_funcionando(self):
         client = self._client(self.user_a)
         creada = client.post(
-            VARIANTES_URL, self._payload_variante(self.prod_a, self.empresa_a, "X-4"), format="json",
+            VARIANTES_URL, self._payload_variante(self.prod_a, self.empresa_a, "X-4", self._color_nuevo()),
+            format="json",
         )
         self.assertEqual(creada.status_code, 201, creada.content)
+        # ``prod_a_otro_tipo`` ya tiene esa combinación en ``var_a_sin_bom``: se le cambia
+        # el color para que el PATCH de abajo pruebe la empresa, no la combinación.
+        ProductoVariante.objects.filter(pk=self.var_a_sin_bom.pk).update(color=self._color_nuevo())
         # PATCH sólo con ``producto`` (la empresa se resuelve de la instancia).
         patch = client.patch(
             f"{VARIANTES_URL}{self.var_a.pk}/", {"producto": self.prod_a_otro_tipo.pk}, format="json",
@@ -2192,3 +2202,449 @@ class AltaProductoPermisoTests(TestCase):
         self.assertEqual(c.get(PRODUCTOS_URL).status_code, 200)
         self.assertEqual(c.get(VARIANTES_URL).status_code, 200)
         self.assertEqual(c.patch(f"{PRODUCTOS_URL}{self.prod.pk}/", {"nombre": "Base 2"}, format="json").status_code, 200)
+
+
+class OnboardingVarianteCatalogoOficialTests(TestCase):
+    """``producto-variante/onboarding/`` con productos del catálogo oficial (EC-1057):
+    sin ``codigo`` arma el SKU como los cargados de Proscai (``cod_proscai`` + clave del
+    color + clave de la talla, sin separador). Con ``codigo``, el formato de desarrollo de
+    siempre. Una variante por producto, color y talla en ambos formatos."""
+
+    URL = f"{VARIANTES_URL}onboarding/"
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa_a = Empresa.objects.create(codigo="ofi-a", razon_social="Ofi A SA")
+        cls.empresa_b = Empresa.objects.create(codigo="ofi-b", razon_social="Ofi B SA")
+        cls.pt = TipoProducto.objects.create(codigo="PT")
+        cls.mp = TipoProducto.objects.create(codigo="MP")
+        cls.marino = Color.objects.create(nombre="MARINO", codigo="703", codigo_hex="#000080", cod_proscai="MAR")
+        cls.marino_rojo = Color.objects.create(nombre="MARINO/ROJO", codigo="M/R", codigo_hex="#000080", cod_proscai="M/R")
+        cls.sin_clave = Color.objects.create(nombre="LILA", codigo="999", codigo_hex="#C8A2C8")
+        cls.m = Talla.objects.create(nombre="M", cod_proscai="M")
+        cls.dos_xch = Talla.objects.create(nombre="2XCH", cod_proscai="2XC")
+        cls.talla_sin_clave = Talla.objects.create(nombre="7XG")
+
+        def categoria(empresa, codigo):
+            cat = CategoriaProducto.objects.create(empresa=empresa, nombre=f"Bata {codigo}", codigo=codigo, descripcion="Bata")
+            for talla in (cls.m, cls.dos_xch, cls.talla_sin_clave):
+                CategoriaProductoTalla.objects.create(categoria_producto=cat, talla=talla)
+            return cat
+
+        cls.cat_a = categoria(cls.empresa_a, "600")
+        cls.cat_b = categoria(cls.empresa_b, "600")
+
+        def producto(empresa, cat, codigo, cod_proscai, tipo=None):
+            return Producto.objects.create(
+                empresa=empresa, categoria_producto=cat, tipo=tipo or cls.pt, nombre=f"Bata {cod_proscai or codigo}",
+                codigo=codigo, cod_proscai=cod_proscai, precio_base="100.00",
+            )
+
+        cls.oficial = producto(cls.empresa_a, cls.cat_a, None, "A00007")
+        cls.oficial_mp = producto(cls.empresa_a, None, None, "C00009", tipo=cls.mp)
+        cls.oficial_b = producto(cls.empresa_b, cls.cat_b, None, "A00008")
+        cls.desarrollo = producto(cls.empresa_a, cls.cat_a, "60001", "")
+        cls.sin_codigos = producto(cls.empresa_a, cls.cat_a, None, "")
+
+        # Variante oficial cargada de Proscai y una de desarrollo con un SKU heredado
+        # (sin guiones): el onboarding no las duplica aunque su SKU no coincida.
+        cls.cargada = ProductoVariante.objects.create(
+            producto=cls.oficial, empresa=cls.empresa_a, color=cls.marino, talla=cls.m,
+            sku="A00007MARM", cod_proscai="A00007MARM", precio_base="100.00",
+        )
+        ProductoVariante.objects.create(
+            producto=cls.desarrollo, empresa=cls.empresa_a, color=cls.marino, talla=cls.m,
+            sku="60001703M", precio_base="100.00",
+        )
+        cls.user_a = Usuario.objects.create(
+            username="ofi@cat.test", email="ofi@cat.test", empresa=cls.empresa_a, is_admin_empresa=True,
+        )
+
+    def _post(self, producto, color, talla=None):
+        client = APIClient()
+        client.force_authenticate(user=self.user_a)
+        body = {"producto": producto.pk, "color": color.pk, "precio_base": "100.00"}
+        if talla is not None:
+            body["talla"] = talla.pk
+        return client.post(self.URL, body, format="json")
+
+    def _sin_altas(self, producto):
+        return ProductoVariante.objects.filter(producto=producto).count()
+
+    def test_oficial_arma_el_sku_oficial_y_su_cod_proscai(self):
+        resp = self._post(self.oficial, self.marino, self.dos_xch)
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(resp.json()["sku"], "A00007MAR2XC")
+        variante = ProductoVariante.objects.get(pk=resp.json()["id"])
+        self.assertEqual((variante.sku, variante.cod_proscai), ("A00007MAR2XC", "A00007MAR2XC"))
+        self.assertEqual(variante.empresa_id, self.empresa_a.pk)
+
+    def test_oficial_conserva_la_diagonal_del_color(self):
+        resp = self._post(self.oficial, self.marino_rojo, self.m)
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(resp.json()["sku"], "A00007M/RM")
+
+    def test_oficial_sin_talla_si_no_es_producto_terminado(self):
+        resp = self._post(self.oficial_mp, self.marino)
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(resp.json()["sku"], "C00009MAR")
+
+    def test_color_sin_clave_proscai_es_400(self):
+        antes = self._sin_altas(self.oficial)
+        resp = self._post(self.oficial, self.sin_clave, self.m)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {
+            "color": "El color 'LILA' no tiene clave Proscai; no se puede generar el SKU oficial.",
+        })
+        self.assertEqual(self._sin_altas(self.oficial), antes)
+
+    def test_talla_sin_clave_proscai_es_400(self):
+        resp = self._post(self.oficial, self.marino, self.talla_sin_clave)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {
+            "talla": "La talla '7XG' no tiene clave Proscai; no se puede generar el SKU oficial.",
+        })
+
+    def test_sin_codigo_ni_cod_proscai_es_400(self):
+        resp = self._post(self.sin_codigos, self.marino, self.m)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {
+            "producto": "El producto no tiene codigo ni cod_proscai; no se puede generar el SKU.",
+        })
+        self.assertEqual(self._sin_altas(self.sin_codigos), 0)
+
+    def test_combinacion_existente_oficial_es_400(self):
+        resp = self._post(self.oficial, self.marino, self.m)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {
+            "sku": "Ya existe una variante de este producto con ese color y talla (SKU 'A00007MARM').",
+        })
+        self.assertEqual(self._sin_altas(self.oficial), 1)
+
+    def test_combinacion_existente_desarrollo_es_400(self):
+        # Antes se creaba ``60001-703-M`` junto a ``60001703M``: mismo producto, color y talla.
+        resp = self._post(self.desarrollo, self.marino, self.m)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {
+            "sku": "Ya existe una variante de este producto con ese color y talla (SKU '60001703M').",
+        })
+        self.assertFalse(ProductoVariante.objects.filter(sku="60001-703-M").exists())
+
+    def test_desarrollo_conserva_su_formato(self):
+        # Aunque el color y la talla tengan clave Proscai, el producto con ``codigo`` no la usa.
+        resp = self._post(self.desarrollo, self.marino, self.dos_xch)
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(resp.json()["sku"], "60001-703-2XCH")
+        self.assertEqual(ProductoVariante.objects.get(pk=resp.json()["id"]).cod_proscai, "")
+
+    def test_producto_de_otra_empresa_sigue_rechazado(self):
+        resp = self._post(self.oficial_b, self.marino, self.m)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"producto": "No pertenece a tu empresa."})
+        self.assertEqual(self._sin_altas(self.oficial_b), 0)
+
+    def test_combinacion_existente_inactiva_pide_reactivarla(self):
+        ProductoVariante.objects.filter(pk=self.cargada.pk).update(activo=False)
+        resp = self._post(self.oficial, self.marino, self.m)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"sku": (
+            "Ya existe una variante inactiva de este producto con ese color y talla "
+            "(SKU 'A00007MARM'); reactívala en lugar de crear otra."
+        )})
+
+    def test_carrera_por_el_sku_responde_400_y_no_500(self):
+        # Otra alta gana el SKU entre el ``exists`` y el INSERT (#782): el INSERT real
+        # choca con ``uq_variante_empresa_sku`` y se reconoce por el nombre de la restricción.
+        from unittest import mock
+
+        from django.db.models.query import QuerySet
+
+        otro = Producto.objects.create(empresa=self.empresa_a, tipo=self.mp, nombre="Otro", cod_proscai="C00010")
+        ProductoVariante.objects.create(
+            producto=otro, empresa=self.empresa_a, color=self.marino, sku="C00009MAR", precio_base="1",
+        )
+        with mock.patch.object(QuerySet, "exists", return_value=False):
+            resp = self._post(self.oficial_mp, self.marino)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"sku": "El SKU 'C00009MAR' ya existe."})
+        self.assertEqual(self._sin_altas(self.oficial_mp), 0)
+
+    def test_carrera_sin_nombre_de_restriccion_vuelve_a_buscar_el_sku(self):
+        # Sin ``diag`` (otro motor): el choque se confirma buscando el SKU otra vez. La
+        # otra alta ya está en la base; la revisión previa no la vio (``exists`` False) y
+        # la segunda búsqueda sí. ``oficial_mp`` no tiene categoría ni talla: son las dos
+        # únicas llamadas a ``exists``.
+        from unittest import mock
+
+        from django.db import IntegrityError
+        from django.db.models.query import QuerySet
+
+        from catalogo.api.serializers import ProductoVarianteOnboardingSerializer
+
+        otro = Producto.objects.create(empresa=self.empresa_a, tipo=self.mp, nombre="Otro", cod_proscai="C00010")
+        ProductoVariante.objects.create(
+            producto=otro, empresa=self.empresa_a, color=self.marino, sku="C00009MAR", precio_base="1",
+        )
+        with mock.patch.object(QuerySet, "exists", side_effect=[False, True]),                 mock.patch.object(ProductoVarianteOnboardingSerializer, "save", side_effect=IntegrityError("uq")):
+            resp = self._post(self.oficial_mp, self.marino)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"sku": "El SKU 'C00009MAR' ya existe."})
+
+    def test_otro_integrity_error_no_se_disfraza_de_sku_repetido(self):
+        from unittest import mock
+
+        from django.db import IntegrityError
+
+        from catalogo.api.serializers import ProductoVarianteOnboardingSerializer
+
+        with mock.patch.object(ProductoVarianteOnboardingSerializer, "save", side_effect=IntegrityError("fk")):
+            with self.assertRaises(IntegrityError):
+                self._post(self.oficial, self.marino, self.dos_xch)
+
+
+def _migracion_claves_proscai():
+    import importlib
+
+    return importlib.import_module("catalogo.migrations.0040_color_talla_cod_proscai_backfill")
+
+
+class CalcularClavesProscaiTests(SimpleTestCase):
+    """Regla de ``catalogo/0040``: segmento de color (3 caracteres tras ``cod_proscai``) y
+    de talla (el resto), únicos por color y por talla, sin elegir ante un conflicto."""
+
+    def _fila(self, sku, color_id, talla_id, cod="A00007"):
+        return {"sku": sku, "cod_proscai": cod, "color_id": color_id, "talla_id": talla_id}
+
+    def test_saca_las_claves_de_color_y_talla(self):
+        m = _migracion_claves_proscai()
+        colores, tallas = m.calcular_claves([
+            self._fila("A00007MARM", 1, 10),
+            self._fila("a00007mar2xc", 1, 11),
+            self._fila("B00066M/R2XC", 2, 11, cod="B00066"),
+            self._fila("B02367CIE", 3, None, cod="B02367"),
+        ])
+        self.assertEqual(colores, {1: "MAR", 2: "M/R", 3: "CIE"})
+        self.assertEqual(tallas, {10: "M", 11: "2XC"})
+
+    def test_sin_variantes_no_hay_claves(self):
+        self.assertEqual(_migracion_claves_proscai().calcular_claves([]), ({}, {}))
+
+    def test_cod_proscai_de_solo_espacios_no_aporta_claves(self):
+        m = _migracion_claves_proscai()
+        filas = [self._fila("A00007MARM", 1, 10), self._fila("B00001MARM", 1, 10, cod="   ")]
+        self.assertEqual(m.calcular_claves(filas), ({1: "MAR"}, {10: "M"}))
+
+    def test_ignora_solo_los_skus_excluidos_de_z00172(self):
+        m = _migracion_claves_proscai()
+        filas = [
+            self._fila("Z00172ESP3XG", 1, 8, cod="Z00172"),
+            self._fila("Z00172ESP03X", 1, 8, cod="Z00172"),
+            self._fila("Z00172ESP05X", 1, 15, cod="Z00172"),
+            self._fila("Z00172ESP5XG", 1, 15, cod="Z00172"),
+        ]
+        self.assertEqual(m.calcular_claves(filas), ({1: "ESP"}, {8: "3XG", 15: "5XG"}))
+        # El mismo error en otro producto no se tolera.
+        with self.assertRaisesMessage(m.ConflictoClavesProscai, "Talla 8 con varios segmentos: ['03X', '3XG']"):
+            m.calcular_claves(filas + [self._fila("Z00999ESP03X", 1, 8, cod="Z00999")])
+
+    def test_color_con_dos_segmentos_falla(self):
+        m = _migracion_claves_proscai()
+        with self.assertRaisesMessage(m.ConflictoClavesProscai, "Color 1 con varios segmentos: ['MAR', 'MRN']"):
+            m.calcular_claves([self._fila("A00007MARM", 1, 10), self._fila("A00007MRNG", 1, 12)])
+
+    def test_segmento_de_dos_colores_falla(self):
+        m = _migracion_claves_proscai()
+        with self.assertRaisesMessage(m.ConflictoClavesProscai, "segmento 'MAR' compartido por colores [1, 2]"):
+            m.calcular_claves([self._fila("A00007MARM", 1, 10), self._fila("A00007MARG", 2, 12)])
+
+    def test_segmento_de_dos_tallas_falla(self):
+        m = _migracion_claves_proscai()
+        with self.assertRaisesMessage(m.ConflictoClavesProscai, "segmento 'M' compartido por tallas [10, 11]"):
+            m.calcular_claves([self._fila("A00007MARM", 1, 10), self._fila("A00007NEGM", 2, 11)])
+
+    def test_sku_sin_la_forma_oficial_falla(self):
+        m = _migracion_claves_proscai()
+        with self.assertRaises(m.ConflictoClavesProscai):
+            m.calcular_claves([self._fila("B00001MARM", 1, 10)])
+        with self.assertRaises(m.ConflictoClavesProscai):
+            m.calcular_claves([self._fila("A00007MA", 1, None)])
+        with self.assertRaises(m.ConflictoClavesProscai):
+            m.calcular_claves([self._fila("A00007MAR", 1, 10)])
+
+
+class LlenarClavesProscaiTests(TestCase):
+    """``catalogo/0040`` sobre la base: sólo lee variantes de productos oficiales,
+    llena claves vacías, es idempotente y falla si una clave guardada no coincide."""
+
+    @classmethod
+    def setUpTestData(cls):
+        empresa = Empresa.objects.create(codigo="bf", razon_social="BF SA")
+        cls.marino = Color.objects.create(nombre="MARINO", codigo="703", codigo_hex="#000080")
+        cls.negro = Color.objects.create(nombre="NEGRO", codigo="800", codigo_hex="#000000")
+        cls.m = Talla.objects.create(nombre="M")
+        cls.dos_xch = Talla.objects.create(nombre="2XCH")
+        oficial = Producto.objects.create(empresa=empresa, nombre="Oficial", cod_proscai="A00007")
+        desarrollo = Producto.objects.create(empresa=empresa, nombre="Dev", codigo="60001", cod_proscai="1FE00-NEG")
+        for color, talla, sku in ((cls.marino, cls.m, "A00007MARM"), (cls.marino, cls.dos_xch, "A00007MAR2XC")):
+            ProductoVariante.objects.create(
+                producto=oficial, empresa=empresa, color=color, talla=talla, sku=sku, precio_base="1",
+            )
+        # Un producto de desarrollo no aporta claves aunque tenga ``cod_proscai``.
+        ProductoVariante.objects.create(
+            producto=desarrollo, empresa=empresa, color=cls.negro, talla=cls.m, sku="60001-800-M", precio_base="1",
+        )
+
+    def _correr(self):
+        from django.apps import apps
+
+        _migracion_claves_proscai().llenar_claves(apps, None)
+
+    def _claves(self):
+        return (
+            dict(Color.objects.filter(pk__in=[self.marino.pk, self.negro.pk]).values_list("pk", "cod_proscai")),
+            dict(Talla.objects.filter(pk__in=[self.m.pk, self.dos_xch.pk]).values_list("pk", "cod_proscai")),
+        )
+
+    def test_llena_y_es_idempotente(self):
+        esperado = (
+            {self.marino.pk: "MAR", self.negro.pk: None},
+            {self.m.pk: "M", self.dos_xch.pk: "2XC"},
+        )
+        self._correr()
+        self.assertEqual(self._claves(), esperado)
+        self._correr()
+        self.assertEqual(self._claves(), esperado)
+
+    def test_clave_vacia_cuenta_como_sin_clave(self):
+        Color.objects.filter(pk=self.marino.pk).update(cod_proscai="")
+        self._correr()
+        self.assertEqual(Color.objects.get(pk=self.marino.pk).cod_proscai, "MAR")
+
+    def test_clave_guardada_distinta_falla_sin_escribir(self):
+        Color.objects.filter(pk=self.marino.pk).update(cod_proscai="MRN")
+        m = _migracion_claves_proscai()
+        with self.assertRaisesMessage(m.ConflictoClavesProscai, "guardada 'MRN', calculada 'MAR'"):
+            self._correr()
+        self.assertEqual(Color.objects.get(pk=self.marino.pk).cod_proscai, "MRN")
+
+
+class ClaveProscaiColorTallaApiTests(TestCase):
+    """``cod_proscai`` de ``/catalogo/color/`` y ``/catalogo/talla/`` (EC-1057): sin
+    espacios, en mayúsculas, vacío = ``null`` y única (``uq_color_cod_proscai``,
+    ``uq_talla_cod_proscai``) con 400 en vez de ``IntegrityError``."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.marino = Color.objects.create(nombre="MARINO", codigo="703", codigo_hex="#000080", cod_proscai="MAR")
+        cls.azul = Color.objects.create(nombre="AZUL", codigo="700", codigo_hex="#0000FF")
+        cls.dos_xch = Talla.objects.create(nombre="2XCH", cod_proscai="2XC")
+        cls.m = Talla.objects.create(nombre="M")
+        cls.superuser = Usuario.objects.create(
+            username="clave@cat.test", email="clave@cat.test", is_superuser=True, is_staff=True,
+        )
+
+    def _patch(self, url, body):
+        client = APIClient()
+        client.force_authenticate(user=self.superuser)
+        return client.patch(url, body, format="json")
+
+    def test_color_normaliza_la_clave(self):
+        resp = self._patch(f"{COLORES_URL}{self.azul.pk}/", {"cod_proscai": " azu "})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(Color.objects.get(pk=self.azul.pk).cod_proscai, "AZU")
+
+    def test_color_vacio_o_espacios_quedan_en_null(self):
+        for valor in ("", "   "):
+            resp = self._patch(f"{COLORES_URL}{self.marino.pk}/", {"cod_proscai": valor})
+            self.assertEqual(resp.status_code, 200, resp.content)
+            self.assertIsNone(Color.objects.get(pk=self.marino.pk).cod_proscai)
+            Color.objects.filter(pk=self.marino.pk).update(cod_proscai="MAR")
+
+    def test_color_clave_repetida_es_400(self):
+        resp = self._patch(f"{COLORES_URL}{self.azul.pk}/", {"cod_proscai": "mar"})
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"cod_proscai": ["La clave Proscai 'MAR' ya la tiene 'MARINO'."]})
+        # Volver a guardar la suya no choca consigo misma.
+        self.assertEqual(self._patch(f"{COLORES_URL}{self.marino.pk}/", {"cod_proscai": "MAR"}).status_code, 200)
+
+    def test_color_clave_de_menos_de_tres_es_400(self):
+        resp = self._patch(f"{COLORES_URL}{self.azul.pk}/", {"cod_proscai": "AZ"})
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("cod_proscai", resp.json())
+
+    def test_talla_clave_repetida_es_400_y_vacia_null(self):
+        resp = self._patch(f"{TALLAS_URL}{self.m.pk}/", {"cod_proscai": "2xc"})
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"cod_proscai": ["La clave Proscai '2XC' ya la tiene '2XCH'."]})
+        resp = self._patch(f"{TALLAS_URL}{self.dos_xch.pk}/", {"cod_proscai": " "})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertIsNone(Talla.objects.get(pk=self.dos_xch.pk).cod_proscai)
+
+    def test_la_base_rechaza_claves_repetidas(self):
+        from django.db import IntegrityError, transaction
+
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            Color.objects.filter(pk=self.azul.pk).update(cod_proscai="MAR")
+        # Sin clave (null) no cuenta: varios colores pueden no tener.
+        Color.objects.create(nombre="UVA", codigo="610", codigo_hex="#5B2C6F")
+
+
+class VarianteCombinacionUnicaApiTests(TestCase):
+    """``POST/PUT/PATCH producto-variante/`` también rechaza una segunda variante del
+    mismo producto, color y talla (EC-1057), con el mismo mensaje que el onboarding;
+    el formato del SKU sigue libre."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="comb", razon_social="Comb SA")
+        cls.color = Color.objects.create(nombre="MARINO", codigo="703", codigo_hex="#000080")
+        cls.otro_color = Color.objects.create(nombre="NEGRO", codigo="800", codigo_hex="#000000")
+        cls.m = Talla.objects.create(nombre="M")
+        cls.g = Talla.objects.create(nombre="G")
+        cls.producto = Producto.objects.create(empresa=cls.empresa, nombre="Bata", cod_proscai="A00007")
+        cls.existente = ProductoVariante.objects.create(
+            producto=cls.producto, empresa=cls.empresa, color=cls.color, talla=cls.m,
+            sku="A00007MARM", precio_base="100.00",
+        )
+        cls.otra = ProductoVariante.objects.create(
+            producto=cls.producto, empresa=cls.empresa, color=cls.otro_color, talla=cls.m,
+            sku="A00007NEGM", precio_base="100.00",
+        )
+        cls.user = Usuario.objects.create(
+            username="comb@cat.test", email="comb@cat.test", empresa=cls.empresa, is_admin_empresa=True,
+        )
+
+    def _client(self):
+        client = APIClient()
+        client.force_authenticate(user=self.user)
+        return client
+
+    def _body(self, **cambios):
+        body = {
+            "producto": self.producto.pk, "empresa": self.empresa.pk, "color": self.color.pk,
+            "talla": self.m.pk, "sku": "A00007-703-M", "precio_base": "100.00",
+        }
+        return {**body, **cambios}
+
+    def test_alta_de_combinacion_existente_es_400(self):
+        resp = self._client().post(VARIANTES_URL, self._body(), format="json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"sku": [
+            "Ya existe una variante de este producto con ese color y talla (SKU 'A00007MARM')."
+        ]})
+
+    def test_alta_de_combinacion_nueva_acepta_cualquier_sku(self):
+        resp = self._client().post(VARIANTES_URL, self._body(talla=self.g.pk, sku="libre-1"), format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+
+    def test_mover_a_una_combinacion_ocupada_es_400(self):
+        resp = self._client().patch(f"{VARIANTES_URL}{self.otra.pk}/", {"color": self.color.pk}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("A00007MARM", resp.json()["sku"][0])
+
+    def test_editar_la_propia_no_choca_consigo_misma(self):
+        c = self._client()
+        resp = c.patch(f"{VARIANTES_URL}{self.existente.pk}/", {"precio_base": "120.00"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        resp = c.put(f"{VARIANTES_URL}{self.existente.pk}/", self._body(sku="A00007MARM"), format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
