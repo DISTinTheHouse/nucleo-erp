@@ -27,6 +27,7 @@ from auditoria.models import AuditoriaEvento
 from catalogo.models import Color, Producto, ProductoVariante, Talla, TipoProducto, VarianteProductoProduccion
 from compras.models import OrdenCompra, OrdenCompraDetalle, Recepcion, RecepcionDetalle
 from inventarios.api import auxiliar as auxiliar_mod
+from inventarios.api import reportes_periodo as reportes_periodo_mod
 from inventarios.api.serializers import ExistenciaSerializer
 from inventarios.models import (
     AjusteInventario,
@@ -3228,3 +3229,105 @@ class OperacionInventarioEnBloqueTests(TestCase):
                 (None, self.v0.pk, self.producto.pk, Decimal("8")),
             ],
         )
+
+
+class FilasDiferidasTests(SimpleTestCase):
+    """#1660: ``len`` no arma nada, un tramo arma solo ese tramo y recorrerlas arma
+    todas una vez (exportación y valuación las recorren más de una vez)."""
+
+    def test_arma_solo_lo_que_se_pide(self):
+        pedidos = []
+
+        def armar(claves, todas):
+            pedidos.append((list(claves), todas))
+            return [f"fila-{c}" for c in claves]
+
+        filas = reportes_periodo_mod.FilasDiferidas([3, 1, 2, 5], armar)
+        self.assertEqual(len(filas), 4)
+        self.assertEqual(pedidos, [])
+        self.assertEqual(filas[1:3], ["fila-1", "fila-2"])
+        self.assertEqual(filas[0], "fila-3")
+        self.assertEqual(pedidos, [([1, 2], False), ([3], False)])
+        self.assertEqual(list(filas), ["fila-3", "fila-1", "fila-2", "fila-5"])
+        self.assertEqual(next(f for f in filas if f.endswith("2")), "fila-2")
+        self.assertEqual(filas[-1], "fila-5")
+        self.assertEqual(pedidos[2:], [([3, 1, 2, 5], True)])
+        self.assertEqual(filas, ["fila-3", "fila-1", "fila-2", "fila-5"])
+
+
+class ReportesPeriodoPaginaDiferidaTests(ReportesPeriodoBase):
+    """#1660: el resumen, el ``count`` y el orden salen de todas las filas, pero solo
+    se arman las de la página: los movimientos con sus subconsultas de documentos y
+    las existencias con su producto y variante. Exportar sigue armándolas todas."""
+
+    def setUp(self):
+        self._entrada_por_recepcion(self.a, "REC-1660")
+        self._entrada_por_ajuste(self.a)
+        self._salida_por_despacho(self.a, "D-1660")
+        self._transferencia(self.a, self.a["almacen"], self.a["almacen_norte"], "TR-1660")
+        for dia in (1, 2, 3):
+            self._movimiento(self.a, "SALIDA", fecha=_fecha_reporte(2026, 5, dia), almacen=self.a["almacen"])
+        for i in range(4):
+            variante = ProductoVariante.objects.create(
+                producto=self.a["producto"], empresa=self.a["empresa"], color=self.color, talla=self.talla,
+                sku=f"acme-rp-1660-{i}", precio_base="1",
+            )
+            Existencia.objects.create(
+                almacen=self.a["almacen"], producto=self.a["producto"], producto_variante=variante, cantidad=i + 1,
+            )
+
+    def _por_paginas(self, url, params, page_size=2):
+        filas, page = [], 1
+        while True:
+            resp = self._get(self.a["usuario"], url, {**params, "page": page, "page_size": page_size})
+            self.assertEqual(resp.status_code, 200, resp.content)
+            data = resp.json()
+            filas += data["results"]
+            if not data["next"]:
+                return data, filas
+            page += 1
+
+    def test_paginas_iguales_al_reporte_de_una_vez(self):
+        mov, exi = REPORTE_MOVIMIENTOS_PERIODO_URL, REPORTE_EXISTENCIAS_PERIODO_URL
+        casos = [
+            (mov, {}), (mov, {"ordering": "cantidad"}), (mov, {"ordering": "-tipo,sku"}),
+            (mov, {"tipo_movimiento": "SALIDA"}), (mov, {"almacen": self.a["almacen"].pk}),
+            (exi, {}), (exi, {"almacen": self.a["almacen"].pk}),
+        ]
+        for url, params in casos:
+            with self.subTest(url=url, **params):
+                completo = self._get(self.a["usuario"], url, {**params, "page_size": 1000}).json()
+                self.assertGreater(completo["count"], 2)
+                ultima, filas = self._por_paginas(url, params)
+                self.assertEqual(filas, completo["results"])
+                self.assertEqual((ultima["count"], ultima["resumen"]), (completo["count"], completo["resumen"]))
+
+    def test_movimientos_arma_solo_las_filas_de_la_pagina(self):
+        url = REPORTE_MOVIMIENTOS_PERIODO_URL
+        with mock.patch.object(reportes_periodo_mod, "_fila_movimiento", wraps=reportes_periodo_mod._fila_movimiento) as fila:
+            data = self._get(self.a["usuario"], url, {"page_size": 2}).json()
+        self.assertGreater(data["count"], 2)
+        self.assertEqual(fila.call_count, 2)
+        with mock.patch.object(reportes_periodo_mod, "_fila_movimiento", wraps=reportes_periodo_mod._fila_movimiento) as fila:
+            resp = self._get(self.a["usuario"], f"{url}exportar/", {"formato": "xlsx"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(fila.call_count, data["count"])
+
+    def test_existencias_lee_solo_las_variantes_de_la_pagina(self):
+        import re
+
+        def ids_de_variantes(params):
+            with CaptureQueriesContext(connection) as ctx:
+                resp = self._get(self.a["usuario"], REPORTE_EXISTENCIAS_PERIODO_URL, params)
+            self.assertEqual(resp.status_code, 200)
+            leidas = [
+                m.group(1).split(",") for q in ctx.captured_queries if q["sql"].startswith('SELECT "variantes_producto"')
+                for m in [re.search(r'"variantes_producto"\."id" IN \(([^)]*)\)', q["sql"])] if m
+            ]
+            return resp.json()["count"], [len(ids) for ids in leidas]
+
+        count, leidas = ids_de_variantes({"page_size": 2})
+        self.assertGreater(count, 2)
+        self.assertEqual(leidas, [2])
+        self.assertEqual(ids_de_variantes({"page_size": 1000}), (count, [count]))
+

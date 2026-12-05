@@ -299,6 +299,44 @@ def _totales_en_cero():
 _SIN_LEER = object()
 
 
+class FilasDiferidas:
+    """Filas de un reporte que se arman al pedirlas (#1660).
+
+    ``claves``: todas las filas en el orden final, ya filtradas y con el resumen
+    hecho. ``armar(claves, todas)`` devuelve las filas de esas claves en ese orden
+    (``todas``: son todas). El paginador de DRF pide ``len`` y un tramo, así que
+    solo se arma la página; recorrerlas (exportación, valuación) las arma todas
+    una vez."""
+
+    def __init__(self, claves, armar):
+        self._claves = claves
+        self._armar = armar
+        self._todas = None
+
+    def _lista(self):
+        if self._todas is None:
+            self._todas = self._armar(self._claves, True)
+        return self._todas
+
+    def __len__(self):
+        return len(self._claves)
+
+    def __iter__(self):
+        return iter(self._lista())
+
+    def __getitem__(self, i):
+        if self._todas is not None:
+            return self._todas[i]
+        if isinstance(i, slice):
+            return self._armar(self._claves[i], False)
+        return self._armar([self._claves[i]], False)[0]
+
+    def __eq__(self, otro):
+        return list(self) == list(otro) if isinstance(otro, (list, FilasDiferidas)) else NotImplemented
+
+    __hash__ = None
+
+
 def reporte_existencias(user, query_params, almacen_id=_SIN_LEER):
     """Reporte de existencias del periodo, completo y sin paginar.
 
@@ -306,8 +344,9 @@ def reporte_existencias(user, query_params, almacen_id=_SIN_LEER):
     ``almacen_id``/``empresa_id``/``sucursal_id``/``producto_id``/
     ``producto_variante_id``, ``almacenes``
     (``{id_almacen: {codigo, nombre, ...}}`` de los almacenes en alcance),
-    ``sin_almacenes`` (ningún almacén en alcance), ``results``, ``resumen`` y
-    ``resumen_por_almacen`` con el mismo formato que la respuesta JSON.
+    ``sin_almacenes`` (ningún almacén en alcance), ``results``
+    (``FilasDiferidas``), ``resumen`` y ``resumen_por_almacen`` con el mismo
+    formato que la respuesta JSON.
     """
     fecha_inicio, fecha_final, inicio_dt, final_dt = parse_fechas(query_params)
     qp = query_params
@@ -444,21 +483,6 @@ def reporte_existencias(user, query_params, almacen_id=_SIN_LEER):
                 period_out_map[key] += abs(delta)
         keys.add(key)
 
-    product_ids = {key[1] for key in keys if key[1]}
-    variante_ids = {key[2] for key in keys if key[2]}
-
-    productos_map = {
-        producto.pk: producto
-        for producto in Producto.objects.filter(pk__in=product_ids).only(
-            "id", "nombre", "precio_base"
-        )
-    }
-    variantes_map = {
-        variante.pk: variante
-        for variante in ProductoVariante.objects.select_related("producto", "color", "talla")
-        .filter(pk__in=variante_ids)
-    }
-
     # Costo oficial = promedio ponderado (#809) al cierre del periodo (EC-815).
     # Antes: el ``costo_unitario`` del último movimiento, casi siempre 0, y un
     # recorrido de todo el historial cuando a una llave le faltaba costo.
@@ -468,44 +492,21 @@ def reporte_existencias(user, query_params, almacen_id=_SIN_LEER):
     )
     cost_map = {k: cost_map.get((empresa_de_almacen.get(k[0]), k[1], k[2]), Decimal("0")) for k in keys}
 
-    detalle_rows = []
     resumen_por_almacen = defaultdict(_totales_en_cero)
     resumen_total = _totales_en_cero()
+    orden = sorted(keys, key=lambda row: (row[0], row[1] or 0, row[2] or 0))
+    calculo = {}  # llave -> cantidades y costo; producto, variante y textos solo para las filas que se entregan
 
-    for key in sorted(keys, key=lambda row: (row[0], row[1] or 0, row[2] or 0)):
-        row_almacen_id, producto_key_id, variante_key_id = key
-        current_qty = current_map[key]
+    for key in orden:
+        row_almacen_id = key[0]
         period_delta = period_delta_map[key]
         entradas = period_in_map[key]
         salidas = period_out_map[key]
-        existencia_final = current_qty - post_end_delta_map[key]
+        existencia_final = current_map[key] - post_end_delta_map[key]
         existencia_inicial = existencia_final - period_delta
         costo_unitario = cost_map.get(key, Decimal("0"))
         costo_existencia_final = quantize_money(existencia_final * costo_unitario)
-
-        variante = variantes_map.get(variante_key_id)
-        producto = variantes_map[variante_key_id].producto if variante else productos_map.get(producto_key_id)
-        almacen = almacen_map.get(row_almacen_id, {})
-
-        detalle_rows.append(
-            {
-                "almacen_id": row_almacen_id,
-                "almacen_codigo": almacen.get("codigo"),
-                "almacen_nombre": almacen.get("nombre"),
-                "producto_id": producto_key_id,
-                "producto_variante_id": variante_key_id,
-                "producto_nombre": getattr(producto, "nombre", None),
-                "sku": getattr(variante, "sku", None) if variante else None,
-                "color": getattr(getattr(variante, "color", None), "nombre", None) if variante else None,
-                "talla": getattr(getattr(variante, "talla", None), "nombre", None) if variante else None,
-                "existencia_inicial": str(quantize_qty(existencia_inicial)),
-                "entradas": str(quantize_qty(entradas)),
-                "salidas": str(quantize_qty(salidas)),
-                "existencia_final": str(quantize_qty(existencia_final)),
-                "costo_unitario_final": str(quantize_money(costo_unitario)),
-                "costo_existencia_final": str(costo_existencia_final),
-            }
-        )
+        calculo[key] = (existencia_inicial, entradas, salidas, existencia_final, costo_unitario, costo_existencia_final)
 
         for totals in (resumen_por_almacen[row_almacen_id], resumen_total):
             totals["existencia_inicial"] += existencia_inicial
@@ -513,6 +514,46 @@ def reporte_existencias(user, query_params, almacen_id=_SIN_LEER):
             totals["salidas"] += salidas
             totals["existencia_final"] += existencia_final
             totals["costo_total_existencia_final"] += to_decimal(costo_existencia_final)
+
+    def armar(claves, todas):
+        productos_map = {
+            producto.pk: producto
+            for producto in Producto.objects.filter(pk__in={k[1] for k in claves if k[1]}).only(
+                "id", "nombre", "precio_base"
+            )
+        }
+        variantes_map = {
+            variante.pk: variante
+            for variante in ProductoVariante.objects.select_related("producto", "color", "talla")
+            .filter(pk__in={k[2] for k in claves if k[2]})
+        }
+        filas = []
+        for key in claves:
+            row_almacen_id, producto_key_id, variante_key_id = key
+            existencia_inicial, entradas, salidas, existencia_final, costo_unitario, costo_existencia_final = calculo[key]
+            variante = variantes_map.get(variante_key_id)
+            producto = variantes_map[variante_key_id].producto if variante else productos_map.get(producto_key_id)
+            almacen = almacen_map.get(row_almacen_id, {})
+            filas.append(
+                {
+                    "almacen_id": row_almacen_id,
+                    "almacen_codigo": almacen.get("codigo"),
+                    "almacen_nombre": almacen.get("nombre"),
+                    "producto_id": producto_key_id,
+                    "producto_variante_id": variante_key_id,
+                    "producto_nombre": getattr(producto, "nombre", None),
+                    "sku": getattr(variante, "sku", None) if variante else None,
+                    "color": getattr(getattr(variante, "color", None), "nombre", None) if variante else None,
+                    "talla": getattr(getattr(variante, "talla", None), "nombre", None) if variante else None,
+                    "existencia_inicial": str(quantize_qty(existencia_inicial)),
+                    "entradas": str(quantize_qty(entradas)),
+                    "salidas": str(quantize_qty(salidas)),
+                    "existencia_final": str(quantize_qty(existencia_final)),
+                    "costo_unitario_final": str(quantize_money(costo_unitario)),
+                    "costo_existencia_final": str(costo_existencia_final),
+                }
+            )
+        return filas
 
     resumen_almacenes_payload = []
     for resumen_almacen_id, totals in sorted(resumen_por_almacen.items(), key=lambda item: item[0]):
@@ -526,7 +567,7 @@ def reporte_existencias(user, query_params, almacen_id=_SIN_LEER):
             }
         )
 
-    reporte["results"] = detalle_rows
+    reporte["results"] = FilasDiferidas(orden, armar)
     reporte["resumen"] = _totales_existencias(resumen_total)
     reporte["resumen_por_almacen"] = resumen_almacenes_payload
     return reporte
@@ -890,13 +931,14 @@ def reporte_movimientos(user, query_params):
     ``tipo_movimiento`` opcional (vacío o ``TODOS`` = los cuatro). Regresa
     ``tipo_movimiento``, ``fecha_inicio``/``fecha_final`` (``date``),
     ``almacen_id`` (el filtro pedido), ``filtros``, ``sin_almacenes``,
-    ``results`` y ``resumen`` (con ``por_tipo``) con el mismo formato que la
-    respuesta JSON. Consultas fijas: alcance, almacenes, detalle y, si hay
+    ``results`` (``FilasDiferidas``) y ``resumen`` (con ``por_tipo``) con el
+    mismo formato que la respuesta JSON. Consultas fijas: alcance, almacenes,
+    la ligera de todas las filas, la completa de las que se entregan y, si hay
     ajustes viejos sin cantidades antes/después, la bitácora.
     """
     from nucleo.scope import empresa_ids_lectura
 
-    from .origen import anotar_origen, filtro_busqueda, filtro_referencia, resolver_origen
+    from .origen import anotar_origen, filtro_busqueda, filtro_referencia
 
     etiqueta, tipos = tipos_del_query(query_params)
     fecha_inicio, fecha_final, inicio_dt, final_dt = parse_fechas(query_params)
@@ -920,33 +962,13 @@ def reporte_movimientos(user, query_params):
 
     empresa_ids = empresa_ids_lectura(user)
 
-    detalles_qs = (
-        MovimientoInventarioDetalle.objects.select_related(
-            "movimiento_inventario",
-            "movimiento_inventario__usuario",
-            # Observaciones/motivo del ajuste.
-            "movimiento_inventario__ajuste_inventario",
-            "producto",
-            "producto_variante",
-            "producto_variante__producto",
-            "producto_variante__color",
-            "producto_variante__talla",
-            "variante_produccion",
-            # ``str(ubicacion)`` lleva el nombre de su almacén.
-            "ubicacion_origen__almacen",
-            "ubicacion_destino__almacen",
-        )
-        # Solo las columnas que se usan: las filas completas de producto y
-        # variante multiplicaban lo que viaja desde la BD.
-        .only(*_COLUMNAS_MOVIMIENTOS)
-        .filter(
-            movimiento_inventario__activo=True,
-            movimiento_inventario__fecha_movimiento__gte=inicio_dt,
-            movimiento_inventario__fecha_movimiento__lte=final_dt,
-            # Defensa: además del almacén, el movimiento debe ser de la empresa
-            # activa del usuario, superusuario incluido (como el auxiliar).
-            movimiento_inventario__empresa_id__in=empresa_ids,
-        )
+    detalles_qs = MovimientoInventarioDetalle.objects.filter(
+        movimiento_inventario__activo=True,
+        movimiento_inventario__fecha_movimiento__gte=inicio_dt,
+        movimiento_inventario__fecha_movimiento__lte=final_dt,
+        # Defensa: además del almacén, el movimiento debe ser de la empresa
+        # activa del usuario, superusuario incluido (como el auxiliar).
+        movimiento_inventario__empresa_id__in=empresa_ids,
     )
     if len(tipos) == 1:
         detalles_qs = detalles_qs.filter(movimiento_inventario__tipo_movimiento=tipos[0])
@@ -976,35 +998,30 @@ def reporte_movimientos(user, query_params):
     filtro = models.Q()
     for nombre in anotaciones:
         filtro |= models.Q(**{f"{nombre}__in": allowed_almacen_ids})
-    detalles_qs = (
-        anotar_origen(detalles_qs.annotate(**anotaciones).filter(filtro))
-        .annotate(**_ANOTACIONES_CONTABLES)
-        .order_by(*ordenamiento)
-    )
-    detalles_qs = anotar_documentos(detalles_qs)
-    if "TRANSFERENCIA" in tipos:
-        # Nombre del almacén de cada lado (el otro lado puede estar fuera del alcance).
-        tr = models.Q(movimiento_inventario__tipo_movimiento="TRANSFERENCIA")
-        detalles_qs = detalles_qs.annotate(**{
-            f"tr_{lado}_nombre": models.Case(
-                models.When(tr, then=_primer_almacen(RUTAS_ALMACEN_POR_LADO["TRANSFERENCIA"][lado], "nombre")),
-                default=None, output_field=models.CharField(),
-            )
-            for lado in ("origen", "destino")
-        })
+    detalles_qs = detalles_qs.annotate(**anotaciones).filter(filtro)
 
-    detalles = list(detalles_qs)
+    # 1) Consulta ligera de todas las filas, en el orden final: lo que piden el
+    # resumen y el orden. Las subconsultas de documentos (~15 por renglón) quedan
+    # para las filas que se entregan (#1660).
+    lados = [n for n in ("almacen_origen_res", "almacen_destino_res") if n in anotaciones]
+    ligeras = list(
+        detalles_qs.annotate(l_tipo_producto=_ANOTACIONES_CONTABLES["c_tipo_producto"])
+        .order_by(*ordenamiento)
+        .values_list(
+            "id", "movimiento_inventario_id", "movimiento_inventario__tipo_movimiento",
+            "movimiento_inventario__ajuste_inventario_id", "movimiento_inventario__ajuste_inventario__motivo_clave",
+            "cantidad", "costo_unitario", "cantidad_antes", "cantidad_despues",
+            "producto_variante_id", "ubicacion_origen_id", "ubicacion_destino_id", "l_tipo_producto", *lados,
+        )
+    )
     # Ajustes viejos sin cantidad antes/después: delta de la bitácora (1 consulta).
     deltas_bitacora = _deltas_ajuste_auditoria(empresa_ids, {
-        d.movimiento_inventario.ajuste_inventario_id for d in detalles
-        if d.movimiento_inventario.tipo_movimiento == "AJUSTE" and d.movimiento_inventario.ajuste_inventario_id
-        and (d.cantidad_antes is None or d.cantidad_despues is None)
+        r[3] for r in ligeras if r[2] == "AJUSTE" and r[3] and (r[7] is None or r[8] is None)
     })
 
     por_motivo = defaultdict(lambda: {"registros": 0, "piezas": Decimal("0"), "costo": Decimal("0")})
     por_categoria = defaultdict(lambda: {"registros": 0, "piezas": Decimal("0"), "costo": Decimal("0")})
 
-    resultados = []
     total_cantidad = neto_piezas = neto_costo = Decimal("0")
     por_tipo = _por_tipo_en_cero()
     transferencias_lados = (
@@ -1012,26 +1029,22 @@ def reporte_movimientos(user, query_params):
         if almacen_id else None
     )
     movimiento_ids = set()
+    calculo = {}  # id del renglón -> lo calculado aquí que también muestra la fila
 
-    for detalle in detalles:
-        movimiento = detalle.movimiento_inventario
-        tipo = movimiento.tipo_movimiento
-        variante = detalle.producto_variante
-        producto = getattr(variante, "producto", None) if variante else detalle.producto
-
-        origen_id = getattr(detalle, "almacen_origen_res", None)
+    for (
+        detalle_id, movimiento_id, tipo, ajuste_id, motivo, cantidad, costo_unitario, antes, despues,
+        variante_id, ubicacion_origen_id, ubicacion_destino_id, tipo_producto, *res,
+    ) in ligeras:
+        res = dict(zip(lados, res))
+        origen_id = res.get("almacen_origen_res")
         if origen_id in allowed_almacen_ids:
             lado, almacen_fila_id = "origen", origen_id
         else:
-            lado, almacen_fila_id = "destino", getattr(detalle, "almacen_destino_res", None)
+            lado, almacen_fila_id = "destino", res.get("almacen_destino_res")
         almacen = almacenes.get(almacen_fila_id, {})
-        if tipo == "AJUSTE":
-            ubicacion = detalle.ubicacion_destino or detalle.ubicacion_origen
-        else:
-            ubicacion = detalle.ubicacion_origen if lado == "origen" else detalle.ubicacion_destino
 
-        cantidad = to_decimal(detalle.cantidad)
-        costo_unitario = to_decimal(detalle.costo_unitario)
+        cantidad = to_decimal(cantidad)
+        costo_unitario = to_decimal(costo_unitario)
         if tipo == "ENTRADA":
             signed = cantidad
         elif tipo == "SALIDA":
@@ -1043,20 +1056,13 @@ def reporte_movimientos(user, query_params):
                 signed = Decimal("0")
             else:
                 signed = -cantidad if lado == "origen" else cantidad
-        elif detalle.cantidad_antes is not None and detalle.cantidad_despues is not None:
+        elif antes is not None and despues is not None:
             # AJUSTE: ``cantidad`` es la cantidad final; el efecto es la diferencia.
-            signed = to_decimal(detalle.cantidad_despues) - to_decimal(detalle.cantidad_antes)
+            signed = to_decimal(despues) - to_decimal(antes)
         else:
-            signed = deltas_bitacora.get(
-                (movimiento.ajuste_inventario_id, detalle.producto_variante_id, getattr(ubicacion, "pk", None)),
-                cantidad,
-            )
+            # Ubicación del ajuste: la de destino o, sin ella, la de origen.
+            signed = deltas_bitacora.get((ajuste_id, variante_id, ubicacion_destino_id or ubicacion_origen_id), cantidad)
         costo_signed = quantize_money(signed * costo_unitario)
-
-        def o(campo, _d=detalle):
-            return getattr(_d, f"o_{campo}")
-
-        origen_tipo, origen_folio, origen_doc_id = resolver_origen(tipo, movimiento.pk, o)
 
         total_cantidad += cantidad
         neto_piezas += signed
@@ -1070,100 +1076,160 @@ def reporte_movimientos(user, query_params):
             bucket["registros"] += 1
             bucket["piezas"] += cantidad if tipo == "TRANSFERENCIA" else abs(signed)
             bucket["costo"] += abs(quantize_money(cantidad * costo_unitario)) if tipo == "TRANSFERENCIA" else abs(costo_signed)
-        movimiento_ids.add(movimiento.pk)
+        movimiento_ids.add(movimiento_id)
 
-        usuario = movimiento.usuario
-        ajuste = movimiento.ajuste_inventario
-        vp = detalle.variante_produccion
-
-        categoria = categoria_inventario(almacen.get("tipo_almacen"), detalle.c_tipo_producto)
-        motivo_clave = getattr(ajuste, "motivo_clave", None) if tipo == "AJUSTE" else None
+        categoria = categoria_inventario(almacen.get("tipo_almacen"), tipo_producto)
+        motivo_clave = motivo if tipo == "AJUSTE" else None
         for grupo, llave in ((por_categoria, categoria or "SIN_CATEGORIA"), (por_motivo, motivo_clave)):
             if llave:
                 grupo[llave]["registros"] += 1
                 grupo[llave]["piezas"] += signed
                 grupo[llave]["costo"] += costo_signed
-        factura, poliza, factura_tipo = documentos_de(detalle)
-        # Saldo de la fila afectada (ubicación, o el almacén si no hay ubicación)
-        # guardado al mover; null en transferencias y movimientos anteriores.
-        antes, despues = detalle.cantidad_antes, detalle.cantidad_despues
-        if detalle.d_costo_antes is not None:
-            costo_antes, costo_despues = detalle.d_costo_antes, detalle.d_costo_despues
-        else:
-            costo_antes = costo_despues = costo_unitario
-        resultados.append(
-            {
-                "movimiento_inventario_id": movimiento.pk,
-                "movimiento_detalle_id": detalle.pk,
-                "tipo_movimiento": tipo,
-                "fecha_movimiento": movimiento.fecha_movimiento,
-                "almacen_id": almacen_fila_id,
-                "almacen_codigo": almacen.get("codigo"),
-                "almacen_nombre": almacen.get("nombre"),
-                "ubicacion_id": getattr(ubicacion, "pk", None),
-                "ubicacion_nombre": str(ubicacion) if ubicacion else None,
-                **_lados_transferencia(detalle, tipo),
-                "ubicacion_origen_id": detalle.ubicacion_origen_id,
-                "ubicacion_origen_nombre": str(detalle.ubicacion_origen) if detalle.ubicacion_origen_id else None,
-                "ubicacion_destino_id": detalle.ubicacion_destino_id,
-                "ubicacion_destino_nombre": str(detalle.ubicacion_destino) if detalle.ubicacion_destino_id else None,
-                "saldo_antes": None if antes is None else str(quantize_qty(antes)),
-                "saldo_despues": None if despues is None else str(quantize_qty(despues)),
-                "saldo_nivel": None if despues is None else ("UBICACION" if ubicacion else "ALMACEN"),
-                "saldo_negativo": None if despues is None else despues < 0,
-                "valor_antes": None if antes is None else str(quantize_money(to_decimal(antes) * to_decimal(costo_antes))),
-                "valor_despues": None if despues is None else str(quantize_money(to_decimal(despues) * to_decimal(costo_despues))),
-                "cliente_id": detalle.c_cliente_id,
-                "cliente_nombre": detalle.c_cliente_nombre,
-                "proveedor_id": detalle.c_proveedor_id,
-                "proveedor_nombre": detalle.c_proveedor_nombre,
-                "lote_id": detalle.lote_id,
-                "categoria_inventario": categoria,
-                "factura_tipo": factura_tipo,
-                "factura_id": factura["id"] if factura else None,
-                "factura_folio": factura["folio"] if factura else None,
-                "factura_uuid": factura["cfdi_uuid"] if factura else None,
-                "poliza_id": poliza["id"] if poliza else None,
-                "poliza_folio": poliza["folio"] if poliza else None,
-                "motivo_ajuste_clave": motivo_clave,
-                "producto_id": getattr(producto, "pk", None),
-                "producto_variante_id": getattr(variante, "pk", None),
-                "sku": getattr(variante, "sku", None) or getattr(vp, "sku", None),
-                "producto_nombre": (
-                    getattr(variante, "nombre", None) or getattr(producto, "nombre", None) or getattr(vp, "nombre", None)
-                ),
-                "producto_base_nombre": getattr(producto, "nombre", None),
-                "color": getattr(getattr(variante, "color", None), "nombre", None) if variante else None,
-                "talla": getattr(getattr(variante, "talla", None), "nombre", None) if variante else None,
-                "cantidad": str(cantidad.quantize(Decimal("0.0001"))),
-                "cantidad_signed": str(signed.quantize(Decimal("0.0001"))),
-                "costo_unitario": str(costo_unitario.quantize(Decimal("0.01"))),
-                "costo_total": str(costo_signed),
-                "origen_tipo": origen_tipo,
-                "origen_folio": origen_folio,
-                "origen_id": origen_doc_id,
-                "pedido_id": o("pedido_id"),
-                "pedido_folio": o("pedido_folio"),
-                "transferencia_id": o("transferencia_id"),
-                "transferencia_folio": o("transferencia_folio"),
-                "recepcion_id": o("recepcion_id"),
-                "recepcion_folio": o("recepcion_folio"),
-                "ajuste_inventario_id": o("ajuste_id"),
-                "op_id": o("op_id"),
-                "op_folio": o("op_folio"),
-                "usuario_id": getattr(usuario, "pk", None),
-                "usuario_nombre": (usuario.get_full_name().strip() or usuario.email) if usuario else None,
-                "observaciones": movimiento.observaciones,
-                "comentarios": getattr(ajuste, "observaciones", None) or movimiento.observaciones,
-                "motivo_ajuste": getattr(ajuste, "motivo", None),
-            }
-        )
+        calculo[detalle_id] = (signed, costo_signed, lado, almacen_fila_id, categoria, motivo_clave)
 
-    reporte["results"] = resultados
+    # 2) Consulta completa (documentos, origen, tercero) solo de las filas que se
+    # entregan: la página, o todas al exportar.
+    pesado = anotar_documentos(
+        anotar_origen(
+            detalles_qs.select_related(
+                "movimiento_inventario",
+                "movimiento_inventario__usuario",
+                # Observaciones/motivo del ajuste.
+                "movimiento_inventario__ajuste_inventario",
+                "producto",
+                "producto_variante",
+                "producto_variante__producto",
+                "producto_variante__color",
+                "producto_variante__talla",
+                "variante_produccion",
+                # ``str(ubicacion)`` lleva el nombre de su almacén.
+                "ubicacion_origen__almacen",
+                "ubicacion_destino__almacen",
+            )
+            # Solo las columnas que se usan: las filas completas de producto y
+            # variante multiplicaban lo que viaja desde la BD.
+            .only(*_COLUMNAS_MOVIMIENTOS)
+        ).annotate(**_ANOTACIONES_CONTABLES)
+    )
+    if "TRANSFERENCIA" in tipos:
+        # Nombre del almacén de cada lado (el otro lado puede estar fuera del alcance).
+        tr = models.Q(movimiento_inventario__tipo_movimiento="TRANSFERENCIA")
+        pesado = pesado.annotate(**{
+            f"tr_{lado}_nombre": models.Case(
+                models.When(tr, then=_primer_almacen(RUTAS_ALMACEN_POR_LADO["TRANSFERENCIA"][lado], "nombre")),
+                default=None, output_field=models.CharField(),
+            )
+            for lado in ("origen", "destino")
+        })
+
+    def armar(ids, todas):
+        # Todas: la misma consulta sin ``IN`` (miles de ids al exportar un año).
+        por_id = {d.pk: d for d in (pesado if todas else pesado.filter(pk__in=ids))}
+        return [_fila_movimiento(por_id[i], *calculo[i], almacenes) for i in ids if i in por_id]
+
+    reporte["results"] = FilasDiferidas([r[0] for r in ligeras], armar)
     reporte["resumen"] = _resumen(
-        por_tipo, total_cantidad, neto_piezas, neto_costo, len(movimiento_ids), len(resultados),
+        por_tipo, total_cantidad, neto_piezas, neto_costo, len(movimiento_ids), len(ligeras),
         transferencias_lados,
     )
     reporte["resumen"]["por_categoria"] = {k: _fmt_bucket(v) for k, v in sorted(por_categoria.items())}
     reporte["resumen"]["por_motivo_ajuste"] = {k: _fmt_bucket(v) for k, v in sorted(por_motivo.items())}
     return reporte
+
+
+def _fila_movimiento(detalle, signed, costo_signed, lado, almacen_fila_id, categoria, motivo_clave, almacenes):
+    """Fila del reporte de movimientos con lo ya calculado en la consulta ligera."""
+    from .origen import resolver_origen
+
+    movimiento = detalle.movimiento_inventario
+    tipo = movimiento.tipo_movimiento
+    variante = detalle.producto_variante
+    producto = getattr(variante, "producto", None) if variante else detalle.producto
+    almacen = almacenes.get(almacen_fila_id, {})
+    if tipo == "AJUSTE":
+        ubicacion = detalle.ubicacion_destino or detalle.ubicacion_origen
+    else:
+        ubicacion = detalle.ubicacion_origen if lado == "origen" else detalle.ubicacion_destino
+    cantidad = to_decimal(detalle.cantidad)
+    costo_unitario = to_decimal(detalle.costo_unitario)
+
+    def o(campo, _d=detalle):
+        return getattr(_d, f"o_{campo}")
+
+    origen_tipo, origen_folio, origen_doc_id = resolver_origen(tipo, movimiento.pk, o)
+    usuario = movimiento.usuario
+    ajuste = movimiento.ajuste_inventario
+    vp = detalle.variante_produccion
+    factura, poliza, factura_tipo = documentos_de(detalle)
+    # Saldo de la fila afectada (ubicación, o el almacén si no hay ubicación)
+    # guardado al mover; null en transferencias y movimientos anteriores.
+    antes, despues = detalle.cantidad_antes, detalle.cantidad_despues
+    if detalle.d_costo_antes is not None:
+        costo_antes, costo_despues = detalle.d_costo_antes, detalle.d_costo_despues
+    else:
+        costo_antes = costo_despues = costo_unitario
+    return {
+        "movimiento_inventario_id": movimiento.pk,
+        "movimiento_detalle_id": detalle.pk,
+        "tipo_movimiento": tipo,
+        "fecha_movimiento": movimiento.fecha_movimiento,
+        "almacen_id": almacen_fila_id,
+        "almacen_codigo": almacen.get("codigo"),
+        "almacen_nombre": almacen.get("nombre"),
+        "ubicacion_id": getattr(ubicacion, "pk", None),
+        "ubicacion_nombre": str(ubicacion) if ubicacion else None,
+        **_lados_transferencia(detalle, tipo),
+        "ubicacion_origen_id": detalle.ubicacion_origen_id,
+        "ubicacion_origen_nombre": str(detalle.ubicacion_origen) if detalle.ubicacion_origen_id else None,
+        "ubicacion_destino_id": detalle.ubicacion_destino_id,
+        "ubicacion_destino_nombre": str(detalle.ubicacion_destino) if detalle.ubicacion_destino_id else None,
+        "saldo_antes": None if antes is None else str(quantize_qty(antes)),
+        "saldo_despues": None if despues is None else str(quantize_qty(despues)),
+        "saldo_nivel": None if despues is None else ("UBICACION" if ubicacion else "ALMACEN"),
+        "saldo_negativo": None if despues is None else despues < 0,
+        "valor_antes": None if antes is None else str(quantize_money(to_decimal(antes) * to_decimal(costo_antes))),
+        "valor_despues": None if despues is None else str(quantize_money(to_decimal(despues) * to_decimal(costo_despues))),
+        "cliente_id": detalle.c_cliente_id,
+        "cliente_nombre": detalle.c_cliente_nombre,
+        "proveedor_id": detalle.c_proveedor_id,
+        "proveedor_nombre": detalle.c_proveedor_nombre,
+        "lote_id": detalle.lote_id,
+        "categoria_inventario": categoria,
+        "factura_tipo": factura_tipo,
+        "factura_id": factura["id"] if factura else None,
+        "factura_folio": factura["folio"] if factura else None,
+        "factura_uuid": factura["cfdi_uuid"] if factura else None,
+        "poliza_id": poliza["id"] if poliza else None,
+        "poliza_folio": poliza["folio"] if poliza else None,
+        "motivo_ajuste_clave": motivo_clave,
+        "producto_id": getattr(producto, "pk", None),
+        "producto_variante_id": getattr(variante, "pk", None),
+        "sku": getattr(variante, "sku", None) or getattr(vp, "sku", None),
+        "producto_nombre": (
+            getattr(variante, "nombre", None) or getattr(producto, "nombre", None) or getattr(vp, "nombre", None)
+        ),
+        "producto_base_nombre": getattr(producto, "nombre", None),
+        "color": getattr(getattr(variante, "color", None), "nombre", None) if variante else None,
+        "talla": getattr(getattr(variante, "talla", None), "nombre", None) if variante else None,
+        "cantidad": str(cantidad.quantize(Decimal("0.0001"))),
+        "cantidad_signed": str(signed.quantize(Decimal("0.0001"))),
+        "costo_unitario": str(costo_unitario.quantize(Decimal("0.01"))),
+        "costo_total": str(costo_signed),
+        "origen_tipo": origen_tipo,
+        "origen_folio": origen_folio,
+        "origen_id": origen_doc_id,
+        "pedido_id": o("pedido_id"),
+        "pedido_folio": o("pedido_folio"),
+        "transferencia_id": o("transferencia_id"),
+        "transferencia_folio": o("transferencia_folio"),
+        "recepcion_id": o("recepcion_id"),
+        "recepcion_folio": o("recepcion_folio"),
+        "ajuste_inventario_id": o("ajuste_id"),
+        "op_id": o("op_id"),
+        "op_folio": o("op_folio"),
+        "usuario_id": getattr(usuario, "pk", None),
+        "usuario_nombre": (usuario.get_full_name().strip() or usuario.email) if usuario else None,
+        "observaciones": movimiento.observaciones,
+        "comentarios": getattr(ajuste, "observaciones", None) or movimiento.observaciones,
+        "motivo_ajuste": getattr(ajuste, "motivo", None),
+    }
