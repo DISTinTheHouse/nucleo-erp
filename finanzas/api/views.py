@@ -837,6 +837,12 @@ class CuentaPorCobrarViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
         return qs
 
 
+_PARAM_ACTIVO_FACTURAS = _param_bool_opcional("activo", (
+    "#1664: sin él, solo las vigentes (las eliminadas ya no llegan al listado); `false`, solo las "
+    "eliminadas; `true`, solo las vigentes. El detalle no se acota."))
+
+
+@extend_schema_view(list=extend_schema(parameters=[_PARAM_ACTIVO_FACTURAS]))
 class FacturaViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
     filtros_id = ("cliente", "moneda", "pedido")
     # EC-746. Incluye ``desglose``, que trae la cobranza (CxC) y las notas de crédito
@@ -919,6 +925,11 @@ class FacturaViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
             )
         qs = por_sucursal(_aplicar_scope_empresa(qs, user, lookup="empresa"), user, "sucursal")
         qp = self.request.query_params
+        if self._es_listado():
+            # #1664: las eliminadas (Borrador dado de baja) ya no llegan al listado, que el
+            # frontend descartaba; ``?activo=false`` las trae, como clientes (#799).
+            activo = _bool_opcional(qp, "activo")
+            qs = qs.filter(activo=True if activo is None else activo)
         vendedor_id = entero_estricto(qp.get('vendedor'), 'vendedor') if self._es_listado() else None
         if vendedor_id is not None:  # EC-1016
             qs = filtrar_por_vendedor(qs, vendedor_id)
@@ -1907,6 +1918,7 @@ def _vacio_como_nulo(value):
             "#1624: `true`, solo las facturas sin ninguna CxP (de cualquier estatus, como exige el alta "
             "de la CxP); `false`, solo las que tienen una.")),
         _param_estatus(FacturaProveedor),
+        _PARAM_ACTIVO_FACTURAS,
         _param_folio("Contiene, en el folio de la factura."),
         *_params_fecha("fecha_emision"),
     ],
@@ -1988,6 +2000,11 @@ class FacturaProveedorViewSet(ListadoPaginableMixin, LecturaConDatosPdfMixin, Fi
         qs = qs.filter(empresa=empresa)
         if responsable_id is not None:
             qs = filtrar_por_responsable(qs, responsable_id)
+        if self.action == "list":
+            # #1664: como en facturas de cliente; hoy se borran de verdad, pero una con
+            # ``activo=False`` (datos anteriores o el admin) no llega al listado.
+            activo = _bool_opcional(qp, "activo")
+            qs = qs.filter(activo=True if activo is None else activo)
         proveedor = self.id_filtro("proveedor")
         estatus = _estatus_param(qp, FacturaProveedor)
         folio = (qp.get("folio") or "").strip()

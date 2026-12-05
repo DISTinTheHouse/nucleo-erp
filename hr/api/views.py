@@ -1261,9 +1261,11 @@ class ProductividadViewSet(
 
     def get_queryset(self):
         user = self.request.user
+        # Sin ``prefetch_related("detalles")`` (#1664): el serializer no publica las
+        # líneas y era una consulta de más por página.
         qs = super().get_queryset().select_related(
             "empresa", "departamento", "empleado", "meta_unidad", "creado_por"
-        ).prefetch_related("detalles")
+        )
         empresa = getattr(user, "empresa", None)
         if not empresa:
             return qs.none()
