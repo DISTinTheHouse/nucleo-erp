@@ -109,21 +109,23 @@ class TableroRotacionView(APIView):
         empresa, p, ver_importes = _params(request, TableroRotacionParamsSerializer)
         if empresa is None:
             return ver_importes  # la respuesta 400
-        resultado = tablero.calcular(empresa, p, _ambito(request, p))
+        inicio = (p["page"] - 1) * p["page_size"]
+        # Solo se arman las filas de la página (#1660); ``count`` es el total.
+        resultado = tablero.calcular(empresa, p, _ambito(request, p), pagina=(inicio, inicio + p["page_size"]))
         resultado.pop("boms")
         filas = resultado.pop("filas")
+        count = resultado.pop("count")
         if not ver_importes:
             resultado["resumen"]["importe_por_moneda"] = None
             for r in filas:
                 r["importe_vendido"] = None
                 r["importe_por_moneda"] = None
-        inicio = (p["page"] - 1) * p["page_size"]
         return Response({
             **resultado,
-            "count": len(filas),
+            "count": count,
             "page": p["page"],
             "page_size": p["page_size"],
-            "results": filas[inicio:inicio + p["page_size"]],
+            "results": filas,
         })
 
 
@@ -162,7 +164,8 @@ class NecesidadesMateriaPrimaView(APIView):
             return self._una_variante(empresa, p["variante"], p.get("cantidad", 1), _ambito(request, p))
 
         p = {**p, "agrupar": "variante", "ordering": "-vendido_periodo"}
-        resultado = tablero.calcular(empresa, p, _ambito(request, p))
+        # Las inertes (sin venta, existencia, OP ni BOM) no tienen resurtido (#1660).
+        resultado = tablero.calcular(empresa, p, _ambito(request, p), con_inertes=False)
         filas = [r for r in resultado["filas"] if r["resurtido_sugerido"] > 0]
         cantidades = {r["variante_id"]: r["resurtido_sugerido"] for r in filas}
         componentes, sin_bom = capacidad.necesidades(resultado["boms"], cantidades)

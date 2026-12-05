@@ -7,6 +7,7 @@ Correr SOLO con ``--settings=ERP.settings_test`` (Postgres local, ver ``CLAUDE.m
 
 from datetime import datetime, time, timedelta
 from decimal import Decimal
+from unittest import mock
 
 from django.contrib.auth.models import AnonymousUser
 from django.core.exceptions import ImproperlyConfigured
@@ -20,6 +21,7 @@ from rest_framework.views import APIView
 from catalogo.models import Color, Producto, ProductoVariante, Talla, TipoProducto
 from nucleo.models import Empresa, Moneda, Sucursal
 from nucleo.permisos import RequiereCodigo
+from planeacion.services import tablero_rotacion as tablero
 from seguridad.models import Permiso, Rol, RolPermiso, UsuarioPermiso, UsuarioRol
 from terceros.models import Cliente
 from usuarios.models import Usuario
@@ -483,3 +485,98 @@ class TableroRotacionTests(PlaneacionBaseTestCase):
                 self.assertEqual(_n(fila["en_proceso"]), en_proceso)
                 self.assertEqual(fila["fabricable_con_existencia"], fabricable)
                 self.assertEqual(_n(data["resumen"]["vendido_periodo"]), vendido)
+
+
+class TableroInertesEquivalenciaTests(PlaneacionBaseTestCase):
+    """#1660: las filas *inertes* (sin venta, existencia, OP ni BOM) salen de una plantilla
+    y solo se arman las de la página. Una existencia en 0 lleva una variante por el camino
+    completo sin cambiar ningún valor, así que el tablero (filas, ``count`` y ``resumen``)
+    debe salir igual con y sin ella, en cualquier orden, filtro y página."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        from inventarios.models import Almacen, Existencia
+        from nucleo.models import UnidadMedida
+        from produccion.models import BomDetalle, ListaMaterialBom
+
+        a, hoy = cls.a, timezone.localdate()
+        cls.almacen = Almacen.objects.create(
+            empresa=a["empresa"], sucursal=a["sucursal"], codigo="ALM-1660", nombre="ALM-1660")
+        playera = a["producto"]
+        sudadera = Producto.objects.create(tipo=_tipo_producto(), empresa=a["empresa"], nombre="Sudadera 1660")
+        gorra = Producto.objects.create(tipo=_tipo_producto(), empresa=a["empresa"], nombre="Gorra 1660")
+
+        def variante(producto, sku):
+            return ProductoVariante.objects.create(
+                producto=producto, empresa=a["empresa"], color=cls.color, talla=cls.talla, sku=sku, precio_base="1")
+
+        # Con algo: venta (clase A con resurtido, clase B), venta solo del periodo anterior,
+        # existencia sin venta y BOM sin nada más.
+        v_a, v_b = variante(playera, "P-VENTA-A"), variante(playera, "P-VENTA-B")
+        cls._venta(a, v_a, 40, _local(hoy - timedelta(days=2)))
+        cls._venta(a, v_a, 10, _local(hoy - timedelta(days=100)))
+        cls._venta(a, v_b, 5, _local(hoy - timedelta(days=20)))
+        cls._venta(a, variante(sudadera, "S-VIEJA"), 7, _local(hoy - timedelta(days=150)))
+        Existencia.objects.create(almacen=cls.almacen, producto_variante=variante(sudadera, "S-EXIST"), cantidad=30)
+        unidad = UnidadMedida.objects.create(clave="PZA-1660", nombre="Pieza")
+        tipo_mp = TipoProducto.objects.get_or_create(codigo="MP", defaults={"nombre": "Materia prima"})[0]
+        mp = Producto.objects.create(tipo=tipo_mp, empresa=a["empresa"], nombre="Tela 1660", unidad_medida=unidad)
+        bom = ListaMaterialBom.objects.create(
+            empresa=a["empresa"], producto_variante=variante(sudadera, "S-BOM"), activo=True)
+        BomDetalle.objects.create(bom=bom, componente=mp, cantidad=1, unidad=unidad)
+        # Inertes, también un producto (gorra) que solo tiene inertes.
+        cls.inertes = [variante(playera, "P-INERTE"), variante(sudadera, "S-INERTE"),
+                       variante(gorra, "G-INERTE-1"), variante(gorra, "G-INERTE-2")]
+
+    @classmethod
+    def _casos(cls):
+        ordenes = sorted(tablero.ORDENAMIENTOS)
+        casos = [{"ordering": s + o} for o in ordenes for s in ("", "-")]
+        casos += [{"agrupar": "producto", "ordering": s + o} for o in ordenes for s in ("", "-")
+                  if o not in ("sku", "fabricable_con_existencia")]
+        casos += [{"clase": c} for c in "ABC"] + [{"estado": e} for e in tablero.ESTADOS]
+        casos += [{"fabricacion": f} for f in ("SIN_BOM", "ALCANZA", "NO_ALCANZA")]
+        casos += [{"agrupar": "producto", "clase": "C"}, {"agrupar": "producto", "fabricacion": "SIN_BOM"}]
+        casos += [{"solo_candidatos": "true"}, {"buscar": "INERTE"}, {"sucursal": cls.a["sucursal"].pk}]
+        return casos
+
+    def _tablero(self, params, paginado):
+        """``(count, resumen, filas)``: de 3 en 3 página por página, o todo en una."""
+        if not paginado:
+            data = self._get(self.a["admin"], **params).data
+            return data["count"], data["resumen"], list(data["results"])
+        filas, page = [], 1
+        while True:
+            resp = self._get(self.a["admin"], page_size=3, page=page, **params)
+            self.assertEqual(resp.status_code, 200, resp.content)
+            filas += resp.data["results"]
+            if page * 3 >= resp.data["count"]:
+                return resp.data["count"], resp.data["resumen"], filas
+            page += 1
+
+    def _filas_calculadas(self):
+        """Filas que pasan por el camino completo (``_derivados`` va una vez más, para la plantilla)."""
+        with mock.patch.object(tablero, "_derivados", wraps=tablero._derivados) as derivados:
+            self.assertEqual(self._get(self.a["admin"]).status_code, 200)
+        return derivados.call_count - 1
+
+    def test_inertes_igual_que_por_el_camino_completo(self):
+        from inventarios.models import Existencia
+
+        casos = self._casos()
+        con_inertes = [self._tablero(c, paginado=True) for c in casos]
+        necesidades = self._get(self.a["admin"], NECESIDADES_URL).data
+        count, _, filas = con_inertes[0]
+        self.assertEqual(count, 9)  # 5 con algo + 4 inertes
+        self.assertLessEqual({v.pk for v in self.inertes}, {f["variante_id"] for f in filas})
+
+        self.assertEqual(self._filas_calculadas(), 5)
+        for v in self.inertes:
+            Existencia.objects.create(almacen=self.almacen, producto_variante=v, cantidad=0)
+        self.assertEqual(self._filas_calculadas(), 9)  # ya ninguna sale de la plantilla
+
+        for caso, esperado in zip(casos, con_inertes):
+            with self.subTest(**caso):
+                self.assertEqual(esperado, self._tablero(caso, paginado=False))
+        self.assertEqual(self._get(self.a["admin"], NECESIDADES_URL).data, necesidades)
