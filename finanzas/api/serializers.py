@@ -46,6 +46,7 @@ from finanzas.services.factura_proveedor_montos import (
 )
 from finanzas.scope import por_sucursal
 from finanzas.api.permisos import permisos_de_la_peticion
+from finanzas.services.factura_proveedor_recepcion import error_recepcion_no_facturable
 from finanzas.services.factura_proveedor_responsable import responsable_de_factura_proveedor
 from finanzas.services.factura_service import FacturaService
 from finanzas.services.factura_vendedor import vendedor_anotado
@@ -1245,9 +1246,22 @@ class FacturaProveedorSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombre
                 recepcion = attrs["recepcion"] if "recepcion" in attrs else getattr(self.instance, "recepcion", None)
                 if recepcion and oc and getattr(recepcion, "orden_compra_id", None) and recepcion.orden_compra_id != getattr(oc, "pk", oc):
                     raise ValidationError({"recepcion": "Recepción no corresponde a la OC."})
+        self._validar_recepcion_facturable(attrs)
         self._validar_sucursal_del_documento(attrs)
         self._validar_montos_contra_lineas(attrs)
         return attrs
+
+    def _validar_recepcion_facturable(self, attrs):
+        """#1659: ni una recepción cancelada ni una que Calidad revisó sin aprobar nada.
+        Al editar, solo si cambia la recepción: las facturas ya registradas no se tocan."""
+        recepcion = attrs.get("recepcion")
+        if recepcion is None:
+            return
+        if self.instance is not None and self.instance.recepcion_id == recepcion.pk:
+            return
+        error = error_recepcion_no_facturable(recepcion)
+        if error:
+            raise ValidationError({"recepcion": error})
 
     def _validar_sucursal_del_documento(self, attrs):
         """La factura va en la sucursal de su OC y de su recepción (#813). Al editar se
