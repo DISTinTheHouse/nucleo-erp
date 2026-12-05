@@ -469,38 +469,44 @@ Recupera todos los catálogos fiscales necesarios para llenar formularios de fac
 
 ### Claves de Producto/Servicio SAT
 
-Catálogo extenso (50,000+ registros) para clasificar productos.
-**Nota**: Soporta búsqueda por código o descripción.
+Catálogo extenso (52,513 registros, ~5.7 MB completo) para clasificar productos.
+**Nota**: Soporta búsqueda por código o descripción (contiene, sin distinguir mayúsculas; índice GIN trigram).
 
-- **Endpoint**: `GET /api/v1/nucleo/sat/prod-serv/?q={busqueda}`
-- **Ejemplo**: `/api/v1/nucleo/sat/prod-serv/?q=computadora`
-- **Respuesta**:
+- **Endpoint**: `GET /api/v1/nucleo/sat/prod-serv/?q={busqueda}&limit={n}&offset={m}`
+- **Ejemplo**: `/api/v1/nucleo/sat/prod-serv/?q=computadora&limit=20`
+- **Paginación opcional (#1661)**: sin `limit`, el arreglo completo como siempre (evítalo: son 52 mil filas). Con `limit` (máximo 500) responde `{count, next, previous, results}`. Va en orden de código, y `?ordering=` sigue valiendo. Un `limit` que no es entero positivo, o un `offset` negativo o no entero, responde `400 {"limit"|"offset": [...]}`.
+- **Respuesta** (con `limit`):
   ```json
-  [
-    {
-      "id_sat_prodserv": 105,
-      "codigo": "43211507",
-      "descripcion": "Computadores de escritorio",
-      "estatus": "activo"
-    }
-  ]
+  {
+    "count": 1,
+    "next": null,
+    "previous": null,
+    "results": [
+      {
+        "id_sat_prodserv": 105,
+        "codigo": "43211507",
+        "descripcion": "Computadores de escritorio",
+        "activo": true
+      }
+    ]
+  }
   ```
 
 ### Claves de Unidad SAT
 
-Catálogo de unidades de medida (H87, KGM, etc.).
-**Nota**: Soporta búsqueda.
+Catálogo de unidades de medida (H87, KGM, etc.; 2,418 registros).
+**Nota**: Soporta búsqueda por código o descripción, y la misma paginación opcional que prod-serv (`limit`/`offset`, #1661).
 
-- **Endpoint**: `GET /api/v1/nucleo/sat/unidades/?q={busqueda}`
+- **Endpoint**: `GET /api/v1/nucleo/sat/unidades/?q={busqueda}&limit={n}`
 - **Ejemplo**: `/api/v1/nucleo/sat/unidades/?q=pieza`
-- **Respuesta**:
+- **Respuesta** (sin `limit`):
   ```json
   [
     {
       "id_sat_unidad": 5,
       "codigo": "H87",
       "descripcion": "Pieza",
-      "estatus": "activo"
+      "activo": true
     }
   ]
   ```

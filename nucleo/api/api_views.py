@@ -21,8 +21,10 @@ from .serializers import (
     EmpresaSerializer, SucursalSerializer, DepartamentoSerializer, MonedaSerializer, SerieFolioSerializer,
     CambiarEmpresaSerializer, UserEmpresaSerializer,
 )
-from drf_spectacular.utils import extend_schema
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import OpenApiParameter, extend_schema
 from seguridad.api.api_views import IsSuperUserOrReadOnly
+from ..listados import PaginacionOpcionalDocumentada
 from ..scope import empresas_activas
 from ..selectores import q_param
 
@@ -182,37 +184,54 @@ class SerieFolioViewSet(viewsets.ModelViewSet):
     def perform_destroy(self, instance):
         instance.soft_delete()
 
-class SatClaveProdServViewSet(viewsets.ReadOnlyModelViewSet):
-    """
-    API endpoint para buscar Claves de Producto/Servicio SAT.
-    Soporta búsqueda por 'q' (código o descripción).
-    """
+_PARAMS_CATALOGO_SAT = [
+    OpenApiParameter("q", OpenApiTypes.STR, description="Busca en código o descripción (contiene; sin distinguir mayúsculas)."),
+    OpenApiParameter("limit", OpenApiTypes.INT, description=(
+        "Opcional (#1661). Sin él, la lista completa en un arreglo, como siempre; con él, "
+        "`{count, next, previous, results}` (máximo 500 por página). No entero positivo → 400.")),
+    OpenApiParameter("offset", OpenApiTypes.INT, description="Con `limit`: filas a saltar. Negativo o no entero → 400."),
+]
+
+
+class _CatalogoSatViewSet(viewsets.ReadOnlyModelViewSet):
+    """Catálogo SAT de solo lectura: ``?q=`` en código o descripción y paginación
+    opcional con ``?limit=``/``?offset=`` (#1661), en orden de código (único, así que
+    las páginas no repiten ni pierden filas).
+
+    El listado se arma con ``values()`` de los mismos campos del serializer: el de
+    prod-serv tiene 52 mil filas y armar un objeto por fila era la mayor parte de
+    sus ~2 s. La forma y los valores de la respuesta no cambian."""
+
+    permission_classes = [permissions.IsAuthenticated]
+    pagination_class = PaginacionOpcionalDocumentada
+
+    def get_queryset(self):
+        qs = super().get_queryset().order_by("codigo")
+        q = q_param(self.request)
+        if q:
+            qs = qs.filter(models.Q(codigo__icontains=q) | models.Q(descripcion__icontains=q))
+        return qs
+
+    @extend_schema(parameters=_PARAMS_CATALOGO_SAT)
+    def list(self, request, *args, **kwargs):
+        # ``filter_queryset``: ``?ordering=`` sigue valiendo como antes (filtros globales).
+        filas = self.filter_queryset(self.get_queryset()).values(*self.get_serializer_class().Meta.fields)
+        pagina = self.paginate_queryset(filas)
+        if pagina is not None:
+            return self.get_paginated_response(pagina)
+        return Response(list(filas))
+
+
+class SatClaveProdServViewSet(_CatalogoSatViewSet):
+    """Claves de Producto/Servicio SAT (``?q=`` en código o descripción)."""
     queryset = SatClaveProdServ.objects.filter(activo=True)
     serializer_class = SatClaveProdServSerializer
-    permission_classes = [permissions.IsAuthenticated]
-    
-    def get_queryset(self):
-        qs = super().get_queryset()
-        q = q_param(self.request)
-        if q:
-            qs = qs.filter(models.Q(codigo__icontains=q) | models.Q(descripcion__icontains=q))
-        return qs
 
-class SatClaveUnidadViewSet(viewsets.ReadOnlyModelViewSet):
-    """
-    API endpoint para buscar Claves de Unidad SAT.
-    Soporta búsqueda por 'q' (código o descripción).
-    """
+
+class SatClaveUnidadViewSet(_CatalogoSatViewSet):
+    """Claves de Unidad SAT (``?q=`` en código o descripción)."""
     queryset = SatClaveUnidad.objects.filter(activo=True)
     serializer_class = SatClaveUnidadSerializer
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get_queryset(self):
-        qs = super().get_queryset()
-        q = q_param(self.request)
-        if q:
-            qs = qs.filter(models.Q(codigo__icontains=q) | models.Q(descripcion__icontains=q))
-        return qs
 
 class UnidadMedidaViewSet(viewsets.ReadOnlyModelViewSet):
     """
