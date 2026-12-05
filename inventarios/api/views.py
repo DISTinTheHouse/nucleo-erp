@@ -6,6 +6,7 @@ from decimal import Decimal
 
 from django.db import models, transaction
 from django.db.models import ExpressionWrapper, F, OuterRef, Subquery, Value
+from django.utils import timezone
 from django.db.models.functions import Coalesce
 from django.http import HttpResponse
 from drf_spectacular.types import OpenApiTypes
@@ -1100,6 +1101,62 @@ class OperacionInventarioViewSet(viewsets.ViewSet):
         costeo.costear(empresa.pk, renglones, costeo.Origen.OPERACION)
         return movimiento
 
+    @staticmethod
+    def _articulo(it):
+        """Lo que busca la existencia de un renglón, sin el lugar: el SKU de muestra, si
+        no la variante, si no el producto sin variante (la precedencia de siempre)."""
+        if it["variante_produccion_id"]:
+            return ("vp", it["variante_produccion_id"])
+        if it["producto_variante_id"]:
+            return ("pv", it["producto_variante_id"])
+        return ("p", it["producto_id"])
+
+    @staticmethod
+    def _indexar_existencia(exactas, por_articulo, ex):
+        """Registra ``ex`` bajo cada artículo cuyo filtro la encuentra: por SKU de muestra,
+        por variante, o por producto cuando no tiene ninguna de las dos. En ``exactas``
+        (artículo + ubicación) se queda la de menor id: llegan ordenadas por id y las
+        nuevas, que aún no lo tienen, siempre van después."""
+        articulos = []
+        if ex.variante_produccion_id:
+            articulos.append(("vp", ex.variante_produccion_id))
+        if ex.producto_variante_id:
+            articulos.append(("pv", ex.producto_variante_id))
+        if not ex.variante_produccion_id and not ex.producto_variante_id:
+            articulos.append(("p", ex.producto_id))
+        for articulo in articulos:
+            exactas.setdefault((*articulo, ex.ubicacion_id), ex)
+            por_articulo.setdefault(articulo, []).append(ex)
+
+    def _existencias_bloqueadas(self, almacen, items, tipo):
+        """Las existencias que la operación puede tocar, en un solo SELECT ... FOR UPDATE
+        ordenado por id (antes, uno por renglón). La salida trae todas las ubicaciones del
+        almacén, porque sin existencia en la del renglón sale de la de mayor cantidad; la
+        entrada y el ajuste, solo las ubicaciones de sus renglones."""
+        ids = {"vp": set(), "pv": set(), "p": set()}
+        for it in items:
+            clase, pk = self._articulo(it)
+            ids[clase].add(pk)
+        filtro = models.Q()
+        if ids["vp"]:
+            filtro |= models.Q(variante_produccion_id__in=ids["vp"])
+        if ids["pv"]:
+            filtro |= models.Q(producto_variante_id__in=ids["pv"])
+        if ids["p"]:
+            filtro |= models.Q(
+                producto_id__in=ids["p"], producto_variante__isnull=True, variante_produccion__isnull=True,
+            )
+        qs = Existencia.objects.select_for_update().filter(filtro, almacen_id=almacen.pk)
+        if tipo != "SALIDA":
+            lugar = models.Q(ubicacion_id__in={it["ubicacion"].pk for it in items if it["ubicacion"]})
+            if any(not it["ubicacion"] for it in items):
+                lugar |= models.Q(ubicacion__isnull=True)
+            qs = qs.filter(lugar)
+        exactas, por_articulo = {}, {}
+        for ex in qs.order_by("id"):
+            self._indexar_existencia(exactas, por_articulo, ex)
+        return exactas, por_articulo
+
     def _apply(self, request, tipo):
         tipo = (tipo or "").strip().upper()
         if tipo not in {"ENTRADA", "SALIDA", "AJUSTE"}:
@@ -1133,51 +1190,29 @@ class OperacionInventarioViewSet(viewsets.ViewSet):
         # atomic: si algo falla, no queda nada a medias.
         with transaction.atomic():
             ajuste_id = self._crear_ajuste(request, almacen) if tipo == "AJUSTE" else None
+            # Existencias en bloque (antes, 2-3 consultas por renglón): se bloquean todas de
+            # una vez, la cuenta va en memoria renglón por renglón (un artículo repetido ve
+            # lo que dejó el renglón anterior, como antes) y al final se escriben con un
+            # INSERT para las nuevas y un UPDATE para las demás.
+            exactas, por_articulo = self._existencias_bloqueadas(almacen, items, tipo)
+            nuevas, modificadas, afectadas = [], {}, []
             for it in items:
                 # Ya validada en ``_get_items`` (antes de cualquier escritura).
                 ubicacion = it["ubicacion"]
-
-                ex = (
-                    Existencia.objects.select_for_update()
-                    .filter(almacen_id=almacen.pk, ubicacion_id=(ubicacion.pk if ubicacion else None))
-                    .order_by("id")
-                )
-                if it["variante_produccion_id"]:
-                    ex = ex.filter(variante_produccion_id=it["variante_produccion_id"])
-                elif it["producto_variante_id"]:
-                    ex = ex.filter(producto_variante_id=it["producto_variante_id"])
-                else:
-                    ex = ex.filter(
-                        producto_id=it["producto_id"],
-                        producto_variante__isnull=True,
-                        variante_produccion__isnull=True,
-                    )
-                ex = ex.first()
+                articulo = self._articulo(it)
+                ex = exactas.get((*articulo, ubicacion.pk if ubicacion else None))
                 if not ex and tipo == "SALIDA":
-                    fallback = (
-                        Existencia.objects.select_for_update()
-                        .filter(almacen_id=almacen.pk)
-                        .order_by("-cantidad", "id")
-                    )
-                    if it["variante_produccion_id"]:
-                        fallback = fallback.filter(variante_produccion_id=it["variante_produccion_id"])
-                    elif it["producto_variante_id"]:
-                        fallback = fallback.filter(producto_variante_id=it["producto_variante_id"])
-                    else:
-                        fallback = fallback.filter(
-                            producto_id=it["producto_id"],
-                            producto_variante__isnull=True,
-                            variante_produccion__isnull=True,
-                        )
-                    fallback = fallback.first()
-                    ex = fallback
+                    # Sin existencia en esa ubicación: la de mayor cantidad del almacén
+                    # (empate: la de menor id), con lo que ya restaron los renglones previos.
+                    candidatas = por_articulo.get(articulo)
+                    ex = min(candidatas, key=lambda e: (-e.cantidad, e.pk)) if candidatas else None
 
                 if not ex:
                     if tipo == "SALIDA":
                         raise ValidationError(
                             {"cantidad": "No hay existencia para realizar la salida."}
                         )
-                    ex = Existencia.objects.create(
+                    ex = Existencia(
                         producto_id=it["producto_id"],
                         producto_variante_id=it["producto_variante_id"],
                         variante_produccion_id=it["variante_produccion_id"],
@@ -1186,6 +1221,8 @@ class OperacionInventarioViewSet(viewsets.ViewSet):
                         stock=0,
                         cantidad=Decimal("0"),
                     )
+                    nuevas.append(ex)
+                    self._indexar_existencia(exactas, por_articulo, ex)
 
                 current = ex.cantidad or Decimal("0")
                 qty = it["cantidad"]
@@ -1208,7 +1245,9 @@ class OperacionInventarioViewSet(viewsets.ViewSet):
                     ex.stock = int(new_qty)
                 except Exception:
                     ex.stock = ex.stock or 0
-                ex.save(update_fields=["cantidad", "stock", "fecha_actualizacion"])
+                if ex.pk:
+                    modificadas[ex.pk] = ex
+                afectadas.append(ex)
 
                 before_after.append(
                     {
@@ -1253,6 +1292,21 @@ class OperacionInventarioViewSet(viewsets.ViewSet):
                         "stock": ex.stock,
                     }
                 )
+                # Si otro renglón vuelve a esta existencia, ve la cantidad como la leería de
+                # la BD (numeric(18, 4)), igual que cuando cada renglón la consultaba.
+                ex.cantidad = new_qty.quantize(Decimal("0.0001"))
+
+            # Las nuevas, ya con su cantidad final, en un INSERT (``auto_now`` pone su
+            # fecha); las existentes en un UPDATE, con la fecha que antes ponía ``save()``.
+            ahora = timezone.now()
+            for ex in modificadas.values():
+                ex.fecha_actualizacion = ahora
+            Existencia.objects.bulk_create(nuevas, batch_size=500)
+            Existencia.objects.bulk_update(
+                list(modificadas.values()), ["cantidad", "stock", "fecha_actualizacion"], batch_size=500,
+            )
+            for resultado, ex in zip(results, afectadas):
+                resultado["id"] = ex.pk
 
             empresa_evt, _sucursal = self._resolve_empresa_sucursal(request, almacen)
             if empresa_evt:
