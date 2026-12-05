@@ -13,8 +13,8 @@ from rest_framework.permissions import SAFE_METHODS, BasePermission, IsAuthentic
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 
-from nucleo.kpis import entero_param
-from nucleo.listados import BusquedaSoloListadoFilter, booleano_param
+from nucleo.kpis import entero_param, error_de_parametro
+from nucleo.listados import BusquedaSoloListadoFilter
 from nucleo.selectores import PARAM_Q, PaginacionSelector, ids_param, q_param, respuesta_selector
 from nucleo.permisos import permisos_efectivos
 from rest_framework.response import Response
@@ -153,8 +153,9 @@ PARAM_IDS_SELECTOR = OpenApiParameter("ids", OpenApiTypes.STR, description=(
     "Regresa cada id de la empresa activa, activo o no, sin aplicar `q` ni los demás "
     "filtros; sin `limit` todos caben en una página."
 ))
-PARAM_ACTIVO_SELECTOR = OpenApiParameter("activo", OpenApiTypes.BOOL, description=(
-    "`true` sólo activos, `false` sólo inactivos; sin él, todos."
+PARAM_ACTIVO_SELECTOR = OpenApiParameter("activo", OpenApiTypes.STR, enum=["true", "false", "todos"], description=(
+    "Sin él o `true`, sólo activos (como los selectores de EC-886); `false`, sólo "
+    "inactivos; `todos`, ambos. `1`/`0` equivalen a `true`/`false`."
 ))
 
 
@@ -190,8 +191,16 @@ def _selector_de_la_empresa(view, qs, buscar, serializer_class, filtros=()):
 
 
 def _filtro_activo(request):
-    activo = booleano_param(request, "activo", None)
-    return {} if activo is None else {"activo": activo}
+    """``?activo=`` de los selectores: sólo activos por defecto, como los de EC-886;
+    ``todos`` quita el filtro (los filtros de cabecera marcan a los inactivos)."""
+    valor = (request.query_params.get("activo") or "").strip().lower()
+    if valor == "todos":
+        return {}
+    if valor in ("", "true", "1"):
+        return {"activo": True}
+    if valor in ("false", "0"):
+        return {"activo": False}
+    raise error_de_parametro("activo", "Debe ser true, false o todos.")
 
 
 def _filtro_sucursal(request):

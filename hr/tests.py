@@ -2165,11 +2165,9 @@ class EmpleadoSelectorTests(_ConsultasMixin, HrBase):
         self.assertEqual(resp.status_code, 200, resp.content)
         datos = resp.json()
         self.assertEqual(set(datos), {"count", "next", "previous", "results"})
-        self.assertEqual(datos["count"], 3)
-        self.assertEqual(
-            [f["id"] for f in datos["results"]],
-            [self.empleado.pk, self.inactivo.pk, self.en_gdl.pk],  # apellido_paterno, nombre, id
-        )
+        # Sin ``activo``, sólo activos; orden: apellido_paterno, nombre, id.
+        self.assertEqual(datos["count"], 2)
+        self.assertEqual([f["id"] for f in datos["results"]], [self.empleado.pk, self.en_gdl.pk])
 
     def test_sin_empresa_no_ve_nada(self):
         sin_empresa = Usuario.objects.create(username="nadie@x.test", email="nadie@x.test")
@@ -2206,19 +2204,25 @@ class EmpleadoSelectorTests(_ConsultasMixin, HrBase):
         }
         for q, esperados in casos.items():
             with self.subTest(q=q):
-                resp = self._client().get(EMPLEADOS_SELECTOR_URL, {"q": q})
+                resp = self._client().get(EMPLEADOS_SELECTOR_URL, {"q": q, "activo": "todos"})
                 self.assertEqual([f["id"] for f in _filas(resp)], esperados)
 
     def test_q_no_busca_en_curp_rfc_ni_nss(self):
         for campo in ("curp", "rfc", "nss"):
             with self.subTest(campo=campo):
-                resp = self._client().get(EMPLEADOS_SELECTOR_URL, {"q": DATOS_SENSIBLES[campo]})
+                resp = self._client().get(EMPLEADOS_SELECTOR_URL, {"q": DATOS_SENSIBLES[campo], "activo": "todos"})
                 self.assertEqual(resp.json()["count"], 0)
 
     def test_filtros_activo_y_sucursal(self):
         casos = {
+            "": [self.empleado.pk, self.en_gdl.pk],
             "activo=true": [self.empleado.pk, self.en_gdl.pk],
+            "activo=1": [self.empleado.pk, self.en_gdl.pk],
             "activo=false": [self.inactivo.pk],
+            "activo=0": [self.inactivo.pk],
+            "activo=todos": [self.empleado.pk, self.inactivo.pk, self.en_gdl.pk],
+            "activo=TODOS": [self.empleado.pk, self.inactivo.pk, self.en_gdl.pk],
+            f"activo=todos&sucursal={self.a['sucursal'].pk}": [self.empleado.pk, self.inactivo.pk],
             f"sucursal={self.otra_sucursal.pk}": [self.en_gdl.pk],
             f"activo=true&sucursal={self.a['sucursal'].pk}": [self.empleado.pk],
         }
@@ -2237,7 +2241,7 @@ class EmpleadoSelectorTests(_ConsultasMixin, HrBase):
         self.assertEqual(_filas(resp)[0]["turno"], self.turno.pk)
 
     def test_limit_y_offset(self):
-        resp = self._client().get(EMPLEADOS_SELECTOR_URL, {"limit": 1, "offset": 1})
+        resp = self._client().get(EMPLEADOS_SELECTOR_URL, {"limit": 1, "offset": 1, "activo": "todos"})
 
         datos = resp.json()
         self.assertEqual(datos["count"], 3)
@@ -2247,7 +2251,7 @@ class EmpleadoSelectorTests(_ConsultasMixin, HrBase):
     def test_parametros_invalidos_son_400(self):
         for params, clave in (
             ({"limit": "abc"}, "limit"), ({"offset": "-1"}, "offset"), ({"ids": "1,,2"}, "ids"),
-            ({"activo": "quizas"}, "activo"), ({"sucursal": "abc"}, "sucursal"), ({"sucursal": "0"}, "sucursal"),
+            ({"activo": "quizas"}, "activo"), ({"activo": "todo"}, "activo"), ({"sucursal": "abc"}, "sucursal"), ({"sucursal": "0"}, "sucursal"),
             ({"q": "a\x00b"}, "q"),
         ):
             with self.subTest(params=params):
@@ -2262,7 +2266,7 @@ class EmpleadoSelectorTests(_ConsultasMixin, HrBase):
 
         resp, despues = self._consultas(EMPLEADOS_SELECTOR_URL)
 
-        self.assertEqual(resp.json()["count"], 8)
+        self.assertEqual(resp.json()["count"], 7)  # los activos
         self.assertEqual(antes, despues)
 
 
@@ -2281,7 +2285,7 @@ class PuestoSelectorTests(_ConsultasMixin, HrBase):
         )
 
     def test_campos_y_empresa_activa(self):
-        resp = self._client().get(PUESTOS_SELECTOR_URL)
+        resp = self._client().get(PUESTOS_SELECTOR_URL, {"activo": "todos"})
 
         self.assertEqual(resp.status_code, 200, resp.content)
         self.assertEqual(resp.json()["count"], 2)
@@ -2294,8 +2298,12 @@ class PuestoSelectorTests(_ConsultasMixin, HrBase):
 
     def test_q_ids_y_activo(self):
         casos = (
-            ({"q": "super"}, [self.supervisor.pk]),
+            ({}, [self.a["puesto"].pk]),  # sólo activos por defecto
+            ({"q": "super"}, []),
+            ({"q": "super", "activo": "todos"}, [self.supervisor.pk]),
             ({"activo": "true"}, [self.a["puesto"].pk]),
+            ({"activo": "false"}, [self.supervisor.pk]),
+            ({"activo": "todos"}, [self.a["puesto"].pk, self.supervisor.pk]),
             ({"ids": f"{self.supervisor.pk},{self.b['puesto'].pk}", "q": "zzz"}, [self.supervisor.pk]),
         )
         for params, esperados in casos:
@@ -2306,7 +2314,9 @@ class PuestoSelectorTests(_ConsultasMixin, HrBase):
     def test_parametros_invalidos_son_400(self):
         for params in ({"limit": "0"}, {"activo": "x"}, {"ids": "a"}):
             with self.subTest(params=params):
-                self.assertEqual(self._client().get(PUESTOS_SELECTOR_URL, params).status_code, 400)
+                resp = self._client().get(PUESTOS_SELECTOR_URL, params)
+                self.assertEqual(resp.status_code, 400)
+                self.assertIn(next(iter(params)), resp.json())
 
     def test_consultas_constantes(self):
         _, antes = self._consultas(PUESTOS_SELECTOR_URL)
@@ -2315,7 +2325,7 @@ class PuestoSelectorTests(_ConsultasMixin, HrBase):
 
         resp, despues = self._consultas(PUESTOS_SELECTOR_URL)
 
-        self.assertEqual(resp.json()["count"], 7)
+        self.assertEqual(resp.json()["count"], 6)  # los activos
         self.assertEqual(antes, despues)
 
 
