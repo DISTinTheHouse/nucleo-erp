@@ -3665,6 +3665,16 @@ class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
             # recepción" podía ser la cancelación de una devolución (delta 0, sin ubicación)
             # o la de una inspección anterior ya revertida. Sin aprobado no hay ENTRADA: lo
             # rechazado nunca entró, así que la reversa no saca nada ni crea movimiento.
+            # Aprobó algo pero no tiene su ENTRADA ligada (creada por código viejo entre el
+            # migrate y el deploy, o tras un rollback): anularla sin sacar nada dejaría lo
+            # aprobado en almacén. Se recupera con ``manage.py rellenar_movimientos_calidad``.
+            if inspeccion.movimiento_inventario_id is None and CalidadInspeccionDetalle.objects.filter(
+                calidad_inspeccion=inspeccion, cantidad_aprobada__gt=0,
+            ).exists():
+                raise ValidationError({"movimiento_inventario": (
+                    "La inspección aprobó mercancía pero no tiene ligada su entrada de inventario: "
+                    "no se puede revertir sin dejar existencia de más. Avisa a sistemas."
+                )})
             items, renglones = [], []
             salida = None
             if inspeccion.movimiento_inventario_id is not None:
