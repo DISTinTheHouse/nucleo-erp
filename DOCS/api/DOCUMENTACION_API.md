@@ -593,23 +593,40 @@ Gestión de almacenes y ubicaciones para operaciones de inventario.
 
 ### Ubicaciones
 
+- **Permiso (EC-1038)**: las lecturas piden `R-CONFIGURACION` (superusuario y admin de empresa pasan siempre); las escrituras siguen para admin de empresa o superusuario.
 - **Listar**: `GET /api/v1/inventarios/ubicaciones/`
+  - Sin `limit`: arreglo plano (los formularios de alta de movimiento y traspaso lo piden con `?almacen=<id>&estatus=ACTIVO`). Con `limit` (máx. 500) y `offset`: `{count, next, previous, results}`.
+  - `vista=lista`: alias de la misma fila. Otro valor → `400`.
+  - Filtros (inválidos → `400`): `almacen`, `estatus` y `tipo_ubicacion` (varios separados por coma), `sucursal` (la del almacén).
+  - `search`: contiene en `pasillo`, `rack`, `nivel`, `posicion` o el nombre del almacén.
+  - `ordering`: `almacen_nombre`, `pasillo`, `rack`, `nivel`, `posicion`, `estatus`, `tipo_ubicacion`, `created_at`, `id` (= `id_ubicacion`). Nulos al final, desempate por `id_ubicacion`; por defecto el más reciente primero. Otro campo → `400`.
 - **Respuesta**:
   ```json
   [
     {
-      "id_ubicacion": 10,
+      "id_ubicacion": 2,
       "empresa": 1,
-      "sucursal": 5,
+      "sucursal": 1,
       "almacen": 1,
-      "codigo": "P1-R3-N2",
-      "nombre": "Pasillo 1, Rack 3, Nivel 2",
+      "tipo_ubicacion": "RESERVA",
       "estatus": "ACTIVO",
-      "created_at": "2024-01-15T11:00:00Z",
-      "updated_at": "2024-01-15T11:00:00Z"
+      "pasillo": "BB",
+      "rack": "02",
+      "nivel": "",
+      "posicion": "",
+      "orden_recorrido": 0,
+      "bloqueada_entrada": false,
+      "bloqueada_salida": false,
+      "permite_mezcla_productos": false,
+      "permite_mezcla_lotes": false,
+      "almacen_nombre": "PRODUCTO TERMINADO",
+      "nombre_completo": "PRODUCTO TERMINADO - BB-02--",
+      "created_at": "2026-06-10T07:04:28-06:00",
+      "updated_at": "2026-06-10T07:04:28-06:00"
     }
   ]
   ```
+- **Catálogos**: `GET /api/v1/inventarios/ubicaciones/filtros/` con los mismos filtros, sin `search`: `{almacenes: [{id, nombre}], sucursales: [{id, nombre}], estatus: [...], tipos_ubicacion: [...]}` presentes.
 - **Detalle**: `GET /api/v1/inventarios/ubicaciones/{id_ubicacion}/`
 - **Crear**: `POST /api/v1/inventarios/ubicaciones/`
 - **Editar**: `PATCH /api/v1/inventarios/ubicaciones/{id_ubicacion}/`
@@ -848,71 +865,56 @@ Permite consultar el inventario actual.
 
 ### Movimientos de Inventario
 
-Historial operativo de entradas, salidas y ajustes.
-**Nota de Seguridad**: Filtrado por scope de usuario.
+Movimientos del ledger (`MovimientoInventario`, EC-1038): una fila por movimiento (encabezado). Antes el listado servía la bitácora (`AuditoriaEvento`) con un tope silencioso de 200; el ledger tiene todo lo de la bitácora más lo que ella no registra (despachos de WMS, parte de las recepciones y los movimientos anteriores a ella).
 
+- **Alcance**: empresa activa (sin ella, `[]`) y, salvo el superusuario, `sucursales_permitidas()` (el admin de empresa también): el mismo del reporte por periodo y del detalle formal. `empresa_id`/`empresa` ya no son parámetros.
+- **Permiso**: `R-CONFIGURACION` para el listado, `resumen/` y `filtros/`; el detalle acepta además los códigos de `/orders` (`CODIGOS_PEDIDO_NEUTRO`, incluye `R-COMPRAS-OC` y `R-WMS-PICKING`), `R-CORE` y `R-CORE-REPORTES`. Superusuario y admin de empresa pasan siempre; sin el código → `403`. `auxiliar/` sigue sin código y los reportes con `R-CORE-REPORTES`.
 - **Listar**: `GET /api/v1/inventarios/movimientos/`
-- **Respuesta**:
-  ```json
-  [
-    {
-      "id": 204,
-      "empresa": 1,
-      "sucursal": 5,
-      "tipo_movimiento": "ENTRADA",
-      "fecha": "2026-06-27T14:30:00Z",
-      "fecha_movimiento": "2026-06-27T14:30:00Z",
-      "created_at": "2026-06-27T14:30:00Z",
-      "usuario": 7,
-      "usuario_nombre": "Usuario Demo",
-      "almacen_id": 1,
-      "sucursal_id": 5,
-      "empresa_id": 1
-    }
-  ]
-  ```
-- **Detalle**: `GET /api/v1/inventarios/movimientos/{id}/detalles/`. Si no lo encuentra (id inexistente o no numérico, de otra empresa o usuario sin empresa): `404 {"movimiento": "Movimiento no encontrado."}`, igual que `formal/{id}/detalles/` (#1633; antes `400`).
-
-- **Respuesta del detalle**:
-
+  - Sin `limit`: arreglo plano con **todos** los movimientos visibles (sin tope). Con `limit` (máx. 500) y `offset`: `{count, next, previous, results}`. `limit` u `offset` inválidos → `400`.
+  - `vista=lista`: fila ligera. Otro valor → `400`.
+  - Filtros (inválidos → `400`): `tipo` (`ENTRADA`, `SALIDA`, `AJUSTE`, `TRANSFERENCIA`; varios separados por coma), `usuario`, `almacen` (algún renglón sale de él o entra a él, con la precedencia del reporte por periodo: ubicación → almacén del renglón → documento), `sucursal`, `fecha_desde`/`fecha_hasta` (`AAAA-MM-DD`, días de México, inclusivos).
+  - `search`: contiene, sin distinguir mayúsculas, en el folio del documento de origen (también `AJ-<id>`, `DEV-<id>`, `MOV-<id>`), el nombre del usuario, las observaciones o el SKU (catálogo o producción) / nombre del producto de algún renglón. Varias palabras: cada una debe coincidir.
+  - `ordering`: `fecha` (= `fecha_movimiento`), `tipo_movimiento`, `usuario_nombre`, `sucursal_nombre`, `almacen_nombre` (el de origen o, sin él, el de destino), `renglones`, `id`; `-` descendente, varios por coma. Nulos al final, desempate por `id`. Por defecto `-fecha`. Otro campo → `400`.
+- **Fila ligera** (`vista=lista`):
   ```json
   {
-    "id": 204,
-    "tipo_movimiento": "ENTRADA",
-    "fecha": "2026-06-27T14:30:00Z",
-    "usuario": 7,
+    "id": 891,
+    "tipo_movimiento": "SALIDA",
+    "fecha_movimiento": "2026-12-04T15:44:28-06:00",
+    "usuario": 4,
     "usuario_nombre": "Usuario Demo",
-    "almacen_id": 1,
-    "sucursal_id": 5,
-    "empresa_id": 1,
-    "detalle_count": 2,
-    "detalle": [
-      {
-        "producto_id": 1,
-        "producto_variante_id": null,
-        "ubicacion_id": 10,
-        "cantidad_before": "5.0000",
-        "cantidad_after": "10.0000",
-        "delta": "5.0000"
-      }
-    ],
-    "antes_json": {
-      "items": []
-    },
-    "despues_json": {
-      "items": [
-        {
-          "producto_id": 1,
-          "producto_variante_id": null,
-          "ubicacion_id": 10,
-          "cantidad_before": "5.0000",
-          "cantidad_after": "10.0000",
-          "delta": "5.0000"
-        }
-      ]
-    }
+    "sucursal": 1,
+    "sucursal_nombre": "Toneles",
+    "almacen_origen": 6,
+    "almacen_origen_nombre": "GERALDINO",
+    "almacen_destino": null,
+    "almacen_destino_nombre": null,
+    "origen_tipo": "PEDIDO",
+    "origen_folio": "PED-0001",
+    "renglones": 1
   }
   ```
+  `almacen_*` es el del primer renglón que lo tenga (`null` del lado que el tipo no usa: la ENTRADA sólo tiene destino; la SALIDA y el AJUSTE, origen). `origen_tipo`/`origen_folio` siguen la regla del reporte por periodo (sin documento: `AJUSTE` / `MOV-<id>`).
+- **Fila completa** (sin `vista`): la ligera más `empresa`, `observaciones`, `origen_id` y los ids de cada documento (`pedido`, `entrega`, `devolucion`, `ajuste_inventario`, `recepcion`, `transferencia`, `op`, `despacho`, `factura`). Ninguna fila trae `antes_json`, `despues_json`, `ip` ni `user_agent`.
+- **Tarjetas**: `GET /api/v1/inventarios/movimientos/resumen/` con los mismos filtros y `search`, sobre todo el conjunto:
+  ```json
+  {
+    "generado_en": "2026-12-07T13:22:58Z",
+    "total": 387,
+    "hoy": 0,
+    "ajustes": 1,
+    "precision": "99.74",
+    "volumen": [
+      {"unidad": "cm", "cantidad": "2718.0000"},
+      {"unidad": "m", "cantidad": "2962.9040"},
+      {"unidad": "pz", "cantidad": "69547.5000"},
+      {"unidad": null, "cantidad": "16426.0000"}
+    ]
+  }
+  ```
+  `hoy`: movimientos del día de México. `ajustes`: tipo `AJUSTE`. `precision`: `(1 − ajustes/total) × 100` con 2 decimales, `"100.00"` sin movimientos. `volumen`: Σ|cantidad| de los renglones por la clave de `unidad_medida` del producto (renglón sin producto o producto sin unidad → `null`, al final); en un AJUSTE cuenta `|cantidad_despues − cantidad_antes|` (su `cantidad` es la final) o, sin esos campos, el delta de la bitácora; sin ninguno, el renglón no suma. Las unidades se mezclan en el catálogo (#1703): no sumar entre unidades.
+- **Catálogos**: `GET /api/v1/inventarios/movimientos/filtros/` con los mismos filtros, sin `search`: `{tipos: [...], usuarios: [{id, nombre}], almacenes: [{id, nombre}]}` presentes.
+- **Detalle**: `GET /api/v1/inventarios/movimientos/{id}/`, `{id}/detalles/` y `formal/{id}/detalles/` devuelven lo mismo: encabezado y renglones del movimiento del ledger (`id` del listado o `movimiento_inventario_id` del reporte por periodo). Si no lo encuentra (id inexistente o no numérico, de otra empresa o sucursal, o usuario sin empresa): `404 {"movimiento": "Movimiento no encontrado."}`. Los filtros, `search` y `ordering` no afectan el detalle.
 
 - **Auxiliar de movimientos (kardex de un SKU)**: `GET /api/v1/inventarios/movimientos/auxiliar/`
   - **Una sola llamada.** El front manda lo que escribe el usuario en `q`:
@@ -1016,7 +1018,7 @@ Historial operativo de entradas, salidas y ajustes.
 - **Nota TRANSFERENCIA**:
   - Cada renglón incluye `transferencia_id` y `transferencia_folio`.
   - El reporte incluye la transferencia si el usuario tiene acceso al almacén de origen o al de destino, aunque el renglón no tenga ubicaciones (picking). Sale una sola fila por renglón: con el origen si está en alcance, si no con el destino.
-  - Al crear una transferencia (WMS) se registra automáticamente `AuditoriaEvento` (`modulo=inventarios`, `accion=TRANSFERENCIA`, `tabla=existencias`), por lo que también aparece en el listado general de movimientos (`GET /api/v1/inventarios/movimientos/`).
+  - Al crear una transferencia (WMS) se registra su `MovimientoInventario` (tipo `TRANSFERENCIA`), por lo que también aparece en el listado general de movimientos (`GET /api/v1/inventarios/movimientos/`).
 - **Respuesta**:
   ```json
   {
@@ -6970,9 +6972,19 @@ Fila de `vista=lista` (mismos nombres y valores que el detalle, más `piezas`):
 
 ## 📦 WMS - Transferencias
 
+### Listado de Transferencias (EC-1038)
+
+- **Endpoint**: `GET /api/v1/wms/transferencias/`: sin `limit`, el arreglo de siempre (sin renglones); con `limit` (máx. 500) y `offset`, `{count, next, previous, results}`.
+- `vista=lista`: alias de la misma fila ligera. Otro valor → `400`.
+- **Filtros** (inválidos → `400`): `status` (varios por coma), `almacen_origen`, `almacen_destino`, `almacen` (cualquiera de los dos lados), `usuario`, `fecha_desde`/`fecha_hasta` sobre `fecha_creacion` (días de México, inclusivos).
+- **`search`**: contiene en el folio, el nombre del almacén de origen o destino, el nombre del usuario o las observaciones.
+- **`ordering`**: `folio`, `status`, `fecha_creacion`, `usuario_nombre`, `almacen_origen_nombre`, `almacen_destino_nombre`, `id`. Nulos al final, desempate por `id`; por defecto el más reciente primero. Otro campo → `400`.
+- **Catálogos**: `GET /api/v1/wms/transferencias/filtros/` con los mismos filtros, sin `search`: `{almacenes: [{id, nombre}], usuarios: [{id, nombre}], estatus: [...]}` presentes. Sin `resumen/`.
+
 ### Detalle de Transferencia
 
 - **Endpoint**: `GET /api/v1/wms/transferencias/{id}/` (listado: `GET /api/v1/wms/transferencias/`, sin renglones)
+- **Permiso (EC-1038)**: el detalle pide `R-CONFIGURACION`, `R-WMS-PICKING`, alguno de los códigos de `/orders` (`CODIGOS_PEDIDO_NEUTRO`), `R-CORE` o `R-CORE-REPORTES`; el listado y `filtros/`, `R-CONFIGURACION`. Superusuario y admin de empresa pasan siempre; sin el código → `403`.
 - **Descripción**: encabezado (`folio`, `status`, `fecha_creacion`, almacenes origen/destino con nombre, `usuario_nombre`, `observaciones`) y `transferencia_detalle`.
 - **Alcance (EC-882)**: la empresa activa (`user.empresa`), superusuario incluido; dentro de ella el superusuario y el admin ven todas las sucursales y el resto `sucursales_permitidas()`. Otra empresa → `404` en el detalle, `[]` en el listado.
 - **Renglones (EC-882)**: además de `producto`, `producto_variante`, sus nombres, `cantidad`, ubicaciones, `lote` y `serie`, cada renglón trae `variante_produccion`, `sku_muestra`, `sku`, `color_id`, `color_nombre`, `talla_id` y `talla_nombre`, con la misma regla que picking, salvo que la transferencia no tiene talla de pedido: una línea sin variante deja `sku`, `color_*` y `talla_*` en `null`. La transferencia que crea un picking de una talla con SKU de muestra lleva la línea con `variante_produccion` y `producto_nombre` = nombre de la muestra (antes llegaba con producto, variante y nombres en `null`).
