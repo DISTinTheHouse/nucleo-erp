@@ -320,7 +320,7 @@ def resumen(qs, user):
     - ``volumen``: ``[{unidad, cantidad}]``, Σ|cantidad| de los renglones por la
       ``unidad_medida`` (clave) del producto; sin producto o sin unidad, ``null`` (al
       final). En un AJUSTE ``cantidad`` es la final: cuenta |después − antes| y, sin
-      esos campos, el delta de la bitácora; sin ninguno, el renglón no suma.
+      esos campos, el delta de la bitácora (una vez por llave); sin ninguno, el renglón no suma.
     """
     qs = qs.order_by()
     hoy = inicio_del_dia(timezone.localdate())
@@ -370,9 +370,14 @@ def volumen(qs, user):
         deltas = deltas_ajuste_auditoria(
             empresa_ids_lectura(user), {ajuste for ajuste, *_ in viejos if ajuste},
         )
+        # Cada delta de la bitácora cuenta una sola vez: dos renglones con la misma
+        # llave (ajuste, variante, ubicación) no lo suman dos veces.
+        consumidas = set()
         for ajuste, variante, destino, origen, unidad in viejos:
-            delta = deltas.get((ajuste, variante, destino or origen))
-            if delta is not None:
+            llave = (ajuste, variante, destino or origen)
+            delta = deltas.get(llave)
+            if delta is not None and llave not in consumidas:
+                consumidas.add(llave)
                 por_unidad[unidad] += abs(delta)
 
     return [

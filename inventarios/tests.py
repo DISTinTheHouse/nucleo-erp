@@ -3652,6 +3652,16 @@ class MovimientosListadoServidorTests(TestCase):
         self.assertEqual((datos["total"], datos["ajustes"], datos["precision"]), (2, 1, "50.00"))
         self.assertEqual(self._resumen(self.root)["total"], 7)
 
+    def test_delta_de_la_bitacora_cuenta_una_vez_por_llave(self):
+        # Un segundo renglón viejo de m4 con la misma variante y ubicación: la bitácora
+        # tiene un solo item (−2) para esa llave, así que pz sigue en 11 y no en 13.
+        MovimientoInventarioDetalle.objects.create(
+            movimiento_inventario=self.m4, producto_variante=self.variante, ubicacion_destino=self.u1,
+            cantidad=Decimal("8"),
+        )
+        volumen = {v["unidad"]: v["cantidad"] for v in self._resumen()["volumen"]}
+        self.assertEqual(volumen["pz-1038"], "11.0000")
+
     def test_resumen_del_conjunto_vacio(self):
         self.assertEqual(self._resumen(fecha_desde="2030-01-01"), {
             "total": 0, "hoy": 0, "ajustes": 0, "precision": "100.00", "volumen": [],
