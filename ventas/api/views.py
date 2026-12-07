@@ -70,7 +70,7 @@ from ventas.api.serializers import (
     errores_montos_guardados,
 )
 
-from nucleo.kpis import entero_param, rango_fechas, validar_parametros
+from nucleo.kpis import entero_param, rango_fechas, validar_parametros, vacio
 from nucleo.listados import PaginacionOpcionalLimitOffset, estatus_param
 from ventas.services import subtotales
 from ventas.services.retencion_service import registrar_bitacora, retenido_por_nombre
@@ -127,7 +127,7 @@ from nucleo.permisos import CODIGOS_COTIZACIONES, CODIGOS_PEDIDO_NEUTRO, Lectura
 from rest_framework.permissions import IsAuthenticated
 from nucleo.importes import quitar_montos
 from nucleo.scope import exigir_empresa_activa
-from nucleo.selectores import q_param
+from nucleo.selectores import ids_de_tokens, q_param
 from wms.models import Estado as EstadoWms, Picking, PickingDetalle
 
 logger = logging.getLogger(__name__)
@@ -509,6 +509,57 @@ FILTER_BACKENDS_LISTADO = (*FILTER_BACKENDS_SIN_ORDERING, cotizaciones_listado.O
 # Filtros del listado de cotizaciones (``cotizaciones_listado.filtrar``, EC-811): la
 # lista vive allá, junto a quien los lee.
 PARAMETROS_FILTRO_COTIZACIONES = list(cotizaciones_listado.PARAMETROS_FILTRO_OPENAPI)
+
+
+# Onboarding de cotización (EC-1044): tope OPCIONAL de productos. Sin
+# ``producto_limit``/``limit`` regresa el catálogo completo, como antes; el front
+# actual lo llama sin parámetros. Misma lectura del tope que el onboarding de OC
+# (``OrdenCompraViewSet.handle_get_onboarding``), copiada para no tocar aquél.
+def _tope_onboarding(raw, default=None):
+    if vacio(raw):
+        return default
+    if raw in ("all", "ALL", "0", "-1"):
+        return None
+    try:
+        valor = int(raw)
+    except Exception:
+        valor = 20
+    return max(1, min(valor, 1000))
+
+
+def _param_onboarding(nombre, descripcion, tipo=OpenApiTypes.STR):
+    return OpenApiParameter(nombre, tipo, OpenApiParameter.QUERY, description=descripcion)
+
+
+PARAMS_ONBOARDING_COTIZACION = [
+    _param_onboarding("cliente_q", "Busca clientes por razón social, nombre o RFC."),
+    _param_onboarding("cliente_id", "Cliente cuyas `direcciones_envio` se regresan."),
+    _param_onboarding("producto_q", (
+        "Busca productos por `nombre`, `descripcion`, `cod_proscai` o `codigo` (subcadena, "
+        "sin distinguir mayúsculas)."
+    )),
+    _param_onboarding("producto_limit", (
+        "Tope de productos (1–1000; `all`, `0` o `-1`: todos; inválido: 20). Sin él (ni "
+        "`limit`), todos. Con más filas, `busqueda.productos_truncado` es `true`. Nunca topa clientes."
+    )),
+    _param_onboarding("limit", "Alias de `producto_limit` (`producto_limit` manda). No topa clientes."),
+    _param_onboarding("producto_ids", (
+        "Ids separados por comas (máx. 500): esos productos de la empresa, activos o no y aun "
+        "sin variantes activas, sin aplicar `producto_q` ni el tope. Un token inválido: 400."
+    )),
+    _param_onboarding("solo", (
+        "`productos`: sólo `busqueda.productos` y `busqueda.productos_truncado`. Otro valor se ignora."
+    )),
+]
+
+
+def _recortar_onboarding(qs, tope):
+    """Filas de ``qs`` hasta ``tope`` y si quedaron fuera: pide una de más en vez de
+    contar todo (como ``*_truncado`` del onboarding de OC, #838)."""
+    if tope is None:
+        return list(qs), False
+    filas = list(qs[: tope + 1])
+    return filas[:tope], len(filas) > tope
 
 
 def _notificar_cambios_solicitados(cotizacion):
@@ -1377,130 +1428,75 @@ class CotizacionViewSet(viewsets.ModelViewSet):
         from catalogo.models import Producto, Color
         from terceros.models import Cliente, DireccionCliente
         from nucleo.models import SatRegimenFiscal
-        
+
         user = request.user
         empresa = getattr(user, "empresa", None)
+        qp = request.query_params
 
-        limit_raw = request.query_params.get("limit")
-        limit = None
-        
-        if limit_raw not in (None, "", "all", "ALL", "0", "-1"):
-            try:
-                limit = int(limit_raw)
-            except Exception:
-                limit = 20
-            limit = max(1, min(limit, 1000))
+        # EC-1044. ``producto_limit`` topa sólo productos; ``limit`` queda como su
+        # alias y ya no recorta ``clientes``. Sin ninguno de los dos, sin tope.
+        producto_limit = _tope_onboarding(
+            qp.get("producto_limit"), _tope_onboarding(qp.get("limit"))
+        )
+        # ``producto_ids=1,2``: resolver lo ya elegido (editar una cotización) sin
+        # bajar el catálogo. Mismo parser y tope que ``?ids=`` de los ``selector/``.
+        # Separados por comas o repetidos (``producto_ids=1&producto_ids=2``), como
+        # ``_ids_filtro`` del catálogo; el tope y el 400 aplican a la lista completa.
+        crudos_ids = [c for c in qp.getlist("producto_ids") if not vacio(c)]
+        producto_ids = (
+            ids_de_tokens([t for c in crudos_ids for t in c.split(",")], "producto_ids")
+            if crudos_ids else None
+        )
+        # ``solo=productos``: sólo ``busqueda.productos`` y ``productos_truncado``,
+        # para la búsqueda en servidor. Otro valor se ignora.
+        solo_productos = (qp.get("solo") or "").strip() == "productos"
 
         # El superusuario ya no elige otra empresa con ``?empresa_id=`` (EC-798).
-
-        cliente_q = (request.query_params.get("cliente_q") or "").strip()
-        cliente_id_raw = (
-            request.query_params.get("cliente_id")
-            or request.query_params.get("cliente")
-            or ""
-        ).strip()
-        
-        producto_q = (request.query_params.get("producto_q") or "").strip()
-
-        clientes_qs = Cliente.objects.filter(activo=True)
-        productos_qs = Producto.objects.filter(activo=True)
         # Solo la empresa activa, superusuario incluido (EC-798): sin empresa,
         # catálogos vacíos (antes el superusuario sin empresa veía todos).
-        if empresa:
-            clientes_qs = clientes_qs.filter(empresa=empresa)
-            productos_qs = productos_qs.filter(empresa=empresa)
-        else:
-            clientes_qs = clientes_qs.none()
-            productos_qs = productos_qs.none()
-        if not getattr(user, "is_superuser", False) and not getattr(
-            user, "is_admin_empresa", False
-        ):
-            clientes_qs = clientes_qs.filter(vendedores__id=getattr(user, "id", None))
-
-        if cliente_q:
-            clientes_qs = (
-                clientes_qs.filter(razon_social__icontains=cliente_q)
-                | clientes_qs.filter(nombre__icontains=cliente_q)
-                | clientes_qs.filter(rfc__icontains=cliente_q)
-            )
-
-        if producto_q:
-            from decimal import Decimal
-
-            qtxt = producto_q
-            # ``cod_proscai`` también: los nombres del catálogo oficial no traen el
-            # código y se repiten entre productos.
-            cond = (
-                Q(nombre__icontains=qtxt)
-                | Q(descripcion__icontains=qtxt)
-                | Q(cod_proscai__icontains=qtxt)
-            )
-            if qtxt.isdigit():
-                try:
-                    cond = cond | Q(pk=int(qtxt))
-                except Exception:
-                    pass
-                try:
-                    cond = cond | Q(precio_base=Decimal(qtxt))
-                except Exception:
-                    pass
-            else:
-                try:
-                    cond = cond | Q(precio_base=Decimal(qtxt))
-                except Exception:
-                    pass
-            productos_qs = productos_qs.filter(cond)
-
-        clientes_qs = clientes_qs.order_by("id").values(
-            "id",
-            "razon_social",
-            "nombre",
-            "rfc",
-            "correo",
-            "telefono",
-            "direccion_fiscal",
-            "colonia",
-            "codigo_postal",
-            "ciudad",
-            "estado",
-            "giro_empresarial",
-            "sat_regimen_fiscal_id",
-            "sat_regimen_fiscal__codigo",
-            "sat_regimen_fiscal__descripcion",
-            "sat_uso_cfdi_id",
-            "sat_uso_cfdi__codigo",
-            "sat_uso_cfdi__descripcion",
-        )
-
         productos_qs = (
-            productos_qs.filter(variantes__activo=True)
-            .distinct()
-            .order_by("id")
-            .values(
-                "id",
-                "cod_proscai",
-                "nombre",
-                "descripcion",
-                "precio_base",
-                # Para filtrar procesos/ubicaciones por línea con
-                # ``catalogos.matriz_compatibilidad`` (EC-575).
-                "categoria_producto",
-            )
+            Producto.objects.filter(empresa=empresa) if empresa else Producto.objects.none()
         )
+        if producto_ids is not None:
+            # Por id: también inactivos o sin variantes activas (con ``activo`` y
+            # ``variantes`` posiblemente vacía), sin ``producto_q`` ni tope. Un id de
+            # otra empresa responde igual que uno inexistente.
+            productos_qs = productos_qs.filter(pk__in=producto_ids)
+            tope = None
+        else:
+            productos_qs = productos_qs.filter(activo=True, variantes__activo=True).distinct()
+            producto_q = q_param(request, "producto_q")
+            if producto_q:
+                # ``cod_proscai`` y ``codigo`` también: los nombres del catálogo
+                # oficial no traen el código y se repiten entre productos.
+                productos_qs = productos_qs.filter(
+                    Q(nombre__icontains=producto_q)
+                    | Q(descripcion__icontains=producto_q)
+                    | Q(cod_proscai__icontains=producto_q)
+                    | Q(codigo__icontains=producto_q)
+                )
+            tope = producto_limit
 
-        if limit is not None:
-            clientes_qs = clientes_qs[:limit]
-            productos_qs = productos_qs[:limit]
-        
-        clientes = list(clientes_qs)
-        productos = list(productos_qs)
+        productos_qs = productos_qs.order_by("nombre", "id").values(
+            "id",
+            "codigo",
+            "cod_proscai",
+            "nombre",
+            "descripcion",
+            "precio_base",
+            "activo",
+            # Para filtrar procesos/ubicaciones por línea con
+            # ``catalogos.matriz_compatibilidad`` (EC-575).
+            "categoria_producto",
+        )
+        productos, productos_truncado = _recortar_onboarding(productos_qs, tope)
 
         # Annotate each product with its variants (sku + color + talla) from variantes_producto
         from catalogo.models import ProductoVariante
 
-        producto_ids = [p["id"] for p in productos]
+        producto_ids_respuesta = [p["id"] for p in productos]
         variantes_qs = (
-            ProductoVariante.objects.filter(producto_id__in=producto_ids, activo=True)
+            ProductoVariante.objects.filter(producto_id__in=producto_ids_respuesta, activo=True)
             .values(
                 "producto_id",
                 "sku",
@@ -1543,6 +1539,58 @@ class CotizacionViewSet(viewsets.ModelViewSet):
             )
         for p in productos:
             p["variantes"] = variantes_por_producto.get(p["id"], [])
+
+        if solo_productos:
+            return {
+                "busqueda": {
+                    "productos": productos,
+                    "productos_truncado": productos_truncado,
+                },
+            }
+
+        cliente_q = q_param(request, "cliente_q")
+        cliente_id_raw = (qp.get("cliente_id") or qp.get("cliente") or "").strip()
+
+        clientes_qs = Cliente.objects.filter(activo=True)
+        if empresa:
+            clientes_qs = clientes_qs.filter(empresa=empresa)
+        else:
+            clientes_qs = clientes_qs.none()
+        if not getattr(user, "is_superuser", False) and not getattr(
+            user, "is_admin_empresa", False
+        ):
+            clientes_qs = clientes_qs.filter(vendedores__id=getattr(user, "id", None))
+
+        if cliente_q:
+            clientes_qs = (
+                clientes_qs.filter(razon_social__icontains=cliente_q)
+                | clientes_qs.filter(nombre__icontains=cliente_q)
+                | clientes_qs.filter(rfc__icontains=cliente_q)
+            )
+
+        # Sin tope (EC-1044): el front filtra y valida el cliente sobre la lista completa.
+        clientes = list(
+            clientes_qs.order_by("id").values(
+                "id",
+                "razon_social",
+                "nombre",
+                "rfc",
+                "correo",
+                "telefono",
+                "direccion_fiscal",
+                "colonia",
+                "codigo_postal",
+                "ciudad",
+                "estado",
+                "giro_empresarial",
+                "sat_regimen_fiscal_id",
+                "sat_regimen_fiscal__codigo",
+                "sat_regimen_fiscal__descripcion",
+                "sat_uso_cfdi_id",
+                "sat_uso_cfdi__codigo",
+                "sat_uso_cfdi__descripcion",
+            )
+        )
 
         colores = list(
             Color.objects.filter(activo=True)
@@ -1614,10 +1662,12 @@ class CotizacionViewSet(viewsets.ModelViewSet):
                 "busqueda": {
                     "clientes": clientes,
                     "productos": productos,
+                    "productos_truncado": productos_truncado,
                     "direcciones_envio": direcciones_envio,
                 },
             }
 
+    @extend_schema(methods=["GET"], parameters=PARAMS_ONBOARDING_COTIZACION)
     @action(detail=False, methods=["get", "post"], url_path="onboarding")
     # TODO: SAVE OP
     def onboarding(self, request):
