@@ -38,7 +38,7 @@ from . import origen as origen_mod
 from .listados_estrictos import (
     OrdenamientoPorColumnasEstricto, filtrar_rango_fechas, inicio_del_dia, valores_param,
 )
-from .reportes_periodo import _almacen_por_lado, _deltas_ajuste_auditoria, quantize_qty
+from .reportes_periodo import almacen_por_lado, deltas_ajuste_auditoria, quantize_qty
 
 ACCION_RESUMEN = "resumen"
 ACCION_FILTROS = "filtros"
@@ -81,7 +81,7 @@ def _renglones():
 
 def _renglones_con_almacen():
     """Renglones del movimiento con ``almacen_origen_res``/``almacen_destino_res``."""
-    return _renglones().annotate(**_almacen_por_lado(TIPOS))
+    return _renglones().annotate(**almacen_por_lado(TIPOS))
 
 
 def _almacen_del_lado(lado):
@@ -363,7 +363,7 @@ def volumen(qs, user):
         )
     )
     if viejos:
-        deltas = _deltas_ajuste_auditoria(
+        deltas = deltas_ajuste_auditoria(
             empresa_ids_lectura(user), {ajuste for ajuste, *_ in viejos if ajuste},
         )
         for ajuste, variante, destino, origen, unidad in viejos:
@@ -388,7 +388,7 @@ def catalogos_filtros(qs):
     usuarios = qs.values("usuario_id").annotate(nombre=USUARIO_NOMBRE).values("usuario_id", "nombre").distinct()
     renglones = MovimientoInventarioDetalle.objects.filter(
         movimiento_inventario__in=qs.values("pk")
-    ).annotate(**_almacen_por_lado(TIPOS))
+    ).annotate(**almacen_por_lado(TIPOS))
     almacenes = Almacen.objects.filter(
         Q(pk__in=renglones.filter(almacen_origen_res__isnull=False).values("almacen_origen_res"))
         | Q(pk__in=renglones.filter(almacen_destino_res__isnull=False).values("almacen_destino_res"))
