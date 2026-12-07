@@ -867,7 +867,7 @@ Permite consultar el inventario actual.
 
 Movimientos del ledger (`MovimientoInventario`, EC-1038): una fila por movimiento (encabezado). Antes el listado servía la bitácora (`AuditoriaEvento`) con un tope silencioso de 200; el ledger tiene todo lo de la bitácora más lo que ella no registra (despachos de WMS, parte de las recepciones y los movimientos anteriores a ella).
 
-- **Alcance**: empresa activa (sin ella, `[]`) y, salvo el superusuario, `sucursales_permitidas()` (el admin de empresa también): el mismo del reporte por periodo y del detalle formal. `empresa_id`/`empresa` ya no son parámetros.
+- **Alcance**: empresa activa (sin ella, `[]`); superusuario y admin de empresa ven todas sus sucursales y el resto `sucursales_permitidas()`, la misma regla que Traspasos. Aplica al listado, `resumen/`, `filtros/` y los tres detalles; el reporte por periodo y `auxiliar/` conservan la suya. `empresa_id`/`empresa` ya no son parámetros.
 - **Permiso**: `R-CONFIGURACION` para el listado, `resumen/` y `filtros/`; el detalle acepta además los códigos de `/orders` (`CODIGOS_PEDIDO_NEUTRO`, incluye `R-COMPRAS-OC` y `R-WMS-PICKING`), `R-CORE` y `R-CORE-REPORTES`. Superusuario y admin de empresa pasan siempre; sin el código → `403`. `auxiliar/` sigue sin código y los reportes con `R-CORE-REPORTES`.
 - **Listar**: `GET /api/v1/inventarios/movimientos/`
   - Sin `limit`: arreglo plano con **todos** los movimientos visibles (sin tope). Con `limit` (máx. 500) y `offset`: `{count, next, previous, results}`. `limit` u `offset` inválidos → `400`.

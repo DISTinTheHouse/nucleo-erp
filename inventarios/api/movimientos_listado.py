@@ -5,8 +5,9 @@ por movimiento (encabezado), no la bitácora (``AuditoriaEvento``): el ledger ti
 todo lo que tiene la bitácora más los caminos que no la escriben (despachos de WMS,
 parte de las recepciones y los movimientos anteriores a ella).
 
-Alcance: empresa activa y, salvo el superusuario, ``sucursales_permitidas()``: el
-mismo del reporte por periodo y del detalle formal. Los filtros (``filtrar``) van
+Alcance: empresa activa; superusuario y admin de empresa ven todas sus sucursales y
+el resto ``sucursales_permitidas()``, como Traspasos (``documentos_wms_visibles``).
+Los filtros (``filtrar``) van
 encima del alcance y sólo en ``ACCIONES_FILTRADAS``; ``?search=`` sólo en el listado
 y ``resumen/`` (``BusquedaMovimientosFilter``).
 
@@ -51,13 +52,15 @@ TIPOS = tuple(TipoMovimiento.values)  # ENTRADA, SALIDA, AJUSTE, TRANSFERENCIA
 
 def movimientos_visibles(user):
     """Movimientos activos del ledger que ``user`` puede ver: su empresa activa (nada
-    sin ella) y, salvo el superusuario, sus ``sucursales_permitidas()``. Lo comparten
-    el listado, ``resumen/``, ``filtros/`` y los tres detalles."""
+    sin ella); superusuario y admin de empresa, todas sus sucursales; el resto, sus
+    ``sucursales_permitidas()`` (la regla de ``documentos_wms_visibles``: un admin ve
+    aquí lo mismo que en Traspasos). Lo comparten el listado, ``resumen/``,
+    ``filtros/`` y los tres detalles."""
     empresa_ids = empresa_ids_lectura(user)
     if not empresa_ids:
         return MovimientoInventario.objects.none()
     qs = MovimientoInventario.objects.filter(activo=True, empresa_id__in=empresa_ids)
-    if not user.is_superuser:
+    if not (user.is_superuser or getattr(user, "is_admin_empresa", False)):
         qs = qs.filter(sucursal_id__in=list(user.sucursales_permitidas()))
     return qs
 

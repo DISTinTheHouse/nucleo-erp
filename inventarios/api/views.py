@@ -1802,7 +1802,7 @@ class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModel
 
     def _detalle_formal(self, request, movimiento_id):
         """Encabezado y renglones de un movimiento visible (``movimientos_visibles``:
-        empresa activa + sucursales permitidas). Inexistente, no numérico, de otra
+        empresa activa; sucursales permitidas salvo superusuario y admin). Inexistente, no numérico, de otra
         empresa o sucursal, o sin empresa → 404 ``{"movimiento": ...}`` (#1633)."""
         try:
             movimiento_id = int(movimiento_id)

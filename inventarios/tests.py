@@ -3395,6 +3395,15 @@ class MovimientosListadoServidorTests(TestCase):
         cls.lector = Usuario.objects.create(
             username="ml-lector", email="ml-lector@x.test", empresa=cls.empresa, sucursal_default=cls.s1,
         )
+        # Usuario por defecto de las pruebas: común, con R-CONFIGURACION y sólo la sucursal 1
+        # (el admin ve todas las sucursales de la empresa).
+        cls.operador = Usuario.objects.create(
+            username="ml-operador", email="ml-operador@x.test", empresa=cls.empresa, sucursal_default=cls.s1,
+        )
+        permiso, _ = Permiso.objects.get_or_create(clave="R-CONFIGURACION", defaults={"nombre": "R-CONFIGURACION"})
+        UsuarioPermiso.objects.create(
+            usuario=cls.operador, permiso=permiso, tipo=UsuarioPermiso.TIPO_GRANT, empresa=cls.empresa,
+        )
 
         def mov(tipo, cuando, sucursal=None, **kwargs):
             m = MovimientoInventario.objects.create(
@@ -3458,7 +3467,7 @@ class MovimientosListadoServidorTests(TestCase):
 
     def _api(self, user=None):
         api = APIClient()
-        api.force_authenticate(user or self.admin)
+        api.force_authenticate(user or self.operador)
         return api
 
     def _get(self, url="", user=None, **params):
@@ -3644,6 +3653,19 @@ class MovimientosListadoServidorTests(TestCase):
         self.assertIn(self.m7.pk, self._ids(self.root))
         self.assertEqual(self._get(f"{self.m7.pk}/", user=self.root).status_code, 200)
 
+    def test_admin_ve_todas_las_sucursales_y_el_comun_solo_las_permitidas(self):
+        # Admin con ``sucursal_default`` = S1 y sin M2M: ve el movimiento de S2, como en Traspasos.
+        self.assertIn(self.m7.pk, self._ids(self.admin))
+        self.assertEqual(self._resumen(self.admin)["total"], 7)
+        for ruta in (f"{self.m7.pk}/", f"{self.m7.pk}/detalles/", f"formal/{self.m7.pk}/detalles/"):
+            with self.subTest(ruta):
+                self.assertEqual(self._get(ruta, user=self.admin).status_code, 200)
+        self.assertIn({"id": self.a3.pk, "nombre": "Gama"}, self._get("filtros/", user=self.admin).json()["almacenes"])
+        # El usuario común limitado a S1, no.
+        self.assertNotIn(self.m7.pk, self._ids())
+        self.assertEqual(self._resumen()["total"], 6)
+        self.assertEqual(self._get(f"{self.m7.pk}/").status_code, 404)
+
     def test_otra_empresa_no_se_ve(self):
         self.assertNotIn(self.ajeno.pk, self._ids(self.root))
         self.assertEqual(self._get(f"{self.ajeno.pk}/", user=self.root).status_code, 404)
@@ -3688,8 +3710,8 @@ class MovimientosListadoServidorTests(TestCase):
         self.assertEqual(consultas(limit=1, vista="lista"), consultas(limit=6, vista="lista"))
         self.assertEqual(consultas(limit=1), consultas(limit=6))
         with mock.patch("django.utils.timezone.localdate", return_value=self.HOY):
-            # Sucursales del usuario, totales, volumen, ajustes viejos y su bitácora.
-            self.assertLessEqual(consultas(url="resumen/"), 5)
+            # Permisos, sucursales del usuario, totales, volumen, ajustes viejos y su bitácora.
+            self.assertLessEqual(consultas(url="resumen/"), 6)
 
 
 UBICACIONES_URL = "/api/v1/inventarios/ubicaciones/"
