@@ -1091,17 +1091,40 @@ class BorrarUsuarioConHistorialTests(_DosEmpresasMixin, TestCase):
         self.assertTrue(CalidadInspeccion.objects.filter(
             pk=self.inspeccion.pk, movimiento_inventario=self.movimiento).exists())
 
-    def test_api_rechaza_con_400_y_no_borra_nada(self):
-        from usuarios.api.api_views import MENSAJE_USUARIO_CON_HISTORIAL
+    MENSAJE_INSPECCION = "No se puede eliminar porque tiene calidad inspecciones ligados."
 
+    def test_api_rechaza_con_409_y_no_borra_nada(self):
+        """Mismo 409 ``{"detail": ...}`` que ``BorradoProtegidoComo409Mixin`` en finanzas."""
         for quien in (self.admin, self.root):
             with self.subTest(quien=quien.username):
                 client = APIClient()
                 client.force_authenticate(user=quien)
                 resp = client.delete(f"{self.URL}{self.con_historial.pk}/")
-                self.assertEqual(resp.status_code, 400, resp.content[:300])
-                self.assertEqual(resp.json(), {"usuario": MENSAJE_USUARIO_CON_HISTORIAL})
+                self.assertEqual(resp.status_code, 409, resp.content[:300])
+                self.assertEqual(resp.json(), {"detail": self.MENSAJE_INSPECCION})
                 self._intacto()
+
+    def test_el_mensaje_dice_lo_que_bloquea(self):
+        """Bloqueado por otra FK ``PROTECT`` (póliza que creó), no por inventario."""
+        from django.contrib.messages import get_messages
+        from django.test import Client
+        from django.urls import reverse
+
+        from finanzas.models import Poliza
+
+        Poliza.objects.create(empresa=self.empresa, sucursal=self.sucursal, usuario_creacion=self.sin_historial)
+        esperado = f"No se puede eliminar porque tiene {Poliza._meta.verbose_name_plural.lower()} ligados."
+        client = APIClient()
+        client.force_authenticate(user=self.admin)
+        resp = client.delete(f"{self.URL}{self.sin_historial.pk}/")
+        self.assertEqual(resp.status_code, 409, resp.content[:300])
+        self.assertEqual(resp.json(), {"detail": esperado})
+
+        web = Client()
+        web.force_login(self.root)
+        resp = web.post(reverse("usuarios:usuario_delete", kwargs={"pk": self.sin_historial.pk}))
+        self.assertEqual([str(m) for m in get_messages(resp.wsgi_request)], [esperado])
+        self.assertTrue(Usuario.objects.filter(pk=self.sin_historial.pk).exists())
 
     def test_api_borra_al_usuario_sin_historial(self):
         client = APIClient()
@@ -1111,19 +1134,37 @@ class BorrarUsuarioConHistorialTests(_DosEmpresasMixin, TestCase):
         self.assertFalse(Usuario.objects.filter(pk=self.sin_historial.pk).exists())
 
     def test_web_core_avisa_y_no_borra_nada(self):
+        from auditoria.models import AuditoriaEvento
         from django.contrib.messages import get_messages
         from django.test import Client
         from django.urls import reverse
-
-        from usuarios.api.api_views import MENSAJE_USUARIO_CON_HISTORIAL
 
         web = Client()
         web.force_login(self.root)
         resp = web.post(reverse("usuarios:usuario_delete", kwargs={"pk": self.con_historial.pk}))
         self.assertRedirects(resp, reverse("usuarios:usuario_list"), fetch_redirect_response=False)
-        self.assertEqual([str(m) for m in get_messages(resp.wsgi_request)], [MENSAJE_USUARIO_CON_HISTORIAL])
+        self.assertEqual([str(m) for m in get_messages(resp.wsgi_request)], [self.MENSAJE_INSPECCION])
         self._intacto()
+        self.assertFalse(AuditoriaEvento.objects.filter(accion="DELETE", tabla="usuarios").exists())
 
-        resp = web.post(reverse("usuarios:usuario_delete", kwargs={"pk": self.sin_historial.pk}))
+    def test_web_core_borra_audita_y_confirma(self):
+        """El DELETE queda en ``AuditoriaEvento`` y el listado muestra ``success_message``."""
+        from auditoria.models import AuditoriaEvento
+        from django.contrib.messages import get_messages
+        from django.test import Client
+        from django.urls import reverse
+
+        web = Client()
+        web.force_login(self.root)
+        pk = self.sin_historial.pk
+        resp = web.post(reverse("usuarios:usuario_delete", kwargs={"pk": pk}))
         self.assertRedirects(resp, reverse("usuarios:usuario_list"), fetch_redirect_response=False)
-        self.assertFalse(Usuario.objects.filter(pk=self.sin_historial.pk).exists())
+        self.assertFalse(Usuario.objects.filter(pk=pk).exists())
+        self.assertEqual(
+            [str(m) for m in get_messages(resp.wsgi_request)], ["El usuario temporal fue eliminado correctamente."],
+        )
+        evento = AuditoriaEvento.objects.get(accion="DELETE", tabla="usuarios")
+        self.assertEqual(
+            (evento.id_registro, evento.empresa_id, evento.usuario_id, evento.modulo),
+            (str(pk), self.empresa.pk, self.root.pk, "usuarios"),
+        )
