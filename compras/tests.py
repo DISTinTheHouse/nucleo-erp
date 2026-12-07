@@ -9464,3 +9464,206 @@ class CalidadReversaMovimientoPropioTests(TestCase):
         self.assertEqual(resp.status_code, 200, resp.content[:300])
         self.oc.refresh_from_db()
         self.assertEqual(self.oc.estatus, OrdenCompra.EstatusOrdenCompra.CANCELADA)
+
+
+def _backfill_1040():
+    """Módulo de la migración 0040 (su nombre empieza con dígito: no se importa normal)."""
+    import importlib
+
+    return importlib.import_module("compras.migrations.0040_backfill_movimientos_calidad_devolucion")
+
+
+class BackfillMovimientosCalidad1040Tests(TestCase):
+    """EC-1040: la migración 0040 llena ``CalidadInspeccion.movimiento_inventario``
+    y ``DevolucionProveedor.movimiento_cancelacion`` con las formas reales de la BD:
+    ENTRADA de calidad con foto nula (inspecciones 1-17), cancelaciones de devolución
+    más nuevas que la entrada de calidad (recepciones 38/39), rechazo total (33),
+    anuladas (23/24/32) y devoluciones aplicadas (20). Lo que no cuadra falla."""
+
+    @classmethod
+    def setUpTestData(cls):
+        DevolucionProveedorContratoTests.setUpTestData.__func__(cls)
+
+    def setUp(self):
+        from django.apps import apps
+
+        self.apps = apps
+        self.bf = _backfill_1040()
+
+    # --- fixtures con la forma de la BD ---------------------------------------
+
+    def _recepcion(self):
+        a = self.a
+        recepcion = Recepcion.objects.create(
+            empresa=a["empresa"], sucursal=a["sucursal"], proveedor=a["proveedor"], almacen=a["almacen"],
+            usuario=a["usuario"], folio=f"RC-BF-{Recepcion.objects.count() + 1}", fecha_recepcion=timezone.now(),
+            estatus=Recepcion.EstatusRecepcion.CERRADA,
+        )
+        RecepcionDetalle.objects.create(recepcion=recepcion, producto=a["producto"], cantidad_recibida=10)
+        return recepcion
+
+    def _inspeccion(self, recepcion, estado="aprobada"):
+        return CalidadInspeccion.objects.create(
+            recepcion=recepcion, inspector=self.inspectores["a"], fecha=timezone.localdate(), estado=estado,
+        )
+
+    def _entrada(self, recepcion, antes=None, despues=None, observaciones="", renglones=1):
+        mov = MovimientoInventario.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], usuario=self.a["usuario"],
+            tipo_movimiento="ENTRADA", recepcion=recepcion, observaciones=observaciones,
+        )
+        for _ in range(renglones):
+            MovimientoInventarioDetalle.objects.create(
+                movimiento_inventario=mov, producto=self.a["producto"], cantidad=4,
+                cantidad_antes=antes, cantidad_despues=despues,
+            )
+        return mov
+
+    def _evento_calidad(self, inspeccion, movimiento_id=None):
+        despues = {"recepcion_id": inspeccion.recepcion_id, "calidad_inspeccion_id": inspeccion.pk, "items": []}
+        if movimiento_id is not None:
+            despues["movimiento_inventario_id"] = movimiento_id
+        AuditoriaEvento.objects.create(
+            empresa=self.a["empresa"], modulo="inventarios", accion="ENTRADA", tabla="existencias",
+            id_registro=str(inspeccion.recepcion.almacen_id), antes_json={}, despues_json=despues,
+        )
+
+    def _devolucion(self, inspeccion, cancelacion=None, evento=True):
+        """Devolución con su SALIDA de delta 0; con ``cancelacion`` (una ENTRADA), cancelada."""
+        from compras.models import DevolucionProveedor
+
+        recepcion = inspeccion.recepcion
+        salida = MovimientoInventario.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], usuario=self.a["usuario"],
+            tipo_movimiento="SALIDA", recepcion=recepcion,
+        )
+        dev = DevolucionProveedor.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], calidad_inspeccion=inspeccion,
+            recepcion=recepcion, almacen=self.a["almacen"], motivo="Rechazo", usuario=self.a["usuario"],
+            folio=f"DVP-BF-{DevolucionProveedor.objects.count() + 1}", movimiento_inventario=salida,
+            estatus=DevolucionProveedor.Estatus.CANCELADA if cancelacion else DevolucionProveedor.Estatus.APLICADA,
+        )
+        if cancelacion and evento:
+            AuditoriaEvento.objects.create(
+                empresa=self.a["empresa"], modulo="compras", accion="CANCELAR", tabla="devoluciones_proveedor",
+                id_registro=str(dev.pk), antes_json={"estatus": "aplicada"},
+                despues_json={"estatus": "cancelada", "motivo": "x", "movimiento_inventario_id": cancelacion.pk},
+            )
+        return dev
+
+    def _cancelacion(self, recepcion):
+        """ENTRADA de delta 0 de una cancelación de devolución (foto completa e igual)."""
+        return self._entrada(recepcion, antes=Decimal("7"), despues=Decimal("7"), observaciones="Cancelación de devolución")
+
+    def _falla(self, *fragmentos):
+        with self.assertRaises(self.bf.BackfillError) as ctx:
+            self.bf.calcular(self.apps)
+        for fragmento in fragmentos:
+            self.assertIn(fragmento, str(ctx.exception))
+
+    # --- mapeo -----------------------------------------------------------------
+
+    def test_mapea_las_formas_reales_y_se_revierte(self):
+        # Rechazo total con devolución cancelada (inspección 33): sin evento, solo la cancelación.
+        r_total = self._recepcion()
+        total = self._inspeccion(r_total, estado="rechazada")
+        c_total = self._cancelacion(r_total)
+        d_total = self._devolucion(total, cancelacion=c_total)
+
+        # Aprobación parcial con foto nula (inspecciones 1/2) y dos cancelaciones más nuevas.
+        r_parcial = self._recepcion()
+        parcial = self._inspeccion(r_parcial, estado="aprobada_condicion")
+        calidad = self._entrada(r_parcial)  # antes/después nulos
+        self._evento_calidad(parcial)
+        c1, c2 = self._cancelacion(r_parcial), self._cancelacion(r_parcial)
+        d1 = self._devolucion(parcial, cancelacion=c1)
+        d2 = self._devolucion(parcial, cancelacion=c2)
+        aplicada = self._devolucion(parcial)  # devolución 20: sigue aplicada
+
+        # Foto completa con delta (inspecciones 18+) y anulada (23/24/32: su SALIDA de reversa no cuenta).
+        r_foto = self._recepcion()
+        foto = self._inspeccion(r_foto)
+        e_foto = self._entrada(r_foto, antes=Decimal("0"), despues=Decimal("4"))
+        self._evento_calidad(foto)
+        r_anulada = self._recepcion()
+        anulada = self._inspeccion(r_anulada, estado=CalidadInspeccion.ESTADO_ANULADA)
+        e_anulada = self._entrada(r_anulada, antes=Decimal("0"), despues=Decimal("4"))
+        self._evento_calidad(anulada)
+        MovimientoInventario.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], usuario=self.a["usuario"],
+            tipo_movimiento="SALIDA", recepcion=r_anulada, observaciones="Reversa de calidad",
+        )
+
+        # Evento que sí trae el movimiento y coincide.
+        r_con_id = self._recepcion()
+        con_id = self._inspeccion(r_con_id)
+        e_con_id = self._entrada(r_con_id, antes=Decimal("1"), despues=Decimal("5"))
+        self._evento_calidad(con_id, movimiento_id=e_con_id.pk)
+
+        inspecciones, devoluciones = self.bf.calcular(self.apps)
+        self.assertEqual(inspecciones, {
+            total.pk: None, parcial.pk: calidad.pk, foto.pk: e_foto.pk, anulada.pk: e_anulada.pk,
+            con_id.pk: e_con_id.pk,
+        })
+        self.assertEqual(devoluciones, {d_total.pk: c_total.pk, d1.pk: c1.pk, d2.pk: c2.pk, aplicada.pk: None})
+
+        from compras.models import DevolucionProveedor
+
+        self.bf.aplicar(self.apps, None)
+        self.assertEqual(
+            dict(CalidadInspeccion.objects.values_list("pk", "movimiento_inventario_id")), inspecciones,
+        )
+        self.assertEqual(
+            dict(DevolucionProveedor.objects.values_list("pk", "movimiento_cancelacion_id")), devoluciones,
+        )
+
+        self.bf.revertir(self.apps, None)
+        self.assertFalse(CalidadInspeccion.objects.filter(movimiento_inventario__isnull=False).exists())
+        self.assertFalse(DevolucionProveedor.objects.filter(movimiento_cancelacion__isnull=False).exists())
+
+    # --- fallas ruidosas ---------------------------------------------------------
+
+    def test_evento_y_candidata_no_coinciden(self):
+        r = self._recepcion()
+        insp = self._inspeccion(r)
+        e = self._entrada(r, antes=Decimal("0"), despues=Decimal("4"))
+        self._evento_calidad(insp, movimiento_id=e.pk + 1000)
+        self._falla(f"inspección {insp.pk}", f"la candidata es {e.pk}")
+
+    def test_dos_candidatas(self):
+        r = self._recepcion()
+        insp = self._inspeccion(r)
+        e1, e2 = self._entrada(r), self._entrada(r, antes=Decimal("0"), despues=Decimal("2"))
+        self._evento_calidad(insp)
+        self._falla(f"inspección {insp.pk}", f"[{e1.pk}, {e2.pk}]")
+
+    def test_entrada_sin_evento(self):
+        """Sin evento no debe haber candidata: no se deja null en silencio."""
+        r = self._recepcion()
+        insp = self._inspeccion(r, estado="rechazada")
+        e = self._entrada(r)
+        self._falla(f"inspección {insp.pk}: sin evento", str(e.pk))
+
+    def test_varias_inspecciones_en_la_recepcion(self):
+        r = self._recepcion()
+        i1 = self._inspeccion(r, estado=CalidadInspeccion.ESTADO_ANULADA)
+        i2 = self._inspeccion(r)
+        self._falla(f"recepción {r.pk} con más de una inspección: [{i1.pk}, {i2.pk}]")
+
+    def test_devolucion_cancelada_sin_evento(self):
+        r = self._recepcion()
+        insp = self._inspeccion(r, estado="rechazada")
+        dev = self._devolucion(insp, cancelacion=self._cancelacion(r), evento=False)
+        self._falla(f"devolución cancelada {dev.pk}")
+
+    def test_aplicar_no_escribe_nada_si_falla(self):
+        r = self._recepcion()
+        ok = self._inspeccion(r)
+        self._evento_calidad(ok)
+        self._entrada(r, antes=Decimal("0"), despues=Decimal("4"))
+        r2 = self._recepcion()
+        self._inspeccion(r2)
+        self._inspeccion(r2)
+        with self.assertRaises(self.bf.BackfillError):
+            self.bf.aplicar(self.apps, None)
+        self.assertFalse(CalidadInspeccion.objects.filter(movimiento_inventario__isnull=False).exists())
