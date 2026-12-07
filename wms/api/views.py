@@ -1,6 +1,6 @@
 from django.http import HttpResponse
 from rest_framework.renderers import JSONRenderer
-from inventarios.api.listados_estrictos import vista_lista
+from inventarios.api.listados_estrictos import PaginacionEstricta, validar_parametros_ignorados, vista_lista
 from inventarios.api.views import ExportacionArchivoMixin, RendererPdf
 from django.db.models import Prefetch
 from django.utils import timezone
@@ -161,7 +161,7 @@ class TransferenciaViewSet(
     @property
     def pagination_class(self):
         # Sólo el listado pagina (``revertir`` y el alta responden un documento).
-        return PaginacionOpcionalLimitOffset if getattr(self, "action", None) == "list" else None
+        return PaginacionEstricta if getattr(self, "action", None) == "list" else None
 
     def get_queryset(self):
         user = self.request.user
@@ -230,6 +230,7 @@ class TransferenciaViewSet(
     )
     @action(detail=False, methods=["get"], url_path=transferencias_listado.ACCION_FILTROS)
     def filtros(self, request):
+        validar_parametros_ignorados(request, self)
         return Response(transferencias_listado.catalogos_filtros(self.get_queryset()))
 
     def create(self, request):

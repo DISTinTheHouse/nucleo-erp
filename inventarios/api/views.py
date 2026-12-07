@@ -43,8 +43,7 @@ from ventas.models import Pedido
 from nucleo.kpis import entero_param
 from nucleo.selectores import q_param
 from nucleo.listados import (
-    BusquedaSoloListadoFilter, PaginacionOpcionalDocumentada, PaginacionOpcionalLimitOffset,
-    respuesta_listado_paginable,
+    BusquedaSoloListadoFilter, PaginacionOpcionalLimitOffset, respuesta_listado_paginable,
 )
 from . import auxiliar as auxiliar_mod
 from . import movimientos_listado
@@ -53,7 +52,7 @@ from . import existencias_por_almacen as por_almacen_mod
 from . import historial_sku as historial_sku_mod
 from . import reportes_periodo as reportes_mod
 from . import valuacion as valuacion_mod
-from .listados_estrictos import vista_lista
+from .listados_estrictos import PaginacionEstricta, validar_parametros_ignorados, vista_lista
 from .reportes_periodo import _almacenes_en_alcance as _almacenes_visibles
 from .serializers import (
     AlmacenSerializer,
@@ -167,7 +166,7 @@ class UbicacionViewSet(viewsets.ModelViewSet):
 
     @property
     def pagination_class(self):
-        return PaginacionOpcionalLimitOffset if getattr(self, "action", None) == "list" else None
+        return PaginacionEstricta if getattr(self, "action", None) == "list" else None
 
     def get_queryset(self):
         user = self.request.user
@@ -199,6 +198,7 @@ class UbicacionViewSet(viewsets.ModelViewSet):
     )
     @action(detail=False, methods=["get"], url_path=ubicaciones_listado.ACCION_FILTROS)
     def filtros(self, request):
+        validar_parametros_ignorados(request, self)
         return Response(ubicaciones_listado.catalogos_filtros(self.get_queryset()))
 
     def perform_create(self, serializer):
@@ -1541,7 +1541,7 @@ class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModel
     @property
     def pagination_class(self):
         # Sólo el listado pagina; los reportes usan su propia paginación.
-        return PaginacionOpcionalDocumentada if getattr(self, "action", None) == "list" else None
+        return PaginacionEstricta if getattr(self, "action", None) == "list" else None
 
     def get_queryset(self):
         qs = movimientos_listado.movimientos_visibles(self.request.user)
@@ -1575,6 +1575,7 @@ class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModel
     )
     @action(detail=False, methods=["get"], url_path=movimientos_listado.ACCION_RESUMEN)
     def resumen(self, request):
+        validar_parametros_ignorados(request, self)
         qs = movimientos_listado.BusquedaMovimientosFilter().filter_queryset(request, self.get_queryset(), self)
         return Response({"generado_en": timezone.now(), **movimientos_listado.resumen(qs, request.user)})
 
@@ -1590,6 +1591,7 @@ class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModel
     )
     @action(detail=False, methods=["get"], url_path=movimientos_listado.ACCION_FILTROS)
     def filtros(self, request):
+        validar_parametros_ignorados(request, self)
         return Response(movimientos_listado.catalogos_filtros(self.get_queryset()))
 
     def retrieve(self, request, *args, **kwargs):

@@ -11,7 +11,7 @@ from datetime import datetime, time, timedelta
 from django.utils import timezone
 
 from nucleo.kpis import error_de_parametro, rango_fechas
-from nucleo.listados import OrdenamientoPorColumnas
+from nucleo.listados import OrdenamientoPorColumnas, PaginacionOpcionalDocumentada
 
 VISTA_LISTA = "lista"
 
@@ -23,18 +23,44 @@ class OrdenamientoPorColumnasEstricto(OrdenamientoPorColumnas):
     detalle el parámetro no ordena nada."""
 
     def get_ordering(self, request, queryset, view):
-        valor = request.query_params.get(self.ordering_param)
-        if valor and not getattr(view, "detail", False):
-            validos = set(view.ordering_fields)
-            campos = [c.strip() for c in valor.split(",") if c.strip()]
-            invalidos = [c for c in campos if c.lstrip("-") not in validos]
-            if not campos or invalidos:
-                raise error_de_parametro(
-                    self.ordering_param,
-                    f"Campo de orden inválido: {', '.join(invalidos) or valor}. "
-                    f"Admite: {', '.join(view.ordering_fields)} (con - para descendente).",
-                )
+        if not getattr(view, "detail", False):
+            validar_ordering(request, view, self.ordering_param)
         return super().get_ordering(request, queryset, view)
+
+
+def validar_ordering(request, view, nombre="ordering"):
+    """400 si ``?ordering=`` trae un campo fuera de ``view.ordering_fields``."""
+    valor = request.query_params.get(nombre)
+    if not valor:
+        return
+    campos = [c.strip() for c in valor.split(",") if c.strip()]
+    invalidos = [c for c in campos if c.lstrip("-") not in set(view.ordering_fields)]
+    if not campos or invalidos:
+        raise error_de_parametro(
+            nombre,
+            f"Campo de orden inválido: {', '.join(invalidos) or valor}. "
+            f"Admite: {', '.join(view.ordering_fields)} (con - para descendente).",
+        )
+
+
+class PaginacionEstricta(PaginacionOpcionalDocumentada):
+    """``PaginacionOpcionalDocumentada`` que también valida ``offset`` sin ``limit``:
+    inválido → 400; válido, se ignora (sin ``limit`` sigue el arreglo completo)."""
+
+    def paginate_queryset(self, queryset, request, view=None):
+        self.get_offset(request)
+        return super().paginate_queryset(queryset, request, view)
+
+
+def validar_parametros_ignorados(request, view):
+    """``resumen/`` y ``filtros/`` no paginan, no ordenan ni cambian de fila: un
+    ``ordering``, ``vista``, ``limit`` u ``offset`` válido se ignora; inválido → 400,
+    como en el listado."""
+    validar_ordering(request, view)
+    vista_lista(request)
+    paginacion = PaginacionEstricta()
+    paginacion.get_limit(request)
+    paginacion.get_offset(request)
 
 
 def vista_lista(request):

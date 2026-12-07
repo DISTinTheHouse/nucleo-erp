@@ -3544,6 +3544,28 @@ class MovimientosListadoServidorTests(TestCase):
                 self.assertEqual(self._ids(**params), [m.pk for m in esperados])
         self.assertEqual(self._ids(self.root, sucursal=self.s2.pk), [self.m7.pk])
 
+    def test_acciones_validan_los_parametros_que_ignoran(self):
+        """``ordering``, ``vista``, ``limit`` y ``offset`` no aplican en resumen//filtros/: válidos se
+        ignoran (misma respuesta), inválidos → 400 como en el listado."""
+        for accion in ("resumen/", "filtros/",):
+            base = self._get(accion).json()
+            base.pop("generado_en", None)
+            for nombre, valor in {"ordering": "nope", "vista": "x", "limit": "abc", "offset": "-1"}.items():
+                with self.subTest(accion=accion, nombre=nombre):
+                    resp = self._get(accion, **{nombre: valor})
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertIn(nombre, resp.json())
+            validos = self._get(accion, ordering="-fecha", vista="lista", limit="5", offset="1").json()
+            validos.pop("generado_en", None)
+            self.assertEqual(validos, base)
+
+    def test_offset_sin_limit_se_valida_y_se_ignora(self):
+        self.assertEqual(self._get(offset="-1").status_code, 400)
+        self.assertEqual(self._get(offset="x").status_code, 400)
+        resp = self._get(offset="2")
+        self.assertIsInstance(resp.json(), list)
+        self.assertEqual([f["id"] for f in resp.json()], [f["id"] for f in self._get().json()])
+
     def test_parametros_invalidos_son_400(self):
         casos = {
             "tipo": "XYZ", "usuario": "abc", "almacen": "0", "sucursal": "-1", "fecha_desde": "2026-13-01",
@@ -3786,6 +3808,28 @@ class UbicacionesListadoServidorTests(TestCase):
             with self.subTest(nombre):
                 self.assertEqual(self._ids(**params), [u.pk for u in esperadas])
         self.assertEqual(self._ids(self.root, sucursal=self.s2.pk), [self.u4.pk])
+
+    def test_acciones_validan_los_parametros_que_ignoran(self):
+        """``ordering``, ``vista``, ``limit`` y ``offset`` no aplican en filtros/: válidos se
+        ignoran (misma respuesta), inválidos → 400 como en el listado."""
+        for accion in ("filtros/",):
+            base = self._get(accion).json()
+            base.pop("generado_en", None)
+            for nombre, valor in {"ordering": "nope", "vista": "x", "limit": "abc", "offset": "-1"}.items():
+                with self.subTest(accion=accion, nombre=nombre):
+                    resp = self._get(accion, **{nombre: valor})
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertIn(nombre, resp.json())
+            validos = self._get(accion, ordering="pasillo", vista="lista", limit="5", offset="1").json()
+            validos.pop("generado_en", None)
+            self.assertEqual(validos, base)
+
+    def test_offset_sin_limit_se_valida_y_se_ignora(self):
+        self.assertEqual(self._get(offset="-1").status_code, 400)
+        self.assertEqual(self._get(offset="x").status_code, 400)
+        resp = self._get(offset="2")
+        self.assertIsInstance(resp.json(), list)
+        self.assertEqual([f["id_ubicacion"] for f in resp.json()], [f["id_ubicacion"] for f in self._get().json()])
 
     def test_parametros_invalidos_son_400(self):
         for nombre, valor in {
