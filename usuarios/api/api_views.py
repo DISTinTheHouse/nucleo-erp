@@ -3,22 +3,16 @@ from rest_framework.response import Response
 from rest_framework.authtoken.models import Token
 from rest_framework import permissions, viewsets, status
 from rest_framework.permissions import AllowAny
-from rest_framework.exceptions import PermissionDenied, ValidationError
-from django.db.models import ProtectedError
+from rest_framework.exceptions import PermissionDenied
 from django.contrib.auth import authenticate
 from rest_framework.decorators import action
+from finanzas.api.views import BorradoProtegidoComo409Mixin
 from nucleo.permisos import permisos_de_la_peticion, permisos_efectivos
 from nucleo.scope import empresa_ids_lectura
 from ..models import Usuario
 from .serializers import UsuarioSerializer
 
 # Custom Permission
-MENSAJE_USUARIO_CON_HISTORIAL = (
-    "No se puede eliminar al usuario porque tiene historial de inventario o de recepciones. "
-    "Desactívalo en su lugar."
-)
-
-
 class IsSuperUserOrReadOnly(permissions.BasePermission):
     """
     Permite acceso total a superusuarios.
@@ -116,7 +110,7 @@ class LoginAPIView(APIView):
             return Response({'error': 'Credenciales inválidas'}, status=status.HTTP_401_UNAUTHORIZED)
 
             
-class UsuarioViewSet(viewsets.ModelViewSet):
+class UsuarioViewSet(BorradoProtegidoComo409Mixin, viewsets.ModelViewSet):
     """
     API endpoint para ver y editar usuarios.
     """
@@ -241,10 +235,7 @@ class UsuarioViewSet(viewsets.ModelViewSet):
             if instance.empresa != user.empresa:
                  raise PermissionDenied("No puedes eliminar usuarios de otra empresa.")
 
-        # Sus FK ``usuario`` en CASCADE alcanzan recepciones y movimientos de
-        # inventario; la ENTRADA de una inspección de calidad está protegida
-        # (EC-1040). ``collect`` falla antes de borrar nada: no queda nada a medias.
-        try:
-            super().perform_destroy(instance)
-        except ProtectedError:
-            raise ValidationError({"usuario": MENSAJE_USUARIO_CON_HISTORIAL})
+        # Si algo ligado está protegido (p. ej. la ENTRADA de una inspección de
+        # calidad que alcanza su FK ``usuario`` en CASCADE, EC-1040), ``collect`` falla
+        # antes de borrar nada y ``BorradoProtegidoComo409Mixin`` responde 409.
+        super().perform_destroy(instance)
