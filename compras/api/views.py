@@ -3661,14 +3661,26 @@ class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
                     "La inspección tiene devoluciones a proveedor aplicadas: cancélalas primero."
                 )})
 
-            entrada = (
-                MovimientoInventario.objects.filter(recepcion=recepcion, tipo_movimiento="ENTRADA")
-                .order_by("-pk").first()
-            )
+            # Solo la ENTRADA que abonó esta inspección (EC-1040). La "última ENTRADA de la
+            # recepción" podía ser la cancelación de una devolución (delta 0, sin ubicación)
+            # o la de una inspección anterior ya revertida. Sin aprobado no hay ENTRADA: lo
+            # rechazado nunca entró, así que la reversa no saca nada ni crea movimiento.
+            # Aprobó algo pero no tiene su ENTRADA ligada (creada por código viejo entre el
+            # migrate y el deploy, o tras un rollback): anularla sin sacar nada dejaría lo
+            # aprobado en almacén. Se recupera con ``manage.py rellenar_movimientos_calidad``.
+            if inspeccion.movimiento_inventario_id is None and CalidadInspeccionDetalle.objects.filter(
+                calidad_inspeccion=inspeccion, cantidad_aprobada__gt=0,
+            ).exists():
+                raise ValidationError({"movimiento_inventario": (
+                    "La inspección aprobó mercancía pero no tiene ligada su entrada de inventario: "
+                    "no se puede revertir sin dejar existencia de más. Avisa a sistemas."
+                )})
             items, renglones = [], []
             salida = None
-            if entrada is not None:
-                detalles = list(MovimientoInventarioDetalle.objects.filter(movimiento_inventario=entrada).order_by("pk"))
+            if inspeccion.movimiento_inventario_id is not None:
+                detalles = list(MovimientoInventarioDetalle.objects.filter(
+                    movimiento_inventario_id=inspeccion.movimiento_inventario_id,
+                ).order_by("pk"))
                 filas = {}
                 for d in detalles:
                     llave = (d.producto_id, d.producto_variante_id, d.variante_produccion_id, d.ubicacion_destino_id)
@@ -3947,12 +3959,14 @@ class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
                         self._abonar_renglon(recepcion, renglon, it["cantidad_aprobada"])
                     )
 
-            inspeccion.estado = self._derivar_estado(resultados)
-            inspeccion.save(update_fields=["estado"])
-
             movimiento_formal = None
             if movimientos:
                 movimiento_formal = self._crear_movimiento_formal(recepcion, movimientos)
+
+            # Su ENTRADA queda en la inspección: ``revertir/`` saca solo esa (EC-1040).
+            inspeccion.estado = self._derivar_estado(resultados)
+            inspeccion.movimiento_inventario = movimiento_formal
+            inspeccion.save(update_fields=["estado", "movimiento_inventario"])
 
             recepcion.estatus = Recepcion.EstatusRecepcion.CERRADA
             recepcion.save(update_fields=["estatus", "updated_at"])

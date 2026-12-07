@@ -6,6 +6,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.exceptions import PermissionDenied
 from django.contrib.auth import authenticate
 from rest_framework.decorators import action
+from finanzas.api.views import BorradoProtegidoComo409Mixin
 from nucleo.permisos import permisos_de_la_peticion, permisos_efectivos
 from nucleo.scope import empresa_ids_lectura
 from ..models import Usuario
@@ -109,7 +110,7 @@ class LoginAPIView(APIView):
             return Response({'error': 'Credenciales inválidas'}, status=status.HTTP_401_UNAUTHORIZED)
 
             
-class UsuarioViewSet(viewsets.ModelViewSet):
+class UsuarioViewSet(BorradoProtegidoComo409Mixin, viewsets.ModelViewSet):
     """
     API endpoint para ver y editar usuarios.
     """
@@ -233,5 +234,8 @@ class UsuarioViewSet(viewsets.ModelViewSet):
                  raise PermissionDenied("No puedes eliminar a un superusuario.")
             if instance.empresa != user.empresa:
                  raise PermissionDenied("No puedes eliminar usuarios de otra empresa.")
-        
+
+        # Si algo ligado está protegido (p. ej. la ENTRADA de una inspección de
+        # calidad que alcanza su FK ``usuario`` en CASCADE, EC-1040), ``collect`` falla
+        # antes de borrar nada y ``BorradoProtegidoComo409Mixin`` responde 409.
         super().perform_destroy(instance)
