@@ -92,24 +92,39 @@ class MovimientoOperacionViewSetScopeTenantTests(TestCase):
         sucursal = Sucursal.objects.create(
             empresa=empresa, codigo=codigo[:3].upper(), nombre=codigo
         )
+        # Sin ser admin (el admin no pasa por el código): sólo el código de lectura
+        # (EC-1038), para que el alcance se pruebe con un usuario común.
         usuario = Usuario.objects.create(
-            username=email, email=email, empresa=empresa, sucursal_default=sucursal,
-            is_admin_empresa=True,
+            username=email, email=email, empresa=empresa, sucursal_default=sucursal
         )
+        cls._dar_lectura(usuario, empresa)
         movimiento = MovimientoInventario.objects.create(
             empresa=empresa, sucursal=sucursal, usuario=usuario, tipo_movimiento="ENTRADA",
         )
         MovimientoInventarioDetalle.objects.create(movimiento_inventario=movimiento, cantidad=Decimal("5"))
         return {"empresa": empresa, "sucursal": sucursal, "usuario": usuario, "evento": movimiento}
 
+    @staticmethod
+    def _dar_lectura(usuario, empresa):
+        """``R-CONFIGURACION`` por override; ``empresa=None`` vale para cualquier empresa
+        (también para un usuario sin empresa activa)."""
+        permiso, _ = Permiso.objects.get_or_create(clave="R-CONFIGURACION", defaults={"nombre": "R-CONFIGURACION"})
+        UsuarioPermiso.objects.create(usuario=usuario, permiso=permiso, tipo=UsuarioPermiso.TIPO_GRANT, empresa=empresa)
+
     @classmethod
     def setUpTestData(cls):
         cls.a = cls._tenant("acme-inv", "a@acme-inv.test")
         cls.b = cls._tenant("globex-inv", "b@globex-inv.test")
 
-        # Admin (pasa el código de lectura): lo que se prueba es que sin empresa no ve nada.
+        # Usuario común con el código de lectura (override sin empresa): pasa el permiso
+        # y llega al alcance, que sin empresa activa no devuelve nada.
         cls.sin_empresa = Usuario.objects.create(
-            username="huerfano-inv", email="huerfano@nowhere-inv.test", is_admin_empresa=True,
+            username="huerfano-inv", email="huerfano@nowhere-inv.test"
+        )
+        cls._dar_lectura(cls.sin_empresa, None)
+        # El mismo caso sin el código: lo detiene el permiso, antes del alcance.
+        cls.sin_empresa_sin_codigo = Usuario.objects.create(
+            username="huerfano-inv-2", email="huerfano2@nowhere-inv.test"
         )
         cls.superuser = Usuario.objects.create(
             username="root-inv", email="root@nowhere-inv.test", is_superuser=True
@@ -126,8 +141,8 @@ class MovimientoOperacionViewSetScopeTenantTests(TestCase):
             email="multi@acme-inv.test",
             empresa=cls.a["empresa"],
             sucursal_default=cls.a["sucursal"],
-            is_admin_empresa=True,
         )
+        cls._dar_lectura(cls.multi_empresa, cls.a["empresa"])
         cls.multi_empresa.empresas.add(cls.b["empresa"])
 
     def _ids(self, user, url=MOVIMIENTOS_URL):
@@ -154,6 +169,13 @@ class MovimientoOperacionViewSetScopeTenantTests(TestCase):
 
     def test_usuario_sin_empresa_no_ve_ningun_evento(self):
         self.assertEqual(self._ids(self.sin_empresa), [])
+
+    def test_usuario_sin_empresa_ni_codigo_es_403(self):
+        """El permiso va antes que el alcance: sin ``R-CONFIGURACION``, 403 (no ``[]``)."""
+        client = APIClient()
+        client.force_authenticate(user=self.sin_empresa_sin_codigo)
+        self.assertEqual(client.get(MOVIMIENTOS_URL).status_code, 403)
+        self.assertEqual(client.get(f"{MOVIMIENTOS_URL}{self.a['evento'].pk}/detalles/").status_code, 403)
 
     def test_retrieve_de_otra_empresa_devuelve_404(self):
         client = APIClient()
