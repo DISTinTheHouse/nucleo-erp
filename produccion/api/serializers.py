@@ -1404,8 +1404,14 @@ class _ResumenAvancePiezasListadoMixin(_FechasPedidoListadoMixin):
 
     resumen_avance = serializers.SerializerMethodField()
 
+    def _programada(self, obj):
+        # Fila ligera (EC-1046): la suma ya viene anotada; si no, los renglones.
+        if hasattr(obj, "cantidad_programada_orden"):
+            return _num(obj, "cantidad_programada_orden")
+        return sum((float(d.cantidad or 0) for d in obj.detalles.all()), 0.0)
+
     def get_resumen_avance(self, obj):
-        programada = sum((float(d.cantidad or 0) for d in obj.detalles.all()), 0.0)
+        programada = self._programada(obj)
         realizada = _num(obj, "av_cantidad")
         return {
             "cantidad_programada": programada,
@@ -1421,11 +1427,24 @@ class _ResumenAvanceBordadoListadoMixin(_FechasPedidoListadoMixin):
 
     resumen_avance = serializers.SerializerMethodField()
 
-    def get_resumen_avance(self, obj):
+    def _totales_renglones(self, obj):
+        """``(programada, puntadas_presupuesto, Σ puntadas × cantidad)``. En la fila
+        ligera (EC-1046) vienen anotados; si no, de los renglones precargados."""
+        if hasattr(obj, "cantidad_programada_orden"):
+            return (
+                _num(obj, "cantidad_programada_orden"),
+                int(_num(obj, "puntadas_presupuesto_orden")),
+                _num(obj, "puntadas_presupuesto_total_orden"),
+            )
         detalles = list(obj.detalles.all())
-        programada = sum((float(d.cantidad or 0) for d in detalles), 0.0)
-        presupuesto = sum(int(d.puntadas or 0) for d in detalles)
-        presupuesto_total = sum(int(d.puntadas or 0) * float(d.cantidad or 0) for d in detalles)
+        return (
+            sum((float(d.cantidad or 0) for d in detalles), 0.0),
+            sum(int(d.puntadas or 0) for d in detalles),
+            sum(int(d.puntadas or 0) * float(d.cantidad or 0) for d in detalles),
+        )
+
+    def get_resumen_avance(self, obj):
+        programada, presupuesto, presupuesto_total = self._totales_renglones(obj)
         bordada = _num(obj, "av_cantidad")
         puntadas_total = int(_num(obj, "av_puntadas_total"))
         pp_den = _num(obj, "av_pp_den")
@@ -1493,6 +1512,16 @@ class OrdenBordadoListSerializer(_ResumenAvanceBordadoListadoMixin, OrdenBordado
     def get_cobertura_completa(self, obj):
         """¿Esta orden sola cubre el 100% de lo contratado por el pedido?"""
         return self._cobertura(obj).get("completa", False)
+
+
+class OrdenBordadoListaLigeraSerializer(OrdenBordadoListSerializer):
+    """Fila ligera del listado (``?ligero=true``, EC-1046): sin ``detalles``, con
+    ``num_partidas`` (cuántos renglones tiene). ``resumen_avance`` y la cobertura
+    salen de los totales anotados en la consulta, con los mismos valores; el resto
+    de los campos, igual que la fila normal."""
+
+    detalles = None
+    num_partidas = serializers.IntegerField(read_only=True)
 
 
 class OrdenBordadoDetalleRetrieveSerializer(_SkuPorTallaMixin, OrdenBordadoDetalleSerializer):
@@ -2496,6 +2525,16 @@ class OrdenReflejanteListSerializer(_ResumenAvancePiezasListadoMixin, OrdenRefle
         return self._cobertura(obj).get("completa", False)
 
 
+class OrdenReflejanteListaLigeraSerializer(OrdenReflejanteListSerializer):
+    """Fila ligera del listado (``?ligero=true``, EC-1046): sin ``detalles``, con
+    ``num_partidas`` (cuántos renglones tiene). ``resumen_avance`` y la cobertura
+    salen de los totales anotados en la consulta, con los mismos valores; el resto
+    de los campos, igual que la fila normal."""
+
+    detalles = None
+    num_partidas = serializers.IntegerField(read_only=True)
+
+
 class OrdenReflejanteDetalleRetrieveSerializer(_SkuPorTallaMixin, OrdenReflejanteDetalleSerializer):
     """Renglón del DETALLE, con el contexto de parcialidad de su línea."""
 
@@ -2941,6 +2980,16 @@ class OrdenesCorteMangaListSerializer(_ResumenAvancePiezasListadoMixin, OrdenesC
     # ``OrdenBordadoListSerializer``.
 
     detalles = OrdenCorteMangaDetalleListSerializer(many=True, read_only=True)
+
+
+class OrdenesCorteMangaListaLigeraSerializer(OrdenesCorteMangaListSerializer):
+    """Fila ligera del listado (``?ligero=true``, EC-1046): sin ``detalles``, con
+    ``num_partidas`` (cuántos renglones tiene). ``resumen_avance`` y la cobertura
+    salen de los totales anotados en la consulta, con los mismos valores; el resto
+    de los campos, igual que la fila normal."""
+
+    detalles = None
+    num_partidas = serializers.IntegerField(read_only=True)
 
 
 class OrdenCorteMangaDetalleRetrieveSerializer(_SkuPorTallaMixin, OrdenCorteMangaDetalleSerializer):

@@ -16,7 +16,7 @@ producción en solo lectura o dentro de una transacción con rollback (ver
 import json
 from collections import namedtuple
 import uuid
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest import mock
@@ -4536,6 +4536,8 @@ class PedidosEspecialesPorNombreExternoTests(TestCase):
             username="produccion", email="produccion@acme.test",
             empresa=cls.empresa, sucursal_default=cls.sucursal,
         )
+        # EC-1046: leer pedidos especiales exige el código de su ruta (crear OP).
+        _conceder_permisos(cls.usuario, cls.empresa, ["C-PRODUCCION-OP"])
         cls.otra_empresa = Empresa.objects.create(codigo="otra", razon_social="OTRA SA")
         cls.otra_sucursal = Sucursal.objects.create(
             empresa=cls.otra_empresa, codigo="GDL", nombre="Guadalajara"
@@ -11275,3 +11277,739 @@ class IdNoNumericoEnQueryTests(TestCase):
     def test_sin_op_id_sigue_igual(self):
         resp = self._get("/api/v1/produccion/orden-produccion/onboarding/")
         self.assertEqual((resp.status_code, resp.json()), (400, {"msg": "No se proporcionó orden de producción"}))
+
+
+class ResumenYModoServidorOrdenesEC1046Tests(_DetallesOrdenesEC880Base):
+    """EC-1046: ``resumen/`` por estatus de OP/OB/OR/OCM; filtros, búsqueda y fila
+    ligera (``?ligero=true``) del listado de OB/OR/OCM; y lectura con código y
+    alcance por sucursal en pre-órdenes, pedidos especiales y variantes de
+    producción."""
+
+    BASE = "/api/v1/produccion/"
+    # (ruta, campo de estatus, piezas de una fila del listado)
+    TIPOS = {
+        "op": ("orden-produccion/", "estatus_op", lambda fila: float(fila["cantidad_total"])),
+        "ob": ("orden-bordado/", "estatus_bordado", lambda fila: fila["resumen_avance"]["cantidad_programada"]),
+        "or": ("orden-reflejante/", "estatus_reflejante", lambda fila: fila["resumen_avance"]["cantidad_programada"]),
+        "ocm": ("orden-corte-manga/", "estatus_corte", lambda fila: fila["resumen_avance"]["cantidad_programada"]),
+    }
+    CODIGOS_SECCION = {"op": "R-PRODUCCION-OP", "ob": "R-PRODUCCION-OB", "or": "R-PRODUCCION-OR", "ocm": "R-PRODUCCION-CM"}
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.norte = Sucursal.objects.create(empresa=cls.empresa, codigo="E46N", nombre="Norte")
+        cls.lector = Usuario.objects.create(
+            username="ec1046-lector@acme.test", email="ec1046-lector@acme.test", empresa=cls.empresa,
+            sucursal_default=cls.sucursal, first_name="Rosa", last_name="Pérez",
+        )
+        _conceder_permisos(cls.lector, cls.empresa, [*cls.CODIGOS_SECCION.values(), "C-PRODUCCION-OP"])
+        cls.sin_codigos = Usuario.objects.create(
+            username="ec1046-nada@acme.test", email="ec1046-nada@acme.test", empresa=cls.empresa,
+            sucursal_default=cls.sucursal,
+        )
+        _conceder_permisos(cls.sin_codigos, cls.empresa, ["R-PRODUCCION"])
+        cls.solo_ob = Usuario.objects.create(
+            username="ec1046-ob@acme.test", email="ec1046-ob@acme.test", empresa=cls.empresa,
+            sucursal_default=cls.sucursal,
+        )
+        _conceder_permisos(cls.solo_ob, cls.empresa, ["R-PRODUCCION-OB"])
+
+        Pedido.objects.filter(pk=cls.pedido_foto.pk).update(folio="P-EC1046-A")
+        linea = PedidoDetalle.objects.create(pedido=cls.pedido_foto, producto_nombre_externo="Playera")
+        norte = {"empresa": cls.empresa, "sucursal": cls.norte}
+        # Renglones: OB "foto" 10 + 5, OR "foto" 7, OCM "foto" 3 + 2; las "vivo" sin renglones.
+        ob = cls.ordenes[("ob", "foto")]
+        OrdenBordadoDetalle.objects.create(ob=ob, pedido_detalle=linea, cantidad=10, puntadas=1000)
+        OrdenBordadoDetalle.objects.create(ob=ob, pedido_detalle=linea, cantidad=5, puntadas=200)
+        OrdenReflejanteDetalle.objects.create(orden_r=cls.ordenes[("or", "foto")], pedido_detalle=linea, cantidad=7)
+        for cantidad in (3, 2):
+            OrdenCorteMangaDetalle.objects.create(ocm=cls.ordenes[("ocm", "foto")], pedido_detalle=linea, cantidad=cantidad)
+        OrdenesBordado.objects.filter(pk=ob.pk).update(usuario_asignado=cls.lector, observaciones="Urgente")
+        # De la sucursal Norte, terminadas o canceladas.
+        cls.ob_norte = OrdenesBordado.objects.create(
+            folio_bordado="OB-1046-N", pedido=cls.pedido_vivo, estatus_bordado=8, **norte)
+        OrdenBordadoDetalle.objects.create(ob=cls.ob_norte, pedido_detalle=linea, cantidad=4)
+        cls.or_norte = OrdenesReflejante.objects.create(
+            folio_reflejante="OR-1046-N", pedido=cls.pedido_vivo, estatus_reflejante=5, **norte)
+        OrdenReflejanteDetalle.objects.create(orden_r=cls.or_norte, pedido_detalle=linea, cantidad=6)
+        cls.ocm_norte = OrdenesCorteManga.objects.create(
+            folio_ocm="OCM-1046-N", pedido=cls.pedido_vivo, estatus_corte=7, **norte)
+        # Bajas lógicas: nunca cuentan.
+        baja = OrdenesBordado.objects.create(folio_bordado="OB-1046-BAJA", pedido=cls.pedido_vivo, activo=False, **norte)
+        OrdenBordadoDetalle.objects.create(ob=baja, pedido_detalle=linea, cantidad=100)
+        OrdenesReflejante.objects.create(folio_reflejante="OR-1046-BAJA", pedido=cls.pedido_vivo, activo=False, **norte)
+        OrdenesCorteManga.objects.create(folio_ocm="OCM-1046-BAJA", pedido=cls.pedido_vivo, activo=False, **norte)
+        # OP: 2 renglones activos (4 + 1.5) y uno inactivo que no suma; otra OP en Norte y una baja.
+        unidad = UnidadMedida.objects.create(clave="PZ46", nombre="Pieza")
+        bom = ListaMaterialBom.objects.create(empresa=cls.empresa)
+        for cantidad, activo in ((Decimal("4"), True), (Decimal("1.5"), True), (Decimal("50"), False)):
+            OrdenProduccionDetalle.objects.create(op=cls.op, bom=bom, cantidad=cantidad, unidad=unidad, activo=activo)
+        cls.op_norte = OrdenProduccion.objects.create(folio_op="OP-1046-N", estatus_op=7, **norte)
+        OrdenProduccionDetalle.objects.create(op=cls.op_norte, bom=bom, cantidad=Decimal("8"), unidad=unidad)
+        OrdenProduccion.objects.create(folio_op="OP-1046-BAJA", activo=False, **norte)
+        # Otra empresa: nunca se cuenta ni se lista.
+        otra = Empresa.objects.create(codigo="ec1046b", razon_social="Otra SA")
+        otra_suc = Sucursal.objects.create(empresa=otra, codigo="O46", nombre="Otra")
+        otro_pedido = Pedido.objects.create(
+            empresa=otra, sucursal=otra_suc, cliente=Cliente.objects.create(empresa=otra, nombre="Ajeno"),
+            moneda=cls.moneda, persona_pagos="P", correo_facturas="f@otra.test", telefono_pagos="8100000001",
+            forma_pago="03", metodo_pago="PUE", uso_cfdi="G03",
+        )
+        otra_linea = PedidoDetalle.objects.create(pedido=otro_pedido, producto_nombre_externo="Ajena")
+        ajena = OrdenesBordado.objects.create(folio_bordado="OB-1046-AJENA", pedido=otro_pedido, empresa=otra, sucursal=otra_suc)
+        OrdenBordadoDetalle.objects.create(ob=ajena, pedido_detalle=otra_linea, cantidad=999)
+        OrdenesReflejante.objects.create(folio_reflejante="OR-1046-AJENA", pedido=otro_pedido, empresa=otra, sucursal=otra_suc)
+        OrdenesCorteManga.objects.create(folio_ocm="OCM-1046-AJENA", pedido=otro_pedido, empresa=otra, sucursal=otra_suc)
+        OrdenProduccion.objects.create(folio_op="OP-1046-AJENA", empresa=otra, sucursal=otra_suc)
+        Usuario.objects.filter(pk=cls.usuario.pk).update(first_name="Admin")
+
+    def _c(self, user=None):
+        client = APIClient()
+        client.force_authenticate(user=user or self.usuario)
+        return client
+
+    def _get(self, url, user=None, esperado=200, **params):
+        resp = self._c(user).get(self.BASE + url, params)
+        self.assertEqual(resp.status_code, esperado, (url, params, resp.content[:300]))
+        return resp.json()
+
+    def _resumen_desde_listado(self, tipo, filas):
+        _, campo, piezas = self.TIPOS[tipo]
+        out = {}
+        for fila in filas:
+            ordenes, total = out.get(fila[campo], (0, 0.0))
+            out[fila[campo]] = (ordenes + 1, total + piezas(fila))
+        return out
+
+    def _por_estatus(self, resumen):
+        return {e["estatus"]: (e["ordenes"], e["cantidad_programada"]) for e in resumen["por_estatus"] if e["ordenes"]}
+
+    # --- resumen/ ---
+
+    def test_resumen_cuadra_con_el_listado_en_los_cuatro_tipos(self):
+        esperado = {
+            "op": {1: (1, 5.5), 7: (1, 8.0)},
+            "ob": {1: (2, 15.0), 8: (1, 4.0)},
+            "or": {1: (2, 7.0), 5: (1, 6.0)},
+            "ocm": {1: (2, 5.0), 7: (1, 0.0)},
+        }
+        for tipo, (url, _campo, _) in self.TIPOS.items():
+            with self.subTest(tipo=tipo):
+                resumen = self._get(url + "resumen/")
+                self.assertEqual(self._por_estatus(resumen), esperado[tipo])
+                self.assertEqual(self._por_estatus(resumen), self._resumen_desde_listado(tipo, self._get(url)))
+                self.assertEqual({k: resumen["total"][k] for k in ("ordenes", "cantidad_programada")}, {
+                    "ordenes": sum(n for n, _ in esperado[tipo].values()),
+                    "cantidad_programada": sum(p for _, p in esperado[tipo].values()),
+                })
+
+    def test_resumen_trae_todos_los_estatus_del_modelo_con_etiqueta_y_tipos_uniformes(self):
+        for tipo, (url, _, _) in self.TIPOS.items():
+            with self.subTest(tipo=tipo):
+                resumen = self._get(url + "resumen/")
+                modelo = {"op": OrdenProduccion, "ob": OrdenesBordado, "or": OrdenesReflejante, "ocm": OrdenesCorteManga}[tipo]
+                choices = modelo._meta.get_field(self.TIPOS[tipo][1]).choices
+                self.assertEqual([(e["estatus"], e["estatus_display"]) for e in resumen["por_estatus"]], list(choices))
+                for fila in [resumen["total"], *resumen["por_estatus"]]:
+                    self.assertIsInstance(fila["ordenes"], int)
+                    self.assertIsInstance(fila["cantidad_programada"], float)
+        ob = self._get("orden-bordado/resumen/")["por_estatus"]
+        self.assertEqual(ob[-1], {"estatus": 8, "estatus_display": "Cancelado", "ordenes": 1, "cantidad_programada": 4.0,
+                                  "partidas": 1, "pedidos": 1})
+
+    def test_resumen_respeta_la_sucursal_del_usuario_no_admin(self):
+        for tipo, (url, _, _) in self.TIPOS.items():
+            with self.subTest(tipo=tipo):
+                resumen = self._get(url + "resumen/", self.lector)
+                # Solo lo de su sucursal (Matriz): la OP de Norte y las de Norte no.
+                self.assertEqual(resumen["total"]["ordenes"], 1 if tipo == "op" else 2)
+                self.assertEqual(self._por_estatus(resumen), self._resumen_desde_listado(tipo, self._get(url, self.lector)))
+
+    def test_resumen_exige_el_codigo_de_su_seccion(self):
+        for tipo, (url, _, _) in self.TIPOS.items():
+            with self.subTest(tipo=tipo):
+                self._get(url + "resumen/", self.sin_codigos, esperado=403)
+                self._get(url + "resumen/", self.solo_ob, esperado=200 if tipo == "ob" else 403)
+
+    def test_resumen_aplica_los_filtros_del_listado_salvo_el_estatus(self):
+        resumen = self._get("orden-bordado/resumen/", sucursal=self.norte.pk)
+        self.assertEqual(self._por_estatus(resumen), {8: (1, 4.0)})
+        resumen = self._get("orden-produccion/resumen/", sucursal=self.norte.pk)
+        self.assertEqual(self._por_estatus(resumen), {7: (1, 8.0)})
+        resumen = self._get("orden-bordado/resumen/", search="urgente")
+        self.assertEqual(self._por_estatus(resumen), {1: (1, 15.0)})
+        for url, campo in (("orden-produccion/", "estatus_op"), ("orden-bordado/", "estatus_bordado"),
+                           ("orden-reflejante/", "estatus_reflejante"), ("orden-corte-manga/", "estatus_corte")):
+            with self.subTest(url=url):
+                error = self._get(url + "resumen/", esperado=400, **{campo: 1})
+                self.assertIn(campo, error["parametros"][0])
+                self._get(url + "resumen/", esperado=400, desconocido=1)
+
+    def test_resumen_en_consultas_fijas(self):
+        # OP: la agrupada. OB/OR/OCM: la agrupada y la de pedidos distintos del total.
+        for url, consultas in (("orden-bordado/", 2), ("orden-reflejante/", 2), ("orden-corte-manga/", 2),
+                               ("orden-produccion/", 1)):
+            with self.subTest(url=url), CaptureQueriesContext(connection) as ctx:
+                self._get(url + "resumen/", search="OB", sucursal=self.sucursal.pk) if url != "orden-produccion/" \
+                    else self._get(url + "resumen/", sucursal=self.sucursal.pk)
+            self.assertEqual(len(ctx), consultas, [q["sql"] for q in ctx.captured_queries])
+
+    # --- filtros y búsqueda de OB/OR/OCM ---
+
+    def _folios(self, url, user=None, **params):
+        campo = {"orden-bordado/": "folio_bordado", "orden-reflejante/": "folio_reflejante",
+                 "orden-corte-manga/": "folio_ocm"}[url]
+        return sorted(f[campo] for f in self._get(url, user, **params))
+
+    def test_filtro_de_estatus_uno_o_varios_e_invalidos(self):
+        self.assertEqual(self._folios("orden-bordado/", estatus_bordado="7,8"), ["OB-1046-N"])
+        self.assertEqual(self._folios("orden-reflejante/", estatus_reflejante="5"), ["OR-1046-N"])
+        self.assertEqual(self._folios("orden-corte-manga/", estatus_corte="1"), ["OCM-880-foto", "OCM-880-vivo"])
+        # Mismo lector que compras (``estatus_param``): las partes vacías se ignoran.
+        self.assertEqual(self._folios("orden-bordado/", estatus_bordado="8,"), ["OB-1046-N"])
+        for valor in ("9", "x", ","):
+            with self.subTest(valor=valor):
+                self.assertIn("estatus_bordado", self._get("orden-bordado/", esperado=400, estatus_bordado=valor))
+
+    def test_filtros_de_sucursal_pedido_operador_fechas_y_observaciones(self):
+        self.assertEqual(self._folios("orden-corte-manga/", sucursal=self.norte.pk), ["OCM-1046-N"])
+        self.assertEqual(self._folios("orden-reflejante/", pedido=self.pedido_foto.pk), ["OR-880-foto"])
+        self.assertEqual(self._folios("orden-bordado/", usuario_asignado=self.lector.pk), ["OB-880-foto"])
+        self.assertEqual(self._folios("orden-bordado/", con_observaciones="true"), ["OB-880-foto"])
+        self.assertEqual(self._folios("orden-bordado/", con_observaciones="false"), ["OB-1046-N", "OB-880-vivo"])
+        hace_un_mes = timezone.now() - timedelta(days=30)
+        OrdenesReflejante.objects.filter(pk=self.or_norte.pk).update(fecha_inicio=hace_un_mes)
+        hoy = timezone.localdate()
+        self.assertEqual(self._folios("orden-reflejante/", fecha_inicio_hasta=(hoy - timedelta(days=1)).isoformat()), ["OR-1046-N"])
+        self.assertEqual(self._folios("orden-reflejante/", fecha_inicio_desde=hoy.isoformat()), ["OR-880-foto", "OR-880-vivo"])
+        for params in ({"sucursal": "x"}, {"pedido": "-1"}, {"usuario_asignado": "1.5"}, {"fecha_inicio_desde": "ayer"},
+                       {"fecha_inicio_desde": "2026-02-02", "fecha_inicio_hasta": "2026-01-01"}, {"con_observaciones": "quizá"}):
+            with self.subTest(params=params):
+                self.assertIn(next(iter(params)), self._get("orden-corte-manga/", esperado=400, **params))
+
+    def test_busqueda_por_folio_pedido_operador_sucursal_y_proveedor(self):
+        self.assertEqual(self._folios("orden-reflejante/", search="or-880-V"), ["OR-880-vivo"])
+        self.assertEqual(self._folios("orden-corte-manga/", search="p-ec1046-a"), ["OCM-880-foto"])
+        self.assertEqual(self._folios("orden-bordado/", search="rosa pér"), ["OB-880-foto"])
+        self.assertEqual(self._folios("orden-corte-manga/", search="nort"), ["OCM-1046-N"])
+        self.assertEqual(self._folios("orden-bordado/", search="ajena"), [])
+        self.assertIn("search", self._get("orden-bordado/", esperado=400, search="a\x00"))
+
+    def test_filtros_no_abren_otra_empresa_ni_las_bajas_ni_otra_sucursal(self):
+        self.assertEqual(self._folios("orden-bordado/", search="OB-1046"), ["OB-1046-N"])
+        self.assertEqual(self._folios("orden-bordado/", self.lector, sucursal=self.norte.pk), [])
+
+    # --- fila ligera ---
+
+    def test_fila_ligera_sin_detalles_con_los_mismos_valores(self):
+        for url in ("orden-bordado/", "orden-reflejante/", "orden-corte-manga/"):
+            with self.subTest(url=url):
+                normales = self._get(url)
+                ligeras = self._get(url, ligero="true")
+                self.assertEqual(len(normales), len(ligeras))
+                for normal, ligera in zip(normales, ligeras):
+                    self.assertNotIn("detalles", ligera)
+                    self.assertNotIn("num_partidas", normal)
+                    self.assertEqual(ligera.pop("num_partidas"), len(normal.pop("detalles")))
+                    self.assertEqual(ligera, normal)
+
+    def test_listado_por_omision_no_cambia(self):
+        for url in ("orden-bordado/", "orden-reflejante/", "orden-corte-manga/"):
+            with self.subTest(url=url):
+                normal = self._get(url)
+                self.assertEqual(self._get(url, ligero="false"), normal)
+                self.assertTrue(all("detalles" in f and "num_partidas" not in f for f in normal))
+        self.assertEqual(self._get("orden-bordado/", ligero="x", esperado=400), {"ligero": ["Debe ser true o false."]})
+
+    def test_fila_ligera_paginada_en_consultas_constantes(self):
+        for url in ("orden-bordado/", "orden-reflejante/", "orden-corte-manga/"):
+            with self.subTest(url=url):
+                pagina = self._get(url, ligero="true", limit=2)
+                self.assertEqual((pagina["count"], len(pagina["results"])), (3, 2))
+                with CaptureQueriesContext(connection) as uno:
+                    self._get(url, ligero="true", limit=1)
+                with CaptureQueriesContext(connection) as tres:
+                    self._get(url, ligero="true", limit=3)
+                self.assertEqual(len(uno), len(tres))
+
+    # --- pre-órdenes, pedidos especiales y variantes de producción ---
+
+    def test_lecturas_de_pre_ordenes_especiales_y_variantes_exigen_crear_op(self):
+        for url in ("pre-ordenes/", "pre-ordenes/resumen/", "pre-ordenes/catalogo-resurtido/",
+                    "pedidos-especiales/", "variantes-produccion/"):
+            with self.subTest(url=url):
+                self._get(url, self.sin_codigos, esperado=403)
+                self._get(url, self.lector, esperado=200)
+                self._get(url, esperado=200)  # admin de empresa
+
+    def test_pre_ordenes_por_empresa_sin_acotar_por_sucursal(self):
+        """Pre-órdenes: toda la empresa activa, también para quien no es admin
+        (acotar por sucursal es una decisión aparte), y nunca otra empresa."""
+        from produccion.models import PreOrdenProduccion
+        fecha = timezone.localdate() + timedelta(days=10)
+        propia = PreOrdenProduccion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, origen="resurtido", fecha_compromiso=fecha)
+        norte = PreOrdenProduccion.objects.create(
+            empresa=self.empresa, sucursal=self.norte, origen="resurtido", fecha_compromiso=fecha)
+        otra = Empresa.objects.create(codigo="ec1046p", razon_social="Otra P SA")
+        ajena = PreOrdenProduccion.objects.create(
+            empresa=otra, sucursal=Sucursal.objects.create(empresa=otra, codigo="P46", nombre="P"), origen="resurtido")
+        for user in (self.lector, self.usuario):
+            with self.subTest(user=user.email):
+                ids = {f["id"] for f in self._get("pre-ordenes/", user)}
+                self.assertLessEqual({propia.pk, norte.pk}, ids)
+                self.assertNotIn(ajena.pk, ids)
+                self.assertEqual(self._get("pre-ordenes/resumen/", user)["por_validar"], 2)
+        self._get(f"pre-ordenes/{norte.pk}/historial/", self.lector)
+        self._get(f"pre-ordenes/{ajena.pk}/historial/", self.lector, esperado=404)
+        self._get("pre-ordenes/", self.sin_codigos, esperado=403)
+
+    def test_resurtido_y_disponibilidad_aceptan_cualquier_sucursal_de_la_empresa(self):
+        c = self._c(self.lector)
+        resp = c.post(self.BASE + "pre-ordenes/", {
+            "origen": "resurtido", "sucursal": self.norte.pk, "lineas": [],
+            "fecha_compromiso": (timezone.localdate() + timedelta(days=5)).isoformat(),
+        }, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content[:300])
+        self.assertNotIn("sucursal", resp.json())  # rechaza las líneas vacías, no la sucursal
+        resp = c.post(self.BASE + "pre-ordenes/disponibilidad/", {"sucursal": self.norte.pk, "variantes": []}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        otra = Empresa.objects.create(codigo="ec1046d", razon_social="Otra D SA")
+        ajena = Sucursal.objects.create(empresa=otra, codigo="D46", nombre="D")
+        resp = c.post(self.BASE + "pre-ordenes/disponibilidad/", {"sucursal": ajena.pk, "variantes": []}, format="json")
+        self.assertEqual((resp.status_code, resp.json()), (400, {"sucursal": "Sucursal no válida."}))
+        # Es una lectura, aunque vaya por POST: pide C-PRODUCCION-OP.
+        resp = self._c(self.sin_codigos).post(
+            self.BASE + "pre-ordenes/disponibilidad/", {"sucursal": self.sucursal.pk, "variantes": []}, format="json")
+        self.assertEqual(resp.status_code, 403, resp.content[:300])
+
+
+class ModoServidorPantallasProduccionEC1046Tests(_OpRealEC880Base):
+    """EC-1046, segunda pasada: ``search`` y ``resumen/`` de SM; ``search``,
+    ``urgente`` y ``resumen-estatus/`` de pre-órdenes; filtros, ``search``,
+    ``completo``, ``ordering=-atrasado`` y ``resumen/`` de pedidos especiales; y
+    ``partidas``/``pedidos`` en el ``resumen/`` de OB/OR/OCM. Lo nuevo se prueba
+    contra las reglas que hoy aplica el frontend sobre la respuesta del listado."""
+
+    BASE = "/api/v1/produccion/"
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        from terceros.models import Proveedor
+
+        cls.norte = Sucursal.objects.create(empresa=cls.empresa, codigo="E46S", nombre="Norte")
+        cls.proveedor = Proveedor.objects.create(
+            empresa=cls.empresa, nombre="Maquilas Rivera", moneda=cls.moneda,
+            sat_regimen_fiscal=SatRegimenFiscal.objects.create(codigo="601", descripcion="General"),
+            sat_forma_pago=SatFormaPago.objects.create(codigo="03", descripcion="Transferencia"),
+            sat_metodo_pago=SatMetodoPago.objects.create(codigo="PUE", descripcion="PUE"),
+            codigo=Proveedor.siguiente_codigo(cls.empresa), razon_social="Maquilas Rivera SA", rfc="XAXX010101000",
+            es_maquilero=True,
+        )
+        cls.lector = Usuario.objects.create(
+            username="ec1046b-lector@acme.test", email="ec1046b-lector@acme.test", empresa=cls.empresa,
+            sucursal_default=cls.sucursal,
+        )
+        _conceder_permisos(cls.lector, cls.empresa, ["R-PRODUCCION-OP", "R-PRODUCCION-OB", "C-PRODUCCION-OP"])
+        cls.sin_codigos = Usuario.objects.create(
+            username="ec1046b-nada@acme.test", email="ec1046b-nada@acme.test", empresa=cls.empresa,
+            sucursal_default=cls.sucursal,
+        )
+        _conceder_permisos(cls.sin_codigos, cls.empresa, ["R-PRODUCCION"])
+        cls.otra = Empresa.objects.create(codigo="ec1046c", razon_social="Otra C SA")
+        cls.otra_suc = Sucursal.objects.create(empresa=cls.otra, codigo="O46C", nombre="Otra")
+
+    def _c(self, user=None):
+        client = APIClient()
+        client.force_authenticate(user=user or self.usuario)
+        return client
+
+    def _get(self, url, user=None, esperado=200, **params):
+        resp = self._c(user).get(self.BASE + url, params)
+        self.assertEqual(resp.status_code, esperado, (url, params, resp.content[:300]))
+        return resp.json()
+
+    def _ids(self, url, user=None, **params):
+        return [f["id"] for f in self._get(url, user, **params)]
+
+    def _una_consulta(self, url, **params):
+        cliente = self._c()
+        cliente.get(self.BASE + url, params)
+        with CaptureQueriesContext(connection) as ctx:
+            resp = cliente.get(self.BASE + url, params)
+        self.assertEqual(resp.status_code, 200)
+        return len(ctx)
+
+    # --- SM ---
+
+    def _sm(self, folio, **extra):
+        datos = dict(empresa=self.empresa, sucursal=self.sucursal, op=self.op_real, centro_confeccion=self.proveedor,
+                     folio=folio, fecha_envio=date.today(), usuario=self.usuario)
+        datos.update(extra)
+        return SalidaMaquila.objects.create(**datos)
+
+    def test_sm_busqueda_y_resumen_por_estatus(self):
+        enviada = self._sm("SM-4601")
+        recibida = self._sm("SM-4602", estatus=SalidaMaquila.Estatus.RECIBIDA)
+        cancelada = self._sm("SM-4603", estatus=SalidaMaquila.Estatus.CANCELADA)
+        self._sm("SM-4604", sucursal=self.norte)  # fuera del alcance del lector
+        self._sm("SM-4605", activo=False)  # baja: nunca
+        self._sm("SM-4606", empresa=self.otra, sucursal=self.otra_suc)  # otra empresa: nunca
+        self.assertEqual(sorted(self._ids("salidas-maquila/", search="sm-460")),
+                         sorted([enviada.pk, recibida.pk, cancelada.pk, enviada.pk + 3]))
+        self.assertEqual(len(self._ids("salidas-maquila/", search="rivera")), 4)  # maquilero
+        self.assertEqual(len(self._ids("salidas-maquila/", search=self.op_real.folio_op)), 4)  # su OP
+        self.assertEqual(self._ids("salidas-maquila/", search="nada así"), [])
+        self.assertIn("search", self._get("salidas-maquila/", esperado=400, search="a\x00"))
+        # En el detalle ``search`` no saca la SM (#1261).
+        self._get(f"salidas-maquila/{enviada.pk}/", search="no coincide")
+        resumen = self._get("salidas-maquila/resumen/")
+        self.assertEqual(resumen, {"total": {"salidas": 4}, "por_estatus": [
+            {"estatus": "ENVIADA", "estatus_display": "Enviada", "salidas": 2},
+            {"estatus": "RECIBIDA", "estatus_display": "Recibida", "salidas": 1},
+            {"estatus": "CANCELADA", "estatus_display": "Cancelada", "salidas": 1},
+        ]})
+        self.assertEqual(self._get("salidas-maquila/resumen/", self.lector)["total"], {"salidas": 3})
+        self.assertEqual(self._get("salidas-maquila/resumen/", search="4602")["total"], {"salidas": 1})
+        self.assertEqual(self._get("salidas-maquila/resumen/", origen="OB")["total"], {"salidas": 0})
+        self._get("salidas-maquila/resumen/", esperado=400, estatus="ENVIADA")
+        self._get("salidas-maquila/resumen/", esperado=400, limit=5)
+        self._get("salidas-maquila/resumen/", self.sin_codigos, esperado=403)
+        self.assertEqual(self._una_consulta("salidas-maquila/resumen/", search="sm"), 1)
+
+    # --- pre-órdenes ---
+
+    def _pre_orden(self, estatus, *, faltantes=0, compromiso=None, pedido=None, origen="pedido", **extra):
+        from produccion.models import PreOrdenProduccion
+
+        if origen == "pedido" and pedido is None:
+            pedido = self._pedido()
+        return PreOrdenProduccion.objects.create(
+            empresa=self.empresa, sucursal=extra.pop("sucursal", self.sucursal), pedido=pedido, origen=origen,
+            estatus=estatus, materiales_faltantes=faltantes, fecha_compromiso=compromiso, **extra,
+        )
+
+    def _material_en_oc(self, pre, entrega):
+        from compras.models import NecesidadCompra, OrdenCompra
+
+        oc = OrdenCompra.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, proveedor=self.proveedor, moneda=self.moneda,
+            usuario=self.usuario, fecha_oc=date.today(), fecha_entrega_estimada=entrega,
+        )
+        NecesidadCompra.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, producto=self.tela, cantidad=Decimal("5"), pre_orden=pre,
+            pedido=pre.pedido, estatus=NecesidadCompra.Estatus.EN_OC, orden_compra=oc,
+        )
+
+    @staticmethod
+    def _urgente_front(p):
+        """``isUrgentPreOrder`` de ``PreOrderTracker.tsx``, sobre la fila del listado."""
+        if p["estatus"] in ("convertida", "cancelada", "rechazada"):
+            return False
+        return (p["estatus"] == "pendiente_aceptar" or p["semaforo"] == "rojo"
+                or bool(p["regreso"] and p["estatus"] == "faltan_materiales") or p["estatus"] == "lista")
+
+    def _pre_ordenes_variadas(self):
+        """Una pre-orden por rama de ``isUrgentPreOrder`` y del semáforo."""
+        hoy = timezone.localdate()
+        en = lambda dias: hoy + timedelta(days=dias)  # noqa: E731
+        casos = {}
+        casos["por_aceptar"] = self._pre_orden("pendiente_aceptar", origen="resurtido", compromiso=en(9))
+        casos["lista"] = self._pre_orden("lista")
+        casos["regreso"] = self._pre_orden("faltan_materiales", faltantes=1, regreso_fecha=timezone.now())
+        casos["faltan_sin_regreso"] = self._pre_orden("faltan_materiales", faltantes=1, compromiso=en(30))
+        casos["rojo"] = self._pre_orden("en_compra", faltantes=2, compromiso=en(5))
+        self._material_en_oc(casos["rojo"], en(6))
+        casos["amarillo"] = self._pre_orden("en_compra", faltantes=2, compromiso=en(5))
+        self._material_en_oc(casos["amarillo"], en(4))
+        casos["verde"] = self._pre_orden("en_compra", faltantes=2, compromiso=en(10))
+        self._material_en_oc(casos["verde"], en(2))
+        casos["rojo_sin_faltantes"] = self._pre_orden("en_compra", faltantes=0, compromiso=en(5))
+        self._material_en_oc(casos["rojo_sin_faltantes"], en(6))
+        casos["convertida_tarde"] = self._pre_orden("convertida", faltantes=2, compromiso=en(5))
+        self._material_en_oc(casos["convertida_tarde"], en(6))
+        casos["rechazada_lista"] = self._pre_orden("rechazada", regreso_fecha=timezone.now())
+        casos["cancelada"] = self._pre_orden("cancelada")
+        casos["validar_sin_fecha"] = self._pre_orden("pendiente_validar", faltantes=1)
+        # Compromiso del pedido: clasificación A desde ``fecha_clasificacion`` (hoy - 10 + 5 = hoy - 5):
+        # el material de mañana llega tarde → rojo.
+        pedido_a = self._pedido(clasificacion="A")
+        Pedido.objects.filter(pk=pedido_a.pk).update(fecha_clasificacion=en(-10))
+        casos["rojo_por_pedido"] = self._pre_orden("faltan_materiales", faltantes=1, pedido=pedido_a)
+        self._material_en_oc(casos["rojo_por_pedido"], en(1))
+        # Sin ``fecha_clasificacion``: el día LOCAL de ``fecha_confirmacion`` (23:30 en México ya es
+        # el día siguiente en UTC). Base = hoy - 6, + 5 días de A = ayer; el material de hoy, rojo.
+        pedido_b = self._pedido(clasificacion="A")
+        tz = timezone.get_current_timezone()
+        noche = timezone.make_aware(datetime.combine(en(-6), time(23, 30)), tz)
+        Pedido.objects.filter(pk=pedido_b.pk).update(fecha_clasificacion=None, fecha_confirmacion=noche)
+        casos["rojo_por_confirmacion_local"] = self._pre_orden("en_compra", faltantes=1, pedido=pedido_b)
+        self._material_en_oc(casos["rojo_por_confirmacion_local"], hoy)
+        # Clasificación X: sin compromiso → amarillo, nunca rojo.
+        pedido_x = self._pedido(clasificacion="X")
+        casos["sin_compromiso"] = self._pre_orden("en_compra", faltantes=1, pedido=pedido_x)
+        self._material_en_oc(casos["sin_compromiso"], en(60))
+        return casos
+
+    def test_urgente_y_resumen_estatus_igual_que_el_frontend(self):
+        casos = self._pre_ordenes_variadas()
+        filas = self._get("pre-ordenes/")
+        esperado = {p["id"] for p in filas if self._urgente_front(p)}
+        # Las ramas que importan están cubiertas: rojos por los tres caminos, regreso, lista y por aceptar.
+        semaforo = {p["id"]: p["semaforo"] for p in filas}
+        for clave in ("rojo", "rojo_por_pedido", "rojo_por_confirmacion_local"):
+            self.assertEqual(semaforo[casos[clave].pk], "rojo", clave)
+        self.assertEqual(semaforo[casos["sin_compromiso"].pk], "amarillo")
+        self.assertEqual(esperado, {casos[c].pk for c in (
+            "por_aceptar", "lista", "regreso", "rojo", "rojo_por_pedido", "rojo_por_confirmacion_local")})
+        self.assertEqual(set(self._ids("pre-ordenes/", urgente="true")), esperado)
+        self.assertEqual(set(self._ids("pre-ordenes/", urgente="false")), {p["id"] for p in filas} - esperado)
+        resumen = self._get("pre-ordenes/resumen-estatus/")
+        self.assertEqual(resumen["total"], {"pre_ordenes": len(filas), "urgentes": len(esperado)})
+        por_estatus = {e["estatus"]: (e["pre_ordenes"], e["urgentes"]) for e in resumen["por_estatus"] if e["pre_ordenes"]}
+        from collections import Counter
+        self.assertEqual({k: n for k, (n, _) in por_estatus.items()}, dict(Counter(p["estatus"] for p in filas)))
+        self.assertEqual(sum(u for _, u in por_estatus.values()), len(esperado))
+        self.assertEqual(len(resumen["por_estatus"]), len(casos["lista"].Estatus.choices))
+        # El compromiso en SQL es el del serializer en cada fila.
+        from produccion.api.views import _compromiso_pre_orden
+        from produccion.models import PreOrdenProduccion
+        sql = dict(PreOrdenProduccion.objects.annotate(c=_compromiso_pre_orden()).values_list("pk", "c"))
+        for p in filas:
+            self.assertEqual(str(sql[p["id"]]) if sql[p["id"]] else None, p["fecha_compromiso"] and str(p["fecha_compromiso"]))
+
+    def test_resumen_estatus_filtros_permisos_y_alcance(self):
+        casos = self._pre_ordenes_variadas()
+        self._pre_orden("pendiente_aceptar", origen="resurtido", sucursal=self.norte)
+        from produccion.models import PreOrdenProduccion
+        PreOrdenProduccion.objects.create(empresa=self.otra, sucursal=self.otra_suc, origen="resurtido",
+                                          estatus="pendiente_aceptar")
+        total = PreOrdenProduccion.objects.filter(empresa=self.empresa).count()
+        self.assertEqual(self._get("pre-ordenes/resumen-estatus/")["total"]["pre_ordenes"], total)
+        # Toda la empresa, también para quien no es admin (sin acotar por sucursal).
+        self.assertEqual(self._get("pre-ordenes/resumen-estatus/", self.lector)["total"]["pre_ordenes"], total)
+        self.assertEqual(self._get("pre-ordenes/resumen-estatus/", origen="resurtido")["total"],
+                         {"pre_ordenes": 2, "urgentes": 2})
+        self.assertEqual(self._get("pre-ordenes/resumen-estatus/", pedido=casos["lista"].pedido_id)["total"],
+                         {"pre_ordenes": 1, "urgentes": 1})
+        for params in ({"estatus": "lista"}, {"urgente": "true"}, {"desconocido": "1"}):
+            with self.subTest(params=params):
+                self._get("pre-ordenes/resumen-estatus/", esperado=400, **params)
+        self._get("pre-ordenes/resumen-estatus/", self.sin_codigos, esperado=403)
+        self.assertEqual(self._get("pre-ordenes/", esperado=400, urgente="quizá"), {"urgente": ["Debe ser true o false."]})
+        self.assertEqual(self._una_consulta("pre-ordenes/resumen-estatus/", search="a"), 1)
+        # ``resumen/`` (badges) conserva su forma.
+        self.assertEqual(set(self._get("pre-ordenes/resumen/")), {"urgentes", "por_validar", "en_compra", "listas"})
+
+    def test_busqueda_de_pre_ordenes_como_la_tabla(self):
+        casos = self._pre_ordenes_variadas()
+        Pedido.objects.filter(pk=casos["lista"].pedido_id).update(folio="P-46XYZ", cliente_nombre="Telas del Norte")
+        filas = self._get("pre-ordenes/")
+
+        def front(texto):
+            t = texto.lower()
+            return {p["id"] for p in filas if any(t in (v or "").lower() for v in (
+                p["referencia"], p["cliente_nombre"], p["estatus_display"], p["op_folio"]))}
+
+        for texto in ("p-46x", "telas del", f"Resurtido #{casos['por_aceptar'].pk}", "en compra", "pendiente",
+                      str(casos["regreso"].pedido_id), "zzz"):
+            with self.subTest(texto=texto):
+                self.assertEqual(set(self._ids("pre-ordenes/", search=texto)), front(texto))
+        self.assertIn("search", self._get("pre-ordenes/", esperado=400, search="\x00"))
+
+    # --- pedidos especiales ---
+
+    def _especial(self, *, horas=0, folio=None, cliente="Cliente Especial", clasificacion="B", **extra):
+        pedido = self._pedido(clasificacion=clasificacion, fecha_confirmacion=extra.pop("confirmado", timezone.now()),
+                              cliente_nombre=cliente, **extra)
+        muestra = PedidoDetalle.objects.create(pedido=pedido, producto_nombre_externo="Muestra 1046",
+                                               precio_unitario=Decimal("50"))
+        PedidoDetalleTalla.objects.create(pedido_detalle=muestra, talla=self.talla_m, cantidad=2)
+        Pedido.objects.filter(pk=pedido.pk).update(created_at=timezone.now() - timedelta(hours=horas),
+                                                   **({"folio": folio} if folio is not None else {}))
+        pedido.muestra = muestra
+        return pedido
+
+    def test_atrasado_ordering_y_resumen_igual_que_el_frontend(self):
+        from produccion.models import PreOrdenProduccion
+        atrasado = self._especial(horas=30)
+        con_cancelada = self._especial(horas=48)
+        PreOrdenProduccion.objects.create(empresa=self.empresa, sucursal=self.sucursal, pedido=con_cancelada,
+                                          estatus="cancelada")
+        con_pre = self._especial(horas=48)
+        PreOrdenProduccion.objects.create(empresa=self.empresa, sucursal=self.sucursal, pedido=con_pre)
+        con_op = self._especial(horas=48)
+        OrdenProduccionPedido.objects.create(op=self.op_real, pedido=con_op)
+        self._especial(horas=23)
+        baja = self._especial(horas=48)
+        Pedido.objects.filter(pk=baja.pk).update(activo=False)
+        cancelado = self._especial(horas=48)
+        Pedido.objects.filter(pk=cancelado.pk).update(estatus=Pedido.ESTATUS_CANCELADO)
+        filas = self._get("pedidos-especiales/")
+        marca = lambda p: p["activo"] is True and p["atrasado"] is True  # noqa: E731 (isAtrasadoActivo)
+        esperado = [p["id"] for p in filas if marca(p)]
+        self.assertEqual(sorted(esperado), sorted([atrasado.pk, con_cancelada.pk]))
+        self.assertEqual(sorted(self._ids("pedidos-especiales/", atrasado="true")), sorted(esperado))
+        self.assertEqual(self._ids("pedidos-especiales/", ordering="-atrasado"),
+                         esperado + [p["id"] for p in filas if not marca(p)])  # sortAtrasadosFirst
+        completos = {p["id"] for p in filas if (p["tallas_total"] or 0) > 0 and (p["tallas_con_sku"] or 0) >= p["tallas_total"]}
+        self.assertEqual(set(self._ids("pedidos-especiales/", completo="true")), completos)
+        self.assertEqual(self._get("pedidos-especiales/resumen/"), {
+            "pedidos": len(filas), "en_proceso": len(filas) - len(completos), "completos": len(completos),
+            "atrasados": len(esperado)})
+        self.assertEqual(self._una_consulta("pedidos-especiales/resumen/", search="p", atrasado="false"), 1)
+
+    def test_completo_con_sku_de_produccion(self):
+        completo = self._especial()
+        self._especial()
+        VarianteProductoProduccion.objects.create(
+            empresa=self.empresa, pedido_detalle=completo.muestra, talla=self.talla_m, sku="MP-1046-M")
+        self.assertEqual(self._ids("pedidos-especiales/", completo="true"), [completo.pk])
+        self.assertEqual(self._get("pedidos-especiales/resumen/")["completos"], 1)
+
+    def test_filtros_y_busqueda_de_pedidos_especiales(self):
+        uno = self._especial(cliente="Uniformes Sol", clasificacion="A", folio="P-46001")
+        dos = self._especial(cliente="Hospital Luna", clasificacion="D", folio="")
+        tz = timezone.get_current_timezone()
+        # 1 de noviembre a las 00:30 en México = 31 de octubre en UTC: cuenta en noviembre.
+        Pedido.objects.filter(pk=dos.pk).update(fecha_confirmacion=timezone.make_aware(
+            datetime(2026, 11, 1, 0, 30), tz))
+        OrdenesBordado.objects.create(empresa=self.empresa, sucursal=self.sucursal, pedido=uno, folio_bordado="OB-46XYZ")
+        self.assertEqual(self._ids("pedidos-especiales/", cliente_nombre="Uniformes Sol"), [uno.pk])
+        self.assertEqual(sorted(self._ids("pedidos-especiales/", cliente_nombre=["Uniformes Sol", "Hospital Luna"])),
+                         sorted([uno.pk, dos.pk]))
+        self.assertEqual(self._ids("pedidos-especiales/", clasificacion="D,F"), [dos.pk])
+        self.assertEqual(self._ids("pedidos-especiales/", fecha_confirmacion_mes="2026-11"), [dos.pk])
+        self.assertEqual(self._ids("pedidos-especiales/", fecha_confirmacion_mes="2026-10"), [])
+        self.assertEqual(self._ids("pedidos-especiales/", search="ob-46x"), [uno.pk])
+        self.assertEqual(self._ids("pedidos-especiales/", search=f"pedido #{dos.pk}"), [dos.pk])
+        self.assertEqual(self._ids("pedidos-especiales/", search="p-46001"), [uno.pk])
+        self.assertEqual(self._ids("pedidos-especiales/", search="luna"), [dos.pk])
+        OrdenProduccionPedido.objects.create(op=self.op_real, pedido=dos)
+        self.assertEqual(self._ids("pedidos-especiales/", search=self.op_real.folio_op), [dos.pk])
+        for params in ({"clasificacion": "Z"}, {"clasificacion": ","}, {"fecha_confirmacion_mes": "2026-13"},
+                       {"fecha_confirmacion_mes": "noviembre"}, {"atrasado": "x"}, {"completo": "x"}, {"search": "\x00"}):
+            with self.subTest(params=params):
+                self.assertIn(next(iter(params)), self._get("pedidos-especiales/", esperado=400, **params))
+        self.assertEqual(self._get("pedidos-especiales/resumen/", clasificacion="A")["pedidos"], 1)
+        self._get("pedidos-especiales/resumen/", esperado=400, completo="true")
+        self._get("pedidos-especiales/resumen/", self.sin_codigos, esperado=403)
+
+    # --- partidas y pedidos en resumen/ de OB/OR/OCM ---
+
+    def test_resumen_de_ordenes_trae_partidas_y_pedidos_distintos(self):
+        p1, p2 = self._pedido(), self._pedido()
+        linea = PedidoDetalle.objects.create(pedido=p1, producto_nombre_externo="Playera")
+        comun = {"empresa": self.empresa, "sucursal": self.sucursal}
+        a = OrdenesBordado.objects.create(folio_bordado="OB-46A", pedido=p1, **comun)
+        OrdenesBordado.objects.create(folio_bordado="OB-46B", pedido=p1, estatus_bordado=7, **comun)
+        OrdenesBordado.objects.create(folio_bordado="OB-46C", pedido=p2, **comun)
+        for cantidad in (3, 4):
+            OrdenBordadoDetalle.objects.create(ob=a, pedido_detalle=linea, cantidad=cantidad)
+        lista = self._get("orden-bordado/")
+        resumen = self._get("orden-bordado/resumen/")
+        self.assertEqual(resumen["total"], {
+            "ordenes": len(lista), "cantidad_programada": sum(d["cantidad"] for o in lista for d in o["detalles"]),
+            "partidas": sum(len(o["detalles"]) for o in lista), "pedidos": len({o["pedido"] for o in lista}),
+        })
+        por_estatus = {e["estatus"]: (e["ordenes"], e["partidas"], e["pedidos"]) for e in resumen["por_estatus"]}
+        # La base trae dos OB sin renglones en Sin trabajar (dos pedidos más).
+        self.assertEqual(por_estatus[1], (4, 2, 4))
+        self.assertEqual(por_estatus[7], (1, 0, 1))
+        # Un pedido con órdenes en dos estatus (p1) cuenta una vez en el total.
+        self.assertEqual(resumen["total"]["pedidos"], 4)
+        for url in ("orden-bordado/", "orden-reflejante/", "orden-corte-manga/"):
+            with self.subTest(url=url):
+                self.assertEqual(self._una_consulta(url + "resumen/"), 2)
+
+    # --- correcciones de la revisión: año fuera de rango, "en blanco" como ``trim()``
+    # de JS y ``siguiente_paso`` de pedidos especiales ---
+
+    PASOS = {"sku", "validar", "material", "op", "produccion", "terminado"}
+
+    @staticmethod
+    def _paso_front(o):
+        """``getSiguientePaso`` de ``SpecialOrderPriorityCells.tsx`` sobre la fila del listado."""
+        total, con_sku, ops = o["tallas_total"], o["tallas_con_sku"], o["ordenes_produccion"]
+        if total is not None and con_sku is not None and total > 0 and con_sku < total:
+            return "sku"
+        if ops is None:
+            return None
+        if not ops:
+            estatus = (o["pre_orden"] or {}).get("estatus")
+            if estatus == "pendiente_validar":
+                return "validar"
+            if estatus in ("faltan_materiales", "en_compra"):
+                return "material"
+            return "op"
+        return "terminado" if all(op["estatus_op"] in (5, 7) for op in ops) else "produccion"
+
+    def test_mes_con_anio_fuera_de_rango_es_400(self):
+        for valor in ("0000-05", "9999-12", "0000-01"):
+            for url in ("pedidos-especiales/", "pedidos-especiales/resumen/"):
+                with self.subTest(valor=valor, url=url):
+                    self.assertIn("fecha_confirmacion_mes",
+                                  self._get(url, esperado=400, fecha_confirmacion_mes=valor))
+        self._get("pedidos-especiales/", fecha_confirmacion_mes="9999-11")
+        self._get("pedidos-especiales/", fecha_confirmacion_mes="0001-01")
+
+    def test_con_observaciones_en_blanco_como_trim_de_js(self):
+        from produccion.models import OrdenesBordado as OB
+        pedido = self._pedido()
+        comun = {"empresa": self.empresa, "sucursal": self.sucursal, "pedido": pedido}
+        # JS ``trim`` quita U+FEFF, U+00A0 y U+3000; no quita U+0085 ni U+200B.
+        casos = {"﻿": False, "  　": False, "\t\r\n": False, "\u0085": True, "​": True, " x ": True}
+        ids = {}
+        for i, (texto, con) in enumerate(casos.items()):
+            ids[OB.objects.create(folio_bordado=f"OB-46T{i}", observaciones=texto, **comun).pk] = con
+        con = set(self._ids("orden-bordado/", con_observaciones="true"))
+        sin = set(self._ids("orden-bordado/", con_observaciones="false"))
+        self.assertEqual({pk for pk, v in ids.items() if v}, con & set(ids))
+        self.assertEqual({pk for pk, v in ids.items() if not v}, sin & set(ids))
+
+    def test_siguiente_paso_igual_que_el_frontend(self):
+        from produccion.models import PreOrdenProduccion
+        sin_sku = self._especial()  # tallas sin SKU → sku
+        casos = {}
+        for clave in ("validar", "material", "op_sin_pre", "op_lista", "op_cancelada", "terminado", "produccion"):
+            pedido = self._especial()
+            VarianteProductoProduccion.objects.create(
+                empresa=self.empresa, pedido_detalle=pedido.muestra, talla=self.talla_m, sku=f"MP-46-{clave}")
+            casos[clave] = pedido
+        PreOrdenProduccion.objects.create(empresa=self.empresa, sucursal=self.sucursal, pedido=casos["validar"])
+        PreOrdenProduccion.objects.create(empresa=self.empresa, sucursal=self.sucursal, pedido=casos["material"],
+                                          estatus="en_compra")
+        PreOrdenProduccion.objects.create(empresa=self.empresa, sucursal=self.sucursal, pedido=casos["op_lista"],
+                                          estatus="lista")
+        PreOrdenProduccion.objects.create(empresa=self.empresa, sucursal=self.sucursal, pedido=casos["op_cancelada"],
+                                          estatus="cancelada")
+        cerrada = OrdenProduccion.objects.create(empresa=self.empresa, sucursal=self.sucursal, folio_op="OP-46C",
+                                                 estatus_op=5)
+        cancelada = OrdenProduccion.objects.create(empresa=self.empresa, sucursal=self.sucursal, folio_op="OP-46X",
+                                                   estatus_op=7)
+        abierta = OrdenProduccion.objects.create(empresa=self.empresa, sucursal=self.sucursal, folio_op="OP-46A",
+                                                 estatus_op=3)
+        baja = OrdenProduccion.objects.create(empresa=self.empresa, sucursal=self.sucursal, folio_op="OP-46B",
+                                              estatus_op=3, activo=False)
+        for op in (cerrada, cancelada, baja):  # una OP dada de baja no cuenta
+            OrdenProduccionPedido.objects.create(op=op, pedido=casos["terminado"])
+        for op in (cerrada, abierta):
+            OrdenProduccionPedido.objects.create(op=op, pedido=casos["produccion"])
+        filas = self._get("pedidos-especiales/")
+        por_paso = {}
+        for fila in filas:
+            por_paso.setdefault(self._paso_front(fila), set()).add(fila["id"])
+        self.assertIn(sin_sku.pk, por_paso["sku"])
+        self.assertEqual(set(por_paso) - {None}, self.PASOS)
+        for paso in self.PASOS:
+            with self.subTest(paso=paso):
+                self.assertEqual(set(self._ids("pedidos-especiales/", siguiente_paso=paso)), por_paso[paso])
+        self.assertEqual(set(self._ids("pedidos-especiales/", siguiente_paso="validar,material")),
+                         por_paso["validar"] | por_paso["material"])
+        self.assertEqual(self._get("pedidos-especiales/resumen/", siguiente_paso="op")["pedidos"], len(por_paso["op"]))
+        for valor in ("x", ",", "Crear OP"):
+            with self.subTest(valor=valor):
+                self.assertIn("siguiente_paso", self._get("pedidos-especiales/", esperado=400, siguiente_paso=valor))
+        self.assertEqual(self._una_consulta("pedidos-especiales/resumen/", siguiente_paso="sku,op"), 1)

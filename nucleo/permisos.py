@@ -285,6 +285,11 @@ CODIGOS_PRODUCCION_OP = ("R-PRODUCCION-OP",)
 CODIGOS_PRODUCCION_OB = ("R-PRODUCCION-OB",)
 CODIGOS_PRODUCCION_OR = ("R-PRODUCCION-OR",)
 CODIGOS_PRODUCCION_CM = ("R-PRODUCCION-CM",)
+# Pre-órdenes, Fabricación Especial (pedidos especiales) y variantes de producción
+# alimentan el alta de OP (EC-1046): el mismo código que sus rutas en
+# ``routePermissions.ts`` (``/manufacturing/pre-orders`` y ``/special-orders``), el de
+# crear una OP. Hasta EC-1046 bastaba con estar autenticado.
+CODIGOS_PRODUCCION_ALTA_OP = ("C-PRODUCCION-OP",)
 
 # Lecturas de WMS Embarque y Envíos (EC-986): lectura plana, el código de la sección
 # en ``routePermissions.ts`` (``/wms/packing`` y ``/wms/shipping``). ``R-WMS`` solo abre
