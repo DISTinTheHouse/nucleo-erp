@@ -651,8 +651,10 @@ def anotar_almacenes(qs, tipo_movimiento, lados=None, campos=("codigo", "nombre"
     return qs.annotate(**anotaciones)
 
 
-def _almacen_por_lado(tipos):
-    """Anotaciones ``almacen_origen_res``/``almacen_destino_res`` (id) para uno o
+def almacen_por_lado(tipos):
+    """Compartida con el listado de movimientos (``movimientos_listado``, EC-1038).
+
+    Anotaciones ``almacen_origen_res``/``almacen_destino_res`` (id) para uno o
     varios tipos, con las rutas de ``RUTAS_ALMACEN_POR_LADO``. El AJUSTE solo usa
     el lado origen (los dos son el mismo almacén)."""
     anotaciones = {}
@@ -734,8 +736,10 @@ def _bucket(tipo, signo):
     return "transferencias"
 
 
-def _deltas_ajuste_auditoria(empresa_ids, ajuste_ids):
-    """(ajuste, variante, ubicación) -> delta, de la bitácora, para ajustes sin
+def deltas_ajuste_auditoria(empresa_ids, ajuste_ids):
+    """Compartida con el ``resumen/`` de movimientos (``movimientos_listado``, EC-1038).
+
+    (ajuste, variante, ubicación) -> delta, de la bitácora, para ajustes sin
     ``cantidad_antes``/``cantidad_despues`` (anteriores a esos campos). Una consulta."""
     deltas = {}
     if not ajuste_ids:
@@ -994,7 +998,7 @@ def reporte_movimientos(user, query_params):
 
     # Un renglón entra si alguno de sus lados está en alcance, y se muestra con
     # el primero que lo esté (origen antes que destino). Una fila por renglón.
-    anotaciones = _almacen_por_lado(tipos)
+    anotaciones = almacen_por_lado(tipos)
     filtro = models.Q()
     for nombre in anotaciones:
         filtro |= models.Q(**{f"{nombre}__in": allowed_almacen_ids})
@@ -1015,7 +1019,7 @@ def reporte_movimientos(user, query_params):
         )
     )
     # Ajustes viejos sin cantidad antes/después: delta de la bitácora (1 consulta).
-    deltas_bitacora = _deltas_ajuste_auditoria(empresa_ids, {
+    deltas_bitacora = deltas_ajuste_auditoria(empresa_ids, {
         r[3] for r in ligeras if r[2] == "AJUSTE" and r[3] and (r[7] is None or r[8] is None)
     })
 

@@ -1,5 +1,6 @@
 from django.http import HttpResponse
 from rest_framework.renderers import JSONRenderer
+from inventarios.api.listados_estrictos import PaginacionEstricta, validar_parametros_ignorados, vista_lista
 from inventarios.api.views import ExportacionArchivoMixin, RendererPdf
 from django.db.models import Prefetch
 from django.utils import timezone
@@ -59,7 +60,9 @@ from nucleo.permisos import (
     CODIGO_WMS_ENVIO_ALTA,
     CODIGO_WMS_PACKING_ALTA,
     CODIGO_WMS_PICKING_ALTA,
+    CODIGOS_CONFIGURACION,
     CODIGOS_PEDIDO_NEUTRO,
+    CODIGOS_TRANSFERENCIA_DETALLE,
     CODIGOS_WMS_ENVIO,
     CODIGOS_WMS_PACKING,
     LecturaPorCodigo,
@@ -68,7 +71,9 @@ from nucleo.permisos import (
 from nucleo.scope import empresa_ids_lectura, sucursales_permitidas_q
 from nucleo.selectores import PaginacionSelector, q_param
 from wms.api.lectores_rfid import lectores_visibles
-from wms.api import despachos_listado, etiquetas_rfid_listado, packings_listado, pickings_listado, selectores
+from wms.api import (
+    despachos_listado, etiquetas_rfid_listado, packings_listado, pickings_listado, selectores, transferencias_listado,
+)
 from wms.scope import documentos_wms_visibles
 from wms.services.picking_pipeline.context import parse_pk_estricto
 from wms.services import cancelacion_service
@@ -123,11 +128,40 @@ def _parametro_vista_detalle(param, quita):
     ))
 
 
+@extend_schema_view(
+    list=extend_schema(parameters=[
+        *transferencias_listado.PARAMETROS_LISTADO_OPENAPI, *transferencias_listado.PARAMETROS_FILTRO_OPENAPI,
+    ]),
+)
 class TransferenciaViewSet(
     mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet
 ):
+    """Traspasos. Listado en modo servidor (EC-1038, ``transferencias_listado``): sin
+    ``limit``, el arreglo de siempre; con ``limit``/``offset``, la página
+    ``{count, next, previous, results}`` (tope 500). ``?vista=lista``, filtros,
+    ``?search=`` y ``?ordering=``; inválidos → 400. ``filtros/`` con los mismos filtros.
+
+    Lectura con código (``LecturaPorCodigo``): listado y filtros, ``R-CONFIGURACION``;
+    el detalle, además, los del surtido, el pedido y la bitácora de documentos."""
+
     queryset = Transferencia.objects.all()
     serializer_class = TransferenciaSerializer
+    permission_classes = [IsAuthenticated, LecturaPorCodigo]
+    codigos_lectura = {
+        "list": CODIGOS_CONFIGURACION,
+        transferencias_listado.ACCION_FILTROS: CODIGOS_CONFIGURACION,
+        "retrieve": CODIGOS_TRANSFERENCIA_DETALLE,
+    }
+    filter_backends = [
+        transferencias_listado.BusquedaTransferenciasFilter, transferencias_listado.OrdenamientoTransferenciasFilter,
+    ]
+    search_fields = list(transferencias_listado.CAMPOS_BUSQUEDA)
+    ordering_fields = list(transferencias_listado.CAMPOS_ORDEN)
+
+    @property
+    def pagination_class(self):
+        # Sólo el listado pagina (``revertir`` y el alta responden un documento).
+        return PaginacionEstricta if getattr(self, "action", None) == "list" else None
 
     def get_queryset(self):
         user = self.request.user
@@ -169,16 +203,35 @@ class TransferenciaViewSet(
         # sucursales de ``sucursales_permitidas()`` —el mismo conjunto que
         # ``TransferenciaService.handle_store()`` exige al escribir—, filtradas por
         # ``Transferencia.sucursal`` (la dueña), no por la de los almacenes.
-        return documentos_wms_visibles(qs, user)
+        qs = documentos_wms_visibles(qs, user)
+        if self.action in transferencias_listado.ACCIONES_FILTRADAS:
+            qs = transferencias_listado.filtrar(self.request, qs)
+        return qs
 
     def get_serializer_class(self):
-        # retrieve → encabezado + renglones anidados; list → forma plana ligera;
-        # el resto (create) conserva la forma original de escritura.
+        # retrieve → encabezado + renglones anidados; list → forma plana ligera
+        # (``?vista=lista`` es su alias); el resto (create) conserva la forma de escritura.
         if self.action == "retrieve":
             return TransferenciaRetrieveSerializer
         if self.action == "list":
+            vista_lista(self.request)  # valida ``vista``: otro valor → 400
             return TransferenciaListSerializer
         return TransferenciaSerializer
+
+    @extend_schema(
+        summary="Catálogos de los filtros del listado de traspasos",
+        description=(
+            "Con los mismos filtros del listado y sin `search`: `{almacenes: [{id, nombre}], "
+            "usuarios: [{id, nombre}], estatus: [...]}` presentes en los traspasos visibles."
+        ),
+        parameters=[*transferencias_listado.PARAMETROS_FILTRO_OPENAPI],
+        responses=OpenApiTypes.OBJECT,
+        filters=False,
+    )
+    @action(detail=False, methods=["get"], url_path=transferencias_listado.ACCION_FILTROS)
+    def filtros(self, request):
+        validar_parametros_ignorados(request, self)
+        return Response(transferencias_listado.catalogos_filtros(self.get_queryset()))
 
     def create(self, request):
         serializer = self.get_serializer(data=request.data)

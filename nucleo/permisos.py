@@ -303,6 +303,21 @@ CODIGOS_RECEPCIONES = ("R-WMS-RECEPCIONES", "R-COMPRAS-RECEP")
 CODIGOS_RECEPCION_DETALLE = tuple(dict.fromkeys(
     (*CODIGOS_RECEPCIONES, *CODIGOS_PEDIDO_NEUTRO, "R-CORE", "R-CORE-REPORTES")
 ))
+# Movimientos de inventario, traspasos y ubicaciones (EC-1038): sus listados, filtros y
+# resumen viven en Configuración (``/config``, ``R-CONFIGURACION`` en ``routePermissions.ts``);
+# los formularios de alta de movimiento y traspaso que leen las ubicaciones también.
+CODIGOS_CONFIGURACION = ("R-CONFIGURACION",)
+# El detalle de un movimiento del ledger se abre además desde el pedido (``/orders/[id]``,
+# donde cabe también la OC), la OC (``R-COMPRAS-OC``, ya en ``CODIGOS_PEDIDO_NEUTRO``) y la
+# bitácora de documentos (``/system``).
+CODIGOS_MOVIMIENTO_DETALLE = tuple(dict.fromkeys(
+    (*CODIGOS_CONFIGURACION, *CODIGOS_PEDIDO_NEUTRO, "R-CORE", "R-CORE-REPORTES")
+))
+# El detalle de un traspaso, además, desde el surtido (``/wms/picking``), el pedido y la
+# bitácora de documentos.
+CODIGOS_TRANSFERENCIA_DETALLE = tuple(dict.fromkeys(
+    (*CODIGOS_CONFIGURACION, "R-WMS-PICKING", *CODIGOS_PEDIDO_NEUTRO, "R-CORE", "R-CORE-REPORTES")
+))
 # Alta y su onboarding: los códigos de "Nuevo surtido" (EC-987), "Nuevo embarque" y
 # "Nuevo envío" en el front.
 CODIGO_WMS_PICKING_ALTA = "C-WMS-PICKING"

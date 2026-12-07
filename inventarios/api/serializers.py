@@ -1,7 +1,6 @@
 from rest_framework import serializers
 from inventarios.models import Almacen, Ubicacion, Existencia, MovimientoInventario, MovimientoInventarioDetalle, AjusteInventario
 from nucleo.models import Sucursal
-from auditoria.models import AuditoriaEvento
 
 class AlmacenSerializer(serializers.ModelSerializer):
     class Meta:
@@ -48,6 +47,8 @@ class AlmacenSerializer(serializers.ModelSerializer):
 
 class UbicacionSerializer(serializers.ModelSerializer):
     nombre_completo = serializers.CharField(source='__str__', read_only=True)
+    # Nombre del almacén para la tabla (EC-1038); el front lo armaba con el catálogo.
+    almacen_nombre = serializers.CharField(source='almacen.nombre', read_only=True, default=None, allow_null=True)
     empresa = serializers.IntegerField(source='almacen.empresa_id', read_only=True)
     sucursal = serializers.IntegerField(source='almacen.sucursal_id', read_only=True)
     
@@ -58,10 +59,10 @@ class UbicacionSerializer(serializers.ModelSerializer):
             'pasillo', 'rack', 'nivel', 'posicion',
             'orden_recorrido', 'bloqueada_entrada', 'bloqueada_salida',
             'permite_mezcla_productos', 'permite_mezcla_lotes',
-            'nombre_completo',
+            'almacen_nombre', 'nombre_completo',
             'created_at', 'updated_at'
         ]
-        read_only_fields = ['id_ubicacion', 'created_at', 'updated_at', 'nombre_completo', 'empresa', 'sucursal']
+        read_only_fields = ['id_ubicacion', 'created_at', 'updated_at', 'nombre_completo', 'almacen_nombre', 'empresa', 'sucursal']
 
     def validate(self, attrs):
         request = self.context.get('request')
@@ -218,43 +219,6 @@ class AjusteInventarioSerializer(serializers.ModelSerializer):
     class Meta:
         model = AjusteInventario
         fields = '__all__'
-
-
-class AuditoriaMovimientoSerializer(serializers.ModelSerializer):
-    id = serializers.IntegerField(source="id_evento", read_only=True)
-    tipo_movimiento = serializers.CharField(source="accion", read_only=True)
-    fecha = serializers.DateTimeField(source="created_at", read_only=True)
-    fecha_movimiento = serializers.DateTimeField(source="created_at", read_only=True)
-    usuario_nombre = serializers.SerializerMethodField()
-
-    class Meta:
-        model = AuditoriaEvento
-        fields = [
-            "id",
-            "id_evento",
-            "empresa",
-            "usuario",
-            "usuario_nombre",
-            "modulo",
-            "accion",
-            "tipo_movimiento",
-            "tabla",
-            "id_registro",
-            "antes_json",
-            "despues_json",
-            "ip",
-            "user_agent",
-            "fecha",
-            "fecha_movimiento",
-            "created_at",
-        ]
-
-    def get_usuario_nombre(self, obj):
-        usuario = obj.usuario
-        if not usuario:
-            return None
-        nombre = usuario.get_full_name().strip()
-        return nombre or usuario.email
 
 
 class ExistenciaPorAlmacenSerializer(serializers.Serializer):

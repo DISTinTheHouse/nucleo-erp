@@ -222,6 +222,14 @@ class MovimientoInventario(StatusLifecycleModel):
         db_table = "movimientos_inventario"
         verbose_name = "Movimiento Inventario"
         verbose_name_plural = "Movimientos Inventario"
+        indexes = [
+            # Listado de movimientos (EC-1038): empresa activa, más reciente primero
+            # (``fecha_movimiento DESC NULLS LAST, id DESC``, el orden por defecto).
+            models.Index(
+                models.F("empresa"), models.F("fecha_movimiento").desc(nulls_last=True), models.F("id").desc(),
+                name="ix_movinv_empresa_fecha",
+            ),
+        ]
 
     def __str__(self):
         return str(self.id)

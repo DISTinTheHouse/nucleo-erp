@@ -1,6 +1,8 @@
 from nucleo.scope import empresa_ids_lectura
 from nucleo.middleware import ip_auditoria
-from nucleo.permisos import permisos_efectivos
+from nucleo.permisos import (
+    CODIGOS_CONFIGURACION, CODIGOS_MOVIMIENTO_DETALLE, LecturaPorCodigo, permisos_efectivos,
+)
 from collections import defaultdict
 from decimal import Decimal
 
@@ -10,11 +12,13 @@ from django.utils import timezone
 from django.db.models.functions import Coalesce
 from django.http import HttpResponse
 from drf_spectacular.types import OpenApiTypes
-from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema, inline_serializer
+from drf_spectacular.utils import (
+    OpenApiParameter, OpenApiResponse, extend_schema, extend_schema_view, inline_serializer,
+)
 from rest_framework import serializers as drf_serializers
 from rest_framework import status, viewsets, permissions
 from rest_framework.decorators import action
-from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.renderers import BaseRenderer, JSONRenderer
 from rest_framework.response import Response
@@ -35,16 +39,20 @@ from inventarios.models import (
 )
 from catalogo.models import Producto, ProductoVariante, VarianteProductoProduccion
 from auditoria.models import AuditoriaEvento
-from nucleo.models import Sucursal
 from ventas.models import Pedido
 from nucleo.kpis import entero_param
 from nucleo.selectores import q_param
-from nucleo.listados import PaginacionOpcionalLimitOffset
+from nucleo.listados import (
+    BusquedaSoloListadoFilter, PaginacionOpcionalLimitOffset, respuesta_listado_paginable,
+)
 from . import auxiliar as auxiliar_mod
+from . import movimientos_listado
+from . import ubicaciones_listado
 from . import existencias_por_almacen as por_almacen_mod
 from . import historial_sku as historial_sku_mod
 from . import reportes_periodo as reportes_mod
 from . import valuacion as valuacion_mod
+from .listados_estrictos import PaginacionEstricta, validar_parametros_ignorados, vista_lista
 from .reportes_periodo import _almacenes_en_alcance as _almacenes_visibles
 from .serializers import (
     AlmacenSerializer,
@@ -54,7 +62,6 @@ from .serializers import (
     MovimientoInventarioSerializer,
     MovimientoInventarioDetalleSerializer,
     AjusteInventarioSerializer,
-    AuditoriaMovimientoSerializer,
 )
 
 class IsAuthenticatedAndScoped(permissions.BasePermission):
@@ -129,24 +136,70 @@ class AlmacenViewSet(viewsets.ModelViewSet):
             if instance.empresa_id != user.empresa_id:  # sin empresa activa no se escribe (EC-816, #1131)
                 raise PermissionDenied("No tiene acceso a esta empresa")
 
+@extend_schema_view(
+    list=extend_schema(parameters=[
+        *ubicaciones_listado.PARAMETROS_LISTADO_OPENAPI, *ubicaciones_listado.PARAMETROS_FILTRO_OPENAPI,
+    ]),
+)
 class UbicacionViewSet(viewsets.ModelViewSet):
+    """Ubicaciones. Listado en modo servidor (EC-1038, ``ubicaciones_listado``): sin
+    ``limit``, el arreglo de siempre (los formularios lo piden con
+    ``?almacen=X&estatus=ACTIVO``); con ``limit``/``offset``, la página
+    ``{count, next, previous, results}`` (tope 500). ``?vista=lista``, filtros,
+    ``?search=`` y ``?ordering=``; inválidos → 400. ``filtros/`` con los mismos filtros.
+
+    Lectura con ``R-CONFIGURACION`` (``LecturaPorCodigo``); las escrituras siguen con
+    ``IsAuthenticatedAndScoped``."""
+
     queryset = Ubicacion.objects.all().select_related('almacen__empresa', 'almacen__sucursal')
     serializer_class = UbicacionSerializer
-    permission_classes = [IsAuthenticatedAndScoped]
+    permission_classes = [IsAuthenticatedAndScoped, LecturaPorCodigo]
+    codigos_lectura = {
+        "list": CODIGOS_CONFIGURACION,
+        "retrieve": CODIGOS_CONFIGURACION,
+        ubicaciones_listado.ACCION_FILTROS: CODIGOS_CONFIGURACION,
+    }
     lookup_field = 'id_ubicacion'
+    filter_backends = [BusquedaSoloListadoFilter, ubicaciones_listado.OrdenamientoUbicacionesFilter]
+    search_fields = list(ubicaciones_listado.CAMPOS_BUSQUEDA)
+    ordering_fields = list(ubicaciones_listado.CAMPOS_ORDEN)
+
+    @property
+    def pagination_class(self):
+        return PaginacionEstricta if getattr(self, "action", None) == "list" else None
 
     def get_queryset(self):
         user = self.request.user
         # Listado más reciente primero; el desempate usa la PK real (``id_ubicacion``).
         qs = self.queryset.order_by(models.F('created_at').desc(nulls_last=True), '-id_ubicacion')
         empresa_ids = empresa_ids_lectura(user)  # solo la empresa activa (EC-816)
-        if user.is_superuser:  # toda su empresa activa, sin sub-alcance (EC-798, #1131)
-            return qs.filter(almacen__empresa_id__in=empresa_ids)
-        sucursal_ids = list(user.sucursales_permitidas())
-        return qs.filter(
-            models.Q(almacen__empresa_id__in=empresa_ids) &
-            models.Q(almacen__sucursal_id__in=sucursal_ids)
-        ).distinct().order_by(models.F('created_at').desc(nulls_last=True), '-id_ubicacion')
+        qs = qs.filter(almacen__empresa_id__in=empresa_ids)
+        if not user.is_superuser:  # superusuario: toda su empresa activa (EC-798, #1131)
+            # FK hacia almacén y sucursal: un JOIN por ubicación, sin ``distinct()``.
+            qs = qs.filter(almacen__sucursal_id__in=list(user.sucursales_permitidas()))
+        if self.action in ubicaciones_listado.ACCIONES_FILTRADAS:
+            qs = ubicaciones_listado.filtrar(self.request, qs)
+        return qs
+
+    def get_serializer_class(self):
+        if self.action == "list":
+            vista_lista(self.request)  # alias de la fila de siempre; otro valor → 400
+        return super().get_serializer_class()
+
+    @extend_schema(
+        summary="Catálogos de los filtros del listado de ubicaciones",
+        description=(
+            "Con los mismos filtros del listado y sin `search`: `{almacenes: [{id, nombre}], "
+            "sucursales: [{id, nombre}], estatus: [...], tipos_ubicacion: [...]}` presentes."
+        ),
+        parameters=[*ubicaciones_listado.PARAMETROS_FILTRO_OPENAPI],
+        responses=OpenApiTypes.OBJECT,
+        filters=False,
+    )
+    @action(detail=False, methods=["get"], url_path=ubicaciones_listado.ACCION_FILTROS)
+    def filtros(self, request):
+        validar_parametros_ignorados(request, self)
+        return Response(ubicaciones_listado.catalogos_filtros(self.get_queryset()))
 
     def perform_create(self, serializer):
         user = self.request.user
@@ -1441,16 +1494,108 @@ class ReporteMovimientosPeriodoPagination(PageNumberPagination):
     page_size_query_param = "page_size"
 
 
-class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModelViewSet):
-    serializer_class = AuditoriaMovimientoSerializer
-    permission_classes = [IsAuthenticatedAndScoped]
+MOVIMIENTO_NO_ENCONTRADO = {"movimiento": "Movimiento no encontrado."}
 
-    def _base_queryset(self):
-        return (
-            AuditoriaEvento.objects.filter(modulo="inventarios", tabla="existencias")
-            .select_related("empresa", "usuario")
-            .order_by("-created_at", "-id_evento")
-        )
+
+@extend_schema_view(
+    list=extend_schema(
+        parameters=[*movimientos_listado.PARAMETROS_LISTADO_OPENAPI, *movimientos_listado.PARAMETROS_FILTRO_OPENAPI],
+        responses=respuesta_listado_paginable(
+            "Movimiento", movimientos_listado.MovimientoSerializer, movimientos_listado.MovimientoListaSerializer,
+        ),
+    ),
+)
+class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModelViewSet):
+    """Movimientos de inventario del ledger (``MovimientoInventario``, EC-1038).
+
+    Listado en modo servidor (``movimientos_listado``): sin ``limit``, el arreglo de
+    todos los movimientos visibles; con ``limit``/``offset``, la página
+    ``{count, next, previous, results}`` (tope 500). ``?vista=lista``, filtros,
+    ``?search=`` y ``?ordering=``; inválidos → 400. ``resumen/`` (tarjetas) y
+    ``filtros/`` (catálogos) con los mismos filtros. ``{id}/``, ``{id}/detalles/`` y
+    ``formal/{id}/detalles/`` dan el mismo detalle de un movimiento del ledger.
+
+    Lectura con código (``LecturaPorCodigo``): listado, resumen y filtros,
+    ``R-CONFIGURACION``; el detalle, además, los del pedido, la OC y la bitácora de
+    documentos. Los reportes declaran sus propios permisos; ``auxiliar/`` sigue sin
+    código, como antes."""
+
+    queryset = MovimientoInventario.objects.filter(activo=True)
+    serializer_class = movimientos_listado.MovimientoSerializer
+    permission_classes = [IsAuthenticatedAndScoped, LecturaPorCodigo]
+    codigos_lectura = {
+        "list": CODIGOS_CONFIGURACION,
+        movimientos_listado.ACCION_RESUMEN: CODIGOS_CONFIGURACION,
+        movimientos_listado.ACCION_FILTROS: CODIGOS_CONFIGURACION,
+        "retrieve": CODIGOS_MOVIMIENTO_DETALLE,
+        "detalles": CODIGOS_MOVIMIENTO_DETALLE,
+        "detalles_formal": CODIGOS_MOVIMIENTO_DETALLE,
+    }
+    acciones_sin_codigo = ("auxiliar",)
+    filter_backends = [
+        movimientos_listado.BusquedaMovimientosFilter, movimientos_listado.OrdenamientoMovimientosFilter,
+    ]
+    search_fields = list(movimientos_listado.CAMPOS_BUSQUEDA)
+    ordering_fields = list(movimientos_listado.CAMPOS_ORDEN)
+
+    @property
+    def pagination_class(self):
+        # Sólo el listado pagina; los reportes usan su propia paginación.
+        return PaginacionEstricta if getattr(self, "action", None) == "list" else None
+
+    def get_queryset(self):
+        qs = movimientos_listado.movimientos_visibles(self.request.user)
+        if self.action in movimientos_listado.ACCIONES_FILTRADAS:
+            qs = movimientos_listado.filtrar(self.request, qs)
+        if self.action == "list":
+            # Más reciente primero; el índice (empresa, fecha DESC NULLS LAST, id DESC) lo sirve.
+            qs = movimientos_listado.anotar_fila(qs).order_by(
+                models.F("fecha_movimiento").desc(nulls_last=True), "-id",
+            )
+        return qs
+
+    def get_serializer_class(self):
+        if self.action == "list" and vista_lista(self.request):
+            return movimientos_listado.MovimientoListaSerializer
+        return movimientos_listado.MovimientoSerializer
+
+    @extend_schema(
+        summary="Tarjetas del listado de movimientos con sus filtros",
+        description=(
+            "Mismos filtros y `search` que el listado, sobre todo el conjunto (sin paginar). "
+            "`total`, `hoy` (día de México), `ajustes` (tipo AJUSTE), `precision` "
+            "((1 − ajustes/total) × 100, 2 decimales; \"100.00\" sin movimientos) y `volumen` "
+            "`[{unidad, cantidad}]`: Σ|cantidad| de los renglones por la clave de "
+            "`unidad_medida` del producto (`null` sin producto o sin unidad, al final); en un "
+            "AJUSTE, |después − antes| o el delta de la bitácora."
+        ),
+        parameters=[movimientos_listado.PARAMETRO_SEARCH_OPENAPI, *movimientos_listado.PARAMETROS_FILTRO_OPENAPI],
+        responses=OpenApiTypes.OBJECT,
+        filters=False,
+    )
+    @action(detail=False, methods=["get"], url_path=movimientos_listado.ACCION_RESUMEN)
+    def resumen(self, request):
+        validar_parametros_ignorados(request, self)
+        qs = movimientos_listado.BusquedaMovimientosFilter().filter_queryset(request, self.get_queryset(), self)
+        return Response({"generado_en": timezone.now(), **movimientos_listado.resumen(qs, request.user)})
+
+    @extend_schema(
+        summary="Catálogos de los filtros del listado de movimientos",
+        description=(
+            "Con los mismos filtros del listado y sin `search`: `{tipos: [...], usuarios: "
+            "[{id, nombre}], almacenes: [{id, nombre}]}` presentes en los movimientos visibles."
+        ),
+        parameters=[*movimientos_listado.PARAMETROS_FILTRO_OPENAPI],
+        responses=OpenApiTypes.OBJECT,
+        filters=False,
+    )
+    @action(detail=False, methods=["get"], url_path=movimientos_listado.ACCION_FILTROS)
+    def filtros(self, request):
+        validar_parametros_ignorados(request, self)
+        return Response(movimientos_listado.catalogos_filtros(self.get_queryset()))
+
+    def retrieve(self, request, *args, **kwargs):
+        return self._detalle_formal(request, kwargs.get("pk"))
 
     def _movement_report_allowed_almacen_ids(self, request):
         return reportes_mod.almacen_ids_movimientos(request.user, request.query_params)
@@ -1458,7 +1603,7 @@ class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModel
     def _movement_report_parse_dates(self, request):
         return reportes_mod.parse_fechas(request.query_params)
 
-    @extend_schema(parameters=PARAMETROS_REPORTE_MOVIMIENTOS)
+    @extend_schema(parameters=PARAMETROS_REPORTE_MOVIMIENTOS, filters=False)
     @action(
         detail=False, methods=["get"], url_path="reporte-movimientos-periodo",
         permission_classes=PERMISOS_REPORTES,
@@ -1504,6 +1649,7 @@ class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModel
             *PARAMETROS_REPORTE_MOVIMIENTOS,
         ],
         responses=RESPUESTAS_EXPORTACION,
+        filters=False,
     )
     @action(
         detail=False, methods=["get"], url_path="reporte-movimientos-periodo/exportar",
@@ -1522,6 +1668,7 @@ class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModel
             "piezas y $, y saldo final (cuadra con Existencia si el rango llega a hoy). Paginado."
         ),
         parameters=PARAMETROS_HISTORIAL_SKU,
+        filters=False,
     )
     @action(
         detail=False, methods=["get"], url_path="historial-sku", permission_classes=PERMISOS_REPORTES,
@@ -1541,6 +1688,7 @@ class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModel
         summary="Historial de un SKU en PDF o XLSX",
         parameters=[PARAMETRO_FORMATO_EXPORTACION, *PARAMETROS_HISTORIAL_SKU],
         responses=RESPUESTAS_EXPORTACION,
+        filters=False,
     )
     @action(
         detail=False, methods=["get"], url_path="historial-sku/exportar",
@@ -1594,6 +1742,7 @@ class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModel
             400: OpenApiResponse(description="Validación"),
             404: OpenApiResponse(description="Variante fuera de alcance"),
         },
+        filters=False,
     )
     @action(detail=False, methods=["get"], url_path="auxiliar")
     def auxiliar(self, request):
@@ -1641,98 +1790,42 @@ class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModel
         data = auxiliar_mod.kardex(request.user, variante["id"], almacen_id, inicio_dt, final_dt, alcance, limite)
         return Response({"variante": auxiliar_mod.opcion(variante), "opciones": [], "hay_mas": False, **data})
 
-    def _empresa_ids_permitidas(self, user):
-        """Empresas visibles para el usuario: solo la activa (#538).
-
-        Mismo criterio que ``_movement_report_allowed_almacen_ids()`` en esta
-        misma clase y que el resto de ViewSets del módulo. ``AuditoriaEvento``
-        no tiene FK a ``sucursal``, así que aquí el scope sólo puede llegar
-        hasta la empresa (los reportes sí acotan por sucursal, porque bajan al
-        almacén).
-        """
-        empresa_ids = empresa_ids_lectura(user)
-        # A diferencia de sus ViewSets hermanos, esta clase no declara el
-        # atributo ``queryset``, así que drf-spectacular resuelve el modelo
-        # llamando a ``get_queryset()`` con un request mock cuyo usuario es
-        # ``AnonymousUser`` —sin M2M ``empresas``—. Sin este guard el esquema
-        # se degrada (y cualquier llamador futuro sin usuario autenticado
-        # reventaría); un principal sin M2M no aporta empresas y cae en el
-        # ``none()`` del llamador.
-        # Solo la empresa activa, como el resto del proyecto (#538): el M2M
-        # ``empresas`` mostraba movimientos de otras empresas.
-        return empresa_ids
-
-    def get_queryset(self):
-        user = self.request.user
-        qs = self._base_queryset()
-        qp = self.request.query_params
-
-        # El aislamiento multi-tenant vive AQUÍ, no en la permission class:
-        # ``IsAuthenticatedAndScoped`` sólo cierra las escrituras y deja pasar
-        # toda lectura autenticada. Es la capa que usa el resto del proyecto.
-        # Todos, superusuario incluido, ven solo su empresa activa (EC-798, #1131).
-        # Sin empresa no se ve nada: se falla cerrado.
-        empresa_ids = self._empresa_ids_permitidas(user)
-        if not empresa_ids:
-            return qs.none()
-        qs = qs.filter(empresa_id__in=empresa_ids)
-
-        # ``empresa_id`` es un filtro ADICIONAL dentro del universo ya acotado
-        # arriba, nunca la fuente del tenant: antes el scope salía sólo de este
-        # param y omitirlo devolvía los eventos —con sus ``antes_json``/
-        # ``despues_json``— de todas las empresas. Mismo shape que
-        # ``_build_report_almacenes_queryset()``.
-        try:
-            empresa_id = int(qp.get("empresa_id") or qp.get("empresa") or 0)
-        except Exception:
-            empresa_id = 0
-        if empresa_id:
-            qs = qs.filter(empresa_id=empresa_id)
-        accion = (qp.get("accion") or qp.get("tipo") or "").strip().upper()
-        if accion in {"ENTRADA", "SALIDA", "AJUSTE"}:
-            qs = qs.filter(accion=accion)
-        return qs
-
-    def list(self, request, *args, **kwargs):
-        queryset = self.filter_queryset(self.get_queryset())
-
-        limit_raw = (request.query_params.get("limit") or "").strip()
-        try:
-            limit = int(limit_raw) if limit_raw else 200
-        except Exception:
-            limit = 200
-        limit = max(1, min(limit, 2000))
-
-        serializer = self.get_serializer(queryset[:limit], many=True)
-        return Response(serializer.data)
-
+    @extend_schema(filters=False)
     @action(
         detail=False,
         methods=["get"],
         url_path=r"formal/(?P<movimiento_id>[0-9]+)/detalles",
     )
     def detalles_formal(self, request, movimiento_id=None):
-        """Detalle de un ``MovimientoInventario`` (el ``movimiento_inventario_id``
-        que devuelve ``reporte-movimientos-periodo``).
+        """Detalle de un ``MovimientoInventario``: el ``id`` del listado y el
+        ``movimiento_inventario_id`` de ``reporte-movimientos-periodo``. Mismo
+        detalle que ``{id}/`` y ``{id}/detalles/`` (EC-1038)."""
+        return self._detalle_formal(request, movimiento_id)
 
-        ``{id}/detalles/`` busca por ``AuditoriaEvento.id_evento``: mandarle el id
-        de un movimiento formal no lo encuentra (400) o, peor, abre otro evento.
-        Mismo scope que ``MovimientoInventarioViewSet`` (empresa + sucursal).
-        """
-        user = request.user
-        qs = MovimientoInventario.objects.filter(activo=True).select_related(
-            "empresa", "sucursal", "usuario", "pedido", "recepcion",
-            "transferencia", "op", "ajuste_inventario",
-        )
-        qs = qs.filter(empresa_id__in=self._empresa_ids_permitidas(user))
-        if not user.is_superuser:
-            qs = qs.filter(sucursal_id__in=list(user.sucursales_permitidas()))
-        mov = qs.filter(pk=movimiento_id).first()
-        if not mov:
-            return Response(
-                {"movimiento": "Movimiento no encontrado."},
-                status=status.HTTP_404_NOT_FOUND,
+    @action(detail=True, methods=["get"], url_path="detalles")
+    def detalles(self, request, pk=None):
+        # Antes resolvía ``AuditoriaEvento.id_evento``; desde EC-1038, ids del ledger.
+        return self._detalle_formal(request, pk)
+
+    def _detalle_formal(self, request, movimiento_id):
+        """Encabezado y renglones de un movimiento visible (``movimientos_visibles``:
+        empresa activa; sucursales permitidas salvo superusuario y admin). Inexistente, no numérico, de otra
+        empresa o sucursal, o sin empresa → 404 ``{"movimiento": ...}`` (#1633)."""
+        try:
+            movimiento_id = int(movimiento_id)
+        except (TypeError, ValueError):
+            return Response(MOVIMIENTO_NO_ENCONTRADO, status=status.HTTP_404_NOT_FOUND)
+        mov = (
+            movimientos_listado.movimientos_visibles(request.user)
+            .select_related(
+                "empresa", "sucursal", "usuario", "pedido", "recepcion",
+                "transferencia", "op", "ajuste_inventario",
             )
+            .filter(pk=movimiento_id)
+            .first()
+        )
+        if not mov:
+            return Response(MOVIMIENTO_NO_ENCONTRADO, status=status.HTTP_404_NOT_FOUND)
 
         # Sin ubicación, el almacén de cada lado sale con la misma precedencia
         # que el reporte por periodo (``detalle.almacen``, recepción, ajuste,
@@ -1793,117 +1886,6 @@ class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModel
                 "detalle_count": len(detalle),
                 "detalle": detalle,
             }
-        )
-
-    @action(detail=True, methods=["get"], url_path="detalles")
-    def detalles(self, request, pk=None):
-        # #1633: "no encontrado" es 404, como ``formal/{id}/detalles/`` y el detalle: id
-        # inexistente o no numérico, de otra empresa o sin empresa (antes 400).
-        try:
-            movimiento = self.get_queryset().filter(id_evento=pk).first()
-        except (TypeError, ValueError):
-            movimiento = None
-        if not movimiento:
-            raise NotFound({"movimiento": "Movimiento no encontrado."})
-
-        before_items = (movimiento.antes_json or {}).get("items") or []
-        after_items = (movimiento.despues_json or {}).get("items") or []
-        items = after_items or before_items
-
-        despues = movimiento.despues_json or {}
-        almacen_id = despues.get("almacen_id")
-        sucursal_id = despues.get("sucursal_id")
-
-        def _safe_int(v):
-            try:
-                return int(v) if v is not None else None
-            except (ValueError, TypeError):
-                return None
-
-        # Single lookups for top-level names (one record — no N+1 risk)
-        almacen_obj = (
-            Almacen.objects.filter(pk=almacen_id).only("nombre").first()
-            if almacen_id else None
-        )
-        sucursal_obj = (
-            Sucursal.objects.filter(pk=sucursal_id).only("nombre").first()
-            if sucursal_id else None
-        )
-        empresa_nombre = getattr(movimiento.empresa, "razon_social", None)
-
-        # Collect IDs from all items for a single bulk fetch each (avoids N+1)
-        variante_ids, producto_ids, ubicacion_ids = set(), set(), set()
-        for it in items:
-            if not isinstance(it, dict):
-                continue
-            v = _safe_int(it.get("producto_variante_id") or it.get("producto_variante"))
-            p = _safe_int(it.get("producto_id") or it.get("producto"))
-            u = _safe_int(it.get("ubicacion_id") or it.get("ubicacion"))
-            if v:
-                variante_ids.add(v)
-            if p:
-                producto_ids.add(p)
-            if u:
-                ubicacion_ids.add(u)
-
-        variantes = {
-            obj.pk: obj
-            for obj in ProductoVariante.objects.filter(pk__in=variante_ids).only("id", "nombre")
-        } if variante_ids else {}
-        productos = {
-            obj.pk: obj
-            for obj in Producto.objects.filter(pk__in=producto_ids).only("id", "nombre")
-        } if producto_ids else {}
-        ubicaciones = {
-            obj.pk: obj
-            for obj in Ubicacion.objects.select_related("almacen").filter(pk__in=ubicacion_ids)
-        } if ubicacion_ids else {}
-
-        enriched_items = []
-        for it in items:
-            if not isinstance(it, dict):
-                enriched_items.append(it)
-                continue
-            item = dict(it)
-            v_id = _safe_int(it.get("producto_variante_id") or it.get("producto_variante"))
-            p_id = _safe_int(it.get("producto_id") or it.get("producto"))
-            u_id = _safe_int(it.get("ubicacion_id") or it.get("ubicacion"))
-
-            if v_id and v_id in variantes:
-                item["producto_nombre"] = variantes[v_id].nombre
-            elif p_id and p_id in productos:
-                item["producto_nombre"] = productos[p_id].nombre
-            else:
-                item["producto_nombre"] = None
-
-            item["ubicacion_nombre"] = (
-                str(ubicaciones[u_id]) if u_id and u_id in ubicaciones else None
-            )
-            enriched_items.append(item)
-
-        return Response(
-            {
-                "id": movimiento.id_evento,
-                "tipo_movimiento": movimiento.accion,
-                "fecha": movimiento.created_at,
-                "usuario": getattr(movimiento.usuario, "pk", None),
-                "usuario_nombre": (
-                    movimiento.usuario.get_full_name().strip() or movimiento.usuario.email
-                    if getattr(movimiento, "usuario", None)
-                    else None
-                ),
-                "almacen_id": almacen_id,
-                "almacen_nombre": getattr(almacen_obj, "nombre", None),
-                "sucursal_id": sucursal_id,
-                "sucursal_nombre": getattr(sucursal_obj, "nombre", None),
-                "empresa_id": movimiento.empresa_id,
-                "empresa_nombre": empresa_nombre,
-                "detalle_count": len(enriched_items),
-                "detalle": enriched_items,
-                "antes_json": movimiento.antes_json,
-                "despues_json": movimiento.despues_json,
-            },
-            status=status.HTTP_200_OK,
         )
 
 class MovimientoInventarioViewSet(viewsets.ModelViewSet):
