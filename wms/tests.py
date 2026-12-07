@@ -9232,3 +9232,185 @@ class EtiquetasRfidIdNoNumericoTests(TestCase):
                     resp = api.get(f"/api/v1/wms/etiquetas-rfid/{accion}/?{llave}=undefined")
                     self.assertEqual(resp.status_code, 400, resp.content)
                     self.assertEqual(resp.json(), {llave: ["Debe ser un id numérico mayor a 0."]})
+
+
+class TransferenciasListadoServidorTests(TestCase):
+    """EC-1038: ``transferencias/`` en modo servidor (paginación opcional, filtros,
+    búsqueda, orden, ``filtros/``) y códigos de lectura del listado y del detalle."""
+
+    URL = "/api/v1/wms/transferencias/"
+
+    @classmethod
+    def setUpTestData(cls):
+        from datetime import datetime, timezone as dt_timezone
+
+        from inventarios.models import Almacen
+        from seguridad.models import Permiso, UsuarioPermiso
+        from wms.models import Transferencia
+
+        cls.Permiso, cls.UsuarioPermiso = Permiso, UsuarioPermiso
+        cls.empresa = Empresa.objects.create(codigo="tr-1038", razon_social="TR SA")
+        cls.s1 = Sucursal.objects.create(empresa=cls.empresa, codigo="TR1", nombre="Uno")
+        cls.s2 = Sucursal.objects.create(empresa=cls.empresa, codigo="TR2", nombre="Dos")
+        cls.alfa = Almacen.objects.create(empresa=cls.empresa, sucursal=cls.s1, codigo="TA", nombre="Alfa")
+        cls.beta = Almacen.objects.create(empresa=cls.empresa, sucursal=cls.s1, codigo="TB", nombre="Beta")
+        cls.gama = Almacen.objects.create(empresa=cls.empresa, sucursal=cls.s1, codigo="TG", nombre="Gama")
+        cls.admin = Usuario.objects.create(
+            username="tr-admin", email="tr-admin@x.test", first_name="Ana", last_name="Admin",
+            empresa=cls.empresa, sucursal_default=cls.s1, is_admin_empresa=True,
+        )
+        cls.bruno = Usuario.objects.create(
+            username="tr-bruno", email="tr-bruno@x.test", first_name="Bruno", last_name="Bodega",
+            empresa=cls.empresa, sucursal_default=cls.s1,
+        )
+        cls.lector = Usuario.objects.create(
+            username="tr-lector", email="tr-lector@x.test", empresa=cls.empresa, sucursal_default=cls.s1,
+        )
+
+        def tr(folio, origen, destino, usuario, cuando, status="COMPLETADA", sucursal=None, observaciones=None):
+            t = Transferencia.objects.create(
+                empresa=cls.empresa, sucursal=sucursal or cls.s1, almacen_origen=origen, almacen_destino=destino,
+                folio=folio, usuario=usuario, status=status, observaciones=observaciones,
+            )
+            Transferencia.objects.filter(pk=t.pk).update(fecha_creacion=cuando)
+            return t
+
+        utc = dt_timezone.utc
+        # 2026-12-07 05:59 UTC = 23:59 del 6 en México; 06:01 UTC = 00:01 del 7.
+        cls.t1 = tr("TR-001", cls.alfa, cls.beta, cls.admin, datetime(2026, 12, 7, 6, 1, tzinfo=utc), observaciones="urgente")
+        cls.t2 = tr("TR-002", cls.beta, cls.gama, cls.bruno, datetime(2026, 12, 7, 5, 59, tzinfo=utc), status="CANCELADA")
+        cls.t3 = tr("TR-003", cls.gama, cls.alfa, cls.admin, datetime(2026, 12, 7, 5, 59, tzinfo=utc))
+        cls.t4 = tr("TR-004", cls.alfa, cls.gama, cls.admin, datetime(2026, 12, 1, 12, 0, tzinfo=utc), sucursal=cls.s2)
+        otra = Empresa.objects.create(codigo="tr-otra", razon_social="Otra SA")
+        otra_suc = Sucursal.objects.create(empresa=otra, codigo="TRO", nombre="Otra")
+        ajeno = Almacen.objects.create(empresa=otra, sucursal=otra_suc, codigo="TX", nombre="Ajeno")
+        cls.ajena = Transferencia.objects.create(
+            empresa=otra, sucursal=otra_suc, almacen_origen=ajeno, almacen_destino=ajeno, folio="TR-001",
+            usuario=cls.admin,
+        )
+
+    def _get(self, url="", user=None, **params):
+        api = APIClient()
+        api.force_authenticate(user or self.admin)
+        return api.get(f"{self.URL}{url}", params)
+
+    def _ids(self, user=None, **params):
+        resp = self._get(user=user, **params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        datos = resp.json()
+        return [f["id"] for f in (datos["results"] if isinstance(datos, dict) else datos)]
+
+    def _otorgar(self, usuario, clave):
+        permiso, _ = self.Permiso.objects.get_or_create(clave=clave, defaults={"nombre": clave})
+        self.UsuarioPermiso.objects.create(
+            usuario=usuario, permiso=permiso, tipo=self.UsuarioPermiso.TIPO_GRANT, empresa=self.empresa,
+        )
+
+    def test_arreglo_sin_limit_y_sobre_con_limit(self):
+        # Admin: todas las sucursales de su empresa; más reciente primero, desempate -id.
+        todas = [self.t1.pk, self.t3.pk, self.t2.pk, self.t4.pk]
+        resp = self._get()
+        self.assertIsInstance(resp.json(), list)
+        self.assertEqual([f["id"] for f in resp.json()], todas)
+        datos = self._get(limit=2, offset=1, vista="lista").json()
+        self.assertEqual((datos["count"], [f["id"] for f in datos["results"]]), (4, todas[1:3]))
+        self.assertEqual(set(datos["results"][0]), set(resp.json()[0]))
+
+    def test_filtros(self):
+        casos = {
+            "status": ({"status": "CANCELADA,PENDIENTE"}, [self.t2]),
+            "origen": ({"almacen_origen": self.alfa.pk}, [self.t1, self.t4]),
+            "destino": ({"almacen_destino": self.gama.pk}, [self.t2, self.t4]),
+            "cualquier lado": ({"almacen": self.beta.pk}, [self.t1, self.t2]),
+            "usuario": ({"usuario": self.bruno.pk}, [self.t2]),
+            "día de México": ({"fecha_desde": "2026-12-07", "fecha_hasta": "2026-12-07"}, [self.t1]),
+            "hasta": ({"fecha_hasta": "2026-12-06"}, [self.t3, self.t2, self.t4]),
+        }
+        for nombre, (params, esperadas) in casos.items():
+            with self.subTest(nombre):
+                self.assertEqual(self._ids(**params), [t.pk for t in esperadas])
+
+    def test_parametros_invalidos_son_400(self):
+        for nombre, valor in {
+            "status": "completada", "almacen": "x", "almacen_origen": "0", "usuario": "-3",
+            "fecha_desde": "ayer", "limit": "0", "vista": "x", "ordering": "observaciones",
+        }.items():
+            with self.subTest(nombre):
+                resp = self._get(**{nombre: valor})
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIn(nombre, resp.json())
+        self.assertEqual(self._get("filtros/", status="X").status_code, 400)
+
+    def test_busqueda(self):
+        casos = {
+            "folio": ("tr-002", [self.t2]),
+            "almacén": ("gama", [self.t3, self.t2, self.t4]),
+            "usuario": ("bruno", [self.t2]),
+            "observaciones": ("urgente", [self.t1]),
+            "varias palabras": ("alfa ana", [self.t1, self.t3, self.t4]),
+        }
+        for nombre, (texto, esperadas) in casos.items():
+            with self.subTest(nombre):
+                self.assertEqual(self._ids(search=texto), [t.pk for t in esperadas])
+        resp = self._get(f"{self.t1.pk}/", search="no-existe", status="CANCELADA", ordering="nope")
+        self.assertEqual((resp.status_code, resp.json()["id"]), (200, self.t1.pk))
+
+    def test_orden_con_desempate(self):
+        # t2 y t3 tienen la misma fecha: desempata ``id`` en la dirección del primer campo.
+        self.assertEqual(self._ids(ordering="fecha_creacion"), [self.t4.pk, self.t2.pk, self.t3.pk, self.t1.pk])
+        self.assertEqual(self._ids(ordering="-fecha_creacion"), [self.t1.pk, self.t3.pk, self.t2.pk, self.t4.pk])
+        self.assertEqual(self._ids(ordering="usuario_nombre,-folio"), [self.t4.pk, self.t3.pk, self.t1.pk, self.t2.pk])
+        self.assertEqual(
+            self._ids(ordering="almacen_origen_nombre,almacen_destino_nombre"),
+            [self.t1.pk, self.t4.pk, self.t2.pk, self.t3.pk],
+        )
+
+    def test_filtros_presentes(self):
+        datos = self._get("filtros/", search="no-existe").json()
+        self.assertEqual(datos["almacenes"], [
+            {"id": self.alfa.pk, "nombre": "Alfa"}, {"id": self.beta.pk, "nombre": "Beta"},
+            {"id": self.gama.pk, "nombre": "Gama"},
+        ])
+        self.assertEqual(datos["usuarios"], [
+            {"id": self.admin.pk, "nombre": "Ana Admin"}, {"id": self.bruno.pk, "nombre": "Bruno Bodega"},
+        ])
+        self.assertEqual(datos["estatus"], ["COMPLETADA", "CANCELADA"])
+        self.assertEqual(self._get("filtros/", usuario=self.bruno.pk).json()["estatus"], ["CANCELADA"])
+
+    def test_alcance(self):
+        self._otorgar(self.lector, "R-CONFIGURACION")
+        # Sin ser admin: sólo sus sucursales permitidas (``documentos_wms_visibles``).
+        self.assertEqual(self._ids(self.lector), [self.t1.pk, self.t3.pk, self.t2.pk])
+        self.assertEqual(self._get(f"{self.t4.pk}/", user=self.lector).status_code, 404)
+        self.assertNotIn(self.ajena.pk, self._ids())
+        self.assertEqual(self._get(f"{self.ajena.pk}/").status_code, 404)
+
+    def test_codigos_de_lectura(self):
+        for ruta in ("", "filtros/", f"{self.t1.pk}/"):
+            with self.subTest(ruta):
+                self.assertEqual(self._get(ruta, user=self.lector).status_code, 403)
+        for clave in ("R-WMS-PICKING", "R-CRM-PEDIDOS", "R-CORE", "R-CORE-REPORTES"):
+            with self.subTest(clave):
+                usuario = Usuario.objects.create(
+                    username=f"tr-{clave}", email=f"tr-{clave}@x.test", empresa=self.empresa, sucursal_default=self.s1,
+                )
+                self._otorgar(usuario, clave)
+                self.assertEqual(self._get(f"{self.t1.pk}/", user=usuario).status_code, 200)
+                self.assertEqual(self._get(user=usuario).status_code, 403)
+                self.assertEqual(self._get("filtros/", user=usuario).status_code, 403)
+        self._otorgar(self.lector, "R-CONFIGURACION")
+        for ruta in ("", "filtros/", f"{self.t1.pk}/"):
+            with self.subTest(ruta):
+                self.assertEqual(self._get(ruta, user=self.lector).status_code, 200)
+
+    def test_las_consultas_no_crecen_con_la_pagina(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        def consultas(**params):
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(self._get(**params).status_code, 200)
+            return len(ctx.captured_queries)
+
+        self.assertEqual(consultas(limit=1), consultas(limit=4))
+        self.assertEqual(consultas(limit=1, search="a", ordering="usuario_nombre"), consultas(limit=4, search="a"))

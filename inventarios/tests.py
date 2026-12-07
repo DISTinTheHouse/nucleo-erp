@@ -13,9 +13,10 @@ producción en solo lectura o dentro de una transacción con rollback (ver
 ``CLAUDE.md``, sección Pruebas); estos casos documentan el comportamiento esperado.
 """
 
-from datetime import datetime, timedelta, timezone as dt_timezone
+from datetime import date, datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 from django.db import DatabaseError, connection
 from django.test import SimpleTestCase, TestCase
@@ -76,11 +77,13 @@ MOVIMIENTOS_URL = "/api/v1/inventarios/movimientos/"
 
 
 class MovimientoOperacionViewSetScopeTenantTests(TestCase):
-    """``MovimientoOperacionViewSet.get_queryset()``: quién ve qué eventos.
+    """``MovimientoOperacionViewSet.get_queryset()``: quién ve qué movimientos.
 
     El branch roto: la empresa salía de un query param OPCIONAL en vez del
-    usuario autenticado, así que omitirlo devolvía los eventos de auditoría de
-    inventario de TODAS las empresas, ``antes_json``/``despues_json`` incluidos.
+    usuario autenticado, así que omitirlo devolvía los movimientos de TODAS las
+    empresas. Desde EC-1038 la fuente es el ledger (``MovimientoInventario``), no
+    la bitácora, y ``empresa_id``/``empresa`` ya no son filtros: el alcance sale
+    sólo del usuario (empresa activa + sucursales permitidas).
     """
 
     @classmethod
@@ -90,46 +93,40 @@ class MovimientoOperacionViewSetScopeTenantTests(TestCase):
             empresa=empresa, codigo=codigo[:3].upper(), nombre=codigo
         )
         usuario = Usuario.objects.create(
-            username=email, email=email, empresa=empresa, sucursal_default=sucursal
+            username=email, email=email, empresa=empresa, sucursal_default=sucursal,
+            is_admin_empresa=True,
         )
-        evento = AuditoriaEvento.objects.create(
-            empresa=empresa,
-            usuario=usuario,
-            modulo="inventarios",
-            accion="ENTRADA",
-            tabla="existencias",
-            id_registro="1",
-            antes_json={"items": []},
-            despues_json={"items": [{"producto_id": 1, "delta": "5.0000"}]},
+        movimiento = MovimientoInventario.objects.create(
+            empresa=empresa, sucursal=sucursal, usuario=usuario, tipo_movimiento="ENTRADA",
         )
-        return {"empresa": empresa, "usuario": usuario, "evento": evento}
+        MovimientoInventarioDetalle.objects.create(movimiento_inventario=movimiento, cantidad=Decimal("5"))
+        return {"empresa": empresa, "sucursal": sucursal, "usuario": usuario, "evento": movimiento}
 
     @classmethod
     def setUpTestData(cls):
         cls.a = cls._tenant("acme-inv", "a@acme-inv.test")
         cls.b = cls._tenant("globex-inv", "b@globex-inv.test")
 
+        # Admin (pasa el código de lectura): lo que se prueba es que sin empresa no ve nada.
         cls.sin_empresa = Usuario.objects.create(
-            username="huerfano-inv", email="huerfano@nowhere-inv.test"
+            username="huerfano-inv", email="huerfano@nowhere-inv.test", is_admin_empresa=True,
         )
         cls.superuser = Usuario.objects.create(
             username="root-inv", email="root@nowhere-inv.test", is_superuser=True
         )
-        # Superusuario CON empresa asignada: debe seguir viendo todo (misma
-        # política que Pedido/Empleado y que la recepción de compras).
         cls.superuser_con_empresa = Usuario.objects.create(
             username="root-inv-a",
             email="root-a@acme-inv.test",
             empresa=cls.a["empresa"],
             is_superuser=True,
         )
-        # Acceso a una segunda empresa por el M2M ``empresas``, que es el scope
-        # de acceso documentado y el que ya usan el resto de ViewSets de
-        # ``inventarios`` (incluidos los reportes de esta misma clase).
+        # Acceso a una segunda empresa por el M2M ``empresas``: no da alcance (#538).
         cls.multi_empresa = Usuario.objects.create(
             username="multi-inv",
             email="multi@acme-inv.test",
             empresa=cls.a["empresa"],
+            sucursal_default=cls.a["sucursal"],
+            is_admin_empresa=True,
         )
         cls.multi_empresa.empresas.add(cls.b["empresa"])
 
@@ -143,18 +140,17 @@ class MovimientoOperacionViewSetScopeTenantTests(TestCase):
     # --- el branch roto -------------------------------------------------------
 
     def test_usuario_de_empresa_a_no_ve_eventos_de_empresa_b(self):
-        """Sin ningún query param: antes devolvía los eventos de todas."""
+        """Sin ningún query param: antes devolvía los de todas."""
         self.assertEqual(self._ids(self.a["usuario"]), [self.a["evento"].pk])
 
     def test_empresa_id_de_otra_empresa_no_abre_el_scope(self):
-        """El param no es la fuente del tenant: no puede escapar de él."""
+        """El param no es la fuente del tenant (EC-1038: ya ni siquiera es filtro)."""
         url = f"{MOVIMIENTOS_URL}?empresa_id={self.b['empresa'].pk}"
-        self.assertEqual(self._ids(self.a["usuario"], url), [])
+        self.assertEqual(self._ids(self.a["usuario"], url), [self.a["evento"].pk])
 
     def test_empresa_alias_del_param_tampoco_abre_el_scope(self):
-        """``?empresa=`` es el alias que acepta el mismo filtro."""
         url = f"{MOVIMIENTOS_URL}?empresa={self.b['empresa'].pk}"
-        self.assertEqual(self._ids(self.a["usuario"], url), [])
+        self.assertEqual(self._ids(self.a["usuario"], url), [self.a["evento"].pk])
 
     def test_usuario_sin_empresa_no_ve_ningun_evento(self):
         self.assertEqual(self._ids(self.sin_empresa), [])
@@ -166,16 +162,16 @@ class MovimientoOperacionViewSetScopeTenantTests(TestCase):
         self.assertEqual(resp.status_code, 404)
 
     def test_detalles_de_otra_empresa_no_expone_los_payloads(self):
-        """``detalles`` sale de ``get_queryset()``: no debe filtrar json ajeno."""
+        """``detalles`` sale del mismo alcance: no expone renglones ajenos."""
         client = APIClient()
         client.force_authenticate(user=self.a["usuario"])
         resp = client.get(f"{MOVIMIENTOS_URL}{self.b['evento'].pk}/detalles/")
         self.assertEqual(resp.status_code, 404)
-        self.assertNotIn("despues_json", resp.json())
+        self.assertNotIn("detalle", resp.json())
 
     def test_detalles_no_encontrado_es_404_como_el_formal(self):
         """#1633: id inexistente, no numérico, de otra empresa o sin empresa → 404 con el
-        mismo cuerpo que ``formal/{id}/detalles/`` (antes 400, o 500 si no era número)."""
+        mismo cuerpo que ``formal/{id}/detalles/``."""
         no_encontrado = {"movimiento": "Movimiento no encontrado."}
         client = APIClient()
         client.force_authenticate(user=self.a["usuario"])
@@ -190,32 +186,30 @@ class MovimientoOperacionViewSetScopeTenantTests(TestCase):
         client.force_authenticate(user=self.a["usuario"])
         self.assertEqual(client.get(f"{MOVIMIENTOS_URL}{self.a['evento'].pk}/detalles/").status_code, 200)
 
-    # --- el param sigue filtrando DENTRO del scope ----------------------------
+    # --- dentro del scope -----------------------------------------------------
 
     def test_empresa_id_propia_sigue_filtrando(self):
+        """Con la propia, el mismo resultado: el param se ignora (EC-1038)."""
         url = f"{MOVIMIENTOS_URL}?empresa_id={self.a['empresa'].pk}"
         self.assertEqual(self._ids(self.a["usuario"], url), [self.a["evento"].pk])
 
     def test_multi_empresa_no_acota_a_una_que_no_es_la_activa(self):
-        """El M2M ``empresas`` no da alcance (#538): pedir B con A activa no regresa nada."""
+        """El M2M ``empresas`` no da alcance (#538): pedir B con A activa no trae B."""
         url = f"{MOVIMIENTOS_URL}?empresa_id={self.b['empresa'].pk}"
-        self.assertEqual(self._ids(self.multi_empresa, url), [])
+        self.assertEqual(self._ids(self.multi_empresa, url), [self.a["evento"].pk])
 
     def test_filtro_accion_sigue_vivo(self):
-        AuditoriaEvento.objects.create(
-            empresa=self.a["empresa"],
-            usuario=self.a["usuario"],
-            modulo="inventarios",
-            accion="SALIDA",
-            tabla="existencias",
+        """EC-1038: el filtro de tipo es ``?tipo=`` (``?accion=`` ya no filtra)."""
+        MovimientoInventario.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], usuario=self.a["usuario"],
+            tipo_movimiento="SALIDA",
         )
-        url = f"{MOVIMIENTOS_URL}?accion=ENTRADA"
+        url = f"{MOVIMIENTOS_URL}?tipo=ENTRADA"
         self.assertEqual(self._ids(self.a["usuario"], url), [self.a["evento"].pk])
 
     # --- no regresión en las ramas que ya eran correctas ----------------------
 
     def test_multi_empresa_solo_ve_su_empresa_activa(self):
-        """Solo la empresa activa (#538), como ventas y producción."""
         self.assertEqual(self._ids(self.multi_empresa), [self.a["evento"].pk])
 
     # El superusuario también se limita a su empresa activa (EC-798, #1131); sin
@@ -226,16 +220,17 @@ class MovimientoOperacionViewSetScopeTenantTests(TestCase):
 
     def test_superuser_no_abre_otra_empresa_con_el_param(self):
         url = f"{MOVIMIENTOS_URL}?empresa_id={self.b['empresa'].pk}"
-        self.assertEqual(self._ids(self.superuser_con_empresa, url), [])
+        self.assertEqual(self._ids(self.superuser_con_empresa, url), [self.a["evento"].pk])
 
     def test_solo_devuelve_eventos_de_inventarios_sobre_existencias(self):
-        """El filtro base del módulo/tabla no se pierde con el aislamiento."""
+        """EC-1038: sólo movimientos activos del ledger; la bitácora ya no es la fuente."""
         AuditoriaEvento.objects.create(
-            empresa=self.a["empresa"],
-            usuario=self.a["usuario"],
-            modulo="ventas",
-            accion="CREATE",
-            tabla="pedidos",
+            empresa=self.a["empresa"], usuario=self.a["usuario"],
+            modulo="inventarios", accion="ENTRADA", tabla="existencias",
+        )
+        MovimientoInventario.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], usuario=self.a["usuario"],
+            tipo_movimiento="ENTRADA", activo=False,
         )
         self.assertEqual(self._ids(self.a["usuario"]), [self.a["evento"].pk])
 
@@ -1014,6 +1009,11 @@ class DetallesMovimientoFormalTests(TestCase):
             empresa=cls.empresa, sucursal_default=cls.sucursal,
         )
         cls.user.sucursales.add(cls.sucursal)
+        # EC-1038: el detalle pide código de lectura; el usuario sigue sin ser admin.
+        permiso, _ = Permiso.objects.get_or_create(clave="R-CONFIGURACION", defaults={"nombre": "R-CONFIGURACION"})
+        UsuarioPermiso.objects.create(
+            usuario=cls.user, permiso=permiso, tipo=UsuarioPermiso.TIPO_GRANT, empresa=cls.empresa,
+        )
         cls.mov = MovimientoInventario.objects.create(
             empresa=cls.empresa, sucursal=cls.sucursal, usuario=cls.user,
             tipo_movimiento="ENTRADA",
@@ -3331,3 +3331,471 @@ class ReportesPeriodoPaginaDiferidaTests(ReportesPeriodoBase):
         self.assertEqual(leidas, [2])
         self.assertEqual(ids_de_variantes({"page_size": 1000}), (count, [count]))
 
+
+
+class MovimientosListadoServidorTests(TestCase):
+    """EC-1038: ``movimientos/`` sobre el ledger en modo servidor (paginación opcional,
+    filtros, búsqueda, orden, ``resumen/``, ``filtros/``), alcance por sucursal y
+    códigos de lectura."""
+
+    MX = ZoneInfo("America/Mexico_City")
+    HOY = date(2026, 12, 7)
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="ml-1038", razon_social="ML SA")
+        cls.s1 = Sucursal.objects.create(empresa=cls.empresa, codigo="ML1", nombre="Uno")
+        cls.s2 = Sucursal.objects.create(empresa=cls.empresa, codigo="ML2", nombre="Dos")
+        cls.a1 = Almacen.objects.create(empresa=cls.empresa, sucursal=cls.s1, codigo="MA1", nombre="Alfa")
+        cls.a2 = Almacen.objects.create(empresa=cls.empresa, sucursal=cls.s1, codigo="MA2", nombre="Beta")
+        cls.a3 = Almacen.objects.create(empresa=cls.empresa, sucursal=cls.s2, codigo="MA3", nombre="Gama")
+        cls.u1 = Ubicacion.objects.create(almacen=cls.a1, pasillo="1")
+        cls.u2 = Ubicacion.objects.create(almacen=cls.a2, pasillo="2")
+        metro = UnidadMedida.objects.create(clave="m-1038", nombre="Metro")
+        pieza = UnidadMedida.objects.create(clave="pz-1038", nombre="Pieza")
+        color = Color.objects.create(nombre="Rojo", codigo="R38", codigo_hex="#ff0000")
+        cls.tela = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=cls.empresa, nombre="Tela Oxford", unidad_medida=metro,
+        )
+        cls.prenda = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=cls.empresa, nombre="Playera", unidad_medida=pieza,
+        )
+        cls.variante = ProductoVariante.objects.create(
+            producto=cls.prenda, empresa=cls.empresa, color=color, sku="PLY-1038-CH", precio_base="1",
+        )
+        cls.admin = Usuario.objects.create(
+            username="ml-admin", email="ml-admin@x.test", first_name="Ana", last_name="Admin",
+            empresa=cls.empresa, sucursal_default=cls.s1, is_admin_empresa=True,
+        )
+        cls.root = Usuario.objects.create(
+            username="ml-root", email="ml-root@x.test", empresa=cls.empresa, is_superuser=True,
+        )
+        cls.lector = Usuario.objects.create(
+            username="ml-lector", email="ml-lector@x.test", empresa=cls.empresa, sucursal_default=cls.s1,
+        )
+
+        def mov(tipo, cuando, sucursal=None, **kwargs):
+            m = MovimientoInventario.objects.create(
+                empresa=cls.empresa, sucursal=sucursal or cls.s1, usuario=cls.admin, tipo_movimiento=tipo, **kwargs,
+            )
+            MovimientoInventario.objects.filter(pk=m.pk).update(fecha_movimiento=cuando)
+            return m
+
+        def aj():
+            return AjusteInventario.objects.create(
+                empresa=cls.empresa, sucursal=cls.s1, almacen=cls.a1, usuario=cls.admin, motivo="Conteo",
+            )
+
+        mx = cls.MX
+        cls.m1 = mov("ENTRADA", datetime(2026, 12, 7, 0, 0, 30, tzinfo=mx), observaciones="llegó tela")
+        MovimientoInventarioDetalle.objects.create(
+            movimiento_inventario=cls.m1, almacen=cls.a1, producto=cls.tela, cantidad=Decimal("5"),
+        )
+        cls.m2 = mov("SALIDA", datetime(2026, 12, 6, 23, 59, 30, tzinfo=mx))
+        MovimientoInventarioDetalle.objects.create(
+            movimiento_inventario=cls.m2, ubicacion_origen=cls.u2, producto_variante=cls.variante, cantidad=Decimal("3"),
+        )
+        noviembre = datetime(2026, 11, 1, 10, 0, tzinfo=mx)
+        cls.aj1, cls.aj2, cls.aj3 = aj(), aj(), aj()
+        cls.m3 = mov("AJUSTE", noviembre, ajuste_inventario=cls.aj1)
+        MovimientoInventarioDetalle.objects.create(
+            movimiento_inventario=cls.m3, producto=cls.prenda, cantidad=Decimal("10"),
+            cantidad_antes=Decimal("4"), cantidad_despues=Decimal("10"),
+        )
+        # Ajuste viejo sin antes/después: su delta sale de la bitácora.
+        cls.m4 = mov("AJUSTE", noviembre, ajuste_inventario=cls.aj2)
+        MovimientoInventarioDetalle.objects.create(
+            movimiento_inventario=cls.m4, producto_variante=cls.variante, ubicacion_destino=cls.u1, cantidad=Decimal("8"),
+        )
+        AuditoriaEvento.objects.create(
+            empresa=cls.empresa, usuario=cls.admin, modulo="inventarios", tabla="existencias", accion="AJUSTE",
+            despues_json={"ajuste_id": cls.aj2.pk, "items": [
+                {"producto_variante_id": cls.variante.pk, "ubicacion_id": cls.u1.pk, "delta": "-2"},
+            ]},
+        )
+        # Ajuste viejo sin delta en ningún lado: no suma al volumen.
+        cls.m5 = mov("AJUSTE", datetime(2026, 10, 1, 10, 0, tzinfo=mx), ajuste_inventario=cls.aj3)
+        MovimientoInventarioDetalle.objects.create(
+            movimiento_inventario=cls.m5, producto=cls.prenda, cantidad=Decimal("9"),
+        )
+        cls.tr = Transferencia.objects.create(
+            empresa=cls.empresa, sucursal=cls.s1, almacen_origen=cls.a1, almacen_destino=cls.a2,
+            folio="TR-1038", usuario=cls.admin,
+        )
+        cls.m6 = mov("TRANSFERENCIA", datetime(2026, 10, 15, 10, 0, tzinfo=mx), transferencia=cls.tr)
+        MovimientoInventarioDetalle.objects.create(movimiento_inventario=cls.m6, cantidad=Decimal("7"))
+        cls.m7 = mov("ENTRADA", datetime(2026, 10, 20, 10, 0, tzinfo=mx), sucursal=cls.s2)
+        MovimientoInventarioDetalle.objects.create(
+            movimiento_inventario=cls.m7, almacen=cls.a3, producto=cls.tela, cantidad=Decimal("1"),
+        )
+        otra = Empresa.objects.create(codigo="ml-otra", razon_social="Otra SA")
+        otra_suc = Sucursal.objects.create(empresa=otra, codigo="MLO", nombre="Otra")
+        cls.ajeno = MovimientoInventario.objects.create(
+            empresa=otra, sucursal=otra_suc, usuario=cls.admin, tipo_movimiento="ENTRADA",
+        )
+
+    def _api(self, user=None):
+        api = APIClient()
+        api.force_authenticate(user or self.admin)
+        return api
+
+    def _get(self, url="", user=None, **params):
+        return self._api(user).get(f"{MOVIMIENTOS_URL}{url}", params)
+
+    def _ids(self, user=None, **params):
+        resp = self._get(user=user, **params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        datos = resp.json()
+        return [f["id"] for f in (datos["results"] if isinstance(datos, dict) else datos)]
+
+    def _otorgar(self, usuario, clave):
+        permiso, _ = Permiso.objects.get_or_create(clave=clave, defaults={"nombre": clave})
+        UsuarioPermiso.objects.create(
+            usuario=usuario, permiso=permiso, tipo=UsuarioPermiso.TIPO_GRANT, empresa=self.empresa,
+        )
+
+    # --- forma ---------------------------------------------------------------
+
+    def test_sin_limit_arreglo_plano_de_todo_el_ledger_visible_mas_reciente_primero(self):
+        resp = self._get()
+        self.assertIsInstance(resp.json(), list)
+        self.assertEqual(
+            [f["id"] for f in resp.json()],
+            [self.m1.pk, self.m2.pk, self.m4.pk, self.m3.pk, self.m6.pk, self.m5.pk],
+        )
+
+    def test_con_limit_sobre_paginado(self):
+        datos = self._get(limit=2).json()
+        self.assertEqual(set(datos), {"count", "next", "previous", "results"})
+        self.assertEqual(datos["count"], 6)
+        self.assertEqual([f["id"] for f in datos["results"]], [self.m1.pk, self.m2.pk])
+        self.assertIsNotNone(datos["next"])
+        self.assertEqual(self._ids(limit=2, offset=4), [self.m6.pk, self.m5.pk])
+
+    def test_fila_ligera_y_completa_sin_json_ni_datos_de_conexion(self):
+        ligera = self._get(vista="lista", limit=1).json()["results"][0]
+        self.assertEqual(set(ligera), {
+            "id", "tipo_movimiento", "fecha_movimiento", "usuario", "usuario_nombre", "sucursal",
+            "sucursal_nombre", "almacen_origen", "almacen_origen_nombre", "almacen_destino",
+            "almacen_destino_nombre", "origen_tipo", "origen_folio", "renglones",
+        })
+        self.assertEqual(
+            (ligera["almacen_destino_nombre"], ligera["usuario_nombre"], ligera["origen_folio"], ligera["renglones"]),
+            ("Alfa", "Ana Admin", f"MOV-{self.m1.pk}", 1),
+        )
+        completa = self._get(limit=1).json()["results"][0]
+        self.assertTrue(set(ligera) < set(completa))
+        self.assertEqual(completa["observaciones"], "llegó tela")
+        for campo in ("antes_json", "despues_json", "ip", "user_agent"):
+            self.assertNotIn(campo, completa)
+        transferencia = next(f for f in self._get(vista="lista").json() if f["id"] == self.m6.pk)
+        self.assertEqual(
+            (transferencia["origen_tipo"], transferencia["origen_folio"],
+             transferencia["almacen_origen_nombre"], transferencia["almacen_destino_nombre"]),
+            ("TRANSFERENCIA", "TR-1038", "Alfa", "Beta"),
+        )
+
+    # --- filtros ---------------------------------------------------------------
+
+    def test_filtros(self):
+        casos = {
+            "tipo": ({"tipo": "AJUSTE,TRANSFERENCIA"}, [self.m4, self.m3, self.m6, self.m5]),
+            "usuario propio": ({"usuario": self.admin.pk}, [self.m1, self.m2, self.m4, self.m3, self.m6, self.m5]),
+            "usuario ajeno": ({"usuario": self.lector.pk}, []),
+            "almacen de origen o destino": ({"almacen": self.a2.pk}, [self.m2, self.m6]),
+            "almacen de ajuste y entrada": ({"almacen": self.a1.pk}, [self.m1, self.m4, self.m3, self.m6, self.m5]),
+            "un día de México": ({"fecha_desde": "2026-12-07", "fecha_hasta": "2026-12-07"}, [self.m1]),
+            "desde": ({"fecha_desde": "2026-12-06"}, [self.m1, self.m2]),
+            "hasta": ({"fecha_hasta": "2026-10-31"}, [self.m6, self.m5]),
+        }
+        for nombre, (params, esperados) in casos.items():
+            with self.subTest(nombre):
+                self.assertEqual(self._ids(**params), [m.pk for m in esperados])
+        self.assertEqual(self._ids(self.root, sucursal=self.s2.pk), [self.m7.pk])
+
+    def test_parametros_invalidos_son_400(self):
+        casos = {
+            "tipo": "XYZ", "usuario": "abc", "almacen": "0", "sucursal": "-1", "fecha_desde": "2026-13-01",
+            "limit": "0", "offset": "-1", "vista": "completa", "ordering": "nope",
+        }
+        for nombre, valor in casos.items():
+            with self.subTest(nombre):
+                # ``offset`` sólo cuenta con ``limit`` (``PaginacionOpcionalLimitOffset``).
+                extra = {"limit": "2"} if nombre == "offset" else {}
+                resp = self._get(**{nombre: valor}, **extra)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIn(nombre, resp.json())
+        resp = self._get(fecha_desde="2026-12-07", fecha_hasta="2026-12-01")
+        self.assertEqual(resp.status_code, 400)
+        for accion in ("resumen/", "filtros/"):
+            with self.subTest(accion):
+                self.assertEqual(self._get(accion, tipo="X").status_code, 400)
+
+    # --- búsqueda y orden ------------------------------------------------------
+
+    def test_busqueda(self):
+        casos = {
+            "folio del documento": ("tr-1038", [self.m6]),
+            "folio sintético": (f"MOV-{self.m1.pk}", [self.m1]),
+            "sku de un renglón": ("PLY-1038", [self.m2, self.m4]),
+            "producto de un renglón": ("oxford", [self.m1]),
+            "observaciones": ("llegó", [self.m1]),
+            "usuario y tipo de palabra": ("ana tr-1038", [self.m6]),
+        }
+        for nombre, (texto, esperados) in casos.items():
+            with self.subTest(nombre):
+                self.assertEqual(self._ids(search=texto), [m.pk for m in esperados])
+
+    def test_la_busqueda_no_toca_el_detalle(self):
+        for ruta in (f"{self.m1.pk}/", f"{self.m1.pk}/detalles/", f"formal/{self.m1.pk}/detalles/"):
+            with self.subTest(ruta):
+                resp = self._get(ruta, search="no-existe", ordering="nope", tipo="SALIDA")
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.json()["id"], self.m1.pk)
+
+    def test_orden_con_desempate_por_id(self):
+        # m3 y m4 tienen la misma fecha: el id desempata en la dirección del primer campo.
+        self.assertEqual(
+            self._ids(ordering="fecha"),
+            [self.m5.pk, self.m6.pk, self.m3.pk, self.m4.pk, self.m2.pk, self.m1.pk],
+        )
+        self.assertEqual(
+            self._ids(ordering="-fecha_movimiento"),
+            [self.m1.pk, self.m2.pk, self.m4.pk, self.m3.pk, self.m6.pk, self.m5.pk],
+        )
+        # Sin almacén de origen ordena el de destino (m1: Alfa); luego tipo e id.
+        self.assertEqual(
+            self._ids(ordering="almacen_nombre,tipo_movimiento"),
+            [self.m3.pk, self.m4.pk, self.m5.pk, self.m1.pk, self.m6.pk, self.m2.pk],
+        )
+
+    # --- resumen/ y filtros/ ---------------------------------------------------
+
+    def _resumen(self, user=None, **params):
+        with mock.patch("django.utils.timezone.localdate", return_value=self.HOY):
+            resp = self._get("resumen/", user=user, **params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        datos = resp.json()
+        datos.pop("generado_en")
+        return datos
+
+    def test_resumen_sobre_todo_el_filtro(self):
+        self.assertEqual(self._resumen(), {
+            "total": 6,
+            "hoy": 1,  # m1 a las 00:00:30 de hoy en México; m2 a las 23:59:30 de ayer no
+            "ajustes": 3,
+            "precision": "50.00",
+            "volumen": [
+                {"unidad": "m-1038", "cantidad": "5.0000"},
+                # 3 de la salida + |10 − 4| del ajuste + |−2| de la bitácora; el ajuste sin delta no suma
+                {"unidad": "pz-1038", "cantidad": "11.0000"},
+                {"unidad": None, "cantidad": "7.0000"},
+            ],
+        })
+
+    def test_resumen_respeta_filtros_y_busqueda(self):
+        self.assertEqual(self._resumen(tipo="ENTRADA")["total"], 1)
+        datos = self._resumen(search="PLY-1038")
+        self.assertEqual((datos["total"], datos["ajustes"], datos["precision"]), (2, 1, "50.00"))
+        self.assertEqual(self._resumen(self.root)["total"], 7)
+
+    def test_resumen_del_conjunto_vacio(self):
+        self.assertEqual(self._resumen(fecha_desde="2030-01-01"), {
+            "total": 0, "hoy": 0, "ajustes": 0, "precision": "100.00", "volumen": [],
+        })
+
+    def test_filtros_presentes_con_filtros_y_sin_busqueda(self):
+        datos = self._get("filtros/", search="no-existe").json()
+        self.assertEqual(datos["tipos"], ["ENTRADA", "SALIDA", "AJUSTE", "TRANSFERENCIA"])
+        self.assertEqual(datos["usuarios"], [{"id": self.admin.pk, "nombre": "Ana Admin"}])
+        self.assertEqual(datos["almacenes"], [{"id": self.a1.pk, "nombre": "Alfa"}, {"id": self.a2.pk, "nombre": "Beta"}])
+        datos = self._get("filtros/", tipo="SALIDA").json()
+        self.assertEqual((datos["tipos"], datos["almacenes"]), (["SALIDA"], [{"id": self.a2.pk, "nombre": "Beta"}]))
+
+    # --- alcance ---------------------------------------------------------------
+
+    def test_sucursal_no_permitida_no_se_ve_ni_en_el_detalle(self):
+        self.assertNotIn(self.m7.pk, self._ids())
+        for ruta in (f"{self.m7.pk}/", f"{self.m7.pk}/detalles/", f"formal/{self.m7.pk}/detalles/"):
+            with self.subTest(ruta):
+                self.assertEqual(self._get(ruta).status_code, 404)
+        self.assertIn(self.m7.pk, self._ids(self.root))
+        self.assertEqual(self._get(f"{self.m7.pk}/", user=self.root).status_code, 200)
+
+    def test_otra_empresa_no_se_ve(self):
+        self.assertNotIn(self.ajeno.pk, self._ids(self.root))
+        self.assertEqual(self._get(f"{self.ajeno.pk}/", user=self.root).status_code, 404)
+
+    # --- códigos de lectura ----------------------------------------------------
+
+    def test_sin_codigo_403_en_todas_las_lecturas(self):
+        for ruta in ("", "resumen/", "filtros/", f"{self.m1.pk}/", f"{self.m1.pk}/detalles/", f"formal/{self.m1.pk}/detalles/"):
+            with self.subTest(ruta):
+                self.assertEqual(self._get(ruta, user=self.lector).status_code, 403)
+        # ``auxiliar/`` sigue sin código (fuera de EC-1038).
+        self.assertNotEqual(self._get("auxiliar/", user=self.lector).status_code, 403)
+
+    def test_configuracion_abre_listado_resumen_filtros_y_detalle(self):
+        self._otorgar(self.lector, "R-CONFIGURACION")
+        for ruta in ("", "resumen/", "filtros/", f"{self.m1.pk}/", f"formal/{self.m1.pk}/detalles/"):
+            with self.subTest(ruta):
+                self.assertEqual(self._get(ruta, user=self.lector).status_code, 200)
+        # Sin ser admin, también lo acota su sucursal.
+        self.assertNotIn(self.m7.pk, self._ids(self.lector))
+
+    def test_codigos_de_quien_abre_el_detalle_no_abren_el_listado(self):
+        for clave in ("R-CRM-PEDIDOS", "R-COMPRAS-OC", "R-WMS-PICKING", "R-CORE", "R-CORE-REPORTES"):
+            with self.subTest(clave):
+                usuario = Usuario.objects.create(
+                    username=f"ml-{clave}", email=f"ml-{clave}@x.test", empresa=self.empresa, sucursal_default=self.s1,
+                )
+                self._otorgar(usuario, clave)
+                for ruta in (f"{self.m1.pk}/", f"{self.m1.pk}/detalles/", f"formal/{self.m1.pk}/detalles/"):
+                    self.assertEqual(self._get(ruta, user=usuario).status_code, 200, ruta)
+                for ruta in ("", "resumen/", "filtros/"):
+                    self.assertEqual(self._get(ruta, user=usuario).status_code, 403, ruta)
+
+    # --- consultas -------------------------------------------------------------
+
+    def test_las_consultas_no_crecen_con_la_pagina(self):
+        def consultas(**params):
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(self._get(**params).status_code, 200)
+            return len(ctx.captured_queries)
+
+        self.assertEqual(consultas(limit=1, vista="lista"), consultas(limit=6, vista="lista"))
+        self.assertEqual(consultas(limit=1), consultas(limit=6))
+        with mock.patch("django.utils.timezone.localdate", return_value=self.HOY):
+            # Sucursales del usuario, totales, volumen, ajustes viejos y su bitácora.
+            self.assertLessEqual(consultas(url="resumen/"), 5)
+
+
+UBICACIONES_URL = "/api/v1/inventarios/ubicaciones/"
+
+
+class UbicacionesListadoServidorTests(TestCase):
+    """EC-1038: ``ubicaciones/`` en modo servidor, el arreglo de los formularios
+    (``?almacen=&estatus=ACTIVO`` sin ``limit``), alcance y códigos de lectura."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="ub-1038", razon_social="UB SA")
+        cls.s1 = Sucursal.objects.create(empresa=cls.empresa, codigo="UB1", nombre="Uno")
+        cls.s2 = Sucursal.objects.create(empresa=cls.empresa, codigo="UB2", nombre="Dos")
+        cls.a1 = Almacen.objects.create(empresa=cls.empresa, sucursal=cls.s1, codigo="UA1", nombre="Alfa")
+        cls.a2 = Almacen.objects.create(empresa=cls.empresa, sucursal=cls.s1, codigo="UA2", nombre="Beta")
+        cls.a3 = Almacen.objects.create(empresa=cls.empresa, sucursal=cls.s2, codigo="UA3", nombre="Gama")
+        crear = Ubicacion.objects.create
+        cls.u1 = crear(almacen=cls.a1, pasillo="A", rack="01", estatus="ACTIVO", tipo_ubicacion="PICKING")
+        cls.u2 = crear(almacen=cls.a1, pasillo="A", rack="02", estatus="INACTIVO")
+        cls.u3 = crear(almacen=cls.a2, pasillo="B", rack="01", estatus="ACTIVO")
+        cls.u4 = crear(almacen=cls.a3, pasillo="C", rack="01", estatus="ACTIVO")
+        # Mismo ``created_at`` para probar el desempate por ``id_ubicacion``.
+        Ubicacion.objects.filter(pk__in=[cls.u1.pk, cls.u2.pk, cls.u3.pk, cls.u4.pk]).update(
+            created_at=datetime(2026, 12, 1, 10, 0, tzinfo=dt_timezone.utc),
+        )
+        otra = Empresa.objects.create(codigo="ub-otra", razon_social="Otra SA")
+        otra_suc = Sucursal.objects.create(empresa=otra, codigo="UBO", nombre="Otra")
+        cls.ajena = crear(almacen=Almacen.objects.create(empresa=otra, sucursal=otra_suc, codigo="UAO", nombre="Ajeno"))
+        cls.admin = Usuario.objects.create(
+            username="ub-admin", email="ub-admin@x.test", empresa=cls.empresa, sucursal_default=cls.s1,
+            is_admin_empresa=True,
+        )
+        cls.root = Usuario.objects.create(username="ub-root", email="ub-root@x.test", empresa=cls.empresa, is_superuser=True)
+        cls.lector = Usuario.objects.create(
+            username="ub-lector", email="ub-lector@x.test", empresa=cls.empresa, sucursal_default=cls.s1,
+        )
+
+    def _get(self, url="", user=None, **params):
+        api = APIClient()
+        api.force_authenticate(user or self.admin)
+        return api.get(f"{UBICACIONES_URL}{url}", params)
+
+    def _ids(self, user=None, **params):
+        resp = self._get(user=user, **params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        datos = resp.json()
+        return [f["id_ubicacion"] for f in (datos["results"] if isinstance(datos, dict) else datos)]
+
+    def test_formularios_reciben_el_arreglo_de_siempre_filtrado(self):
+        resp = self._get(almacen=self.a1.pk, estatus="ACTIVO")
+        self.assertIsInstance(resp.json(), list)
+        self.assertEqual([f["id_ubicacion"] for f in resp.json()], [self.u1.pk])
+        fila = resp.json()[0]
+        self.assertEqual((fila["almacen_nombre"], fila["nombre_completo"]), ("Alfa", "Alfa - A-01--"))
+
+    def test_sin_limit_todas_las_visibles_y_con_limit_sobre(self):
+        # Sucursal 1 para el admin (no superusuario); el desempate es ``-id_ubicacion``.
+        self.assertEqual(self._ids(), [self.u3.pk, self.u2.pk, self.u1.pk])
+        self.assertEqual(self._ids(self.root), [self.u4.pk, self.u3.pk, self.u2.pk, self.u1.pk])
+        datos = self._get(limit=2, vista="lista").json()
+        self.assertEqual((datos["count"], [f["id_ubicacion"] for f in datos["results"]]), (3, [self.u3.pk, self.u2.pk]))
+
+    def test_filtros(self):
+        casos = {
+            "estatus varios": ({"estatus": "ACTIVO,INACTIVO"}, [self.u3, self.u2, self.u1]),
+            "tipo": ({"tipo_ubicacion": "PICKING"}, [self.u1]),
+            "almacen": ({"almacen": self.a2.pk}, [self.u3]),
+            "sucursal": ({"sucursal": self.s1.pk}, [self.u3, self.u2, self.u1]),
+        }
+        for nombre, (params, esperadas) in casos.items():
+            with self.subTest(nombre):
+                self.assertEqual(self._ids(**params), [u.pk for u in esperadas])
+        self.assertEqual(self._ids(self.root, sucursal=self.s2.pk), [self.u4.pk])
+
+    def test_parametros_invalidos_son_400(self):
+        for nombre, valor in {
+            "estatus": "activo", "tipo_ubicacion": "X", "almacen": "x", "sucursal": "0",
+            "limit": "-1", "vista": "x", "ordering": "nombre",
+        }.items():
+            with self.subTest(nombre):
+                resp = self._get(**{nombre: valor})
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIn(nombre, resp.json())
+
+    def test_busqueda_y_orden(self):
+        self.assertEqual(self._ids(search="beta"), [self.u3.pk])
+        self.assertEqual(self._ids(search="A 02"), [self.u2.pk])
+        self.assertEqual(self._ids(ordering="pasillo"), [self.u1.pk, self.u2.pk, self.u3.pk])
+        self.assertEqual(self._ids(ordering="-pasillo,rack"), [self.u3.pk, self.u1.pk, self.u2.pk])
+        # Empate total en ``almacen_nombre``: desempata ``id_ubicacion`` en su dirección.
+        self.assertEqual(self._ids(ordering="-almacen_nombre"), [self.u3.pk, self.u2.pk, self.u1.pk])
+        self.assertEqual(self._ids(ordering="almacen_nombre"), [self.u1.pk, self.u2.pk, self.u3.pk])
+        resp = self._get(f"{self.u1.pk}/", search="no-existe", estatus="INACTIVO")
+        self.assertEqual(resp.status_code, 200)
+
+    def test_filtros_presentes(self):
+        datos = self._get("filtros/", search="no-existe").json()
+        self.assertEqual(datos, {
+            "almacenes": [{"id": self.a1.pk, "nombre": "Alfa"}, {"id": self.a2.pk, "nombre": "Beta"}],
+            "sucursales": [{"id": self.s1.pk, "nombre": "Uno"}],
+            "estatus": ["ACTIVO", "INACTIVO"],
+            "tipos_ubicacion": ["PICKING", "RESERVA"],
+        })
+        self.assertEqual(self._get("filtros/", estatus="INACTIVO").json()["almacenes"], [{"id": self.a1.pk, "nombre": "Alfa"}])
+
+    def test_alcance(self):
+        self.assertEqual(self._get(f"{self.u4.pk}/").status_code, 404)
+        self.assertEqual(self._get(f"{self.ajena.pk}/", user=self.root).status_code, 404)
+        self.assertNotIn(self.ajena.pk, self._ids(self.root))
+
+    def test_codigo_de_lectura(self):
+        for ruta in ("", "filtros/", f"{self.u1.pk}/"):
+            with self.subTest(ruta):
+                self.assertEqual(self._get(ruta, user=self.lector).status_code, 403)
+        permiso, _ = Permiso.objects.get_or_create(clave="R-CONFIGURACION", defaults={"nombre": "R-CONFIGURACION"})
+        UsuarioPermiso.objects.create(
+            usuario=self.lector, permiso=permiso, tipo=UsuarioPermiso.TIPO_GRANT, empresa=self.empresa,
+        )
+        for ruta in ("", "filtros/", f"{self.u1.pk}/"):
+            with self.subTest(ruta):
+                self.assertEqual(self._get(ruta, user=self.lector).status_code, 200)
+        self.assertEqual(self._ids(self.lector), [self.u3.pk, self.u2.pk, self.u1.pk])
+
+    def test_las_consultas_no_crecen_con_la_pagina(self):
+        def consultas(**params):
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(self._get(**params).status_code, 200)
+            return len(ctx.captured_queries)
+
+        self.assertEqual(consultas(limit=1), consultas(limit=3))
