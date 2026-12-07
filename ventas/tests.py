@@ -11771,12 +11771,12 @@ class CotizacionTableroTests(_CotizacionesModoServidorBase, TestCase):
 
 
 class MesaControlSinAccionesModoServidorTests(_CotizacionesModoServidorBase, TestCase):
-    """EC-811: ``opciones/``, ``kpis/`` y ``tablero/`` no se publican en
-    ``/mesa-control/`` (heredaría de ``CotizacionViewSet``); su listado no cambia y
-    las acciones que ya heredaba siguen."""
+    """EC-811: ``opciones/`` y ``tablero/`` no se publican en ``/mesa-control/``
+    (heredaría de ``CotizacionViewSet``); su listado no cambia y las acciones que ya
+    heredaba siguen. ``kpis/`` sí, desde EC-1061 (``MesaControlKpisTests``)."""
 
     def test_acciones_nuevas_responden_404(self):
-        for accion in ("opciones", "kpis", "tablero"):
+        for accion in ("opciones", "tablero"):
             for user in (self.admin, self.admin_b):
                 with self.subTest(accion=accion, user=user.username):
                     self.assertEqual(self._get(f"{MESA_CONTROL_URL}{accion}/", user=user).status_code, 404)
@@ -11786,9 +11786,9 @@ class MesaControlSinAccionesModoServidorTests(_CotizacionesModoServidorBase, Tes
         from ventas.api.views import MesaControlViewSet
 
         acciones = {a.__name__ for a in MesaControlViewSet.get_extra_actions()}
-        self.assertFalse({"opciones", "kpis", "tablero"} & acciones)
-        # Las heredadas de antes siguen.
-        self.assertLessEqual({"onboarding", "enviar_revision", "autorizar", "rechazar"}, acciones)
+        self.assertFalse({"opciones", "tablero"} & acciones)
+        # Las heredadas de antes siguen, y ``kpis`` propio (EC-1061).
+        self.assertLessEqual({"onboarding", "enviar_revision", "autorizar", "rechazar", "kpis"}, acciones)
         self.assertLessEqual(
             {"opciones", "kpis", "tablero"}, {a.__name__ for a in CotizacionViewSet.get_extra_actions()},
         )
@@ -11797,6 +11797,182 @@ class MesaControlSinAccionesModoServidorTests(_CotizacionesModoServidorBase, Tes
         self.assertEqual(self._ids(url=MESA_CONTROL_URL), self._pks("ana_zeta_usd_2"))
         pk = self.c["ana_zeta_usd_2"].pk
         self.assertEqual(self._get(f"{MESA_CONTROL_URL}{pk}/").status_code, 200)
+
+
+class MesaControlKpisTests(_CotizacionesModoServidorBase, TestCase):
+    """EC-1061: ``GET /mesa-control/kpis/``: el payload de ``/cotizaciones/kpis/``
+    sobre el alcance del listado de Mesa de Control, sin su filtro de estatus [2, 5]."""
+
+    URL = f"{MESA_CONTROL_URL}kpis/"
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        # Completa los cinco estatus en la empresa A, en otra moneda.
+        cls.c["beto_zeta_usd_5"] = cls._cotizacion(
+            cls.empresa, cls.beto, cls.zeta, cls.usd, 5, "25.00", cls.base - timedelta(hours=7),
+        )
+        # Operadores de mesa de control no admin, sin cotizaciones propias como vendedor.
+        cls.mesa = Usuario.objects.create(username="mesa@1061.test", email="mesa@1061.test", empresa=cls.empresa)
+        cls.mesa_b = Usuario.objects.create(username="mesa-b@1061.test", email="mesa-b@1061.test", empresa=cls.empresa_b)
+        for usuario, empresa in ((cls.mesa, cls.empresa), (cls.mesa_b, cls.empresa_b)):
+            rol = _con_claves(
+                Rol.objects.create(
+                    empresa=empresa, codigo="MESACONTROL-0002", nombre="Mesa-de-control", estatus=Rol.Estatus.ACTIVO,
+                ),
+                CLAVES_LECTURA_MESA,
+            )
+            UsuarioRol.objects.create(usuario=usuario, rol=rol, empresa=empresa)
+        # De la empresa A, sin ningún rol: sin el permiso de lectura de Mesa.
+        cls.sin_permiso = Usuario.objects.create(username="np@1061.test", email="np@1061.test", empresa=cls.empresa)
+
+    def _kpis(self, params=None, user=None):
+        resp = self._get(params=params, user=user)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        data = resp.json()
+        self.assertIn("generado_en", data)
+        return data
+
+    def _moneda(self, moneda, total, gran_total):
+        return {"moneda": moneda.codigo_iso if moneda else None, "total": total, "gran_total": gran_total}
+
+    def _esperado_empresa_a(self):
+        return {
+            "total": 7,
+            "por_estatus": [
+                {"estatus": 1, "estatus_label": "BORRADOR", "total": 1, "por_moneda": [self._moneda(self.mxn, 1, "100.00")]},
+                {"estatus": 2, "estatus_label": "EN REVISION", "total": 1, "por_moneda": [self._moneda(self.usd, 1, "50.00")]},
+                {"estatus": 3, "estatus_label": "AUTORIZADA", "total": 3, "por_moneda": [
+                    self._moneda(self.mxn, 2, "40.00"), self._moneda(None, 1, "7.00"),
+                ]},
+                {"estatus": 4, "estatus_label": "RECHAZADA", "total": 1, "por_moneda": [self._moneda(self.mxn, 1, "20.00")]},
+                {"estatus": 5, "estatus_label": "CAMBIOS SOLICITADOS", "total": 1, "por_moneda": [
+                    self._moneda(self.usd, 1, "25.00"),
+                ]},
+            ],
+            "por_moneda": [
+                self._moneda(self.mxn, 4, "160.00"),
+                self._moneda(self.usd, 2, "75.00"),
+                self._moneda(None, 1, "7.00"),
+            ],
+        }
+
+    def _sin_fecha(self, data):
+        return {k: v for k, v in data.items() if k != "generado_en"}
+
+    def test_cuenta_los_cinco_estatus_con_autorizadas_y_por_moneda(self):
+        for user in (self.admin, self.mesa):
+            with self.subTest(user=user.username):
+                self.assertEqual(self._sin_fecha(self._kpis(user=user)), self._esperado_empresa_a())
+
+    def test_mesa_no_admin_ve_toda_la_empresa_no_solo_las_suyas(self):
+        """``/cotizaciones/kpis/`` acota al operador a sus cotizaciones como vendedor
+        (ninguna); ``/mesa-control/kpis/`` le da toda la empresa."""
+        self.assertFalse(Cotizacion.objects.filter(vendedor=self.mesa).exists())
+        self.assertEqual(self._kpis(user=self.mesa)["total"], 7)
+        resp = self._get(f"{COTIZACIONES_URL}kpis/", user=self.mesa)
+        self.assertEqual((resp.status_code, resp.json()["total"]), (200, 0))
+
+    def test_nunca_cuenta_otra_empresa(self):
+        esperado_b = (1, [self._moneda(self.mxn, 1, "999.00")])
+        for user in (self.mesa_b, self.admin_b):
+            with self.subTest(user=user.username):
+                data = self._kpis(user=user)
+                self.assertEqual((data["total"], data["por_moneda"]), esperado_b)
+        self.assertNotIn("999.00", str(self._kpis(user=self.mesa)))
+        self.assertEqual(self._kpis({"cliente": self.secreto.pk}, self.mesa)["total"], 0)
+
+    def test_sin_permiso_de_lectura_misma_respuesta_que_el_listado(self):
+        listado = self._get(MESA_CONTROL_URL, user=self.sin_permiso)
+        kpis = self._get(user=self.sin_permiso)
+        self.assertEqual(listado.status_code, 403)
+        self.assertEqual((kpis.status_code, kpis.json()), (listado.status_code, listado.json()))
+
+    def test_con_lectura_pero_sin_rol_de_mesa_en_cero_como_el_listado_vacio(self):
+        """El vendedor lee cotizaciones pero no es de mesa: el listado es ``200 []``."""
+        self.assertEqual(self._ids(user=self.ana, url=MESA_CONTROL_URL), [])
+        data = self._kpis(user=self.ana)
+        self.assertEqual((data["total"], data["por_moneda"]), (0, []))
+        data = self._kpis(user=self.sin_empresa)
+        self.assertEqual((data["total"], data["por_moneda"]), (0, []))
+
+    def test_respeta_los_filtros_del_listado(self):
+        self.assertEqual(self._kpis({"estatus": "3"}, self.mesa)["total"], 3)
+        data = self._kpis({"cliente": self.zeta.pk}, self.mesa)
+        self.assertEqual(data["por_moneda"], [self._moneda(self.mxn, 1, "20.00"), self._moneda(self.usd, 2, "75.00")])
+        for params in ({"estatus": "9"}, {"ordering": "id"}, {"limit": "5"}, {"otro": "1"}):
+            with self.subTest(params=params):
+                self.assertEqual(self._get(params=params, user=self.mesa).status_code, 400)
+
+    def test_consultas_que_no_crecen_con_las_filas(self):
+        self._kpis(user=self.mesa)
+        with CaptureQueriesContext(connection) as antes:
+            self._kpis(user=self.mesa)
+        for i in range(6):
+            self._cotizacion(self.empresa, self.beto, self.acme, (self.mxn, self.usd, None)[i % 3], (i % 5) + 1, "1.00", self.base)
+        with self.assertNumQueries(len(antes)):
+            self.assertEqual(self._kpis(user=self.mesa)["total"], 13)
+
+    def _sin_empresa(self, username, **flags):
+        return Usuario.objects.create(username=username, email=username, empresa=None, **flags)
+
+    def test_admin_o_superusuario_sin_empresa_en_cero_aun_con_filtros_invalidos(self):
+        """Sin alcance se sale antes de validar los filtros, como ``/cotizaciones/``:
+        ``kpis/`` en cero y el listado ``[]``, nunca 400."""
+        for user in (
+            self._sin_empresa("adm-se@1061.test", is_admin_empresa=True),
+            self._sin_empresa("su-se@1061.test", is_superuser=True),
+        ):
+            for params in ({}, {"estatus": "9"}, {"estatus": "9", "cliente": "abc", "fecha_desde": "basura"}):
+                with self.subTest(user=user.username, params=params):
+                    data = self._kpis(params, user)
+                    self.assertEqual((data["total"], data["por_moneda"]), (0, []))
+                    self.assertEqual([e["total"] for e in data["por_estatus"]], [0, 0, 0, 0, 0])
+                    resp = self._get(MESA_CONTROL_URL, params, user)
+                    self.assertEqual((resp.status_code, resp.json()), (200, []))
+
+    def test_con_alcance_un_filtro_invalido_sigue_en_400(self):
+        for user in (self.admin, self.mesa):
+            for url in (self.URL, MESA_CONTROL_URL):
+                with self.subTest(user=user.username, url=url):
+                    resp = self._get(url, {"estatus": "9"}, user)
+                    self.assertEqual(resp.status_code, 400)
+                    self.assertIn("estatus", resp.json())
+
+    def test_alcance_por_rol(self):
+        """Superusuario, admin y operador de mesa: toda la empresa; vendedor sin rol de
+        mesa y operador sin empresa (con GRANT para pasar el permiso): nada."""
+        superusuario = Usuario.objects.create(
+            username="su@1061.test", email="su@1061.test", empresa=self.empresa, is_superuser=True,
+        )
+        mesa_sin_empresa = self._sin_empresa("mesa-se@1061.test")
+        UsuarioRol.objects.create(
+            usuario=mesa_sin_empresa, rol=Rol.objects.get(empresa=self.empresa, codigo="MESACONTROL-0002"),
+            empresa=self.empresa,
+        )
+        _grant_sin_empresa(mesa_sin_empresa, CLAVES_LECTURA_MESA)
+        en_revision = self._pks("ana_zeta_usd_2", "beto_zeta_usd_5")
+        for user, total, ids in (
+            (superusuario, 7, en_revision), (self.admin, 7, en_revision), (self.mesa, 7, en_revision),
+            (self.ana, 0, []), (mesa_sin_empresa, 0, []),
+        ):
+            with self.subTest(user=user.username):
+                self.assertEqual(self._kpis(user=user)["total"], total)
+                self.assertEqual(self._ids(user=user, url=MESA_CONTROL_URL), ids)
+
+    def test_regresion_listado_de_mesa_sigue_en_estatus_2_y_5(self):
+        for user in (self.admin, self.mesa):
+            with self.subTest(user=user.username):
+                self.assertEqual(
+                    self._ids(user=user, url=MESA_CONTROL_URL), self._pks("ana_zeta_usd_2", "beto_zeta_usd_5"),
+                )
+        self.assertEqual(self._ids({"estatus": "3"}, self.mesa, MESA_CONTROL_URL), [])
+
+    def test_cotizaciones_kpis_sin_cambios(self):
+        """``/cotizaciones/kpis/`` del admin: mismo payload que Mesa (mismo alcance de empresa)."""
+        resp = self._get(f"{COTIZACIONES_URL}kpis/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(self._sin_fecha(resp.json()), self._esperado_empresa_a())
 
 
 class CotizacionOrdenImporteTests(_CotizacionesModoServidorBase, TestCase):

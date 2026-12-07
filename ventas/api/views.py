@@ -90,13 +90,11 @@ from produccion.models import (
 from seguridad.role_identity import (
     CLAVE_DEPARTAMENTO_MESA_CONTROL,
     es_mesa_control,
-    usuario_tiene_clave_departamento,
 )
 
 from ventas.scope import (
     alcance_cotizaciones,
     cotizaciones_base,
-    cotizaciones_visibles,
     pedidos_base,
     pedidos_visibles,
 )
@@ -4967,54 +4965,66 @@ class MesaControlViewSet(CotizacionViewSet):
 
     http_method_names = ["get", "post"]
 
-    # Las acciones del modo servidor del listado de Ventas (EC-811) no se publican
-    # aquí: exponerlas en Mesa de Control no se ha decidido. Con ``None`` DRF no
-    # registra la ruta, y ``/mesa-control/kpis/`` cae en el detalle con un pk no
-    # numérico → 404.
+    # Estatus del listado: EN REVISION y CAMBIOS SOLICITADOS. ``kpis/`` no lo aplica.
+    ESTATUS_LISTADO = (2, 5)
+
+    # De las acciones del modo servidor del listado de Ventas (EC-811) sólo
+    # ``kpis/`` se publica aquí (EC-1061), con su propio queryset: todos los
+    # estatus. ``opciones/`` y ``tablero/`` en Mesa de Control siguen sin
+    # decidirse: con ``None`` DRF no registra la ruta, y ``/mesa-control/tablero/``
+    # cae en el detalle con un pk no numérico → 404.
     opciones = None
-    kpis = None
     tablero = None
 
     def get_queryset(self):
+        return self._alcance_mesa(cotizaciones_base().filter(estatus__in=self.ESTATUS_LISTADO))
+
+    @extend_schema(
+        summary="KPIs de cotizaciones de Mesa de Control (todos los estatus)",
+        parameters=PARAMETROS_FILTRO_COTIZACIONES,
+        responses=OpenApiTypes.OBJECT,
+    )
+    @action(detail=False, methods=["get"], url_path="kpis")
+    def kpis(self, request):
+        """Mismo payload que ``/cotizaciones/kpis/`` (``cotizaciones_listado.kpis``)
+        sobre el alcance del listado de Mesa de Control, pero sin su filtro de
+        estatus [2, 5]: cuenta los cinco (EC-1061). El operador de mesa ve toda su
+        empresa; ``/cotizaciones/kpis/`` lo acotaría a sus cotizaciones como
+        vendedor. Mismo permiso (``codigos_lectura["kpis"]``) y filtros que el listado."""
+        validar_parametros(request, cotizaciones_listado.PARAMETROS_FILTRO)
+        qs = self._alcance_mesa(cotizaciones_base())
+        return Response({"generado_en": timezone.now(), **cotizaciones_listado.kpis(qs)})
+
+    def _alcance_mesa(self, base):
+        """Alcance de Mesa de Control (empresa y rol) sobre ``base``, más los filtros
+        de query param y el orden del listado (``_apply_filters``). El filtro de
+        estatus lo pone quien llama: el listado [2, 5], ``kpis/`` ninguno."""
         user = self.request.user
-        empresa = getattr(user, "empresa", None)
-        es_superuser = getattr(user, "is_superuser", False)
-        es_admin_empresa = getattr(user, "is_admin_empresa", False)
-        # Mesa de control se resuelve con el MISMO criterio que
-        # ``_require_mesa_control`` (``seguridad.role_identity``), no con
-        # ``is_admin_empresa``: un usuario operativo de mesa de control podía
-        # ejecutar las acciones POST pero no veía el listado sobre el que actúa.
-        # Sin empresa no se evalúa el rol: se falla cerrado. Las dos consultas
-        # de ``usuario_tiene_clave_departamento`` van al final del ``and``: para
-        # un superusuario o un admin de empresa su resultado no se usa —ambos
-        # entran por su propia rama y salen por ``cotizaciones_visibles``—, así
-        # que ni siquiera se ejecutan.
-        es_mesa_operativo = (
-            not es_superuser
-            and not es_admin_empresa
-            and bool(empresa)
-            and usuario_tiene_clave_departamento(
-                user,
-                CLAVE_DEPARTAMENTO_MESA_CONTROL,
-                empresa=empresa,
-            )
-        )
-        if not es_superuser and not es_admin_empresa and not es_mesa_operativo:
+        # Quién es de mesa de control lo decide ``es_mesa_control``, la misma regla
+        # que las acciones POST (``_require_mesa_control``) y que la bandera del
+        # perfil (EC-944): un operador que puede autorizar ve el listado sobre el
+        # que actúa. Sin empresa activa no pasa (falla cerrado): su rol se resuelve
+        # sobre la empresa activa, y sin ella no hay rol.
+        if not es_mesa_control(user):
             return Cotizacion.objects.none()
 
-        base = cotizaciones_base().filter(estatus__in=[2, 5])  # EN REVISION o CAMBIOS SOLICITADOS
-        if not es_superuser and not es_admin_empresa:
-            # Mesa de control NO admin: ve toda la empresa en estos dos estatus.
-            # No se pasa por ``cotizaciones_visibles`` porque su sub-scope por
-            # ``vendedor`` (decidido sólo con ``is_admin_empresa``) dejaría fuera
-            # justo las cotizaciones que mesa de control debe revisar, y
-            # ``ventas.scope`` es compartido con ``CotizacionViewSet`` y el
-            # buscador global: no puede ampliarse sólo para este listado.
-            qs = base.filter(empresa=empresa)
-        else:
+        if getattr(user, "is_superuser", False) or getattr(user, "is_admin_empresa", False):
             # Mismo alcance que ``CotizacionViewSet`` y que el buscador global:
-            # una sola definición en ``ventas.scope``.
-            qs = cotizaciones_visibles(base, user)
+            # una sola definición en ``ventas.scope``. Sin alcance (sin empresa
+            # activa) sale ANTES de ``_apply_filters``, que valida los parámetros y
+            # respondería 400 donde corresponde ``200 []`` / KPIs en cero.
+            qs, con_alcance = alcance_cotizaciones(base, user)
+            if not con_alcance:
+                return qs
+        else:
+            # Mesa de control NO admin: ve toda la empresa (``es_mesa_control``
+            # garantiza que hay empresa activa). No se pasa por
+            # ``cotizaciones_visibles`` porque su sub-scope por ``vendedor``
+            # (decidido sólo con ``is_admin_empresa``) dejaría fuera justo las
+            # cotizaciones que mesa de control debe revisar, y ``ventas.scope`` es
+            # compartido con ``CotizacionViewSet`` y el buscador global: no puede
+            # ampliarse sólo para este listado.
+            qs = base.filter(empresa_id=user.empresa_id)
 
         # Se delega en ``_apply_filters`` (heredado de ``CotizacionViewSet``) el
         # ordenamiento y los filtros de query params, en vez de duplicar aquí una
