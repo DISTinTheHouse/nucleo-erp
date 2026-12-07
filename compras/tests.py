@@ -10,6 +10,7 @@ producción en solo lectura o dentro de una transacción con rollback (ver
 """
 
 import copy
+from io import StringIO
 import threading
 import time
 from datetime import date, timedelta
@@ -7293,6 +7294,9 @@ class CalidadDatosRecepcionTests(TestCase):
 
     def test_revertir_responde_el_estatus_actual_de_la_recepcion(self):
         inspeccion = self._inspeccion()
+        # Sin aprobado: esta inspección hecha a mano no tiene ENTRADA ligada y con
+        # aprobado ``revertir/`` respondería 400 (EC-1040); aquí solo cuenta la respuesta.
+        inspeccion.detalles.update(cantidad_aprobada=0)
         resp = self._client(self._usuario("admin-rev", is_admin_empresa=True)).post(
             f"{self.CALIDAD_URL}{inspeccion.pk}/revertir/", {"motivo": "Prueba EC-990"}, format="json",
         )
@@ -7606,6 +7610,9 @@ class CalidadRecepcionDesactivadaConcurrenciaTests(TransactionTestCase):
         """Como el alta: la reversa arma su respuesta con la recepción aún bloqueada
         (antes, 500 con la reversa ya guardada)."""
         inspeccion = self._inspeccion()
+        # Sin aprobado: esta inspección hecha a mano no tiene ENTRADA ligada y con
+        # aprobado ``revertir/`` respondería 400 (EC-1040); aquí solo cuenta la respuesta.
+        inspeccion.detalles.update(cantidad_aprobada=0)
         Recepcion.objects.filter(pk=inspeccion.recepcion_id).update(estatus=Recepcion.EstatusRecepcion.CERRADA)
         admin = Usuario.objects.create(
             username="rev@990.test", email="rev@990.test", empresa=self.a["empresa"], is_admin_empresa=True)
@@ -9449,6 +9456,31 @@ class CalidadReversaMovimientoPropioTests(TestCase):
                 self.assertEqual(self._saldos(), (Decimal("20"), self.TRAMPA))
                 self.assertEqual(self._salidas_de_reversa().count(), salidas + (1 if segunda else 0))
 
+    def test_aprobada_sin_movimiento_ligado_es_400_y_no_cambia_nada(self):
+        """Inspección creada por código viejo entre el migrate y el deploy: aprobó pero
+        su FK quedó en null. Anularla sin sacar nada dejaría lo aprobado en almacén."""
+        inspeccion = self._inspeccionar(aprobada=6)
+        CalidadInspeccion.objects.filter(pk=inspeccion.pk).update(movimiento_inventario=None)
+        antes = self._movimientos()
+
+        resp = self._revertir(inspeccion)
+        self.assertEqual(resp.status_code, 400, resp.content[:300])
+        self.assertEqual(list(resp.json()), ["movimiento_inventario"])
+        self.assertEqual(self._movimientos(), antes)
+        self.assertEqual(self._saldos(), (Decimal("6"), self.TRAMPA))
+        inspeccion.refresh_from_db()
+        self.recepcion.refresh_from_db()
+        self.assertNotEqual(inspeccion.estado, CalidadInspeccion.ESTADO_ANULADA)
+        self.assertEqual(self.recepcion.estatus, Recepcion.EstatusRecepcion.CERRADA)
+
+        # El comando de recuperación la liga y entonces sí se revierte.
+        from django.core.management import call_command
+
+        call_command("rellenar_movimientos_calidad", stdout=StringIO())
+        resp = self._revertir(inspeccion)
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        self.assertEqual(self._saldos(), (Decimal("0"), self.TRAMPA))
+
     def test_tras_revertir_se_cancelan_la_recepcion_y_la_oc(self):
         inspeccion = self._inspeccionar(aprobada=0)
         self._devolver_y_cancelar(inspeccion, 10)
@@ -9644,11 +9676,120 @@ class BackfillMovimientosCalidad1040Tests(TestCase):
         e = self._entrada(r)
         self._falla(f"inspección {insp.pk}: sin evento", str(e.pk))
 
-    def test_varias_inspecciones_en_la_recepcion(self):
+    def _reversa(self, inspeccion, salida=True):
+        """SALIDA "Reversa de calidad" y su evento ``compras/REVERTIR`` (payload real)."""
+        mov = None
+        if salida:
+            mov = MovimientoInventario.objects.create(
+                empresa=self.a["empresa"], sucursal=self.a["sucursal"], usuario=self.a["usuario"],
+                tipo_movimiento="SALIDA", recepcion=inspeccion.recepcion,
+                observaciones=f"Reversa de calidad {inspeccion.pk}: x",
+            )
+        AuditoriaEvento.objects.create(
+            empresa=self.a["empresa"], modulo="compras", accion="REVERTIR", tabla="calidad_inspecciones",
+            id_registro=str(inspeccion.pk), antes_json={"estado": "liberada", "recepcion_estatus": 5},
+            despues_json={"estado": "anulada", "motivo": "x", "recepcion_id": inspeccion.recepcion_id,
+                          "movimiento_inventario_id": getattr(mov, "pk", None)},
+        )
+        return mov
+
+    def test_anulada_y_viva_en_la_misma_recepcion(self):
+        """Reversa y reinspección: la SALIDA de la reversa separa la ENTRADA de la
+        anulada de la de la viva, también con una devolución cancelada en medio y con
+        una anulada sin aprobado (su reversa no sacó nada)."""
+        r = self._recepcion()
+        primera = self._inspeccion(r, estado=CalidadInspeccion.ESTADO_ANULADA)
+        e1 = self._entrada(r)  # foto nula, como las inspecciones 1-17
+        self._evento_calidad(primera)
+        self._reversa(primera)
+        segunda = self._inspeccion(r, estado=CalidadInspeccion.ESTADO_ANULADA)  # rechazo total
+        self._reversa(segunda, salida=False)
+        viva = self._inspeccion(r, estado="aprobada_condicion")
+        e3 = self._entrada(r, antes=Decimal("0"), despues=Decimal("4"))
+        self._evento_calidad(viva)
+        cancelacion = self._cancelacion(r)
+        dev = self._devolucion(viva, cancelacion=cancelacion)
+
+        inspecciones, devoluciones = self.bf.calcular(self.apps)
+        self.assertEqual(inspecciones, {primera.pk: e1.pk, segunda.pk: None, viva.pk: e3.pk})
+        self.assertEqual(devoluciones, {dev.pk: cancelacion.pk})
+
+    def test_varias_inspecciones_sin_reversa_que_las_separe(self):
         r = self._recepcion()
         i1 = self._inspeccion(r, estado=CalidadInspeccion.ESTADO_ANULADA)
-        i2 = self._inspeccion(r)
-        self._falla(f"recepción {r.pk} con más de una inspección: [{i1.pk}, {i2.pk}]")
+        self._inspeccion(r)
+        self._falla(f"inspección anulada {i1.pk} de la recepción {r.pk} con 0 eventos REVERTIR")
+
+    def test_dos_inspecciones_vivas(self):
+        r = self._recepcion()
+        i1, i2 = self._inspeccion(r), self._inspeccion(r)
+        self._falla(f"recepción {r.pk}: inspecciones vivas [{i1.pk}, {i2.pk}]")
+
+    def test_anulada_que_aprobo_y_cuya_reversa_no_saco_nada(self):
+        r = self._recepcion()
+        i1 = self._inspeccion(r, estado=CalidadInspeccion.ESTADO_ANULADA)
+        self._entrada(r)
+        self._evento_calidad(i1)
+        self._reversa(i1, salida=False)
+        self._inspeccion(r)
+        self._falla(f"inspección anulada {i1.pk}: aprobó")
+
+    # --- comando de recuperación -------------------------------------------------
+
+    def test_comando_dry_run_lista_y_no_escribe(self):
+        from django.core.management import call_command
+
+        r = self._recepcion()
+        insp = self._inspeccion(r)
+        e = self._entrada(r, antes=Decimal("0"), despues=Decimal("4"))
+        self._evento_calidad(insp)
+        out = StringIO()
+        call_command("rellenar_movimientos_calidad", "--dry-run", stdout=out)
+        self.assertIn(f"({insp.pk}, {e.pk})", out.getvalue())
+        insp.refresh_from_db()
+        self.assertIsNone(insp.movimiento_inventario_id)
+
+    def test_comando_rellena_solo_nulos_y_es_idempotente(self):
+        from django.core.management import call_command
+
+        r1, r2 = self._recepcion(), self._recepcion()
+        ya, nula = self._inspeccion(r1), self._inspeccion(r2)
+        e1 = self._entrada(r1, antes=Decimal("0"), despues=Decimal("4"))
+        e2 = self._entrada(r2, antes=Decimal("0"), despues=Decimal("4"))
+        self._evento_calidad(ya)
+        self._evento_calidad(nula)
+        CalidadInspeccion.objects.filter(pk=ya.pk).update(movimiento_inventario=e1)
+
+        out = StringIO()
+        call_command("rellenar_movimientos_calidad", stdout=out)
+        self.assertIn(f"({nula.pk}, {e2.pk})", out.getvalue())
+        self.assertNotIn(f"({ya.pk},", out.getvalue())
+        self.assertEqual(
+            dict(CalidadInspeccion.objects.filter(pk__in=[ya.pk, nula.pk]).values_list("pk", "movimiento_inventario")),
+            {ya.pk: e1.pk, nula.pk: e2.pk},
+        )
+        out = StringIO()
+        call_command("rellenar_movimientos_calidad", stdout=out)
+        self.assertIn("Inspecciones rellenadas: ninguna", out.getvalue())
+
+    def test_comando_falla_con_ids_si_algo_no_cuadra(self):
+        from django.core.management import CommandError, call_command
+
+        r = self._recepcion()
+        insp = self._inspeccion(r)
+        e = self._entrada(r, antes=Decimal("0"), despues=Decimal("4"))
+        self._evento_calidad(insp)
+        otra = self._entrada(self._recepcion(), antes=Decimal("0"), despues=Decimal("1"))
+        CalidadInspeccion.objects.filter(pk=insp.pk).update(movimiento_inventario=otra)  # no coincide
+        nula_r = self._recepcion()
+        nula = self._inspeccion(nula_r)
+        self._entrada(nula_r, antes=Decimal("0"), despues=Decimal("4"))
+        self._evento_calidad(nula)
+        with self.assertRaises(CommandError) as ctx:
+            call_command("rellenar_movimientos_calidad", stdout=StringIO())
+        self.assertIn(f"inspección {insp.pk}: tiene {otra.pk}, la regla da {e.pk}", str(ctx.exception))
+        nula.refresh_from_db()
+        self.assertIsNone(nula.movimiento_inventario_id)  # nada se escribió
 
     def test_devolucion_cancelada_sin_evento(self):
         r = self._recepcion()
