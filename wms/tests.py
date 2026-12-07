@@ -9435,4 +9435,7 @@ class TransferenciasListadoServidorTests(TestCase):
             return len(ctx.captured_queries)
 
         self.assertEqual(consultas(limit=1), consultas(limit=4))
-        self.assertEqual(consultas(limit=1, search="a", ordering="usuario_nombre"), consultas(limit=4, search="a"))
+        self.assertEqual(
+            consultas(limit=1, search="a", ordering="usuario_nombre"),
+            consultas(limit=4, search="a", ordering="usuario_nombre"),
+        )
