@@ -264,7 +264,10 @@ def cancelar(*, devolucion, motivo, user, ip=None, user_agent=None):
     mov = _movimiento(dev, "ENTRADA", detalles, f"Cancelación de devolución {dev.folio}: {motivo}", user)
     dev.estatus = DevolucionProveedor.Estatus.CANCELADA
     dev.motivo_cancelacion, dev.fecha_cancelacion, dev.cancelado_por = motivo, timezone.now(), user
-    dev.save(update_fields=["estatus", "motivo_cancelacion", "fecha_cancelacion", "cancelado_por", "updated_at"])
+    dev.movimiento_cancelacion = mov  # EC-1040: antes solo quedaba en la auditoría
+    dev.save(update_fields=[
+        "estatus", "motivo_cancelacion", "fecha_cancelacion", "cancelado_por", "movimiento_cancelacion", "updated_at",
+    ])
     AuditoriaEvento.objects.create(
         empresa_id=dev.empresa_id, usuario=user, modulo="compras", accion="CANCELAR",
         tabla=DevolucionProveedor._meta.db_table, id_registro=str(dev.pk), ip=ip, user_agent=user_agent,

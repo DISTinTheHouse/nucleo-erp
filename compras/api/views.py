@@ -3947,12 +3947,14 @@ class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
                         self._abonar_renglon(recepcion, renglon, it["cantidad_aprobada"])
                     )
 
-            inspeccion.estado = self._derivar_estado(resultados)
-            inspeccion.save(update_fields=["estado"])
-
             movimiento_formal = None
             if movimientos:
                 movimiento_formal = self._crear_movimiento_formal(recepcion, movimientos)
+
+            # Su ENTRADA queda en la inspección: ``revertir/`` saca solo esa (EC-1040).
+            inspeccion.estado = self._derivar_estado(resultados)
+            inspeccion.movimiento_inventario = movimiento_formal
+            inspeccion.save(update_fields=["estado", "movimiento_inventario"])
 
             recepcion.estatus = Recepcion.EstatusRecepcion.CERRADA
             recepcion.save(update_fields=["estatus", "updated_at"])
