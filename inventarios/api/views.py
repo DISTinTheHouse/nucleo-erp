@@ -1569,7 +1569,7 @@ class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModel
             "`unidad_medida` del producto (`null` sin producto o sin unidad, al final); en un "
             "AJUSTE, |después − antes| o el delta de la bitácora."
         ),
-        parameters=[*movimientos_listado.PARAMETROS_FILTRO_OPENAPI],
+        parameters=[movimientos_listado.PARAMETRO_SEARCH_OPENAPI, *movimientos_listado.PARAMETROS_FILTRO_OPENAPI],
         responses=OpenApiTypes.OBJECT,
         filters=False,
     )
@@ -1603,7 +1603,7 @@ class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModel
     def _movement_report_parse_dates(self, request):
         return reportes_mod.parse_fechas(request.query_params)
 
-    @extend_schema(parameters=PARAMETROS_REPORTE_MOVIMIENTOS)
+    @extend_schema(parameters=PARAMETROS_REPORTE_MOVIMIENTOS, filters=False)
     @action(
         detail=False, methods=["get"], url_path="reporte-movimientos-periodo",
         permission_classes=PERMISOS_REPORTES,
@@ -1649,6 +1649,7 @@ class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModel
             *PARAMETROS_REPORTE_MOVIMIENTOS,
         ],
         responses=RESPUESTAS_EXPORTACION,
+        filters=False,
     )
     @action(
         detail=False, methods=["get"], url_path="reporte-movimientos-periodo/exportar",
@@ -1667,6 +1668,7 @@ class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModel
             "piezas y $, y saldo final (cuadra con Existencia si el rango llega a hoy). Paginado."
         ),
         parameters=PARAMETROS_HISTORIAL_SKU,
+        filters=False,
     )
     @action(
         detail=False, methods=["get"], url_path="historial-sku", permission_classes=PERMISOS_REPORTES,
@@ -1686,6 +1688,7 @@ class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModel
         summary="Historial de un SKU en PDF o XLSX",
         parameters=[PARAMETRO_FORMATO_EXPORTACION, *PARAMETROS_HISTORIAL_SKU],
         responses=RESPUESTAS_EXPORTACION,
+        filters=False,
     )
     @action(
         detail=False, methods=["get"], url_path="historial-sku/exportar",
@@ -1739,6 +1742,7 @@ class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModel
             400: OpenApiResponse(description="Validación"),
             404: OpenApiResponse(description="Variante fuera de alcance"),
         },
+        filters=False,
     )
     @action(detail=False, methods=["get"], url_path="auxiliar")
     def auxiliar(self, request):
@@ -1786,6 +1790,7 @@ class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModel
         data = auxiliar_mod.kardex(request.user, variante["id"], almacen_id, inicio_dt, final_dt, alcance, limite)
         return Response({"variante": auxiliar_mod.opcion(variante), "opciones": [], "hay_mas": False, **data})
 
+    @extend_schema(filters=False)
     @action(
         detail=False,
         methods=["get"],

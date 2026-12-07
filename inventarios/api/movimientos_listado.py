@@ -219,16 +219,17 @@ class OrdenamientoMovimientosFilter(OrdenamientoPorColumnasEstricto):
     anotaciones = {"almacen_nombre": ALMACEN_NOMBRE}
 
 
+PARAMETRO_SEARCH_OPENAPI = OpenApiParameter("search", OpenApiTypes.STR, description=(
+    "Contiene, en el folio del documento de origen (también AJ-, DEV-, MOV-<id>), el "
+    "nombre del usuario, las observaciones o el SKU/producto de algún renglón. Varias "
+    "palabras: cada una debe coincidir en algún campo."
+))
 PARAMETROS_LISTADO_OPENAPI = (
     OpenApiParameter("vista", OpenApiTypes.STR, enum=["lista"], description=(
         "`lista`: la fila ligera (sin documentos de origen sueltos ni observaciones). "
         "Otro valor → 400. No depende de `limit`."
     )),
-    OpenApiParameter("search", OpenApiTypes.STR, description=(
-        "Contiene, en el folio del documento de origen (también AJ-, DEV-, MOV-<id>), el "
-        "nombre del usuario, las observaciones o el SKU/producto de algún renglón. Varias "
-        "palabras: cada una debe coincidir en algún campo."
-    )),
+    PARAMETRO_SEARCH_OPENAPI,
     OpenApiParameter("ordering", OpenApiTypes.STR, description=(
         "Campo de orden, `-` para descendente; varios separados por coma: " + ", ".join(CAMPOS_ORDEN)
         + ". Nulos al final y desempate por `id`. Sin él, más reciente primero. Otro campo → 400."
