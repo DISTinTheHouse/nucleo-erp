@@ -666,6 +666,12 @@ class CalidadInspeccion(models.Model):
     anulada_por = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
     )
+    # ENTRADA que esta inspección abonó (lo aprobado); ``null`` si no aprobó nada.
+    # ``revertir/`` saca solo esto, nunca "la última ENTRADA de la recepción", que
+    # puede ser la cancelación de una devolución o la de otra inspección (EC-1040).
+    movimiento_inventario = models.ForeignKey(
+        'inventarios.MovimientoInventario', on_delete=models.PROTECT, null=True, blank=True, related_name='+',
+    )
 
     # La bitácora (``auditoria/bitacora.py``) acota por empresa/sucursal: las de su recepción.
     @property
@@ -775,6 +781,10 @@ class DevolucionProveedor(models.Model):
     fecha_cancelacion = models.DateTimeField(null=True, blank=True)
     cancelado_por = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    # ENTRADA de delta 0 que deja la cancelación (EC-1040); antes solo quedaba en la auditoría.
+    movimiento_cancelacion = models.ForeignKey(
+        'inventarios.MovimientoInventario', on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
     )
     activo = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
