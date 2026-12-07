@@ -29,6 +29,8 @@
   (enviadas − recibidas): en una SM Recibida, lo que no regresó del maquilero.
   Anotadas en la misma consulta.
 - ``POST {id}/cancelar/``.
+- EC-1046: ``?search=`` en el listado y ``resumen/`` (salidas por estatus con los
+  filtros del listado salvo ``estatus``). Sin ``search`` el listado no cambia.
 
 No mueve inventario (la OP ya consumió la materia prima). Siempre la empresa
 activa, superusuario incluido (decisión #361 de producción). Escrituras: solo
@@ -37,7 +39,9 @@ producción, superusuario o admin de empresa.
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import OuterRef, Prefetch, Subquery, Sum
+from django.db.models import OuterRef, Prefetch, Q, Subquery, Sum
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
 from django.utils import timezone
 from rest_framework import mixins, serializers, status
 from rest_framework.permissions import IsAuthenticated
@@ -45,7 +49,8 @@ from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.viewsets import GenericViewSet
-from nucleo.kpis import error_de_parametro
+from nucleo.kpis import error_de_parametro, validar_parametros
+from nucleo.selectores import q_param
 
 from compras.models import Recepcion
 from finanzas.models import FacturaProveedor
@@ -360,12 +365,47 @@ def _recalcular_proveedor_ob(ob_id):
         ob.save(update_fields=["proveedor"])
 
 
+_PARAM_BUSQUEDA_SM = OpenApiParameter("search", OpenApiTypes.STR, description=(
+    "EC-1046: contiene, sin distinguir mayúsculas: folio de la SM, folio de su origen (OP/OB/OR), "
+    "maquilero (`centro_confeccion_nombre`) o folio de su última recepción (`recepcion_folio`). "
+    "Byte nulo → 400."))
+_PARAMS_FILTRO_SM = [
+    OpenApiParameter("origen", OpenApiTypes.STR, description="`OP`, `OB` u `OR`."),
+    OpenApiParameter("op", OpenApiTypes.INT), OpenApiParameter("ob", OpenApiTypes.INT),
+    OpenApiParameter("orden_r", OpenApiTypes.INT), OpenApiParameter("centro_confeccion", OpenApiTypes.INT),
+]
+
+
+def _ultima_recepcion_folio():
+    """Folio de la última recepción no cancelada de la SM (``OuterRef("pk")``): el
+    ``recepcion_folio`` del listado (#1239) y la búsqueda (EC-1046)."""
+    return Subquery(
+        Recepcion.objects.filter(salida_maquila=OuterRef("pk"), activo=True)
+        .exclude(estatus=Recepcion.EstatusRecepcion.CANCELADA)
+        .order_by("-id").values("folio")[:1]
+    )
+
+
+@extend_schema_view(
+    list=extend_schema(parameters=[_PARAM_BUSQUEDA_SM]),
+    resumen=extend_schema(
+        parameters=[*_PARAMS_FILTRO_SM, _PARAM_BUSQUEDA_SM],
+        responses={200: OpenApiTypes.OBJECT},
+        description=(
+            "EC-1046: salidas por `estatus` (todas las opciones del modelo, con su etiqueta) más el "
+            "total, con el alcance y los filtros del listado salvo `estatus`: `{total: {salidas}, "
+            "por_estatus: [{estatus, estatus_display, salidas}]}`. Parámetro no soportado (incluido "
+            "`estatus`) → 400."
+        ),
+    ),
+)
 class SalidaMaquilaViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin,
                            mixins.CreateModelMixin, GenericViewSet):
     serializer_class = SalidaMaquilaSerializer
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
     codigos_lectura = {"list": CODIGOS_PRODUCCION_OP + CODIGOS_PRODUCCION_OB,
-                       "retrieve": CODIGOS_PRODUCCION_OP + CODIGOS_PRODUCCION_OB}
+                       "retrieve": CODIGOS_PRODUCCION_OP + CODIGOS_PRODUCCION_OB,
+                       "resumen": CODIGOS_PRODUCCION_OP + CODIGOS_PRODUCCION_OB}
 
     def get_queryset(self):
         # EC-871: empresa activa + sucursales del usuario (la SM lleva la sucursal
@@ -401,21 +441,38 @@ class SalidaMaquilaViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mixins.
                 raise ValidationError({"origen": ["Opciones: OP, OB, OR."]})
             campo = {"OP": "op", "OB": "ob", "OR": "orden_r"}[origen]
             qs = qs.filter(**{f"{campo}__isnull": False})
-        if p.get("estatus"):
+        # ``resumen/`` desglosa justo por estatus: no lo filtra (y lo rechaza, 400).
+        if p.get("estatus") and self.action != "resumen":
             if p["estatus"] not in SalidaMaquila.Estatus.values:
                 raise ValidationError({"estatus": [f"Opciones: {', '.join(SalidaMaquila.Estatus.values)}."]})
             qs = qs.filter(estatus=p["estatus"])
+        # ``?search=`` solo en el listado y su resumen: en el detalle sacaría la SM y
+        # daría 404 sobre una visible (#1261).
+        if self.action in ("list", "resumen"):
+            texto = q_param(self.request, "search")
+            if texto:
+                qs = qs.alias(recepcion_folio_busqueda=_ultima_recepcion_folio()).filter(
+                    Q(folio__icontains=texto)
+                    | Q(op__folio_op__icontains=texto)
+                    | Q(ob__folio_bordado__icontains=texto)
+                    | Q(orden_r__folio_reflejante__icontains=texto)
+                    | Q(centro_confeccion__nombre__icontains=texto)
+                    | Q(recepcion_folio_busqueda__icontains=texto)
+                )
         return qs
+
+    @action(detail=False, methods=["get"], url_path="resumen")
+    def resumen(self, request):
+        from produccion.api.views import _resumen_por_estatus
+        validar_parametros(request, {"origen", "op", "ob", "orden_r", "centro_confeccion", "search"})
+        return Response(_resumen_por_estatus(
+            self.get_queryset(), "estatus", SalidaMaquila.Estatus.choices, clave="salidas",
+        ))
 
     def list(self, request, *args, **kwargs):
         # El listado no lleva renglones (sin consultas por fila); el folio de la
         # última recepción va en la misma consulta (#1239).
-        ultima = (
-            Recepcion.objects.filter(salida_maquila=OuterRef("pk"), activo=True)
-            .exclude(estatus=Recepcion.EstatusRecepcion.CANCELADA)
-            .order_by("-id").values("folio")[:1]
-        )
-        qs = self.get_queryset().annotate(recepcion_folio=Subquery(ultima))
+        qs = self.get_queryset().annotate(recepcion_folio=_ultima_recepcion_folio())
         contexto = self.get_serializer_context()
         # ``?limit=&offset=`` opcional (EC-1025); sin ``limit``, el arreglo de siempre.
         page = self.paginate_queryset(qs)
