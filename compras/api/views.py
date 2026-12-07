@@ -3661,14 +3661,16 @@ class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
                     "La inspección tiene devoluciones a proveedor aplicadas: cancélalas primero."
                 )})
 
-            entrada = (
-                MovimientoInventario.objects.filter(recepcion=recepcion, tipo_movimiento="ENTRADA")
-                .order_by("-pk").first()
-            )
+            # Solo la ENTRADA que abonó esta inspección (EC-1040). La "última ENTRADA de la
+            # recepción" podía ser la cancelación de una devolución (delta 0, sin ubicación)
+            # o la de una inspección anterior ya revertida. Sin aprobado no hay ENTRADA: lo
+            # rechazado nunca entró, así que la reversa no saca nada ni crea movimiento.
             items, renglones = [], []
             salida = None
-            if entrada is not None:
-                detalles = list(MovimientoInventarioDetalle.objects.filter(movimiento_inventario=entrada).order_by("pk"))
+            if inspeccion.movimiento_inventario_id is not None:
+                detalles = list(MovimientoInventarioDetalle.objects.filter(
+                    movimiento_inventario_id=inspeccion.movimiento_inventario_id,
+                ).order_by("pk"))
                 filas = {}
                 for d in detalles:
                     llave = (d.producto_id, d.producto_variante_id, d.variante_produccion_id, d.ubicacion_destino_id)
