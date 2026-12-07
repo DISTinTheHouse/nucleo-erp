@@ -1,7 +1,6 @@
 from rest_framework import serializers
 from inventarios.models import Almacen, Ubicacion, Existencia, MovimientoInventario, MovimientoInventarioDetalle, AjusteInventario
 from nucleo.models import Sucursal
-from auditoria.models import AuditoriaEvento
 
 class AlmacenSerializer(serializers.ModelSerializer):
     class Meta:
@@ -218,43 +217,6 @@ class AjusteInventarioSerializer(serializers.ModelSerializer):
     class Meta:
         model = AjusteInventario
         fields = '__all__'
-
-
-class AuditoriaMovimientoSerializer(serializers.ModelSerializer):
-    id = serializers.IntegerField(source="id_evento", read_only=True)
-    tipo_movimiento = serializers.CharField(source="accion", read_only=True)
-    fecha = serializers.DateTimeField(source="created_at", read_only=True)
-    fecha_movimiento = serializers.DateTimeField(source="created_at", read_only=True)
-    usuario_nombre = serializers.SerializerMethodField()
-
-    class Meta:
-        model = AuditoriaEvento
-        fields = [
-            "id",
-            "id_evento",
-            "empresa",
-            "usuario",
-            "usuario_nombre",
-            "modulo",
-            "accion",
-            "tipo_movimiento",
-            "tabla",
-            "id_registro",
-            "antes_json",
-            "despues_json",
-            "ip",
-            "user_agent",
-            "fecha",
-            "fecha_movimiento",
-            "created_at",
-        ]
-
-    def get_usuario_nombre(self, obj):
-        usuario = obj.usuario
-        if not usuario:
-            return None
-        nombre = usuario.get_full_name().strip()
-        return nombre or usuario.email
 
 
 class ExistenciaPorAlmacenSerializer(serializers.Serializer):
