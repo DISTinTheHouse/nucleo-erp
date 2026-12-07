@@ -1024,3 +1024,106 @@ class EsMesaControlTests(_DosEmpresasMixin, TestCase):
                 self.assertIn("es_mesa_control", response.data)
                 self.assertIs(self._bandera(user), antes)
                 self._assert_acciones_coinciden(user, antes)
+
+
+class BorrarUsuarioConHistorialTests(_DosEmpresasMixin, TestCase):
+    """EC-1040: las FK ``usuario`` en CASCADE de ``Recepcion`` y ``MovimientoInventario``
+    alcanzan la ENTRADA de una inspección de calidad, protegida por
+    ``CalidadInspeccion.movimiento_inventario``. Borrar al usuario que registró una
+    recepción inspeccionada se rechaza (400 en la API, aviso en el Web Core) sin
+    tocar nada; un usuario sin ese historial se borra como antes."""
+
+    URL = "/api/v1/usuarios/"
+
+    @classmethod
+    def setUpTestData(cls):
+        from hr.models import Empleado, Puesto
+        from inventarios.models import Almacen
+
+        cls._crear_empresas()
+        cls.admin = Usuario.objects.create(
+            username="admin", email="admin@acme.test", empresa=cls.empresa,
+            sucursal_default=cls.sucursal, is_admin_empresa=True,
+        )
+        cls.root = Usuario.objects.create(
+            username="root", email="root@acme.test", empresa=cls.empresa,
+            sucursal_default=cls.sucursal, is_superuser=True, is_staff=True,
+        )
+        cls.almacen = Almacen.objects.create(empresa=cls.empresa, sucursal=cls.sucursal, codigo="ALM", nombre="Almacén")
+        cls.inspector = Empleado.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, departamento=cls.departamento,
+            puesto=Puesto.objects.create(empresa=cls.empresa, nombre="Inspector"),
+            numero_empleado="EMP-1040", nombre="Ana", apellido_paterno="Lopez", fecha_ingreso="2026-01-01",
+        )
+
+    def setUp(self):
+        from compras.models import CalidadInspeccion, Recepcion
+        from django.utils import timezone
+        from inventarios.models import MovimientoInventario
+
+        self.con_historial = Usuario.objects.create(
+            username="almacenista", email="almacenista@acme.test", empresa=self.empresa,
+            sucursal_default=self.sucursal,
+        )
+        self.sin_historial = Usuario.objects.create(
+            username="temporal", email="temporal@acme.test", empresa=self.empresa, sucursal_default=self.sucursal,
+        )
+        self.recepcion = Recepcion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, almacen=self.almacen, usuario=self.con_historial,
+            folio="RC-1040", fecha_recepcion=timezone.now(), estatus=Recepcion.EstatusRecepcion.CERRADA,
+        )
+        self.movimiento = MovimientoInventario.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, usuario=self.con_historial,
+            tipo_movimiento="ENTRADA", recepcion=self.recepcion,
+        )
+        self.inspeccion = CalidadInspeccion.objects.create(
+            recepcion=self.recepcion, inspector=self.inspector, fecha=timezone.localdate(), estado="aprobada",
+            movimiento_inventario=self.movimiento,
+        )
+
+    def _intacto(self):
+        from compras.models import CalidadInspeccion, Recepcion
+        from inventarios.models import MovimientoInventario
+
+        self.assertTrue(Usuario.objects.filter(pk=self.con_historial.pk).exists())
+        self.assertTrue(Recepcion.objects.filter(pk=self.recepcion.pk).exists())
+        self.assertTrue(MovimientoInventario.objects.filter(pk=self.movimiento.pk).exists())
+        self.assertTrue(CalidadInspeccion.objects.filter(
+            pk=self.inspeccion.pk, movimiento_inventario=self.movimiento).exists())
+
+    def test_api_rechaza_con_400_y_no_borra_nada(self):
+        from usuarios.api.api_views import MENSAJE_USUARIO_CON_HISTORIAL
+
+        for quien in (self.admin, self.root):
+            with self.subTest(quien=quien.username):
+                client = APIClient()
+                client.force_authenticate(user=quien)
+                resp = client.delete(f"{self.URL}{self.con_historial.pk}/")
+                self.assertEqual(resp.status_code, 400, resp.content[:300])
+                self.assertEqual(resp.json(), {"usuario": MENSAJE_USUARIO_CON_HISTORIAL})
+                self._intacto()
+
+    def test_api_borra_al_usuario_sin_historial(self):
+        client = APIClient()
+        client.force_authenticate(user=self.admin)
+        resp = client.delete(f"{self.URL}{self.sin_historial.pk}/")
+        self.assertEqual(resp.status_code, 204, resp.content[:300])
+        self.assertFalse(Usuario.objects.filter(pk=self.sin_historial.pk).exists())
+
+    def test_web_core_avisa_y_no_borra_nada(self):
+        from django.contrib.messages import get_messages
+        from django.test import Client
+        from django.urls import reverse
+
+        from usuarios.api.api_views import MENSAJE_USUARIO_CON_HISTORIAL
+
+        web = Client()
+        web.force_login(self.root)
+        resp = web.post(reverse("usuarios:usuario_delete", kwargs={"pk": self.con_historial.pk}))
+        self.assertRedirects(resp, reverse("usuarios:usuario_list"), fetch_redirect_response=False)
+        self.assertEqual([str(m) for m in get_messages(resp.wsgi_request)], [MENSAJE_USUARIO_CON_HISTORIAL])
+        self._intacto()
+
+        resp = web.post(reverse("usuarios:usuario_delete", kwargs={"pk": self.sin_historial.pk}))
+        self.assertRedirects(resp, reverse("usuarios:usuario_list"), fetch_redirect_response=False)
+        self.assertFalse(Usuario.objects.filter(pk=self.sin_historial.pk).exists())
