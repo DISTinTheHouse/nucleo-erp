@@ -3,7 +3,8 @@ from rest_framework.response import Response
 from rest_framework.authtoken.models import Token
 from rest_framework import permissions, viewsets, status
 from rest_framework.permissions import AllowAny
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import PermissionDenied, ValidationError
+from django.db.models import ProtectedError
 from django.contrib.auth import authenticate
 from rest_framework.decorators import action
 from nucleo.permisos import permisos_de_la_peticion, permisos_efectivos
@@ -12,6 +13,12 @@ from ..models import Usuario
 from .serializers import UsuarioSerializer
 
 # Custom Permission
+MENSAJE_USUARIO_CON_HISTORIAL = (
+    "No se puede eliminar al usuario porque tiene historial de inventario o de recepciones. "
+    "Desactívalo en su lugar."
+)
+
+
 class IsSuperUserOrReadOnly(permissions.BasePermission):
     """
     Permite acceso total a superusuarios.
@@ -233,5 +240,11 @@ class UsuarioViewSet(viewsets.ModelViewSet):
                  raise PermissionDenied("No puedes eliminar a un superusuario.")
             if instance.empresa != user.empresa:
                  raise PermissionDenied("No puedes eliminar usuarios de otra empresa.")
-        
-        super().perform_destroy(instance)
+
+        # Sus FK ``usuario`` en CASCADE alcanzan recepciones y movimientos de
+        # inventario; la ENTRADA de una inspección de calidad está protegida
+        # (EC-1040). ``collect`` falla antes de borrar nada: no queda nada a medias.
+        try:
+            super().perform_destroy(instance)
+        except ProtectedError:
+            raise ValidationError({"usuario": MENSAJE_USUARIO_CON_HISTORIAL})

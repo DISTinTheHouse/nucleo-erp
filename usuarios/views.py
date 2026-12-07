@@ -7,7 +7,7 @@ from django.contrib.auth.views import LoginView
 from django.contrib.auth import login as auth_login
 from django.contrib.messages.views import SuccessMessageMixin
 from django.contrib import messages
-from django.db.models import Q
+from django.db.models import ProtectedError, Q
 from django.utils import timezone
 from django.conf import settings
 from django.core.mail import EmailMultiAlternatives
@@ -79,6 +79,17 @@ class UsuarioDeleteView(AuditLogMixin, LoginRequiredMixin, SuperuserRequiredMixi
     template_name = 'usuarios/usuario_confirm_delete.html'
     success_url = reverse_lazy('usuarios:usuario_list')
     success_message = "El usuario %(username)s fue eliminado correctamente."
+
+    def form_valid(self, form):
+        # EC-1040: con historial de inventario o recepciones el borrado está
+        # protegido; se rechaza antes de borrar nada y se avisa en el listado.
+        try:
+            return super().form_valid(form)
+        except ProtectedError:
+            from .api.api_views import MENSAJE_USUARIO_CON_HISTORIAL
+
+            messages.error(self.request, MENSAJE_USUARIO_CON_HISTORIAL)
+            return redirect(self.success_url)
 
 class UsuarioPermisosView(LoginRequiredMixin, SuperuserRequiredMixin, View):
     template_name = 'usuarios/usuario_permisos.html'
