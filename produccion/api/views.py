@@ -16,11 +16,11 @@ from rest_framework.response import Response
 from rest_framework.exceptions import MethodNotAllowed, PermissionDenied, ValidationError
 from rest_framework.pagination import PageNumberPagination
 
-from ventas.models import CotizacionDetalle, Pedido, PedidoDetalle, PedidoDetalleTalla
+from ventas.models import CotizacionDetalle, Pedido, PedidoDetalleTalla
 from ventas.services.sku_produccion_service import detalles_de_muestra, nombre_es_muestra, variantes_produccion_activas
 from usuarios.models import Usuario
 from nucleo.models import Sucursal
-from nucleo.scope import sucursales_permitidas_q, visibles_en_empresa_activa
+from nucleo.scope import sucursales_permitidas_q
 from seguridad.role_identity import (
     CLAVE_DEPARTAMENTO_PRODUCCION,
     usuario_tiene_clave_departamento,
@@ -1542,6 +1542,15 @@ def _params_listado_orden_servicio(campo_estatus, con_estatus=True, ligero=False
     return params
 
 
+# "En blanco" como ``value.trim() === ""`` del frontend (EC-1046): los espacios que
+# quita ``String.prototype.trim`` (WhiteSpace + LineTerminator de ECMAScript). El
+# ``\s`` de PostgreSQL no coincide: no incluye U+FEFF y sí incluye U+0085.
+_ESPACIOS_JS = "".join(map(chr, (
+    0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF,
+))) + chr(0x2000) + "-" + chr(0x200A)
+_REGEX_EN_BLANCO_JS = f"^[{_ESPACIOS_JS}]*$"
+
+
 class _ListadoOrdenServicioMixin:
     """Listado de OB/OR/OCM en modo servidor (EC-1046): filtros, búsqueda, fila
     ligera (``?ligero=true``) y ``resumen/`` por estatus.
@@ -1567,10 +1576,9 @@ class _ListadoOrdenServicioMixin:
 
     def _anotaciones_ligeras(self):
         """Lo que reemplaza a ``detalles`` en la fila ligera, por subconsulta."""
-        from django.db.models import IntegerField as _Int
         return {
             "cantidad_programada_orden": _suma_renglones(self.modelo_detalle, self.fk_detalle),
-            "num_partidas": _suma_renglones(self.modelo_detalle, self.fk_detalle, "pk", Count, _Int()),
+            "num_partidas": _suma_renglones(self.modelo_detalle, self.fk_detalle, "pk", Count, IntegerField()),
         }
 
     def _filtrar_listado(self, queryset, con_estatus=True):
@@ -1593,7 +1601,7 @@ class _ListadoOrdenServicioMixin:
             queryset = queryset.filter(fecha_inicio__date__lte=hasta)
         con_obs = booleano_param(request, "con_observaciones", None)
         if con_obs is not None:
-            vacias = Q(observaciones__isnull=True) | Q(observaciones__regex=r"^\s*$")
+            vacias = Q(observaciones__isnull=True) | Q(observaciones__regex=_REGEX_EN_BLANCO_JS)
             queryset = queryset.exclude(vacias) if con_obs else queryset.filter(vacias)
         texto = q_param(request, "search")
         if texto:
@@ -1629,11 +1637,10 @@ class _ListadoOrdenServicioMixin:
         distintos); parámetro no soportado (incluido el de estatus) → 400."""
         validar_parametros(request, self.PARAMETROS_RESUMEN)
         queryset = self._filtrar_listado(self.get_queryset(), con_estatus=False)
-        from django.db.models import IntegerField as _Int
         return Response(_resumen_por_estatus(
             queryset, self.campo_estatus, self._estatus_choices(),
             piezas=_suma_renglones(self.modelo_detalle, self.fk_detalle),
-            partidas=_suma_renglones(self.modelo_detalle, self.fk_detalle, "pk", Count, _Int()),
+            partidas=_suma_renglones(self.modelo_detalle, self.fk_detalle, "pk", Count, IntegerField()),
             distintos={"pedidos": "pedido_id"},
         ))
 
@@ -1744,10 +1751,9 @@ class OrdenBordadoViewSet(_ListadoOrdenServicioMixin, ListadoPaginableMixin, _Es
         if self.action == "list":
             qs = self._filtrar_listado(qs)
             if ligero:
-                from django.db.models import IntegerField as _Int
                 qs = qs.annotate(
                     **self._anotaciones_ligeras(),
-                    puntadas_presupuesto_orden=_suma_renglones(OrdenBordadoDetalle, "ob", "puntadas", salida=_Int()),
+                    puntadas_presupuesto_orden=_suma_renglones(OrdenBordadoDetalle, "ob", "puntadas", salida=IntegerField()),
                     puntadas_presupuesto_total_orden=_suma_renglones(
                         OrdenBordadoDetalle, "ob", F("puntadas") * F("cantidad"),
                     ),
@@ -3256,7 +3262,7 @@ def _avance_por_talla_especial(pedido, tallas):
     - ``null`` si la talla no lleva ese servicio.
     """
     from collections import defaultdict
-    from django.db.models import CharField, FloatField
+    from django.db.models import CharField
     from wms.services.picking_pipeline.pendientes import historical_maps
 
     _, surtido_map = historical_maps(pedido)
@@ -3426,6 +3432,42 @@ def _q_pedido_especial_atrasado(ahora):
 _Q_PEDIDO_ESPECIAL_COMPLETO = Q(tallas_total__gt=0, tallas_con_sku__gte=F("tallas_total"))
 
 
+# Claves del "Siguiente paso" de Fabricación especial (``getSiguientePaso`` de
+# ``SpecialOrderPriorityCells.tsx``, ``PASO``): ``?siguiente_paso=`` las recibe.
+PASOS_PEDIDO_ESPECIAL = ("sku", "validar", "material", "op", "produccion", "terminado")
+
+
+def _siguiente_paso_pedido_especial():
+    """``getSiguientePaso`` del frontend como expresión (EC-1046), sobre
+    ``tallas_total``/``tallas_con_sku`` (``_contadores_tallas_especiales``):
+
+    1. tallas con cantidad sin SKU de producción → ``sku``;
+    2. sin OP activa ligada (``ops_json`` vacío), según el estatus de la
+       pre-orden vigente (la más reciente no cancelada, ``pre_orden_json``):
+       ``pendiente_validar`` → ``validar``; ``faltan_materiales``/``en_compra``
+       → ``material``; cualquier otro o sin pre-orden → ``op``;
+    3. todas sus OP activas Completadas o Canceladas → ``terminado``; si no,
+       ``produccion``."""
+    from django.db.models import Case, CharField, When
+    E = PreOrdenProduccion.Estatus
+    estatus_pre = Subquery(
+        PreOrdenProduccion.objects.filter(pedido_id=OuterRef("pk")).exclude(estatus=E.CANCELADA)
+        .order_by("-id").values("estatus")[:1]
+    )
+    ops = OrdenProduccionPedido.objects.filter(pedido_id=OuterRef("pk"), op__activo=True)
+    cerrados = [OrdenProduccion.EstatusOrdenProduccion.COMPLETADO, OrdenProduccion.EstatusOrdenProduccion.CANCELADO]
+    return Case(
+        When(Q(tallas_total__gt=0) & Q(tallas_con_sku__lt=F("tallas_total")), then=Value("sku")),
+        When(~Exists(ops), then=Case(
+            When(Q(paso_estatus_pre=E.PENDIENTE_VALIDAR), then=Value("validar")),
+            When(Q(paso_estatus_pre__in=[E.FALTAN_MATERIALES, E.EN_COMPRA]), then=Value("material")),
+            default=Value("op"), output_field=CharField(),
+        )),
+        When(~Exists(ops.exclude(op__estatus_op__in=cerrados)), then=Value("terminado")),
+        default=Value("produccion"), output_field=CharField(),
+    ), estatus_pre
+
+
 def _filtrar_pedidos_especiales(request, qs, ahora, con_completo=True):
     """Filtros opcionales del listado de pedidos especiales y de su ``resumen/``
     (EC-1046), los de la tabla del frontend. Inválido → 400 ``{param: [mensaje]}``.
@@ -3435,6 +3477,7 @@ def _filtrar_pedidos_especiales(request, qs, ahora, con_completo=True):
     - ``fecha_confirmacion_mes``: ``AAAA-MM``, mes en hora local (México).
     - ``atrasado``: ``true``/``false`` (la alerta de 24 h).
     - ``completo``: ``true``/``false`` (las pestañas; no en ``resumen/``).
+    - ``siguiente_paso``: una o varias claves de ``PASOS_PEDIDO_ESPECIAL``.
     - ``search``: contiene, en el folio (o ``Pedido #id`` sin folio), el cliente,
       los folios de sus OB/OR/OCM activas y los de sus OP activas.
     """
@@ -3462,8 +3505,11 @@ def _filtrar_pedidos_especiales(request, qs, ahora, con_completo=True):
             raise error_de_parametro("fecha_confirmacion_mes", "Mes inválido; formato AAAA-MM.")
         anio, num = int(mes[:4]), int(mes[5:])
         zona = timezone.get_current_timezone()
-        inicio = timezone.make_aware(_dt(anio, num, 1), zona)
-        fin = timezone.make_aware(_dt(anio + (num == 12), num % 12 + 1, 1), zona)
+        try:
+            inicio = timezone.make_aware(_dt(anio, num, 1), zona)
+            fin = timezone.make_aware(_dt(anio + (num == 12), num % 12 + 1, 1), zona)
+        except (ValueError, OverflowError):  # año 0000, o el mes siguiente a 9999-12
+            raise error_de_parametro("fecha_confirmacion_mes", "Mes inválido; formato AAAA-MM.")
         qs = qs.filter(fecha_confirmacion__gte=inicio, fecha_confirmacion__lt=fin)
     atrasado = booleano_param(request, "atrasado", None)
     if atrasado is not None:
@@ -3473,6 +3519,14 @@ def _filtrar_pedidos_especiales(request, qs, ahora, con_completo=True):
         completo = booleano_param(request, "completo", None)
         if completo is not None:
             qs = qs.filter(_Q_PEDIDO_ESPECIAL_COMPLETO) if completo else qs.exclude(_Q_PEDIDO_ESPECIAL_COMPLETO)
+    pasos = (params.get("siguiente_paso") or "").strip()
+    if pasos:
+        lista = [p.strip() for p in pasos.split(",") if p.strip()]
+        if not lista or any(p not in PASOS_PEDIDO_ESPECIAL for p in lista):
+            raise error_de_parametro(
+                "siguiente_paso", f"Paso inexistente. Opciones: {', '.join(PASOS_PEDIDO_ESPECIAL)}.")
+        paso, estatus_pre = _siguiente_paso_pedido_especial()
+        qs = qs.alias(paso_estatus_pre=estatus_pre).alias(siguiente_paso_calc=paso).filter(siguiente_paso_calc__in=lista)
     texto = q_param(request, "search")
     if texto:
         def folio_de(modelo, campo):
@@ -3490,6 +3544,10 @@ def _filtrar_pedidos_especiales(request, qs, ahora, con_completo=True):
 
 
 _PARAMS_PEDIDOS_ESPECIALES = [
+    OpenApiParameter("siguiente_paso", OpenApiTypes.STR, description=(
+        "EC-1046: el \"Siguiente paso\" de la tabla, una o varias claves (`sku,op`): `sku` (Generar SKU), "
+        "`validar` (Validar existencias), `material` (Esperando material), `op` (Crear OP), `produccion` "
+        "(En producción), `terminado` (OP cerradas). Inexistente → 400.")),
     OpenApiParameter("cliente_nombre", OpenApiTypes.STR, description="EC-1046: igual exacto; se repite para varios."),
     OpenApiParameter("clasificacion", OpenApiTypes.STR, description="EC-1046: una o varias (`A,B`). Inexistente → 400."),
     OpenApiParameter("fecha_confirmacion_mes", OpenApiTypes.STR, description=(
@@ -3543,7 +3601,9 @@ class PedidoEspecialViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mixins
 
     @action(detail=False, methods=["get"], url_path="resumen")
     def resumen(self, request):
-        validar_parametros(request, {"cliente_nombre", "clasificacion", "fecha_confirmacion_mes", "atrasado", "search"})
+        validar_parametros(request, {
+            "cliente_nombre", "clasificacion", "fecha_confirmacion_mes", "atrasado", "siguiente_paso", "search",
+        })
         from django.db.models import BooleanField, Case, When
 
         def bandera(condicion):
@@ -3911,29 +3971,6 @@ class PedidoEspecialViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mixins
         return Response(VarianteProduccionSerializer(variantes, many=True).data, status=status.HTTP_201_CREATED)
 
 
-def _pre_ordenes_visibles(user):
-    """Pre-órdenes de la empresa activa y, para quien no es superusuario ni admin de
-    empresa, de sus sucursales (EC-1046): el mismo predicado que la OP
-    (``visibles_en_empresa_activa``)."""
-    return visibles_en_empresa_activa(PreOrdenProduccion.objects.all(), user)
-
-
-def _sucursal_de_resurtido(user, empresa, valor):
-    """Sucursal del alta de resurtido y de ``disponibilidad/``: de la empresa y, para
-    quien no es superusuario ni admin de empresa, una de sus ``sucursales_permitidas()``
-    (EC-1046, mismo criterio que ``OrdenProduccionViewSet._resolver_sucursal_op``). Lo
-    demás → ``None``, que la vista responde como "Sucursal no válida." sin revelar si
-    la sucursal existe."""
-    if not str(valor or "").isdigit():
-        return None
-    sucursal = Sucursal.objects.filter(pk=valor, empresa=empresa).first()
-    if sucursal is None:
-        return None
-    if not (user.is_superuser or user.is_admin_empresa) and sucursal.pk not in user.sucursales_permitidas():
-        return None
-    return sucursal
-
-
 def _compromiso_pre_orden():
     """``pre_orden_service.compromiso`` como expresión (EC-1046): la
     ``fecha_compromiso`` capturada o, si no hay, la del pedido
@@ -4016,10 +4053,11 @@ def _filtrar_busqueda_pre_ordenes(request, qs):
 class PreOrdenProduccionViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet):
     """Pre-órdenes de producción de Fabricación especial (``pre_orden_service``).
 
-    Alcance (EC-1046): el de la OP, ``visibles_en_empresa_activa``: ``user.empresa``
-    (superusuario incluido) y, para quien no es superusuario ni admin de empresa,
-    solo sus ``sucursales_permitidas()``. Antes solo se acotaba por empresa.
-    Lectura con ``C-PRODUCCION-OP``, el código de su ruta en el frontend.
+    Alcance: ``user.empresa`` (superusuario incluido), sin acotar por sucursal:
+    acotarla es una decisión de negocio aparte (EC-1046), y los pedidos especiales,
+    su ``pre_orden`` y los avisos de ``pre_orden_service`` tampoco lo hacen.
+    Lectura con ``C-PRODUCCION-OP``, el código de su ruta en el frontend (EC-1046),
+    también en ``disponibilidad/``, que es una lectura aunque vaya por POST.
     Filtros del listado: ``?pedido=``, ``?estatus=``. El detalle recalcula el
     estatus con la existencia de hoy (no se aparta material).
     """
@@ -4027,7 +4065,9 @@ class PreOrdenProduccionViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mi
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
     # EC-1046: el código de la ruta ``/manufacturing/pre-orders`` (crear OP), en
     # todas las lecturas; antes bastaba con estar autenticado.
-    codigos_lectura = _lectura(CODIGOS_PRODUCCION_ALTA_OP, "resumen", "historial", "catalogo_resurtido", "resumen_estatus")
+    codigos_lectura = _lectura(
+        CODIGOS_PRODUCCION_ALTA_OP, "resumen", "historial", "catalogo_resurtido", "resumen_estatus", "disponibilidad",
+    )
 
     def get_serializer_class(self):
         from produccion.api.serializers import PreOrdenProduccionDetailSerializer, PreOrdenProduccionListSerializer
@@ -4042,7 +4082,7 @@ class PreOrdenProduccionViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mi
         if self.action == "resumen_estatus":
             # EC-1046: conteos por estatus y urgentes, con los filtros del listado
             # salvo ``estatus``; solo lo que piden la agrupación y el semáforo.
-            qs = _pre_ordenes_visibles(self.request.user)
+            qs = PreOrdenProduccion.objects.filter(empresa=empresa)
             if origen:
                 qs = qs.filter(origen__in=[o for o in origen.split(",") if o])
             pedido = entero_param(self.request, "pedido")
@@ -4055,7 +4095,7 @@ class PreOrdenProduccionViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mi
             # consulta, sin las anotaciones, los JOIN y los 4 prefetch del
             # detalle, que aquí no se usaban (EC-1025).
             qs = (
-                _pre_ordenes_visibles(self.request.user)
+                PreOrdenProduccion.objects.filter(empresa=empresa)
                 .select_related("pedido")
                 .only("id", "estatus", "materiales_faltantes", "fecha_compromiso", "pedido",
                       "pedido__clasificacion", "pedido__fecha_clasificacion",
@@ -4074,7 +4114,7 @@ class PreOrdenProduccionViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mi
             .values("pre_orden_id").annotate(n=Count("pk")).values("n")[:1]
         )
         qs = (
-            _pre_ordenes_visibles(self.request.user).select_related("pedido", "op", "usuario_confirma", "producto", "sucursal")
+            PreOrdenProduccion.objects.filter(empresa=empresa).select_related("pedido", "op", "usuario_confirma", "producto", "sucursal")
             .annotate(
                 piezas_total=Coalesce(Subquery(piezas, output_field=DecimalField(max_digits=14, decimal_places=2)), Value(Decimal("0"))),
                 tallas_total=Coalesce(Subquery(tallas, output_field=IntegerField()), Value(0)),
@@ -4424,6 +4464,7 @@ class PreOrdenProduccionViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mi
         Cada SKU se clasifica: con BOM → fabricado; sin BOM y de compra → compra;
         si no, error en su renglón. Nace en Pendiente de aceptar. Requiere ``C-PRODUCCION-OP``."""
         from datetime import date
+        from nucleo.models import Sucursal
         from catalogo.models import ProductoVariante
         from produccion.services.pre_orden_service import clasificar_variantes, crear_resurtido, es_comprable
         user = request.user
@@ -4436,7 +4477,7 @@ class PreOrdenProduccionViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mi
         if d.get("origen", "resurtido") != "resurtido":
             raise ValidationError({"origen": "El alta manual solo es para resurtido; las de pedido nacen solas con el BOM."})
         errores = {}
-        sucursal = _sucursal_de_resurtido(user, empresa, d.get("sucursal"))
+        sucursal = Sucursal.objects.filter(pk=d.get("sucursal"), empresa=empresa).first() if str(d.get("sucursal") or "").isdigit() else None
         if sucursal is None:
             errores["sucursal"] = "Sucursal no válida."
         fecha = None
@@ -4528,12 +4569,13 @@ class PreOrdenProduccionViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mi
         """``{sucursal, variantes: [ids]}`` → una fila por variante con existencia,
         por_fabricar, por_comprar, comprometido y disponible. 5 consultas."""
         from catalogo.models import ProductoVariante
+        from nucleo.models import Sucursal
         from produccion.services.pre_orden_service import disponibilidad
         empresa = getattr(request.user, "empresa", None)
         if empresa is None:
             return Response([])
         suc = request.data.get("sucursal")
-        if _sucursal_de_resurtido(request.user, empresa, suc) is None:
+        if not str(suc or "").isdigit() or not Sucursal.objects.filter(pk=suc, empresa=empresa).exists():
             raise ValidationError({"sucursal": "Sucursal no válida."})
         try:
             ids = [int(x) for x in (request.data.get("variantes") or [])]
