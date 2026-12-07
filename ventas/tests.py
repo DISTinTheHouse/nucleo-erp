@@ -2136,10 +2136,204 @@ class CotizacionOnboardingCodProscaiTests(TestCase):
         )
 
 
+class CotizacionOnboardingTopeProductosTests(TestCase):
+    """GET onboarding (EC-1044): tope OPCIONAL de productos con ``productos_truncado``,
+    ``limit`` como alias que ya no topa clientes, ``producto_ids`` para resolver lo ya
+    elegido, ``solo=productos`` y ``codigo``/``activo`` en cada producto. Sin
+    parámetros la respuesta sigue trayendo todo, como la usa el front hoy."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="acme", razon_social="acme SA")
+        cls.otra = Empresa.objects.create(codigo="otra", razon_social="otra SA")
+        cls.admin = Usuario.objects.create(
+            username="admin@acme.test", email="admin@acme.test", empresa=cls.empresa, is_admin_empresa=True,
+        )
+        cls.clientes = [Cliente.objects.create(empresa=cls.empresa, nombre=f"Cliente {i}") for i in range(3)]
+        cls.talla = Talla.objects.create(nombre="CH")
+        cls.color = Color.objects.create(nombre="Arena", codigo="204", codigo_hex="#ccc")
+        # Sin dígitos en los textos buscables: ``producto_q`` numérico no debe
+        # coincidir por casualidad con un pk o un precio.
+        cls.bata = cls._producto("BATA", precio=Decimal("439"))
+        cls.abrigo_b = cls._producto("ABRIGO")
+        cls.abrigo_a = cls._producto("ABRIGO")  # homónimo: desempata por ``id``
+        cls.camisa = cls._producto("CAMISA", codigo="CMA", cod_proscai="PRX-Q")
+        cls.inactivo = cls._producto("ZAPATO", activo=False)
+        cls.sin_variantes = cls._producto("GORRA", variante_activa=False)
+        cls.ajeno = cls._producto("ABRIGO", empresa=cls.otra)
+        cls.orden_completo = [cls.abrigo_b.pk, cls.abrigo_a.pk, cls.bata.pk, cls.camisa.pk]
+
+    @classmethod
+    def _producto(cls, nombre, *, empresa=None, precio=Decimal("100"), codigo=None, cod_proscai="",
+                  activo=True, variante_activa=True):
+        empresa = empresa or cls.empresa
+        producto = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=empresa, nombre=nombre, precio_base=precio,
+            codigo=codigo, cod_proscai=cod_proscai, activo=activo,
+        )
+        ProductoVariante.objects.create(
+            producto=producto, empresa=empresa, color=cls.color, talla=cls.talla,
+            sku=f"SKU-{producto.pk}", precio_base=precio, activo=variante_activa,
+        )
+        return producto
+
+    def _get(self, url=COTIZACION_ONBOARDING_URL, **params):
+        client = APIClient()
+        client.force_authenticate(user=self.admin)
+        return client.get(url, params)
+
+    def _busqueda(self, **params):
+        resp = self._get(**params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()["busqueda"]
+
+    def _ids(self, busqueda):
+        return [p["id"] for p in busqueda["productos"]]
+
+    def test_sin_parametros_regresa_todo_como_antes(self):
+        datos = self._get().json()
+        self.assertEqual(set(datos), {"vendedor", "catalogos", "busqueda"})
+        busqueda = datos["busqueda"]
+        self.assertEqual(
+            set(busqueda), {"clientes", "productos", "productos_truncado", "direcciones_envio"},
+        )
+        # Sólo activos con variante activa, de la empresa, por nombre y luego id.
+        self.assertEqual(self._ids(busqueda), self.orden_completo)
+        self.assertIs(busqueda["productos_truncado"], False)
+        self.assertEqual(sorted(c["id"] for c in busqueda["clientes"]), sorted(c.pk for c in self.clientes))
+
+    def test_cada_producto_trae_codigo_y_activo(self):
+        producto = next(p for p in self._busqueda()["productos"] if p["id"] == self.camisa.pk)
+        self.assertEqual(
+            set(producto),
+            {"id", "codigo", "cod_proscai", "nombre", "descripcion", "precio_base", "activo",
+             "categoria_producto", "variantes"},
+        )
+        self.assertEqual((producto["codigo"], producto["activo"]), ("CMA", True))
+        self.assertEqual([v["sku"] for v in producto["variantes"]], [f"SKU-{self.camisa.pk}"])
+
+    def test_producto_limit_topa_y_avisa(self):
+        recortada = self._busqueda(producto_limit=2)
+        self.assertEqual(self._ids(recortada), self.orden_completo[:2])
+        self.assertIs(recortada["productos_truncado"], True)
+        # Justo el tope: no quedó nada fuera.
+        exacta = self._busqueda(producto_limit=4)
+        self.assertEqual(self._ids(exacta), self.orden_completo)
+        self.assertIs(exacta["productos_truncado"], False)
+
+    def test_limit_es_alias_y_no_topa_clientes(self):
+        busqueda = self._busqueda(limit=1)
+        self.assertEqual(self._ids(busqueda), self.orden_completo[:1])
+        self.assertIs(busqueda["productos_truncado"], True)
+        self.assertEqual(len(busqueda["clientes"]), 3)
+        # ``producto_limit`` manda sobre ``limit``.
+        self.assertEqual(self._ids(self._busqueda(limit=1, producto_limit=3)), self.orden_completo[:3])
+
+    def test_all_cero_y_menos_uno_regresan_todo(self):
+        for valor in ("all", "ALL", "0", "-1"):
+            for nombre in ("producto_limit", "limit"):
+                with self.subTest(**{nombre: valor}):
+                    busqueda = self._busqueda(**{nombre: valor})
+                    self.assertEqual(self._ids(busqueda), self.orden_completo)
+                    self.assertIs(busqueda["productos_truncado"], False)
+
+    def test_producto_q_busca_por_codigo_y_cod_proscai(self):
+        self.assertEqual(self._ids(self._busqueda(producto_q="cma")), [self.camisa.pk])
+        self.assertEqual(self._ids(self._busqueda(producto_q="prx-q")), [self.camisa.pk])
+        self.assertEqual(self._ids(self._busqueda(producto_q="abrigo")), [self.abrigo_b.pk, self.abrigo_a.pk])
+
+    def test_producto_q_ya_no_coincide_por_pk_ni_precio(self):
+        self.assertEqual(self._ids(self._busqueda(producto_q=str(self.bata.pk))), [])
+        self.assertEqual(self._ids(self._busqueda(producto_q="439")), [])
+
+    def test_producto_ids_incluye_inactivos_y_sin_variantes_sin_q_ni_tope(self):
+        ids = [self.inactivo.pk, self.sin_variantes.pk, self.bata.pk, self.ajeno.pk]
+        busqueda = self._busqueda(
+            producto_ids=",".join(map(str, ids)), producto_q="nada", producto_limit=1,
+        )
+        productos = {p["id"]: p for p in busqueda["productos"]}
+        # El de otra empresa no viene: igual que un id inexistente. Orden por nombre.
+        self.assertEqual(list(productos), [self.bata.pk, self.sin_variantes.pk, self.inactivo.pk])
+        self.assertIs(busqueda["productos_truncado"], False)
+        self.assertIs(productos[self.inactivo.pk]["activo"], False)
+        self.assertEqual(len(productos[self.inactivo.pk]["variantes"]), 1)
+        self.assertIs(productos[self.sin_variantes.pk]["activo"], True)
+        self.assertEqual(productos[self.sin_variantes.pk]["variantes"], [])
+
+    def test_producto_ids_de_otra_empresa_no_regresa_nada(self):
+        self.assertEqual(self._ids(self._busqueda(producto_ids=str(self.ajeno.pk))), [])
+
+    def test_producto_ids_invalido_responde_400(self):
+        for valor in ("1,x", "1,,2", "-3", ",".join(["1"] * 501)):
+            with self.subTest(producto_ids=valor[:20]):
+                resp = self._get(producto_ids=valor)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(set(resp.json()), {"producto_ids"})
+        # Vacío cuenta como ausente.
+        self.assertEqual(self._ids(self._busqueda(producto_ids="")), self.orden_completo)
+
+    def test_solo_productos(self):
+        resp = self._get(solo="productos", producto_q="abrigo", producto_limit=1)
+        self.assertEqual(set(resp.json()), {"busqueda"})
+        self.assertEqual(set(resp.json()["busqueda"]), {"productos", "productos_truncado"})
+        self.assertIs(resp.json()["busqueda"]["productos_truncado"], True)
+        self.assertEqual(self._ids(resp.json()["busqueda"]), [self.abrigo_b.pk])
+
+        por_ids = self._get(solo="productos", producto_ids=f"{self.inactivo.pk},{self.camisa.pk}").json()
+        self.assertEqual(set(por_ids), {"busqueda"})
+        self.assertEqual(set(por_ids["busqueda"]), {"productos", "productos_truncado"})
+        self.assertEqual(self._ids(por_ids["busqueda"]), [self.camisa.pk, self.inactivo.pk])
+
+        # Otro valor de ``solo`` se ignora: respuesta completa.
+        self.assertIn("catalogos", self._get(solo="clientes").json())
+
+    def test_texto_con_nul_responde_400(self):
+        for nombre in ("producto_q", "cliente_q"):
+            with self.subTest(nombre=nombre):
+                resp = self._get(**{nombre: "a\x00b"})
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(set(resp.json()), {nombre})
+
+    def test_producto_ids_repetido_regresa_todos(self):
+        client = APIClient()
+        client.force_authenticate(user=self.admin)
+        url = f"{COTIZACION_ONBOARDING_URL}?producto_ids={self.bata.pk}&producto_ids={self.camisa.pk},{self.inactivo.pk}"
+        self.assertEqual(
+            self._ids(client.get(url).json()["busqueda"]), [self.bata.pk, self.camisa.pk, self.inactivo.pk],
+        )
+
+    def test_producto_limit_con_espacios_cuenta_como_ausente(self):
+        for nombre in ("producto_limit", "limit"):
+            with self.subTest(nombre=nombre):
+                busqueda = self._busqueda(**{nombre: " "})
+                self.assertEqual(self._ids(busqueda), self.orden_completo)
+                self.assertIs(busqueda["productos_truncado"], False)
+
+    def test_mesa_control_hereda_el_mismo_onboarding(self):
+        resp = self._get(url="/api/v1/ventas/mesa-control/onboarding/", solo="productos", producto_limit=2)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(self._ids(resp.json()["busqueda"]), self.orden_completo[:2])
+
+    def test_consultas_no_crecen_con_los_productos(self):
+        def contar(**params):
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(self._get(**params).status_code, 200)
+            return len(ctx.captured_queries)
+
+        antes = [contar(), contar(solo="productos"), contar(producto_ids=f"{self.bata.pk},{self.inactivo.pk}")]
+        for i in range(5):
+            self._producto(f"EXTRA {i}")
+        extras = ",".join(str(p.pk) for p in Producto.objects.filter(nombre__startswith="EXTRA"))
+        despues = [contar(), contar(solo="productos"), contar(producto_ids=extras)]
+        self.assertEqual(antes, despues)
+        # ``solo=productos`` se salta clientes y catálogos.
+        self.assertLess(antes[1], antes[0])
+
+
 class CotizacionOnboardingOrdenTallasTests(TestCase):
     """GET onboarding: dentro de cada producto/color las tallas de ``variantes``
     siguen el orden canónico (``catalogo.tallas.talla_sort_key``), no ``talla_id``;
-    el orden de productos y de colores no cambia."""
+    el orden de colores no cambia (los productos van por nombre, EC-1044)."""
 
     @classmethod
     def setUpTestData(cls):
@@ -2191,9 +2385,11 @@ class CotizacionOnboardingOrdenTallasTests(TestCase):
             + [(self.azul.pk, n) for n in ["XCH", "CH", "2XG"]],
         )
 
-    def test_orden_de_productos_no_cambia(self):
+    def test_orden_de_productos_por_nombre(self):
+        # EC-1044: por ``nombre`` y luego ``id`` (antes por ``id``), para que el tope
+        # opcional sea determinista; las tallas de cada producto no cambian.
         productos = self._productos()
-        self.assertEqual(list(productos), [self.producto.pk, self.otro.pk])
+        self.assertEqual(list(productos), [self.otro.pk, self.producto.pk])
         self.assertEqual(
             [v["talla"]["nombre"] for v in productos[self.otro.pk]["variantes"]],
             ["22", "30"],

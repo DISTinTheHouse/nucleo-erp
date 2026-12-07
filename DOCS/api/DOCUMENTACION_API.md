@@ -1632,31 +1632,31 @@ El vendedor realiza el onboarding desde **Cotizaciones**. Al guardar la cotizaci
 
 ### 1) Obtener datos para el formulario (búsquedas y catálogos)
 
-- **Endpoint**: `GET /api/v1/ventas/cotizaciones/onboarding/`
+- **Endpoint**: `GET /api/v1/ventas/cotizaciones/onboarding/` (también `GET /api/v1/ventas/mesa-control/onboarding/`, por herencia)
+- **Alcance**: sólo la empresa activa del usuario, superusuario incluido; sin empresa, listas vacías. Un vendedor que no es admin de empresa sólo ve sus clientes.
 - **Query Params (opcionales)**:
-  - `cliente_q`: texto para buscar cliente (nombre / razón social / RFC)
-  - `producto_q`: texto para buscar producto (nombre, descripción o `cod_proscai`)
-  - `limit`: máximo 1–50 (default 20)
+  - `cliente_q`: busca clientes por razón social, nombre o RFC.
+  - `cliente_id` (o `cliente`): llena `busqueda.direcciones_envio` con las direcciones activas de ese cliente.
+  - `producto_q`: busca productos por subcadena (sin distinguir mayúsculas) en `nombre`, `descripcion`, `cod_proscai` o `codigo`. Ya no coincide por id ni por precio (EC-1044).
+  - `producto_limit`: tope de productos, 1–1000; `all`, `0` o `-1` = todos; un valor no entero cuenta como 20. **Sin `producto_limit` ni `limit` no hay tope**: regresa todos los productos, como siempre. Con más filas que el tope, `busqueda.productos_truncado` es `true`.
+  - `limit`: alias de `producto_limit` (si vienen los dos, manda `producto_limit`). **No topa `clientes`**: siempre llegan completos (EC-1044).
+  - `producto_ids`: ids separados por comas (máx. 500), p. ej. `producto_ids=12,40`, para resolver productos ya elegidos (editar una cotización) sin bajar el catálogo. Regresa esos productos de la empresa activa **activos o no y aun sin variantes activas** (`activo` lo indica; `variantes` puede venir vacía), sin aplicar `producto_q` ni el tope. Un id de otra empresa responde igual que uno inexistente (no viene). Un token inválido o más de 500 ids: `400 {"producto_ids": [...]}`.
+  - `solo=productos`: respuesta ligera con sólo `busqueda.productos` y `busqueda.productos_truncado` (sin `vendedor`, `catalogos`, `clientes` ni `direcciones_envio`). Se combina con `producto_q`/`producto_limit` o con `producto_ids`. Otro valor se ignora.
+- **Productos**: sin `producto_ids`, sólo activos con al menos una variante activa. Orden `nombre`, luego `id` (determinista para el tope). En `variantes`, sólo las activas; dentro de cada color, tallas en orden canónico.
 - **Respuesta (resumen)**:
   ```json
   {
-    "vendedor": {
-      "id": 1,
-      "username": "user",
-      "email": "user@mail.com",
-      "empresa_id": 1
-    },
+    "vendedor": { "id": 1, "username": "user", "email": "user@mail.com", "empresa_id": 1 },
     "catalogos": {
       "formas_pago": [{ "value": "01", "label": "01 - Efectivo" }],
-      "metodos_pago": [
-        { "value": "PUE", "label": "PUE - Pago en una sola exhibición" }
-      ],
+      "metodos_pago": [{ "value": "PUE", "label": "PUE - Pago en una sola exhibición" }],
       "usos_cfdi": [{ "value": "G03", "label": "G03 - Gastos en general" }],
-      "tallas": [{ "id": 1, "nombre": "CH" }],
+      "colores": [{ "id": 76, "nombre": "MARINO", "codigo": "MAR", "codigo_hex": "#000080" }],
       "tipos_pedido": [{ "value": 1, "label": "Stock" }, { "value": 2, "label": "Fabricacion" }],
-      "regimenes_fiscales": [
-        { "value": "601", "label": "601 - General de Ley Personas Morales" }
-      ]
+      "regimenes_fiscales": [{ "value": "601", "label": "601 - General de Ley Personas Morales" }],
+      "matriz_compatibilidad": { "...": "procesos/ubicaciones por línea (EC-575)" }
+    },
+    "busqueda": {
       "clientes": [{
         "id": 10,
         "razon_social": "Cliente SA",
@@ -1672,19 +1672,32 @@ El vendedor realiza el onboarding desde **Cotizaciones**. Al guardar la cotizaci
         "giro_empresarial": "Textil",
         "sat_regimen_fiscal_id": 3,
         "sat_regimen_fiscal__codigo": "601",
-        "sat_regimen_fiscal__descripcion": "General de Ley Personas Morales"
+        "sat_regimen_fiscal__descripcion": "General de Ley Personas Morales",
+        "sat_uso_cfdi_id": 5,
+        "sat_uso_cfdi__codigo": "G03",
+        "sat_uso_cfdi__descripcion": "Gastos en general"
       }],
-        }
-      ],
-      "productos": [
-        {
-          "id": 50,
-          "cod_proscai": "B00066",
-          "nombre": "BATA EJECUTIVA DAMA BLANCO",
-          "precio_base": "0.00"
-        }
-      ]
+      "productos": [{
+        "id": 50,
+        "codigo": null,
+        "cod_proscai": "B00066",
+        "nombre": "BATA EJECUTIVA DAMA BLANCO",
+        "descripcion": "",
+        "precio_base": 439.0,
+        "activo": true,
+        "categoria_producto": 141,
+        "variantes": [{
+          "sku": "B00066BLACH",
+          "color": { "id": 3, "nombre": "BLANCO", "codigo_hex": "#ffffff" },
+          "talla": { "id": 1, "nombre": "CH" }
+        }]
+      }],
+      "productos_truncado": false,
+      "direcciones_envio": []
+    }
+  }
   ```
+- **Con `solo=productos`**: `{"busqueda": {"productos": [...], "productos_truncado": false}}`.
 
 ### 2) Crear cotización (con detalle)
 
