@@ -43,10 +43,12 @@ from ventas.models import Pedido
 from nucleo.kpis import entero_param
 from nucleo.selectores import q_param
 from nucleo.listados import (
-    PaginacionOpcionalDocumentada, PaginacionOpcionalLimitOffset, respuesta_listado_paginable,
+    BusquedaSoloListadoFilter, PaginacionOpcionalDocumentada, PaginacionOpcionalLimitOffset,
+    respuesta_listado_paginable,
 )
 from . import auxiliar as auxiliar_mod
 from . import movimientos_listado
+from . import ubicaciones_listado
 from . import existencias_por_almacen as por_almacen_mod
 from . import historial_sku as historial_sku_mod
 from . import reportes_periodo as reportes_mod
@@ -135,24 +137,69 @@ class AlmacenViewSet(viewsets.ModelViewSet):
             if instance.empresa_id != user.empresa_id:  # sin empresa activa no se escribe (EC-816, #1131)
                 raise PermissionDenied("No tiene acceso a esta empresa")
 
+@extend_schema_view(
+    list=extend_schema(parameters=[
+        *ubicaciones_listado.PARAMETROS_LISTADO_OPENAPI, *ubicaciones_listado.PARAMETROS_FILTRO_OPENAPI,
+    ]),
+)
 class UbicacionViewSet(viewsets.ModelViewSet):
+    """Ubicaciones. Listado en modo servidor (EC-1038, ``ubicaciones_listado``): sin
+    ``limit``, el arreglo de siempre (los formularios lo piden con
+    ``?almacen=X&estatus=ACTIVO``); con ``limit``/``offset``, la página
+    ``{count, next, previous, results}`` (tope 500). ``?vista=lista``, filtros,
+    ``?search=`` y ``?ordering=``; inválidos → 400. ``filtros/`` con los mismos filtros.
+
+    Lectura con ``R-CONFIGURACION`` (``LecturaPorCodigo``); las escrituras siguen con
+    ``IsAuthenticatedAndScoped``."""
+
     queryset = Ubicacion.objects.all().select_related('almacen__empresa', 'almacen__sucursal')
     serializer_class = UbicacionSerializer
-    permission_classes = [IsAuthenticatedAndScoped]
+    permission_classes = [IsAuthenticatedAndScoped, LecturaPorCodigo]
+    codigos_lectura = {
+        "list": CODIGOS_CONFIGURACION,
+        "retrieve": CODIGOS_CONFIGURACION,
+        ubicaciones_listado.ACCION_FILTROS: CODIGOS_CONFIGURACION,
+    }
     lookup_field = 'id_ubicacion'
+    filter_backends = [BusquedaSoloListadoFilter, ubicaciones_listado.OrdenamientoUbicacionesFilter]
+    search_fields = list(ubicaciones_listado.CAMPOS_BUSQUEDA)
+    ordering_fields = list(ubicaciones_listado.CAMPOS_ORDEN)
+
+    @property
+    def pagination_class(self):
+        return PaginacionOpcionalLimitOffset if getattr(self, "action", None) == "list" else None
 
     def get_queryset(self):
         user = self.request.user
         # Listado más reciente primero; el desempate usa la PK real (``id_ubicacion``).
         qs = self.queryset.order_by(models.F('created_at').desc(nulls_last=True), '-id_ubicacion')
         empresa_ids = empresa_ids_lectura(user)  # solo la empresa activa (EC-816)
-        if user.is_superuser:  # toda su empresa activa, sin sub-alcance (EC-798, #1131)
-            return qs.filter(almacen__empresa_id__in=empresa_ids)
-        sucursal_ids = list(user.sucursales_permitidas())
-        return qs.filter(
-            models.Q(almacen__empresa_id__in=empresa_ids) &
-            models.Q(almacen__sucursal_id__in=sucursal_ids)
-        ).distinct().order_by(models.F('created_at').desc(nulls_last=True), '-id_ubicacion')
+        qs = qs.filter(almacen__empresa_id__in=empresa_ids)
+        if not user.is_superuser:  # superusuario: toda su empresa activa (EC-798, #1131)
+            # FK hacia almacén y sucursal: un JOIN por ubicación, sin ``distinct()``.
+            qs = qs.filter(almacen__sucursal_id__in=list(user.sucursales_permitidas()))
+        if self.action in ubicaciones_listado.ACCIONES_FILTRADAS:
+            qs = ubicaciones_listado.filtrar(self.request, qs)
+        return qs
+
+    def get_serializer_class(self):
+        if self.action == "list":
+            vista_lista(self.request)  # alias de la fila de siempre; otro valor → 400
+        return super().get_serializer_class()
+
+    @extend_schema(
+        summary="Catálogos de los filtros del listado de ubicaciones",
+        description=(
+            "Con los mismos filtros del listado y sin `search`: `{almacenes: [{id, nombre}], "
+            "sucursales: [{id, nombre}], estatus: [...], tipos_ubicacion: [...]}` presentes."
+        ),
+        parameters=[*ubicaciones_listado.PARAMETROS_FILTRO_OPENAPI],
+        responses=OpenApiTypes.OBJECT,
+        filters=False,
+    )
+    @action(detail=False, methods=["get"], url_path=ubicaciones_listado.ACCION_FILTROS)
+    def filtros(self, request):
+        return Response(ubicaciones_listado.catalogos_filtros(self.get_queryset()))
 
     def perform_create(self, serializer):
         user = self.request.user
