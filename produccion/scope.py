@@ -35,11 +35,12 @@ def ordenes_produccion_visibles(qs, user):
     bordado/reflejante/corte de manga usan el mismo criterio.
 
     Se decidió así en #361: ``OrdenProduccionViewSet.get_queryset()``
-    (list/detail de OP) nunca le dio alcance global al superusuario, solo
-    filtra por ``empresa``. Darle a ``kpis`` el criterio de OB/OR/OCM dejaba
-    la tarjeta de KPIs y la tabla de OPs de la misma pantalla sin cuadrar
-    para un superusuario con empresa asignada. Las dos fuentes deben usar el
-    mismo criterio; se igualó ``kpis`` a list/detail, no al revés.
+    (list/detail de OP) nunca le dio alcance global al superusuario. Darle a
+    ``kpis`` el criterio que entonces tenían OB/OR/OCM dejaba la tarjeta de
+    KPIs y la tabla de OPs de la misma pantalla sin cuadrar para un
+    superusuario con empresa asignada. Las dos fuentes deben usar el mismo
+    criterio: listado, detalle, ``resumen/`` y ``kpis/`` llaman a esta función,
+    con o sin ``?kpi=`` (#1786).
 
     Sin empresa (cualquier usuario, incluido superusuario) no se ve nada.
     Dentro de la empresa: superusuario e ``is_admin_empresa`` ven todas las

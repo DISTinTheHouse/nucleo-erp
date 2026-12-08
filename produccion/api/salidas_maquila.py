@@ -49,7 +49,7 @@ from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.viewsets import GenericViewSet
-from nucleo.kpis import error_de_parametro, validar_parametros
+from nucleo.kpis import entero_param, error_de_parametro, validar_parametros
 from nucleo.selectores import q_param
 
 from compras.models import Recepcion
@@ -469,13 +469,13 @@ class SalidaMaquilaViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mixins.L
         if self.action == "retrieve":
             qs = qs.prefetch_related("detalles", *_PREFETCH_DOCUMENTOS)
         p = self.request.query_params
+        # ``entero_param`` (#1780): ``isdigit()`` aceptaba dígitos no ASCII; ``²`` daba
+        # 500 en ``int()`` y ``٣`` filtraba como ``3``.
         for param, campo in (("op", "op_id"), ("ob", "ob_id"), ("orden_r", "orden_r_id"),
                              ("centro_confeccion", "centro_confeccion_id")):
-            valor = p.get(param)
-            if valor:
-                if not str(valor).isdigit():
-                    raise error_de_parametro(param, "Debe ser un número entero.")
-                qs = qs.filter(**{campo: int(valor)})
+            valor = entero_param(self.request, param)
+            if valor is not None:
+                qs = qs.filter(**{campo: valor})
         origen = (p.get("origen") or "").upper()
         if origen:
             if origen not in ("OP", "OB", "OR"):

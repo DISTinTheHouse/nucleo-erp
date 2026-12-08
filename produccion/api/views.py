@@ -1009,7 +1009,7 @@ class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
         kpi = (params.get("kpi") or "").strip()
         if kpi:
             if kpi not in KPI_OP_CONJUNTOS:
-                raise ValidationError({"kpi": f"Debe ser uno de: {', '.join(KPI_OP_CONJUNTOS)}."})
+                raise error_de_parametro("kpi", f"Debe ser uno de: {', '.join(KPI_OP_CONJUNTOS)}.")
             # El listado ya llega con el MISMO alcance que los KPIs (empresa activa
             # y, para quien no es admin, sus sucursales: ``get_queryset``), así que
             # cada conjunto reproduce el de la tarjeta. Volver a aplicar
@@ -1431,9 +1431,9 @@ class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
         try:
             meta_otd = float(meta_otd_raw)
         except (TypeError, ValueError):
-            raise ValidationError({"meta_otd": "Debe ser un número."})
+            raise error_de_parametro("meta_otd", "Debe ser un número.")
         if not math.isfinite(meta_otd) or not (0 <= meta_otd <= 100):
-            raise ValidationError({"meta_otd": "Debe ser un número entre 0 y 100."})
+            raise error_de_parametro("meta_otd", "Debe ser un número entre 0 y 100.")
 
         # Alcance: SIEMPRE la empresa activa del usuario (#361), y dentro de
         # ella por sucursal (#355) -- admin/superuser ven todas, el resto
