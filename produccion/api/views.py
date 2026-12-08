@@ -4806,9 +4806,17 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
         incluido el salto de línea; hasta 200 distintos, más → 400) resuelve de una
         vez los SKU pegados de Excel, sin bajar el catálogo: cada producto trae solo
         esas variantes (SKU exacto, variante activa de un producto activo de la
-        empresa), y ``no_encontrados`` lista los que no casan en ninguna página."""
+        empresa), y ``no_encontrados`` lista los que no casan en ninguna página.
+
+        ``?tipo_linea=fabricado|compra`` (#1727, opcional) deja solo los productos con
+        alguna línea de ese tipo, antes de contar y paginar: ``fabricado``, alguna de
+        sus variantes listadas tiene BOM; ``compra``, el producto es de compra. La
+        regla es la de ``tipo_linea``. Las variantes de cada producto no se filtran
+        (cada una trae su ``tipo_linea``). Otro valor → 400."""
         from catalogo.models import Producto, ProductoVariante
-        from produccion.services.pre_orden_service import clasificar_variantes, es_comprable
+        from produccion.services.pre_orden_service import (
+            boms_que_fabrican, clasificar_variantes, es_comprable, q_producto_comprable,
+        )
         empresa = getattr(request.user, "empresa", None)
         if empresa is None:
             return Response({"count": 0, "results": []})
@@ -4832,6 +4840,17 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
         if skus:
             variantes_qs = variantes_qs.filter(sku__in=skus)
             qs = qs.filter(Exists(variantes_qs.filter(producto_id=OuterRef("pk"))))
+        tipo_linea = (p.get("tipo_linea") or "").strip()
+        if tipo_linea == "fabricado":
+            # #1727: antes de contar; el front descartaba en el cliente los productos sin
+            # variantes fabricables y ``count`` prometía filas que no veía.
+            qs = qs.filter(Exists(variantes_qs.filter(
+                producto_id=OuterRef("pk"), pk__in=boms_que_fabrican(empresa.pk).values("producto_variante_id"),
+            )))
+        elif tipo_linea == "compra":
+            qs = qs.filter(q_producto_comprable())
+        elif tipo_linea:
+            raise error_de_parametro("tipo_linea", "Tipo de línea inexistente. Válidos: fabricado, compra.")
         try:
             limit = min(max(int(p.get("limit", 200 if skus else 50)), 1), 200)
             offset = max(int(p.get("offset", 0)), 0)

@@ -3038,9 +3038,10 @@ class OrdenesCorteMangaListSerializer(_ResumenAvancePiezasListadoMixin, OrdenesC
 
 class OrdenesCorteMangaListaLigeraSerializer(OrdenesCorteMangaListSerializer):
     """Fila ligera del listado (``?ligero=true``, EC-1046): sin ``detalles``, con
-    ``num_partidas`` (cuántos renglones tiene). ``resumen_avance`` y la cobertura
-    salen de los totales anotados en la consulta, con los mismos valores; el resto
-    de los campos, igual que la fila normal."""
+    ``num_partidas`` (cuántos renglones tiene). ``resumen_avance`` sale de los
+    totales anotados en la consulta, con los mismos valores; el resto de los
+    campos, igual que la fila normal. Corte de manga no tiene cobertura: esa es
+    solo de bordado y reflejante (#1750)."""
 
     detalles = None
     num_partidas = serializers.IntegerField(read_only=True)
