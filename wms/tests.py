@@ -7596,6 +7596,8 @@ class DespachosListadoEC986Tests(_ListadoWmsEC986Mixin, TestCase):
                     resp = _api_de(self.d["usuario"]).get(self.URL, {campo: valor})
                     self.assertEqual(resp.status_code, 400, resp.content)
                     self.assertEqual(list(resp.json()), [campo])
+                    if campo == "mes":  # en lista, como los demás filtros (#1744)
+                        self.assertEqual(resp.json(), {"mes": ["Formato AAAA-MM."]})
         # Vacíos cuentan como ausentes.
         self._assert_filtra(
             {self.local, self.fedex, self.con_guia, self.sin_dato, self.cancelado, self.sin_fecha},
