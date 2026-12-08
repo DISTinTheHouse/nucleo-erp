@@ -1163,6 +1163,47 @@ class PedidoMesaControlUpdateTests(TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("pedido", response.json())
 
+    def test_conserva_un_producto_dado_de_baja_ya_ligado(self):
+        # #1738: la línea reenviada con su mismo producto se guarda aunque esté inactivo,
+        # en el pedido y en la cotización que se sincroniza.
+        Producto.objects.filter(pk=self.producto_a.pk).update(activo=False)
+        response = self._client(self.admin_mesa).post(
+            pedido_editar_mesa_control_url(self.pedido.pk), self._payload(), format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(
+            list(PedidoDetalle.objects.filter(pedido=self.pedido).values_list("producto_id", flat=True)),
+            [self.producto_a.pk],
+        )
+        self.assertEqual(
+            list(CotizacionDetalle.objects.filter(cotizacion=self.cotizacion).values_list("producto_id", flat=True)),
+            [self.producto_a.pk],
+        )
+
+    def test_no_cambia_una_linea_a_un_producto_dado_de_baja(self):
+        Producto.objects.filter(pk=self.producto_b.pk).update(activo=False)
+        payload = self._payload()
+        payload["detalle"][0]["producto"] = self.producto_b.pk
+        response = self._client(self.admin_mesa).post(
+            pedido_editar_mesa_control_url(self.pedido.pk), payload, format="json",
+        )
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(response.json(), {"detalle": f"Producto inválido: {self.producto_b.pk}"})
+
+    def test_recomprar_con_producto_dado_de_baja_no_crea_cotizacion(self):
+        # #1737: antes creaba un borrador imposible de guardar (y no se puede borrar).
+        url = f"/api/v1/ventas/pedidos/{self.pedido.pk}/recomprar/"
+        Producto.objects.filter(pk=self.producto_a.pk).update(activo=False)
+        antes = Cotizacion.objects.count()
+        response = self._client(self.admin_mesa).post(url, {}, format="json")
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(
+            response.json()["productos_inactivos"], [{"id": self.producto_a.pk, "nombre": "Playera Industrial"}],
+        )
+        self.assertEqual(Cotizacion.objects.count(), antes)
+        Producto.objects.filter(pk=self.producto_a.pk).update(activo=True)
+        self.assertEqual(self._client(self.admin_mesa).post(url, {}, format="json").status_code, 201)
+
     def test_contexto_reporta_pedido_editable_sin_bloqueos(self):
         response = self._client(self.admin_mesa).get(
             pedido_editar_mesa_control_contexto_url(self.pedido.pk)
@@ -2269,8 +2310,54 @@ class CotizacionOnboardingTopeProductosTests(TestCase):
                 resp = self._get(producto_ids=valor)
                 self.assertEqual(resp.status_code, 400, resp.content)
                 self.assertEqual(set(resp.json()), {"producto_ids"})
-        # Vacío cuenta como ausente.
-        self.assertEqual(self._ids(self._busqueda(producto_ids="")), self.orden_completo)
+
+    def test_producto_ids_presente_y_vacio_no_regresa_nada(self):
+        # #1733: "resuelve estos 0 ids" es ninguno, no el catálogo completo.
+        for valor in ("", " "):
+            for extra in ({}, {"solo": "productos"}):
+                with self.subTest(producto_ids=repr(valor), **extra):
+                    busqueda = self._busqueda(producto_ids=valor, **extra)
+                    self.assertEqual(self._ids(busqueda), [])
+                    self.assertIs(busqueda["productos_truncado"], False)
+
+    def test_producto_limit_invalido_responde_400(self):
+        # #1732: antes se cambiaba por 20 (o ``1_0`` por 10) sin avisar.
+        for nombre in ("producto_limit", "limit"):
+            for valor in ("abc", "1_0", "１０", "2.5"):
+                with self.subTest(**{nombre: valor}):
+                    resp = self._get(**{nombre: valor})
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(set(resp.json()), {nombre})
+        # ``producto_limit`` manda: el alias no se lee.
+        self.assertEqual(self._ids(self._busqueda(producto_limit=2, limit="abc")), self.orden_completo[:2])
+
+    def test_direcciones_solo_de_clientes_visibles(self):
+        # #1720: un vendedor no admin no recibe direcciones de un cliente ajeno.
+        from terceros.models import DireccionCliente
+
+        vendedor = Usuario.objects.create(
+            username="vende@acme.test", email="vende@acme.test", empresa=self.empresa,
+        )
+        propio, ajeno = self.clientes[0], self.clientes[1]
+        propio.vendedores.add(vendedor)
+        for cliente in (propio, ajeno):
+            DireccionCliente.objects.create(
+                empresa=self.empresa, cliente=cliente, destinatario=f"Dest {cliente.pk}",
+                direccion_envio="Calle 1", codigo_postal="64000",
+            )
+        client = APIClient()
+        client.force_authenticate(user=vendedor)
+
+        def direcciones(user_client, cliente):
+            resp = user_client.get(COTIZACION_ONBOARDING_URL, {"cliente_id": cliente.pk, "producto_limit": 1})
+            self.assertEqual(resp.status_code, 200, resp.content)
+            return resp.json()["busqueda"]["direcciones_envio"]
+
+        self.assertEqual(len(direcciones(client, propio)), 1)
+        self.assertEqual(direcciones(client, ajeno), [])
+        admin = APIClient()
+        admin.force_authenticate(user=self.admin)
+        self.assertEqual(len(direcciones(admin, ajeno)), 1)
 
     def test_solo_productos(self):
         resp = self._get(solo="productos", producto_q="abrigo", producto_limit=1)
