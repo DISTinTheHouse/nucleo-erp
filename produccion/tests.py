@@ -13217,4 +13217,25 @@ class FiltrosFechasOpEC1068Tests(ListaOpModoServidorEC1063Tests):
         self.assertEqual(contar(fecha_inicio_desde="2026-02-01", fecha_fin_hasta="2026-03-05"), contar())
 
 
+    def test_patch_no_cambia_fecha_fin_y_estatus_la_sella(self):
+        """EC-1068, revisión: ``fecha_fin`` es de solo lectura en el PATCH (como OR/OCM,
+        #1138); la sigue sellando la transición a Completado de ``estatus/``."""
+        OrdenProduccion.objects.filter(pk=self.op_d.pk).update(fecha_fin=None, estatus_op=4)
+        resp = self.client.patch(f"{self.URL}{self.op_d.pk}/", {"fecha_fin": "2026-03-01T00:00:00Z", "prioridad": 7},
+                                 format="json")
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        self.op_d.refresh_from_db()
+        self.assertEqual((self.op_d.fecha_fin, self.op_d.prioridad), (None, 7))
+        self.assertNotIn(self.op_d.pk, self._ids(self._get(fecha_fin_desde="2026-03-01")))
+        antes = timezone.now()
+        resp = self.client.post(f"{self.URL}{self.op_d.pk}/estatus/", {"estatus_op": 5}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        self.op_d.refresh_from_db()
+        self.assertEqual(self.op_d.estatus_op, 5)
+        self.assertIsNotNone(self.op_d.fecha_fin)
+        self.assertGreaterEqual(self.op_d.fecha_fin, antes)
+        hoy = timezone.localdate().isoformat()
+        self.assertIn(self.op_d.pk, self._ids(self._get(fecha_fin_desde=hoy, fecha_fin_hasta=hoy)))
+
+
 _sin_pruebas_heredadas(FiltrosFechasOpEC1068Tests, ListaOpModoServidorEC1063Tests)

@@ -751,8 +751,9 @@ def _resumen_por_estatus(queryset, campo, choices, piezas=None, clave="ordenes",
 
 # EC-1068: "Fecha inicio" y "Fecha fin" de la tabla de OP, por día local (como
 # ``fecha_inicio_desde``/``fecha_inicio_hasta`` de OB/OR/OCM, EC-1046). Ambas son
-# ``DateTimeField``; ``fecha_fin`` es nula mientras la OP no termina, así que con
-# un filtro de fin presente esas filas quedan fuera.
+# ``DateTimeField``. Las OP sin ``fecha_fin`` capturada quedan fuera de los filtros
+# ``fecha_fin_*``; una Completada puede no tenerla (sólo se sella al pasar por
+# ``estatus/``).
 _FILTROS_FECHAS_OP = (
     ("fecha_inicio", "fecha_inicio_desde", "fecha_inicio_hasta"),
     ("fecha_fin", "fecha_fin_desde", "fecha_fin_hasta"),
@@ -762,7 +763,7 @@ _PARAMS_FECHAS_OP_SCHEMA = [
     OpenApiParameter(nombre, OpenApiTypes.DATE, description=(
         f"EC-1068: `{campo}` (día local, inclusivo) {signo}. Formato `YYYY-MM-DD`; inválida o "
         f"`*_desde` posterior a `*_hasta` → 400."
-        + (" Las OP sin `fecha_fin` (no terminadas) quedan fuera." if campo == "fecha_fin" else "")))
+        + (" Las OP sin `fecha_fin` capturada quedan fuera (una Completada puede no tenerla)." if campo == "fecha_fin" else "")))
     for campo, desde, hasta in _FILTROS_FECHAS_OP
     for nombre, signo in ((desde, "≥"), (hasta, "≤"))
 ]
