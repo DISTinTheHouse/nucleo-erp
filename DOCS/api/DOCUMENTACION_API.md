@@ -4062,7 +4062,7 @@ si la cuenta es de otra empresa, está de baja o es de agrupación.
 
 **Estatus (#1586, #1591, #1595).** Aplica a cuentas por cobrar, facturas, pólizas, facturas de proveedor, cuentas por pagar, cobros, pagos, movimientos bancarios, conciliaciones bancarias y notas de crédito:
 
-- `estatus`: uno o varios separados por coma (`?estatus=Pendiente,Parcial`), como en OC y recepciones (EC-782). Cada valor con la mayúscula exacta del catálogo del documento (`Pendiente`, no `pendiente`). Vacío o con solo espacios no filtra.
+- `estatus`: uno o varios separados por coma (`?estatus=Pendiente,Parcial`), como en OC y recepciones (EC-782). Cada valor con la mayúscula exacta del catálogo del documento (`Pendiente`, no `pendiente`). Vacío o con solo espacios y comas (`?estatus=,`, #1636) no filtra.
 - Un valor fuera del catálogo → `400 {"estatus": ["Estatus inexistente. Usa Pendiente, Parcial, Pagada, Cancelada."]}` (el mensaje lista los del documento). Antes respondía `200` con lista vacía.
 - Catálogos: CxC y CxP `Pendiente`, `Parcial`, `Pagada`, `Cancelada`; facturas y notas de crédito `Borrador`, `Emitida`, `Cancelada`; pólizas `Borrador`, `Contabilizada`, `Cancelada`; facturas de proveedor `Borrador`, `Registrada`, `Cancelada`; cobros y pagos `Borrador`, `Aplicado`, `Cancelado`; movimientos bancarios `Pendiente`, `Conciliado`, `Cancelado`; conciliaciones `Borrador`, `Cerrada`, `Cancelada`.
 
@@ -4876,11 +4876,11 @@ Sin consultas extra por fila: sale de un `EXISTS` en la misma consulta del lista
 |---|---|---|---|
 | `cuentas-por-cobrar/` | `subtotal`, `descuento` (#1585: `total = subtotal - descuento + impuestos`), `impuestos`, `factura_cfdi_uuid`, `vendedor` (id), `vendedor_nombre` | solo el listado (el detalle ya trae `factura`) | Los seis, si la factura es de otra empresa que la CxC (sin empresa propia, la CxC usa la de su factura). `factura_cfdi_uuid`, además, si la factura no tiene UUID. `vendedor` y `vendedor_nombre`, con la regla de `GET /facturas/`; el cliente de respaldo es el de la factura, no el de la CxC |
 | `notas-credito/` (EC-1016) | `vendedor` (id), `vendedor_nombre` | solo el listado | Con la regla de `GET /facturas/`, aplicada a la factura de la nota |
-| `cuentas-por-pagar/` | `subtotal`, `impuestos`, `responsable` (id), `responsable_nombre` | listado y detalle | Los cuatro, si la factura de proveedor es de otra empresa. `responsable` y `responsable_nombre`, además, con la regla de abajo |
+| `cuentas-por-pagar/` | `subtotal`, `descuento` (#1635: `total = subtotal - descuento + impuestos`), `impuestos`, `responsable` (id), `responsable_nombre` | listado y detalle | Los cinco, si la factura de proveedor es de otra empresa. `responsable` y `responsable_nombre`, además, con la regla de abajo |
 | `facturas-proveedor/` | `responsable` (id), `responsable_nombre` | listado, detalle y las respuestas de `cancelar/` y `ajustar-maquila/` | Con la regla de abajo |
 | `polizas/` | `usuario_creacion_nombre`, `origen_folio` | listado y detalle (no en `contabilizar/` ni `cancelar/`) | `usuario_creacion_nombre`, sin usuario. `origen_folio`, con la regla de abajo |
 
-- **Importes:** `subtotal` e `impuestos` van como están guardados en la factura. Con descuento, `subtotal + impuestos` no da `total`.
+- **Importes:** `subtotal`, `descuento` e `impuestos` van como están guardados en la factura. Con descuento, `subtotal + impuestos` no da `total`: `total = subtotal - descuento + impuestos`.
 - **`responsable`:** es el `usuario` de la OC de la factura, es decir, quien la creó o la editó por última vez. Es `null` si la factura es de una SM (aunque tenga OC), no tiene OC o la OC es de otra empresa. No depende de la empresa activa del usuario. Se filtra con `?responsable=` (EC-1021).
 - **Nombres:** `vendedor_nombre`, `responsable_nombre` y `usuario_creacion_nombre` son el nombre completo o, si no tiene, el correo.
 - **`origen_folio`:** es el `folio` de `Factura`, `FacturaProveedor`, `NotaCredito` y `Cobro`; la `referencia_operacion` de `Pago`, y la `referencia` de `MovimientoBancario`. Es `null` en pólizas manuales, si el valor está vacío, el tipo es desconocido, o el documento ya no existe o es de otra empresa. Nunca es el id. La contrapóliza automática trae el de la póliza original. Se calcula al leer, con una consulta por tipo presente en la respuesta.

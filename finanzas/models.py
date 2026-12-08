@@ -639,6 +639,25 @@ class CuentaPorCobrar(models.Model):
     def __str__(self):
         return str(self.id)
 
+    MENSAJE_TOTAL_DE_LA_FACTURA = "El total de la cuenta por cobrar debe ser el de su factura."
+
+    def clean(self):
+        """#1637: el total de una CxC es el de su factura; el listado lo muestra junto a
+        sus importes. Un ``CheckConstraint`` no cruza tablas: lo copian los dos caminos
+        que crean CxC (``FacturaEmisionService`` y ``registrar-pendiente-cobro``) y la API
+        no deja editar ninguno de los dos totales. El admin (``full_clean``) aplica la
+        misma regla al dar de alta una CxC o al cambiar su total o su factura; editar
+        otro campo de una fila antigua que no cuadre no exige corregirla antes."""
+        super().clean()
+        if not self.factura_id:
+            return
+        if self.pk is not None:
+            guardada = type(self).objects.filter(pk=self.pk).values_list("total", "factura_id").first()
+            if guardada == (self.total, self.factura_id):
+                return
+        if self.total != self.factura.total:
+            raise ValidationError({"total": self.MENSAJE_TOTAL_DE_LA_FACTURA})
+
     # ``empresa`` es NULL-able: las CxC antiguas no la cargan y son de la empresa
     # de su factura. Esta regla vive sólo aquí (EC-846): la propiedad para una
     # instancia cargada y el ``Q`` para filtrar querysets.

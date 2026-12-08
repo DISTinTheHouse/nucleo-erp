@@ -1503,6 +1503,10 @@ class CuentaPorPagarLecturaSerializer(ResponsableFacturaProveedorMixin, CuentaPo
 
     subtotal = serializers.DecimalField(
         source="factura_proveedor.subtotal", max_digits=18, decimal_places=2, read_only=True, allow_null=True)
+    # #1635: con descuento, ``subtotal + impuestos`` no da ``total``
+    # (``total = subtotal - descuento + impuestos``), como ``descuento`` de CxC (#1585).
+    descuento = serializers.DecimalField(
+        source="factura_proveedor.descuento", max_digits=18, decimal_places=2, read_only=True, allow_null=True)
     impuestos = serializers.DecimalField(
         source="factura_proveedor.impuestos", max_digits=18, decimal_places=2, read_only=True, allow_null=True)
 
@@ -1514,7 +1518,7 @@ class CuentaPorPagarLecturaSerializer(ResponsableFacturaProveedorMixin, CuentaPo
         data = super().to_representation(instance)
         if self.factura_del_responsable(instance) is None:
             # Factura de otra empresa: tampoco se muestran sus importes.
-            data.update(subtotal=None, impuestos=None)
+            data.update(subtotal=None, descuento=None, impuestos=None)
         return data
 
 
