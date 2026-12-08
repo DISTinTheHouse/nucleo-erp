@@ -12362,3 +12362,138 @@ class OrdenamientoYFiltrosOrdenesServicioEC1063Tests(_DetallesOrdenesEC880Base):
                                 .order_by("-fecha_inicio", "-id").values_list("id", flat=True))
                 self.assertEqual(self._ids(filas), esperado)
                 self.assertFalse(any(k.startswith("orden_") for k in filas[0]))
+
+
+def _sin_pruebas_heredadas(clase, base):
+    """Reusa los fixtures y helpers de ``base`` sin volver a correr sus pruebas."""
+    for nombre in dir(base):
+        if nombre.startswith("test") and nombre not in clase.__dict__:
+            setattr(clase, nombre, None)
+    return clase
+
+
+def _clave_collation(valor):
+    """Aproxima la collation ``en_US`` de la BD para textos de prueba: sin acentos,
+    sin mayúsculas, sin signos ni espacios (sólo cuentan letras y dígitos)."""
+    import unicodedata
+    if not isinstance(valor, str):
+        return valor
+    sin_acentos = unicodedata.normalize("NFKD", valor).encode("ascii", "ignore").decode()
+    return "".join(c for c in sin_acentos.lower() if c.isalnum())
+
+
+def _clave_natural(valor):
+    """El orden ``alphanumeric`` de TanStack: los números por su valor."""
+    import re as _re
+    if valor is None:
+        return None
+    return tuple((0, int(p), "") if p.isdigit() else (1, 0, _clave_collation(p))
+                 for p in _re.findall(r"\d+|\D+", valor) if _clave_collation(p) or p.isdigit())
+
+
+class PreOrdenesOrdenamientoEC1063Tests(ModoServidorPantallasProduccionEC1046Tests):
+    """EC-1063: ``?ordering=`` de pre-órdenes por las columnas de la tabla
+    (``referencia`` con los ids en orden numérico, ``semaforo`` rojo → amarillo →
+    verde → sin semáforo, ``dias_en_estatus`` al revés de la fecha), listado
+    estricto y ``?origen=`` validado en el listado, ``resumen/`` y
+    ``resumen-estatus/`` (#1749)."""
+
+    URL = "pre-ordenes/"
+    NOMBRES = [
+        "referencia", "cliente_nombre", "estatus_display", "semaforo", "fecha_compromiso",
+        "fecha_estimada_material", "materiales_faltantes", "dias_en_estatus", "piezas_total", "op_folio",
+        "estatus", "pedido__folio", "op__folio_op", "sucursal__nombre",
+    ]
+
+    def setUp(self):
+        super().setUp()
+        self.casos = self._pre_ordenes_variadas()
+        self.casos["resurtido_b"] = self._pre_orden("en_compra", origen="resurtido", faltantes=1)
+        ahora = timezone.now()
+        for i, clave in enumerate(("lista", "rojo", "verde", "resurtido_b")):
+            type(self.casos[clave]).objects.filter(pk=self.casos[clave].pk).update(
+                estatus_desde=ahora - timedelta(days=3 * i + 1))
+
+    @staticmethod
+    def _valor(fila, nombre):
+        from produccion.services.pre_orden_service import RANGO_SEMAFORO
+        if nombre == "referencia":
+            return _clave_natural(fila["referencia"])
+        if nombre == "semaforo":
+            return RANGO_SEMAFORO[fila["semaforo"]]
+        campo = {"pedido__folio": "pedido_folio", "op__folio_op": "op_folio",
+                 "sucursal__nombre": "sucursal_nombre"}.get(nombre, nombre)
+        return _clave_collation(fila[campo])
+
+    def test_cada_columna_ordena_como_la_tabla_en_ambas_direcciones(self):
+        filas = self._get(self.URL)
+        self.assertGreater(len({f["semaforo"] for f in filas}), 3)
+        self.assertGreater(len({f["dias_en_estatus"] for f in filas}), 2)
+        self.assertEqual(len([f for f in filas if f["origen"] == "resurtido"]), 2)
+        for nombre in self.NOMBRES:
+            for termino in (nombre, f"-{nombre}"):
+                with self.subTest(ordering=termino):
+                    self.assertEqual(self._ids(self.URL, ordering=termino),
+                                     _orden_esperado(filas, [termino], self._valor))
+
+    def test_combinaciones_y_paginas(self):
+        filas = self._get(self.URL)
+        for terminos in (["semaforo", "-fecha_compromiso"], ["-dias_en_estatus", "referencia"],
+                         ["estatus_display", "-piezas_total", "op_folio"]):
+            with self.subTest(ordering=terminos):
+                esperado = _orden_esperado(filas, terminos, self._valor)
+                self.assertEqual(self._ids(self.URL, ordering=",".join(terminos)), esperado)
+                pagina = self._get(self.URL, ordering=",".join(terminos), limit=4, offset=3)
+                self.assertEqual([f["id"] for f in pagina["results"]], esperado[3:7])
+
+    def test_paridad_sql_del_semaforo(self):
+        from django.db.models import F as _F, OuterRef
+        from produccion.api.views import _compromiso_pre_orden, _fecha_estimada_material
+        from produccion.models import PreOrdenProduccion
+        from produccion.services.pre_orden_service import RANGO_SEMAFORO, semaforo_rango_sql
+        filas = {f["id"]: f["semaforo"] for f in self._get(self.URL)}
+        sql = dict(PreOrdenProduccion.objects.filter(pk__in=filas).annotate(
+            fem=_fecha_estimada_material(OuterRef("pk"))).annotate(
+            r=semaforo_rango_sql(_F("fem"), _compromiso_pre_orden())).values_list("pk", "r"))
+        self.assertEqual(set(filas.values()), {"rojo", "amarillo", "verde", None})
+        for pk, color in filas.items():
+            self.assertEqual(sql[pk], RANGO_SEMAFORO[color], (pk, color))
+
+    def test_nombres_fuera_de_la_lista_blanca_son_400_y_no_500(self):
+        for valor in ("get_origen_display", "get_estatus_display", "op__get_estatus_op_display", "noexiste",
+                      "pedidos_vinculados", "origen", "semaforo,id"):
+            with self.subTest(ordering=valor):
+                self.assertIn("ordering", self._get(self.URL, esperado=400, ordering=valor))
+
+    def test_listado_estricto_y_origen_validado(self):
+        self.assertIn("parametros", self._get(self.URL, esperado=400, foo="1"))
+        self._get(self.URL, pedido=1, estatus="lista", origen="pedido", urgente="false", search="x",
+                  ordering="semaforo", limit=5, offset=0, format="json")
+        resp = self._c().get(f"{self.BASE}{self.URL}{self.casos['lista'].pk}/", {"foo": "1", "ordering": "x"})
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        filas = self._get(self.URL)
+        for url in (self.URL, f"{self.URL}resumen/", f"{self.URL}resumen-estatus/"):
+            for valor in ("resurtidos", "xyz,pedido", ",", "PEDIDO"):
+                with self.subTest(url=url, origen=valor):
+                    cuerpo = self._get(url, esperado=400, origen=valor)
+                    self.assertIn("origen", cuerpo)
+                    self.assertIn("pedido, resurtido", cuerpo["origen"][0])
+        self.assertEqual(self._ids(self.URL, origen=" resurtido , pedido "), [f["id"] for f in filas])
+        self.assertEqual(self._ids(self.URL, origen="resurtido"),
+                         [f["id"] for f in filas if f["origen"] == "resurtido"])
+        resumen = self._get(f"{self.URL}resumen-estatus/", origen="resurtido")
+        self.assertEqual(resumen["total"]["pre_ordenes"], 2)
+
+    def test_consultas_constantes_al_ordenar(self):
+        sin_orden = self._una_consulta(self.URL)
+        for nombre in ("referencia", "semaforo", "fecha_compromiso", "dias_en_estatus", "estatus_display"):
+            with self.subTest(ordering=nombre):
+                self.assertEqual(self._una_consulta(self.URL, ordering=nombre), sin_orden)
+
+    def test_sin_ordering_el_orden_es_el_de_siempre(self):
+        from produccion.models import PreOrdenProduccion
+        self.assertEqual(self._ids(self.URL), list(PreOrdenProduccion.objects.filter(
+            empresa=self.empresa).order_by("-id").values_list("id", flat=True)))
+
+
+_sin_pruebas_heredadas(PreOrdenesOrdenamientoEC1063Tests, ModoServidorPantallasProduccionEC1046Tests)

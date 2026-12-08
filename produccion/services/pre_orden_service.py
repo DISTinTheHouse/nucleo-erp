@@ -205,6 +205,37 @@ def semaforo(estatus, faltantes, fecha_estimada, compromiso):
     return "verde"
 
 
+#: Orden de la columna "Material" de la tabla de pre-órdenes (EC-1063): rojo,
+#: amarillo, verde y al final sin semáforo (cancelada).
+RANGO_SEMAFORO = {"rojo": 0, "amarillo": 1, "verde": 2, None: 9}
+
+
+def semaforo_rango_sql(fecha_estimada, compromiso_expr):
+    """Gemela SQL de ``RANGO_SEMAFORO[semaforo(...)]`` (EC-1063), para ordenar el
+    listado por ``semaforo`` en la consulta. ``fecha_estimada`` y ``compromiso_expr``
+    son expresiones (``fem`` y ``_compromiso_pre_orden()`` en la vista). Mismas
+    ramas que ``semaforo``: cancelada → 9; convertida o sin faltantes → verde;
+    sin alguna de las dos fechas → amarillo; material después del compromiso →
+    rojo; a menos de ``DIAS_AMARILLO`` días → amarillo; si no, verde."""
+    from django.db.models import Case, DateField, Func, IntegerField, Value, When
+    from django.db.models.lookups import GreaterThan, IsNull
+
+    def rango(valor):
+        return Value(RANGO_SEMAFORO[valor])
+
+    # ``fem > compromiso - DIAS_AMARILLO`` ⇔ ``fem + DIAS_AMARILLO > compromiso`` (``date + int``).
+    fem_mas_margen = Func(fecha_estimada, template=f"(%(expressions)s + {int(DIAS_AMARILLO)})",
+                          output_field=DateField())
+    return Case(
+        When(estatus=E.CANCELADA, then=rango(None)),
+        When(Q(estatus=E.CONVERTIDA) | Q(materiales_faltantes=0), then=rango("verde")),
+        When(Q(IsNull(fecha_estimada, True)) | Q(IsNull(compromiso_expr, True)), then=rango("amarillo")),
+        When(GreaterThan(fecha_estimada, compromiso_expr), then=rango("rojo")),
+        When(GreaterThan(fem_mas_margen, compromiso_expr), then=rango("amarillo")),
+        default=rango("verde"), output_field=IntegerField(),
+    )
+
+
 def pre_orden_abierta(pedido_id, lock=False):
     qs = PreOrdenProduccion.objects.filter(pedido_id=pedido_id, estatus__in=ABIERTAS)
     if lock:
