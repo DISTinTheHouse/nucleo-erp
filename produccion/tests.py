@@ -6158,11 +6158,14 @@ class OrdenProduccionKpisTests(TestCase):
         self.assertEqual(len(a_tiempo), otd["ops_a_tiempo"])
         self.assertEqual(len(sin_clasificar), otd["ops_sin_clasificar"])
 
-    def test_listado_estatus_negativo_da_vacio(self):
-        # EC-829: ``estatus_op`` admite signo; uno negativo no existe y da 200 vacío.
-        resp = self._listado(self.admin_empresa, "?estatus_op=-1")
-        self.assertEqual((resp.status_code, resp.data), (200, []))
-        self.assertEqual(self._listado(self.admin_empresa, "?estatus_op=1_0").status_code, 400)
+    def test_listado_estatus_inexistente_es_400(self):
+        # EC-1063: un ``estatus_op`` inexistente (también negativo, antes 200 vacío por
+        # EC-829) es 400, como el de OB/OR/OCM; un no entero ya lo era.
+        for valor in ("-1", "99", "1_0", "x", "5,99"):
+            with self.subTest(estatus_op=valor):
+                resp = self._listado(self.admin_empresa, f"?estatus_op={valor}")
+                self.assertEqual(resp.status_code, 400)
+                self.assertIn("estatus_op", resp.data)
 
     def test_listado_kpi_desconocido_es_400(self):
         self.assertEqual(self._listado(self.usuario, "?kpi=otro").status_code, 400)
@@ -12065,7 +12068,7 @@ def _orden_esperado(filas, terminos, valor, desempate="id"):
 
     # ``desempate=None``: los empates conservan el orden de ``filas`` (el por omisión).
     base = list(filas) if desempate is None else sorted(filas, key=lambda f: f[desempate], reverse=True)
-    return [f["id"] for f in sorted(base, key=cmp_to_key(cmp))]
+    return [f[desempate or "id"] for f in sorted(base, key=cmp_to_key(cmp))]
 
 
 class OrdenamientoYFiltrosOrdenesServicioEC1063Tests(_DetallesOrdenesEC880Base):
@@ -12734,3 +12737,171 @@ class SalidasMaquilaOrdenamientoEC1063Tests(ModoServidorPantallasProduccionEC104
 
 
 _sin_pruebas_heredadas(SalidasMaquilaOrdenamientoEC1063Tests, ModoServidorPantallasProduccionEC1046Tests)
+
+
+class ListaOpModoServidorEC1063Tests(_DetallesOrdenesEC880Base):
+    """EC-1063: la lista de OP en modo servidor: ``estatus_op`` con varios valores
+    (inexistente → 400), ``search`` (folio, folios de sus pedidos, centro),
+    ``?ordering=`` por las columnas de la tabla con desempate ``-pk`` (la PK es
+    ``op_id``) y listado estricto que acepta ``page``/``page_size``/``kpi``. Sin
+    parámetros nuevos, la respuesta de siempre (TimeTracking, el selector de OP de
+    SM y la lista los piden sin parámetros)."""
+
+    URL = "/api/v1/produccion/orden-produccion/"
+    NOMBRES = ["folio_op", "pedido", "centro_confeccion", "fecha_pedido", "fecha_vence", "cantidad_total",
+               "ruta_critica", "fecha_inicio", "fecha_fin", "estatus_op", "prioridad", "pedido__folio",
+               "sucursal__nombre"]
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        from terceros.models import Proveedor
+        cls.norte = Sucursal.objects.create(empresa=cls.empresa, codigo="E63P", nombre="Norte")
+        sat = dict(
+            moneda=cls.moneda,
+            sat_regimen_fiscal=SatRegimenFiscal.objects.get_or_create(codigo="601", defaults={"descripcion": "G"})[0],
+            sat_forma_pago=SatFormaPago.objects.get_or_create(codigo="03", defaults={"descripcion": "T"})[0],
+            sat_metodo_pago=SatMetodoPago.objects.get_or_create(codigo="PUE", defaults={"descripcion": "P"})[0],
+        )
+        zeta = Proveedor.objects.create(empresa=cls.empresa, codigo="Z63P", nombre="Zeta Confección", **sat)
+        alfa = Proveedor.objects.create(empresa=cls.empresa, codigo="A63P", nombre="Alfa Confección", **sat)
+        zona = timezone.get_current_timezone()
+        cls.pa, cls.pb, cls.sin_folio = cls._pedido(), cls._pedido(), cls._pedido()
+        Pedido.objects.filter(pk=cls.pa.pk).update(folio="P-00002-2026", clasificacion="A",
+                                                   fecha_clasificacion=date(2026, 1, 10),
+                                                   created_at=datetime(2026, 1, 5, 23, 30, tzinfo=zona))
+        Pedido.objects.filter(pk=cls.pb.pk).update(folio="P-00001-2026", clasificacion="C",
+                                                   fecha_clasificacion=date(2026, 1, 2))
+        Pedido.objects.filter(pk=cls.sin_folio.pk).update(folio="")
+        comun = {"empresa": cls.empresa}
+        unidad = UnidadMedida.objects.create(clave="PZ63", nombre="Pieza")
+        bom = ListaMaterialBom.objects.create(empresa=cls.empresa)
+        cls.op_a = OrdenProduccion.objects.create(folio_op="2026-OP-00005", pedido=cls.pa, centro_confeccion=alfa,
+                                                  estatus_op=5, prioridad=3, sucursal=cls.sucursal,
+                                                  fecha_fin=datetime(2026, 3, 1, tzinfo=zona), **comun)
+        # Sin pedido principal: sólo ligado a pB (no ordena por ese folio).
+        cls.op_b = OrdenProduccion.objects.create(folio_op="2026-OP-00010", estatus_op=7, sucursal=cls.norte,
+                                                  **comun)
+        OrdenProduccionPedido.objects.create(op=cls.op_b, pedido=cls.pb)
+        cls.op_c = OrdenProduccion.objects.create(folio_op="2026-OP-00002", pedido=cls.pb, centro_confeccion=zeta,
+                                                  estatus_op=6, sucursal=cls.sucursal, **comun)
+        cls.op_d = OrdenProduccion.objects.create(folio_op="2026-OP-00020", pedido=cls.sin_folio, estatus_op=1,
+                                                  prioridad=2, sucursal=cls.norte, **comun)
+        for op, cantidad in ((cls.op_a, "3"), (cls.op_c, "10"), (cls.op_d, "3")):
+            OrdenProduccionDetalle.objects.create(op=op, bom=bom, cantidad=Decimal(cantidad), unidad=unidad)
+        OrdenProduccionRutaCritica.objects.create(op=cls.op_a, kit_completo=True, fecha_trazo=date(2026, 2, 1),
+                                                  corte_recibido=True)
+        # Corte con cantidad 0 no cuenta como completo.
+        OrdenProduccionRutaCritica.objects.create(op=cls.op_b, fecha_liberacion_paquete_tecnico=date(2026, 2, 1),
+                                                  fecha_real_corte=date(2026, 2, 2), cantidad_real_corte=Decimal("0"))
+        OrdenProduccionRutaCritica.objects.create(op=cls.op_d, fecha_real_corte=date(2026, 2, 2),
+                                                  cantidad_real_corte=Decimal("4"), kit_completo=True)
+        for n, op in enumerate((cls.op, cls.op_a, cls.op_b, cls.op_c, cls.op_d)):
+            OrdenProduccion.objects.filter(pk=op.pk).update(fecha_inicio=datetime(2026, 2, 1 + (n * 2) % 5, 9,
+                                                                                   tzinfo=zona))
+        OrdenProduccion.objects.create(folio_op="2026-OP-09999", activo=False, sucursal=cls.sucursal, **comun)
+        otra = Empresa.objects.create(codigo="ec1063op", razon_social="Otra OP")
+        OrdenProduccion.objects.create(folio_op="2026-OP-00001", empresa=otra,
+                                       sucursal=Sucursal.objects.create(empresa=otra, codigo="O63P", nombre="O"))
+
+    def _get(self, esperado=200, **params):
+        resp = self.client.get(self.URL, params)
+        self.assertEqual(resp.status_code, esperado, (params, resp.content[:400]))
+        return resp.json()
+
+    def _ids(self, respuesta):
+        filas = respuesta["results"] if isinstance(respuesta, dict) else respuesta
+        return [f["op_id"] for f in filas]
+
+    def _valor(self, fila, nombre):
+        if nombre == "pedido":
+            return _clave_natural(fila["pedido_folio"] or f"Pedido #{fila['pedido']}") if fila["pedido"] else None
+        if nombre == "pedido__folio":
+            return _clave_collation(fila["pedido_folio"])
+        if nombre == "centro_confeccion":
+            return _clave_collation((fila["centro_confeccion"] or {}).get("nombre") or "Interno")
+        if nombre == "ruta_critica":
+            return sum(1 for etapa in fila["ruta_critica"].values() if etapa == "completo")
+        if nombre == "sucursal__nombre":
+            return {self.sucursal.pk: "Matriz", self.norte.pk: "Norte"}[fila["sucursal"]]
+        if nombre == "cantidad_total":
+            return float(fila["cantidad_total"])
+        return fila[nombre]
+
+    def test_cada_columna_ordena_como_la_tabla_con_desempate_por_pk(self):
+        filas = self._get()
+        self.assertGreater(len({self._valor(f, "ruta_critica") for f in filas}), 2)
+        for nombre in self.NOMBRES:
+            for termino in (nombre, f"-{nombre}"):
+                with self.subTest(ordering=termino):
+                    self.assertEqual(self._ids(self._get(ordering=termino)),
+                                     _orden_esperado(filas, [termino], self._valor, desempate="op_id"))
+        terminos = ["-ruta_critica", "centro_confeccion"]
+        self.assertEqual(self._ids(self._get(ordering=",".join(terminos))),
+                         _orden_esperado(filas, terminos, self._valor, desempate="op_id"))
+
+    def test_varios_estatus_busqueda_y_paginas(self):
+        filas = self._get()
+        for valor, estatus in (("5,7", {5, 7}), ("1,2,3,4,6", {1, 2, 3, 4, 6}), ("6", {6})):
+            with self.subTest(estatus_op=valor):
+                self.assertEqual(self._ids(self._get(estatus_op=valor)),
+                                 [f["op_id"] for f in filas if f["estatus_op"] in estatus])
+        pagina = self._get(estatus_op="1,2,3,4,6", ordering="-cantidad_total", page=1, page_size=2)
+        self.assertEqual(set(pagina), {"count", "next", "previous", "results"})
+        en_curso = [f for f in filas if f["estatus_op"] in {1, 2, 3, 4, 6}]
+        self.assertEqual(pagina["count"], len(en_curso))
+        self.assertEqual(self._ids(pagina),
+                         _orden_esperado(en_curso, ["-cantidad_total"], self._valor, desempate="op_id")[:2])
+        # Folio de la OP, folio de cualquiera de sus pedidos (también el no principal) y centro.
+        for texto, esperado in (("op-00005", {self.op_a.pk}), ("p-00001", {self.op_b.pk, self.op_c.pk}),
+                                ("zeta conf", {self.op_c.pk}), ("2026-02", set())):
+            with self.subTest(search=texto):
+                self.assertEqual(set(self._ids(self._get(search=texto))), esperado)
+        self.assertEqual(self._ids(self._get(search="2026-OP", page_size=200)),
+                         [f["op_id"] for f in filas if "2026-OP" in f["folio_op"]])
+
+    def test_estricto_y_nombres_fuera_de_la_lista_blanca(self):
+        for valor in ("get_estatus_op_display", "id", "op_id", "noexiste", "centro_confeccion__nombre"):
+            with self.subTest(ordering=valor):
+                self.assertIn("ordering", self._get(esperado=400, ordering=valor))
+        for params in ({"foo": "1"}, {"limit": "5"}, {"estatus": "1"}):
+            with self.subTest(**params):
+                self.assertIn("parametros", self._get(esperado=400, **params))
+        self._get(estatus_op="5", sucursal=self.sucursal.pk, pedido=self.pa.pk, fecha_desde="2020-01-01",
+                  fecha_hasta="2030-01-01", kpi="terminadas", search="OP", ordering="-ruta_critica", page=1,
+                  page_size=5, format="json")
+        resp = self.client.get(f"{self.URL}{self.op_a.pk}/", {"foo": "1", "ordering": "x"})
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+
+    def test_sin_parametros_nuevos_la_respuesta_de_siempre(self):
+        filas = self._get()
+        self.assertIsInstance(filas, list)
+        esperado = list(OrdenProduccion.objects.filter(empresa=self.empresa, activo=True)
+                        .order_by("-fecha_inicio", "-op_id").values_list("op_id", flat=True))
+        self.assertEqual(self._ids(filas), esperado)
+        # Las llamadas del dashboard (rama de EC-1047).
+        recientes = self._get(page=1, page_size=5)
+        self.assertEqual(recientes["count"], len(esperado))
+        self.assertEqual(self._ids(recientes), esperado[:5])
+        detenidas = self._get(estatus_op=6, page=1, page_size=200)
+        self.assertEqual(self._ids(detenidas), [self.op_c.pk])
+
+    def test_paridad_sql_de_la_ruta_critica(self):
+        from produccion.api.serializers import estado_ruta_critica, etapas_completas_ruta_critica_sql
+        ops = OrdenProduccion.objects.filter(empresa=self.empresa).select_related("ruta_critica").annotate(
+            n=etapas_completas_ruta_critica_sql())
+        for op in ops:
+            with self.subTest(op=op.folio_op):
+                ruta = getattr(op, "ruta_critica", None) if hasattr(op, "ruta_critica") else None
+                self.assertEqual(op.n, sum(1 for v in estado_ruta_critica(ruta).values() if v == "completo"))
+        self.assertEqual({op.n for op in ops}, {0, 1, 2, 3})
+
+    def test_consultas_constantes_al_ordenar(self):
+        def contar(**params):
+            with CaptureQueriesContext(connection) as ctx:
+                self._get(**params)
+            return len(ctx.captured_queries)
+        sin_orden = contar()
+        for nombre in ("pedido", "centro_confeccion", "fecha_vence", "ruta_critica", "cantidad_total"):
+            with self.subTest(ordering=nombre):
+                self.assertEqual(contar(ordering=nombre), sin_orden)

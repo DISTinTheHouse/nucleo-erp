@@ -542,6 +542,32 @@ def estado_ruta_critica(ruta):
     }
 
 
+def etapas_completas_ruta_critica_sql(prefijo="ruta_critica__"):
+    """Cuántas etapas de ``estado_ruta_critica`` están en ``completo`` (0–5), como
+    expresión (EC-1063): la columna "Ruta crítica" de la lista de OP ordena por ese
+    conteo. Mismas condiciones de ``completo`` que la función (sin captura, todas
+    pendientes: 0). ``prefijo``: el camino a ``OrdenProduccionRutaCritica``."""
+    from django.db.models import Case, IntegerField, Q, Value, When
+
+    def campo(nombre):
+        return f"{prefijo}{nombre}"
+
+    completas = [
+        Q(**{f"{campo('fecha_liberacion_paquete_tecnico')}__isnull": False}),
+        Q(**{campo("kit_completo"): True}),
+        Q(**{f"{campo('fecha_trazo')}__isnull": False}),
+        # ``fecha_real_corte and cantidad_real_corte``: una cantidad 0 no cuenta.
+        Q(**{f"{campo('fecha_real_corte')}__isnull": False, f"{campo('cantidad_real_corte')}__isnull": False})
+        & ~Q(**{campo("cantidad_real_corte"): 0}),
+        Q(**{campo("corte_recibido"): True}),
+    ]
+    total = None
+    for condicion in completas:
+        uno = Case(When(condicion, then=Value(1)), default=Value(0), output_field=IntegerField())
+        total = uno if total is None else total + uno
+    return total
+
+
 class _FechasPedidoListadoMixin(serializers.Serializer):
     """``fecha_pedido`` (alta del pedido) y ``fecha_vence`` (la ``fecha_compromiso``
     de pedidos especiales/OP) para los listados de OB/OR/OCM y los detalles de

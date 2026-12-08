@@ -758,13 +758,76 @@ class PaginacionOpcional(PageNumberPagination):
     max_page_size = 200
 
 
-class OrdenProduccionViewSet(viewsets.ModelViewSet):
+@extend_schema_view(list=extend_schema(parameters=[
+    OpenApiParameter("estatus_op", OpenApiTypes.STR, description=(
+        "EC-1063: uno o varios separados por coma (`1,2,3,4,6`). No entero o inexistente → 400.")),
+    OpenApiParameter("sucursal", OpenApiTypes.INT), OpenApiParameter("pedido", OpenApiTypes.INT, description=(
+        "Cualquiera de sus pedidos, no solo el principal.")),
+    OpenApiParameter("fecha_desde", OpenApiTypes.DATE, description="`fecha_entrega_estimada` ≥."),
+    OpenApiParameter("fecha_hasta", OpenApiTypes.DATE, description="`fecha_entrega_estimada` ≤."),
+    OpenApiParameter("kpi", OpenApiTypes.STR, description="Conjunto de una tarjeta de `kpis/`."),
+    OpenApiParameter("search", OpenApiTypes.STR, description=(
+        "EC-1063: contiene, sin distinguir mayúsculas: folio de la OP, folio de su pedido principal o de "
+        "cualquiera de sus pedidos ligados, o nombre del centro de confección.")),
+    OpenApiParameter("ordering", OpenApiTypes.STR, description=(
+        "EC-1063: columnas separadas por coma, `-` para descendente: `folio_op`, `pedido` (folio del "
+        "pedido principal), `centro_confeccion` (sin centro, `Interno`), `fecha_pedido`, `fecha_vence`, "
+        "`cantidad_total`, `ruta_critica` (etapas completas, 0 a 5), `fecha_inicio`, `fecha_fin`, "
+        "`estatus_op`, `prioridad`, `pedido__folio`, `sucursal__nombre`. Nulos al final y desempate "
+        "`-op_id`. Otro nombre → 400. Un parámetro que el listado no soporta también → 400.")),
+    OpenApiParameter("page", OpenApiTypes.INT, description="Con `page` o `page_size`, `{count, results}`."),
+    OpenApiParameter("page_size", OpenApiTypes.INT, description="Hasta 200 (por omisión 50)."),
+]))
+class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
     queryset = OrdenProduccion.objects.all()
     serializer_class = OrdenProduccionSerializer
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
     codigos_lectura = _lectura(
         CODIGOS_PRODUCCION_OP, "onboarding", "ruta_critica_bulk", "ruta_critica", "estatus", "kpis", "resumen",
     )
+    # EC-1063: listado en modo servidor. Sin estos parámetros, la respuesta de siempre
+    # (arreglo plano; ``{count, results}`` sólo con ``page``/``page_size``).
+    filter_backends = [DjangoFilterBackend, BusquedaSoloListadoFilter, OrdenamientoDeVista]
+    parametros_listado = frozenset({
+        "estatus_op", "sucursal", "pedido", "fecha_desde", "fecha_hasta", "kpi", "search", "ordering",
+        "page", "page_size",
+    })
+    ordering_fields = [
+        "folio_op", "pedido", "centro_confeccion", "fecha_pedido", "fecha_vence", "cantidad_total",
+        "ruta_critica", "fecha_inicio", "fecha_fin",
+        # Los de siempre.
+        "estatus_op", "prioridad", "pedido__folio", "sucursal__nombre",
+    ]
+    ordering_rutas = {
+        "pedido": "orden_pedido",
+        "centro_confeccion": "orden_centro",
+        "fecha_pedido": "orden_fecha_pedido",
+        "fecha_vence": "orden_fecha_vence",
+        "ruta_critica": "orden_ruta_critica",
+    }
+    # La PK de la OP es ``op_id``: el desempate es ``pk`` (``id`` no existe).
+    ordering_desempate = "-pk"
+
+    def get_ordering_anotaciones(self, request):
+        from django.db.models import CharField, Case, When
+        from django.db.models.functions import Cast, Concat, LPad, NullIf, TruncDate
+        from produccion.api.serializers import etapas_completas_ruta_critica_sql
+        from ventas.services.clasificacion_service import rango_fecha_entrega_sql
+        return {
+            # Folio del pedido principal (``Pedido #id`` sin folio); sin pedido, al final.
+            "orden_pedido": Case(
+                When(pedido__isnull=False, then=Coalesce(
+                    NullIf("pedido__folio", Value("")),
+                    Concat(Value("Pedido #"), LPad(Cast("pedido_id", CharField()), 12, Value("0"))),
+                )),
+                default=Value(None), output_field=CharField(),
+            ),
+            # La columna muestra ``"Interno"`` sin centro de confección.
+            "orden_centro": Coalesce("centro_confeccion__nombre", Value("Interno"), output_field=CharField()),
+            "orden_fecha_pedido": TruncDate("pedido__created_at"),
+            "orden_fecha_vence": rango_fecha_entrega_sql("pedido__")[1],
+            "orden_ruta_critica": etapas_completas_ruta_critica_sql(),
+        }
 
     def get_serializer_class(self):
         if getattr(self, "action", None) == "list":
@@ -885,10 +948,13 @@ class OrdenProduccionViewSet(viewsets.ModelViewSet):
         # estatus, que es justo lo que desglosa (EC-1046).
         params = self.request.query_params
         queryset = queryset.filter(activo=True)
-        # Con signo (EC-829): un estatus negativo no existe y da vacío, como antes.
-        estatus = entero_param(self.request, "estatus_op", con_signo=True) if con_estatus else None
-        if estatus is not None:
-            queryset = queryset.filter(estatus_op=estatus)
+        # EC-1063: uno o varios (``5,7``); no entero o inexistente → 400 (antes, uno
+        # inexistente daba vacío).
+        if con_estatus:
+            validos = set(OrdenProduccion.EstatusOrdenProduccion.values)
+            estatus = estatus_param(self.request, validos, nombre="estatus_op")
+            if estatus is not None:
+                queryset = queryset.filter(estatus_op__in=estatus)
         sucursal = entero_param(self.request, "sucursal")
         if sucursal is not None:
             queryset = queryset.filter(sucursal_id=sucursal)
@@ -902,6 +968,17 @@ class OrdenProduccionViewSet(viewsets.ModelViewSet):
             queryset = queryset.filter(fecha_entrega_estimada__gte=desde)
         if hasta:
             queryset = queryset.filter(fecha_entrega_estimada__lte=hasta)
+        if con_estatus:  # ``resumen/`` no acepta ``search``
+            texto = q_param(self.request, "search")
+            if texto:
+                # Folio de la OP, de su pedido principal o de cualquiera de sus pedidos
+                # ligados, y nombre del centro de confección. Sin fechas como texto.
+                queryset = queryset.filter(
+                    Q(folio_op__icontains=texto) | Q(centro_confeccion__nombre__icontains=texto)
+                    | Q(pedido__folio__icontains=texto)
+                    | Exists(OrdenProduccionPedido.objects.filter(
+                        op_id=OuterRef("pk"), pedido__folio__icontains=texto))
+                )
         kpi = (params.get("kpi") or "").strip()
         if kpi:
             if kpi not in KPI_OP_CONJUNTOS:
