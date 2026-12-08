@@ -13,7 +13,8 @@ from rest_framework.parsers import MultiPartParser
 from rest_framework.response import Response
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Count, F, Q, Sum
+from django.db.models import Count, F, Q, Sum, Value
+from django.db.models.functions import Coalesce, NullIf
 from django.utils import timezone
 from django.utils.dateparse import parse_date
 from django.shortcuts import get_object_or_404
@@ -31,6 +32,7 @@ from nucleo.kpis import entero_param, error_de_parametro, rango_fechas, TOPE_DRI
 from nucleo.listados import (
     OrdenamientoEstableFilter,
     OrdenamientoNullsAlFinal,
+    OrdenamientoPorColumnas,
     PaginacionOpcionalLimitOffset,
     booleano_param,
 )
@@ -91,6 +93,19 @@ class ClienteViewSetMesaControl(viewsets.ModelViewSet):
             .order_by("nombre", "id")
         )
 
+
+class OrdenamientoClientes(OrdenamientoPorColumnas):
+    """``?ordering=telefono_mostrado`` (#1770): el teléfono que muestra la UI de Mesa de
+    Control, ``telefono`` o, si está vacío, ``celular``. Sin ninguno (o con el celular
+    vacío) es NULL y va al final en ambas direcciones. La anotación solo se agrega
+    cuando el orden la pide; ordenar por ``telefono`` dejaba a los clientes con solo
+    celular agrupados como vacíos."""
+
+    anotaciones = {
+        "telefono_mostrado": NullIf(Coalesce(NullIf("telefono", Value("")), "celular"), Value("")),
+    }
+
+
 class ClienteViewSet(viewsets.ModelViewSet):
     # #1020: lecturas con código R-*; el detalle también desde ``/orders/[id]``.
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
@@ -105,21 +120,22 @@ class ClienteViewSet(viewsets.ModelViewSet):
     serializer_class = ClienteSerializer
     # Modo servidor como ``ProveedorViewSet`` (EC-757): sin ``?limit=`` regresa la
     # lista completa; ``?search=`` busca por nombre, razón social, RFC, clave, correo,
-    # teléfono o celular (tal cual se guardaron; EC-853, ``celular`` en EC-1048:
-    # Mesa de Control muestra ``telefono || celular``).
+    # teléfono, celular o contacto (tal cual se guardaron; EC-853, ``celular`` en EC-1048:
+    # Mesa de Control muestra ``telefono || celular``; ``contacto`` en #1761: su
+    # buscador anuncia "cliente, RFC o contacto").
     pagination_class = PaginacionOpcionalLimitOffset
     filter_backends = [
         *[b for b in viewsets.ModelViewSet.filter_backends if b is not OrderingFilter],
-        OrdenamientoNullsAlFinal,
+        OrdenamientoClientes,
     ]
-    search_fields = ["nombre", "razon_social", "rfc", "clave", "correo", "telefono", "celular"]
-    # Campos de ``Cliente`` más la anotación ``fecha_ultima_compra`` (EC-853). Los
-    # que no existían (``fecha_alta``, ``updated_at``) respondían 500 (EC-826).
-    # NULL al final en ambas direcciones (``created_at``, ``clave`` y la anotación
-    # son NULL-able).
+    search_fields = ["nombre", "razon_social", "rfc", "clave", "correo", "telefono", "celular", "contacto"]
+    # Campos de ``Cliente`` más las anotaciones ``fecha_ultima_compra`` (EC-853) y
+    # ``telefono_mostrado`` (#1770, ``OrdenamientoClientes``). Los que no existían
+    # (``fecha_alta``, ``updated_at``) respondían 500 (EC-826). NULL al final en
+    # ambas direcciones (``created_at``, ``clave`` y las anotaciones son NULL-able).
     ordering_fields = [
         "id", "clave", "nombre", "razon_social", "rfc", "correo", "telefono", "ciudad", "estado",
-        "giro_empresarial", "dias_credito", "created_at", "fecha_ultima_compra",
+        "giro_empresarial", "dias_credito", "created_at", "fecha_ultima_compra", "telefono_mostrado",
     ]
     # Listado y detalle llevan ``fecha_ultima_compra`` (EC-853); alta, edición y
     # las demás acciones conservan ``ClienteSerializer`` y su respuesta.

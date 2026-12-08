@@ -2671,3 +2671,64 @@ class ClienteBusquedaCelularYOrdenMesaTests(TestCase):
         self.assertEqual(betas, sorted(betas))
         # Mesa de Control no busca (sigue igual que antes): ``search`` no filtra.
         self.assertEqual(len(self._get("/api/v1/terceros/clientes-mesa-control/", search="9876")), len(esperado))
+
+
+class ClienteBusquedaContactoYOrdenTelefonoTests(TestCase):
+    """#1761: ``?search=`` de ``/clientes/`` también busca en ``contacto``.
+    #1770: ``?ordering=telefono_mostrado`` ordena por lo que muestra la UI, ``telefono``
+    o, si está vacío, ``celular``; sin ninguno, al final en ambas direcciones."""
+
+    URL = "/api/v1/terceros/clientes/"
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="i1761", razon_social="I1761 SA")
+        otra = Empresa.objects.create(codigo="i1761-otra", razon_social="Otra I1761 SA")
+        cls.admin = Usuario.objects.create(
+            username="admin-i1761", email="admin@i1761.test", empresa=cls.empresa, is_admin_empresa=True,
+        )
+
+        def cliente(nombre, telefono="", celular=None, contacto=None, empresa=None):
+            return Cliente.objects.create(
+                empresa=empresa or cls.empresa, nombre=nombre, telefono=telefono, celular=celular, contacto=contacto,
+            )
+
+        cls.solo_telefono = cliente("A", telefono="8100000003", contacto="Juan Pérez")
+        cls.solo_celular = cliente("B", celular="5500000001")
+        cls.ambos = cliente("C", telefono="8100000002", celular="1111111111")
+        cls.ninguno = cliente("D")
+        cls.celular_vacio = cliente("E", celular="")
+        cls.ajeno = cliente("F", telefono="1", contacto="Juan Pérez", empresa=otra)
+
+    def _get(self, **params):
+        api = APIClient()
+        api.force_authenticate(user=self.admin)
+        resp = api.get(self.URL, params)
+        self.assertEqual(resp.status_code, 200, resp.data)
+        return resp.data
+
+    def test_busca_por_contacto_sin_salir_de_la_empresa(self):
+        for texto in ("pérez", "JUAN P"):
+            with self.subTest(texto=texto):
+                self.assertEqual([f["id"] for f in self._get(search=texto)], [self.solo_telefono.pk])
+
+    def test_ordena_por_el_telefono_que_muestra_la_ui_con_los_vacios_al_final(self):
+        numeros = [self.solo_celular.pk, self.ambos.pk, self.solo_telefono.pk]
+        vacios = [self.ninguno.pk, self.celular_vacio.pk]  # ``id`` desempata en la dirección del orden
+        self.assertEqual([f["id"] for f in self._get(ordering="telefono_mostrado")], numeros + vacios)
+        self.assertEqual(
+            [f["id"] for f in self._get(ordering="-telefono_mostrado")], numeros[::-1] + vacios[::-1],
+        )
+        pagina = self._get(ordering="telefono_mostrado", limit=2, offset=1)
+        self.assertEqual([f["id"] for f in pagina["results"]], [self.ambos.pk, self.solo_telefono.pk])
+        self.assertEqual(pagina["count"], 5)
+
+    def test_el_orden_por_telefono_mostrado_no_agrega_consultas(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        with CaptureQueriesContext(connection) as por_telefono:
+            self._get(ordering="telefono", limit=2)
+        with CaptureQueriesContext(connection) as por_mostrado:
+            self._get(ordering="telefono_mostrado", limit=2)
+        self.assertEqual(len(por_mostrado), len(por_telefono))
