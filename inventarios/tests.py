@@ -1775,7 +1775,10 @@ class ExistenciasPorAlmacenTests(TestCase):
         self.assertEqual(sorted(self._ids(mes="2026-10")), self._set("full100", "ok80"))
         self.assertEqual(self._ids(mes="2026-11"), [self.e["full81"].pk])
         for invalido in ("2026-13", "2026-1", "oct", "0000-01"):  # año 0: antes 500 (#1504)
-            self.assertEqual(self._get({"almacen_id": self.alm.pk, "mes": invalido}).status_code, 400, invalido)
+            resp = self._get({"almacen_id": self.alm.pk, "mes": invalido})
+            self.assertEqual(resp.status_code, 400, invalido)
+            # En lista, como los demás filtros (#1744); antes era texto suelto.
+            self.assertEqual(resp.json(), {"mes": ["Formato AAAA-MM."]}, invalido)
 
     def test_estado_y_su_filtro_en_los_bordes(self):
         casos = {

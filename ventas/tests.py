@@ -11182,6 +11182,19 @@ class PedidoListadoFiltrosColumnaTests(_PedidosModoServidorBase, TestCase):
                 self.assertEqual(resp.status_code, 400, resp.content)
                 self.assertEqual(set(resp.json()), {next(iter(params))})
 
+    def test_mes_invalido_responde_400_en_lista(self):
+        """#1744: ``mes`` y ``mes_confirmacion`` responden el 400 en lista, como los demás
+        filtros (``error_de_parametro``); antes era texto suelto."""
+        for url in (PEDIDOS_URL, f"{PEDIDOS_URL}exportar/", f"{PEDIDOS_URL}kpis-mesa/"):
+            for params, esperado in (
+                ({"mes": "2026-13"}, {"mes": ["Formato AAAA-MM."]}),
+                ({"mes_confirmacion": "nunca"}, {"mes_confirmacion": ["Formato AAAA-MM o sin_confirmar."]}),
+            ):
+                with self.subTest(url=url, params=params):
+                    resp = self._get(url, params)
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(resp.json(), esperado)
+
     def test_importe_fuera_de_rango_responde_400(self):
         """Más dígitos o decimales que ``subtotal``/``gran_total`` (10, 2) → 400, no un
         500 de Postgres (``value overflows numeric format``)."""

@@ -32,7 +32,6 @@ from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import mixins, serializers, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
@@ -164,19 +163,6 @@ def _opcion(request, nombre, validos):
     return valor or None
 
 
-def _mes(request, nombre, permitir=()):
-    """``mes_param`` con el 400 en la forma de los demás parámetros de este endpoint
-    (``{nombre: [mensaje]}``, ``error_de_parametro``); ``mes_param`` responde el texto
-    suelto y no se cambia aquí (lo usan otros endpoints)."""
-    try:
-        return mes_param(request, nombre, permitir=permitir)
-    except ValidationError as error:
-        detalle = error.detail.get(nombre) if isinstance(error.detail, dict) else error.detail
-        if isinstance(detalle, list):
-            detalle = detalle[0]
-        raise error_de_parametro(nombre, str(detalle))
-
-
 def _filtrar_mes(qs, campo, mes):
     if mes == SIN_FECHA:
         return qs.filter(**{f"{campo}__isnull": True})
@@ -194,8 +180,8 @@ def filtrar_pedidos(request, ver_importes):
     clasificaciones = _clasificaciones(request)
     if clasificaciones:
         qs = qs.filter(clasificacion__in=clasificaciones)
-    qs = _filtrar_mes(qs, "created_at", _mes(request, "mes"))
-    mes_entrega = _mes(request, "mes_entrega", permitir=(SIN_FECHA,))
+    qs = _filtrar_mes(qs, "created_at", mes_param(request, "mes"))
+    mes_entrega = mes_param(request, "mes_entrega", permitir=(SIN_FECHA,))
     if mes_entrega:
         qs = _filtrar_mes(qs.annotate(fecha_entrega_min=rango_fecha_entrega_sql()[0]), "fecha_entrega_min", mes_entrega)
     if ver_importes:
@@ -205,7 +191,7 @@ def filtrar_pedidos(request, ver_importes):
 
 def filtrar_parcialidades(request, qs):
     """Filtros por campos de la parcialidad (y la última programación del pedido)."""
-    qs = _filtrar_mes(qs, "ultima_programacion", _mes(request, "mes_programacion", permitir=(SIN_FECHA,)))
+    qs = _filtrar_mes(qs, "ultima_programacion", mes_param(request, "mes_programacion", permitir=(SIN_FECHA,)))
     destinos = valores_param(
         request, "destino", DESTINOS_PROGRAMACION, f"Usa uno o varios de: {', '.join(DESTINOS_PROGRAMACION)}.",
     )
