@@ -11,7 +11,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.filters import OrderingFilter, SearchFilter
 from rest_framework.pagination import LimitOffsetPagination
 
-from nucleo.kpis import entero_param, error_de_parametro, rango_fechas
+from nucleo.kpis import entero_param, error_de_parametro, rango_fechas, validar_parametros
 
 
 def nombre_para_mostrar_sql(relacion):
@@ -209,23 +209,128 @@ class OrdenamientoPorColumnas(OrdenamientoNullsAlFinal):
     rutas = {}
     anotaciones = {}
 
+    def get_rutas(self, request, view):
+        """``{columna: ruta}`` de esta petición; por omisión, ``rutas`` de la clase."""
+        return self.rutas
+
+    def get_anotaciones(self, request, view):
+        """``{alias: expresión}`` de esta petición (EC-1063): una subclase la arma por
+        petición cuando la expresión depende del momento (``timezone.now()``) o de la
+        vista. Por omisión, ``anotaciones`` de la clase."""
+        return self.anotaciones
+
     def get_ordering(self, request, queryset, view):
         ordering = super().get_ordering(request, queryset, view)
         if not ordering:
             return ordering
+        rutas = self.get_rutas(request, view)
         signos = {}
         for campo in ordering:
             nombre = campo.lstrip("-")
             # Manda la primera aparición de cada ruta; repetirla no ordena nada.
-            signos.setdefault(self.rutas.get(nombre, nombre), "-" if campo.startswith("-") else "")
+            signos.setdefault(rutas.get(nombre, nombre), "-" if campo.startswith("-") else "")
         return [f"{signo}{ruta}" for ruta, signo in signos.items()]
 
     def filter_queryset(self, request, queryset, view):
         pedidas = {campo.lstrip("-") for campo in self.get_ordering(request, queryset, view) or ()}
-        anotaciones = {alias: expr for alias, expr in self.anotaciones.items() if alias in pedidas}
+        anotaciones = {
+            alias: expr for alias, expr in self.get_anotaciones(request, view).items() if alias in pedidas
+        }
         if anotaciones:
             queryset = queryset.annotate(**anotaciones)
         return super().filter_queryset(request, queryset, view)
+
+
+def validar_ordering(request, view, nombre="ordering"):
+    """400 si ``?ordering=`` trae un campo fuera de ``view.ordering_fields`` (EC-1038)."""
+    valor = request.query_params.get(nombre)
+    if not valor:
+        return
+    campos = [c.strip() for c in valor.split(",") if c.strip()]
+    invalidos = [c for c in campos if c.lstrip("-") not in set(view.ordering_fields)]
+    if not campos or invalidos:
+        raise error_de_parametro(
+            nombre,
+            f"Campo de orden inválido: {', '.join(invalidos) or valor}. "
+            f"Admite: {', '.join(view.ordering_fields)} (con - para descendente).",
+        )
+
+
+class OrdenamientoPorColumnasEstricto(OrdenamientoPorColumnas):
+    """``OrdenamientoPorColumnas`` (nulos al final, desempate por ``id``, nombres de
+    columna del front) que responde 400 si ``?ordering=`` trae un campo fuera de
+    ``ordering_fields`` de la vista. Sólo valida en acciones sin ``{id}``: en el
+    detalle el parámetro no ordena nada (EC-1038; aquí desde EC-1063)."""
+
+    def get_ordering(self, request, queryset, view):
+        if not getattr(view, "detail", False):
+            validar_ordering(request, view, self.ordering_param)
+        return super().get_ordering(request, queryset, view)
+
+
+class OrdenamientoDeVista(OrdenamientoPorColumnasEstricto):
+    """Ordenamiento estricto configurado por la vista (EC-1063), para listados con
+    columnas calculadas que dependen de la vista o de la petición:
+
+    - ``ordering_fields``: los nombres públicos (lista blanca curada; otro → 400).
+    - ``ordering_rutas``: ``{nombre: ruta del ORM o alias}``; sin entrada, el nombre.
+    - ``get_ordering_anotaciones(request)``: ``{alias: expresión}``; cada una se
+      anota sólo si el orden la pide.
+    - ``ordering_desempate``: término fijo al final (``-id``; ``-pk`` donde la PK no
+      se llama ``id``), en lugar del ``id`` en la dirección del primer campo.
+    - ``ordering_invertidas``: rutas que ordenan al revés de su nombre (``dias_en_estatus``
+      sale de una fecha: más días = fecha anterior).
+
+    Sin ``?ordering=`` no toca el queryset: conserva el orden de ``get_queryset``.
+    Sólo ordena (y valida) el ``list``: en el detalle y en las acciones el parámetro
+    no aplica, y sus anotaciones pueden depender de lo que sólo anota el listado."""
+
+    def filter_queryset(self, request, queryset, view):
+        if getattr(view, "action", None) != "list":
+            return queryset
+        return super().filter_queryset(request, queryset, view)
+
+    def get_rutas(self, request, view):
+        return getattr(view, "ordering_rutas", {})
+
+    def get_anotaciones(self, request, view):
+        construir = getattr(view, "get_ordering_anotaciones", None)
+        return construir(request) if construir else {}
+
+    def get_ordering(self, request, queryset, view):
+        ordering = super().get_ordering(request, queryset, view)
+        if not ordering:
+            return ordering
+        desempate = getattr(view, "ordering_desempate", "-id")
+        invertidas = getattr(view, "ordering_invertidas", ())
+        terminos = []
+        for campo in ordering:
+            ruta = campo.lstrip("-")
+            if ruta in ("id", "pk"):
+                continue
+            if ruta in invertidas:
+                campo = ruta if campo.startswith("-") else f"-{ruta}"
+            terminos.append(campo)
+        return [*terminos, desempate]
+
+
+class ListadoEstrictoMixin:
+    # Listado estricto (#1748, EC-1063): un parámetro que el ``list`` no soporta →
+    # 400 ``{"parametros": [...]}`` (``validar_parametros``) en vez de responder como si
+    # no existiera. Sólo ``list``: detalle y acciones conservan su contrato. Cada
+    # viewset declara ``parametros_listado`` (sus filtros); ``format`` siempre pasa.
+    #
+    # Comentario y no docstring: drf-spectacular toma el primer docstring del MRO.
+
+    parametros_listado = frozenset()
+
+    def get_parametros_listado(self):
+        return set(self.parametros_listado)
+
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        if getattr(self, "action", None) == "list":
+            validar_parametros(request, self.get_parametros_listado())
 
 
 def _admite_null(modelo, ruta):
