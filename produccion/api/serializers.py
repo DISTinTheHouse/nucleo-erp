@@ -959,7 +959,9 @@ class OrdenProduccionSerializer(_FechasPedidoListadoMixin, CanceladoPorNombreMix
     class Meta:
         model = OrdenProduccion
         fields = '__all__'
-        read_only_fields = ['folio_op', 'activo', 'usuario_asignado', 'empresa', 'sucursal', 'estatus_op', 'motivo_cancelacion', 'fecha_cancelacion', 'cancelado_por']
+        # ``fecha_fin`` la sella el servidor al pasar a Completado por ``estatus/``
+        # (EC-1068, como OR/OCM en #1138): un PATCH no la cambia.
+        read_only_fields = ['folio_op', 'activo', 'usuario_asignado', 'empresa', 'sucursal', 'estatus_op', 'motivo_cancelacion', 'fecha_cancelacion', 'cancelado_por', 'fecha_fin']
         extra_kwargs = {"costo_maquila_unitario": {"min_value": 0}}  # MXN por pieza (#809)
 
 
