@@ -32,6 +32,7 @@ from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import mixins, serializers, viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
@@ -62,6 +63,14 @@ assert set(DESTINO_ETIQUETAS) == set(DESTINOS_PROGRAMACION)
 SIN_FECHA = "sin_fecha"
 PARCIALIDADES = ("unica", "varias")
 COMENTARIOS = ("con", "sin")
+# Lo que quita ``String.prototype.trim()`` del front (espacio blanco y terminadores de
+# línea de ECMAScript), uno por uno: el ``\s`` de PostgreSQL depende del locale.
+ESPACIOS_TRIM_JS = (
+    "\t\n\x0b\x0c\r           "
+    "       　﻿"
+)
+# Algún carácter fuera de esa lista = "con comentario".
+CON_COMENTARIO_REGEX = f"[^{ESPACIOS_TRIM_JS}]"
 
 # ``search`` (por palabras, todas deben aparecer) y ``q`` (la frase completa) buscan en
 # folio, OC y cliente del pedido (el snapshot congelado en ``pedidos``, como el
@@ -155,6 +164,19 @@ def _opcion(request, nombre, validos):
     return valor or None
 
 
+def _mes(request, nombre, permitir=()):
+    """``mes_param`` con el 400 en la forma de los demás parámetros de este endpoint
+    (``{nombre: [mensaje]}``, ``error_de_parametro``); ``mes_param`` responde el texto
+    suelto y no se cambia aquí (lo usan otros endpoints)."""
+    try:
+        return mes_param(request, nombre, permitir=permitir)
+    except ValidationError as error:
+        detalle = error.detail.get(nombre) if isinstance(error.detail, dict) else error.detail
+        if isinstance(detalle, list):
+            detalle = detalle[0]
+        raise error_de_parametro(nombre, str(detalle))
+
+
 def _filtrar_mes(qs, campo, mes):
     if mes == SIN_FECHA:
         return qs.filter(**{f"{campo}__isnull": True})
@@ -172,8 +194,8 @@ def filtrar_pedidos(request, ver_importes):
     clasificaciones = _clasificaciones(request)
     if clasificaciones:
         qs = qs.filter(clasificacion__in=clasificaciones)
-    qs = _filtrar_mes(qs, "created_at", mes_param(request, "mes"))
-    mes_entrega = mes_param(request, "mes_entrega", permitir=(SIN_FECHA,))
+    qs = _filtrar_mes(qs, "created_at", _mes(request, "mes"))
+    mes_entrega = _mes(request, "mes_entrega", permitir=(SIN_FECHA,))
     if mes_entrega:
         qs = _filtrar_mes(qs.annotate(fecha_entrega_min=rango_fecha_entrega_sql()[0]), "fecha_entrega_min", mes_entrega)
     if ver_importes:
@@ -183,7 +205,7 @@ def filtrar_pedidos(request, ver_importes):
 
 def filtrar_parcialidades(request, qs):
     """Filtros por campos de la parcialidad (y la última programación del pedido)."""
-    qs = _filtrar_mes(qs, "ultima_programacion", mes_param(request, "mes_programacion", permitir=(SIN_FECHA,)))
+    qs = _filtrar_mes(qs, "ultima_programacion", _mes(request, "mes_programacion", permitir=(SIN_FECHA,)))
     destinos = valores_param(
         request, "destino", DESTINOS_PROGRAMACION, f"Usa uno o varios de: {', '.join(DESTINOS_PROGRAMACION)}.",
     )
@@ -197,9 +219,9 @@ def filtrar_parcialidades(request, qs):
     # "Con comentario" = algo más que espacios (``comentarios.trim()`` del front).
     comentarios = _opcion(request, "comentarios", COMENTARIOS)
     if comentarios == "con":
-        qs = qs.filter(comentarios__regex=r"\S")
+        qs = qs.filter(comentarios__regex=CON_COMENTARIO_REGEX)
     elif comentarios == "sin":
-        qs = qs.exclude(comentarios__regex=r"\S")
+        qs = qs.exclude(comentarios__regex=CON_COMENTARIO_REGEX)
     # Mínimo inclusivo, máximo exclusivo (``matchesRangeFilter`` del front).
     return filtrar_rango(
         request, qs, "cantidad", lambda request, nombre, campo: entero_param(request, nombre, con_signo=True),

@@ -13318,6 +13318,50 @@ class PedidoParcialidadesTests(TestCase):
             with self.subTest(**params):
                 self._get(estado=400, **params)
 
+    def test_meses_invalidos_responden_400_en_lista(self):
+        for nombre in ("mes", "mes_entrega", "mes_programacion"):
+            with self.subTest(nombre=nombre):
+                error = self._get(estado=400, **{nombre: "2026/10"})
+                self.assertEqual(list(error), [nombre])
+                self.assertIsInstance(error[nombre], list)
+                self.assertTrue(error[nombre][0].startswith("Formato AAAA-MM"))
+                # ``opciones/`` no acepta parámetros: 400 en lista también.
+                error = self._get(url=PARCIALIDADES_URL + "opciones/", estado=400, **{nombre: "2026-10"})
+                self.assertIsInstance(error["parametros"], list)
+
+    # --- Datos raros en el JSON -------------------------------------------------------
+
+    def test_datos_raros_no_rompen_el_listado(self):
+        """Fecha ISO inválida → NULL (no 500); cantidad en texto numérico → número;
+        fecha sin desfase → hora de México; comentario de solo espacios Unicode → sin."""
+        pedido = self._pedido("PED-RARO", [
+            {"destino": "BORDADO", "cantidad": "10", "fecha": "2026-02-30T10:00:00+00:00", "usuario_nombre": "X",
+             "comentarios": " 　 ﻿"},
+            # 03:00 del 1-dic en México; leída como UTC sería 30-nov 21:00.
+            {"destino": "EMBARQUE", "cantidad": " 7.9 ", "fecha": "2026-12-01T03:00:00", "usuario_nombre": "Local",
+             "comentarios": "  "},
+            {"destino": "APARTADO", "cantidad": "abc", "comentarios": " hola"},
+        ])
+        filas = [f for f in self._get(limit=500)["results"] if f["pedido_id"] == pedido.pk]
+        self.assertEqual([f["cantidad"] for f in filas], [10, 7, None])
+        self.assertIsNone(filas[0]["fecha"])
+        self.assertEqual(filas[1]["fecha"], "2026-12-01T03:00:00-06:00")
+        self.assertEqual({(f["ultima_programacion"], f["ultima_programacion_usuario"]) for f in filas},
+                         {("2026-12-01T03:00:00-06:00", "Local")})
+        ids = [f["id"] for f in filas]
+
+        def del_pedido(**params):
+            return [i for i in self._ids(limit=500, **params) if i in ids]
+
+        self.assertEqual(del_pedido(mes_programacion="2026-12"), ids)
+        self.assertEqual(del_pedido(mes_programacion="2026-11"), [])
+        self.assertEqual(del_pedido(comentarios="sin"), ids[:2])
+        self.assertEqual(del_pedido(comentarios="con"), ids[2:])
+        self.assertEqual(del_pedido(cantidad_min=8), ids[:1])
+        self.assertEqual(del_pedido(cantidad_max=8), ids[1:2])
+        opciones = self._get(url=PARCIALIDADES_URL + "opciones/")
+        self.assertIn({"value": "2026-12", "label": "Diciembre 2026"}, opciones["mes_programacion"])
+
     # --- Opciones ------------------------------------------------------------------
 
     def test_opciones(self):
