@@ -1078,8 +1078,8 @@ class ClienteKpisTests(TestCase):
 
         self.assertEqual(con_bloque - sin_bloque, 1)
 
-    def test_created_at_no_sale_en_listado_detalle_ni_mesa_de_control(self):
-        """EC-817 solo lo usa en ``kpis/``; ``ClienteConUltimaCompraSerializer`` (Mesa de Control) hereda el Meta."""
+    def test_created_at_no_sale_en_listado_ni_detalle(self):
+        """EC-817 solo lo usa en ``kpis/``; ``ClienteConUltimaCompraSerializer`` (listado y detalle) hereda el Meta."""
         client = APIClient()
         client.force_authenticate(user=self.admin_empresa)
 
@@ -1090,11 +1090,10 @@ class ClienteKpisTests(TestCase):
             return data["results"] if isinstance(data, dict) and "results" in data else data
 
         listado = _filas("/api/v1/terceros/clientes/")
-        mesa = _filas("/api/v1/terceros/clientes-mesa-control/")
         detalle = _filas(f"/api/v1/terceros/clientes/{self.cliente_a.pk}/")
 
-        self.assertTrue(listado and mesa)
-        for fila in [*listado, *mesa, detalle]:
+        self.assertTrue(listado)
+        for fila in [*listado, detalle]:
             self.assertIn("nombre", fila)
             self.assertNotIn("created_at", fila)
 
@@ -2217,13 +2216,28 @@ class ClienteListadoOrderingTests(TestCase):
                 self.assertCountEqual(self._ids(self.vendedor, ordering=termino), asignados)
 
 
-class ClienteMesaControlFechaUltimaCompraTests(TestCase):
-    """``fecha_ultima_compra`` de ``clientes-mesa-control`` (EC-744/EC-830): solo
-    cuentan las ventas reales (``ventas.scope.pedidos_venta_real``). MUESTRA,
-    PEDIDO DE ERROR, BORRADOR, POR AUTORIZAR y CANCELADO no son compra aunque
-    sean más recientes; tampoco un pedido inactivo ni uno de otra empresa."""
+def _lectura_clientes(usuario):
+    """``R-CRM-CLIENTES`` para ``usuario`` en su empresa: el listado de clientes la
+    exige (#1020) a quien no es superusuario ni admin de empresa."""
+    from seguridad.models import Permiso, UsuarioPermiso
 
-    URL = "/api/v1/terceros/clientes-mesa-control/"
+    permiso, _ = Permiso.objects.get_or_create(clave="R-CRM-CLIENTES", defaults={"nombre": "Clientes"})
+    UsuarioPermiso.objects.create(
+        usuario=usuario, permiso=permiso, tipo=UsuarioPermiso.TIPO_GRANT, empresa=usuario.empresa,
+    )
+
+
+class ClienteListadoFechaUltimaCompraTests(TestCase):
+    """``fecha_ultima_compra`` del listado y el detalle de ``clientes`` (EC-744/EC-830,
+    EC-853; ``ventas.scope.anotar_fecha_ultima_compra``): solo cuentan las ventas
+    reales (``ventas.scope.pedidos_venta_real``). MUESTRA, PEDIDO DE ERROR, BORRADOR,
+    POR AUTORIZAR y CANCELADO no son compra aunque sean más recientes; tampoco un
+    pedido inactivo ni uno de otra empresa. Encima: detalle, ``?ordering=`` con NULL
+    al final y paginado, alcance del vendedor, y alta/edición/Contabilidad sin el
+    campo. Mesa de Control usa este listado desde EC-1049 (``clientes-mesa-control``
+    se quitó en #1764)."""
+
+    URL = "/api/v1/terceros/clientes/"
     VENTA = datetime(2026, 3, 10, 18, 0, tzinfo=dt_timezone.utc)
     POSTERIOR = datetime(2026, 4, 20, 18, 0, tzinfo=dt_timezone.utc)
 
@@ -2364,29 +2378,6 @@ class ClienteMesaControlFechaUltimaCompraTests(TestCase):
             self._pedido(otro, self.POSTERIOR, estatus=Pedido.ESTATUS_BORRADOR)
         self.assertEqual(_consultas(), pocas)
 
-
-def _lectura_clientes(usuario):
-    """``R-CRM-CLIENTES`` para ``usuario`` en su empresa: el listado de clientes la
-    exige (#1020) a quien no es superusuario ni admin de empresa."""
-    from seguridad.models import Permiso, UsuarioPermiso
-
-    permiso, _ = Permiso.objects.get_or_create(clave="R-CRM-CLIENTES", defaults={"nombre": "Clientes"})
-    UsuarioPermiso.objects.create(
-        usuario=usuario, permiso=permiso, tipo=UsuarioPermiso.TIPO_GRANT, empresa=usuario.empresa,
-    )
-
-
-class ClienteListadoFechaUltimaCompraTests(ClienteMesaControlFechaUltimaCompraTests):
-    """``fecha_ultima_compra`` del listado y el detalle de ``clientes`` (EC-853): la
-    misma anotación que Mesa de Control (``ventas.scope.anotar_fecha_ultima_compra``),
-    así que hereda todos sus casos (excluidos, inactivos, otra empresa, hora local,
-    consultas constantes) contra ``/clientes/``. Encima: igualdad con Mesa de
-    Control, detalle, ``?ordering=`` con NULL al final y paginado, alcance del
-    vendedor, y alta/edición/Contabilidad sin el campo."""
-
-    URL = "/api/v1/terceros/clientes/"
-    URL_MESA = "/api/v1/terceros/clientes-mesa-control/"
-
     def _api(self, usuario=None):
         client = APIClient()
         client.force_authenticate(user=usuario or self.admin)
@@ -2429,21 +2420,6 @@ class ClienteListadoFechaUltimaCompraTests(ClienteMesaControlFechaUltimaCompraTe
                 usa = vista.get_serializer_class() is ClienteConUltimaCompraSerializer
                 self.assertEqual(anotada, usa)
                 self.assertEqual(usa, accion in ("list", "retrieve"))
-
-    def test_igual_a_mesa_de_control_para_cada_cliente(self):
-        from ventas.models import Pedido
-
-        con_venta = self._cliente("Con venta")
-        self._pedido(con_venta, self.VENTA)
-        self._pedido(con_venta, self.POSTERIOR, estatus=Pedido.ESTATUS_BORRADOR)
-        posterior = self._cliente("Posterior")
-        self._pedido(posterior, self.POSTERIOR, estatus=Pedido.ESTATUS_EN_PROCESO)
-        self._cliente("Sin pedidos")
-        listado = {f["id"]: f["fecha_ultima_compra"] for f in self._filas()}
-        mesa = {f["id"]: f["fecha_ultima_compra"] for f in self._filas(self.URL_MESA)}
-        self.assertEqual(len(listado), 3)
-        self.assertEqual(listado, mesa)
-        self.assertEqual(listado[posterior.pk], self._local(self.POSTERIOR))
 
     def test_detalle_trae_la_misma_fecha(self):
         con_venta = self._cliente("Con venta")
@@ -2627,10 +2603,9 @@ class ClienteBusquedaTelefonoTests(TestCase):
         self.assertEqual(self._ids(search="Dos"), {self.corrido.pk})
 
 
-class ClienteBusquedaCelularYOrdenMesaTests(TestCase):
+class ClienteBusquedaCelularTests(TestCase):
     """EC-1048: ``?search=`` de ``/clientes/`` también busca en ``celular`` (Mesa de
-    Control muestra ``telefono || celular``), y ``clientes-mesa-control`` (obsoleto)
-    ordena por ``nombre``, ``id`` sin cambiar su forma (arreglo plano)."""
+    Control muestra ``telefono || celular``)."""
 
     @classmethod
     def setUpTestData(cls):
@@ -2658,19 +2633,6 @@ class ClienteBusquedaCelularYOrdenMesaTests(TestCase):
         self.assertEqual([f["id"] for f in pagina["results"]], [self.solo_celular.pk])
         # Nunca amplía el alcance: el celular de otra empresa no aparece.
         self.assertEqual(self._get("/api/v1/terceros/clientes/", search="5598760003"), [])
-
-    def test_mesa_control_ordena_por_nombre_e_id(self):
-        filas = self._get("/api/v1/terceros/clientes-mesa-control/")
-        self.assertIsInstance(filas, list)
-        # ``nombre`` con la colación de la BD y ``id`` desempata los "Beta".
-        esperado = list(
-            Cliente.objects.filter(empresa=self.empresa, activo=True).order_by("nombre", "id").values_list("id", flat=True)
-        )
-        self.assertEqual([f["id"] for f in filas], esperado)
-        betas = [f["id"] for f in filas if f["nombre"] == "Beta"]
-        self.assertEqual(betas, sorted(betas))
-        # Mesa de Control no busca (sigue igual que antes): ``search`` no filtra.
-        self.assertEqual(len(self._get("/api/v1/terceros/clientes-mesa-control/", search="9876")), len(esperado))
 
 
 class ClienteBusquedaContactoYOrdenTelefonoTests(TestCase):

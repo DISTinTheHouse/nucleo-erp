@@ -69,8 +69,8 @@ def anotar_fecha_ultima_compra(clientes_qs):
     (``pedidos_venta_real_del_cliente``); ``None`` si nunca ha comprado. Subquery
     correlacionada: misma consulta, sin N+1 (EC-744/EC-830).
 
-    Única definición para ``clientes-mesa-control`` y ``clientes`` (EC-853): las dos
-    columnas no pueden separarse. No filtra filas: el alcance sigue siendo el de
+    Única definición, para el listado y el detalle de ``clientes`` (EC-853; Mesa de
+    Control los usa desde EC-1049). No filtra filas: el alcance sigue siendo el de
     ``clientes_visibles``; la fecha local la arma el serializer.
 
     La anotación es el momento exacto de la compra, no la fecha: ``?ordering=`` por
