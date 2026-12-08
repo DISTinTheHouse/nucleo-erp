@@ -123,6 +123,7 @@ Importante:
 
 - **Endpoint**: `GET /api/v1/ai/google/oauth/status/`
 - Útil para saber si ya está conectado y qué scopes tiene.
+- `reconnect_required` (#1796, siempre presente; `false` sin integración): `true` cuando Google rechazó el acceso guardado (un refresh con `invalid_grant`, o un `401`/`403` de Calendar o Gmail). Se queda así hasta que el callback reconecta con éxito o se desconecta la cuenta. `connected` no cambia: solo dice que hay un token guardado. Un `5xx`, `429` o sin red no lo marcan.
 
 ### Gmail (API)
 
