@@ -12358,6 +12358,28 @@ class OrdenamientoYFiltrosOrdenesServicioEC1063Tests(_DetallesOrdenesEC880Base):
                 with self.subTest(tipo=tipo, ordering=n, filas="mas"):
                     self.assertEqual(contar(tipo, ordering=n), base[n])
 
+    def test_resumen_con_cada_filtro_del_listado(self):
+        """EC-1063, revisión: ``resumen/`` acepta los filtros del listado salvo el
+        estatus (también ``cobertura`` en OB/OR) y cuenta lo mismo."""
+        for tipo, cfg in self.TIPOS.items():
+            filtros = [{"sucursal": self.norte.pk}, {"pedido": self.pa.pk}, {"usuario_asignado": self.ana.pk},
+                       {"fecha_inicio_desde": "2026-02-03"}, {"fecha_inicio_hasta": "2026-02-03"},
+                       {"con_observaciones": "true"}, {"con_observaciones": "false"}, {"search": "2026"}]
+            if cfg["cobertura"]:
+                filtros += [{"cobertura": "true"}, {"cobertura": "false"}, {"cobertura": "true", "pedido": self.pb.pk}]
+            for params in filtros:
+                with self.subTest(tipo=tipo, **params):
+                    resp = self.client.get(f"{self.BASE}{cfg['url']}resumen/", params)
+                    self.assertEqual(resp.status_code, 200, resp.content[:300])
+                    self.assertEqual(resp.json()["total"]["ordenes"], len(self._get(tipo, **params)))
+            if not cfg["cobertura"]:
+                resp = self.client.get(f"{self.BASE}{cfg['url']}resumen/", {"cobertura": "true"})
+                self.assertEqual(resp.status_code, 400)
+            for extra in ({"ordering": "avance"}, {"ligero": "true"}, {"limit": "5"}, {cfg["estatus"]: "1"}):
+                with self.subTest(tipo=tipo, rechazado=extra):
+                    resp = self.client.get(f"{self.BASE}{cfg['url']}resumen/", extra)
+                    self.assertEqual(resp.status_code, 400)
+
     def test_sin_parametros_nuevos_el_orden_y_la_fila_no_cambian(self):
         for tipo, cfg in self.TIPOS.items():
             filas = self._get(tipo)
@@ -12886,6 +12908,16 @@ class ListaOpModoServidorEC1063Tests(_DetallesOrdenesEC880Base):
         detenidas = self._get(estatus_op=6, page=1, page_size=200)
         self.assertEqual(self._ids(detenidas), [self.op_c.pk])
 
+    def test_resumen_con_cada_filtro_del_listado(self):
+        for params in ({"sucursal": self.norte.pk}, {"pedido": self.pb.pk}, {"fecha_desde": "2020-01-01"},
+                       {"kpi": "terminadas"}, {"search": "p-00001"}, {"search": "zeta"}):
+            with self.subTest(**params):
+                resumen = self.client.get(f"{self.URL}resumen/", params)
+                self.assertEqual(resumen.status_code, 200, resumen.content[:300])
+                self.assertEqual(resumen.json()["total"]["ordenes"], len(self._get(**params)))
+        for extra in ({"estatus_op": "5"}, {"ordering": "folio_op"}, {"page": "1"}):
+            self.assertEqual(self.client.get(f"{self.URL}resumen/", extra).status_code, 400)
+
     def test_paridad_sql_de_la_ruta_critica(self):
         from produccion.api.serializers import estado_ruta_critica, etapas_completas_ruta_critica_sql
         ops = OrdenProduccion.objects.filter(empresa=self.empresa).select_related("ruta_critica").annotate(
@@ -12905,3 +12937,70 @@ class ListaOpModoServidorEC1063Tests(_DetallesOrdenesEC880Base):
         for nombre in ("pedido", "centro_confeccion", "fecha_vence", "ruta_critica", "cantidad_total"):
             with self.subTest(ordering=nombre):
                 self.assertEqual(contar(ordering=nombre), sin_orden)
+
+
+class ArreglosRevisionEC1063Tests(PedidosEspecialesOrdenamientoYClientesEC1063Tests):
+    """EC-1063, revisión: cada ``resumen/`` (y ``resumen-estatus/`` de pre-órdenes)
+    acepta los filtros de su listado salvo el de estatus/pestaña y da el mismo total;
+    ``?origen=`` sólo se valida en el listado y sus resúmenes; pedidos especiales mide
+    ``atrasado`` contra un solo instante por petición."""
+
+    def _total(self, url, clave, **params):
+        return self._get(url, **params)["total"][clave]
+
+    def test_resumen_de_pedidos_especiales_con_cada_filtro_del_listado(self):
+        for params in ({"cliente_nombre": "Álvarez"}, {"clasificacion": "C,A"}, {"atrasado": "true"},
+                       {"atrasado": "false"}, {"siguiente_paso": "sku,op"}, {"search": "P-0"},
+                       {"fecha_confirmacion_mes": timezone.localdate().strftime("%Y-%m")}):
+            with self.subTest(**params):
+                self.assertEqual(self._get(f"{self.URL}resumen/", **params)["pedidos"],
+                                 len(self._get(self.URL, **params)))
+        self.assertIn("parametros", self._get(f"{self.URL}resumen/", esperado=400, completo="true"))
+
+    def test_resumen_estatus_de_pre_ordenes_con_cada_filtro_del_listado(self):
+        from produccion.models import PreOrdenProduccion
+        pre = PreOrdenProduccion.objects.create(empresa=self.empresa, sucursal=self.sucursal, origen="resurtido",
+                                                estatus="pendiente_aceptar")
+        for params in ({"origen": "resurtido"}, {"origen": "pedido"}, {"pedido": self.p["validar"].pk},
+                       {"search": "Resurtido"}):
+            with self.subTest(**params):
+                self.assertEqual(self._total("pre-ordenes/resumen-estatus/", "pre_ordenes", **params),
+                                 len(self._get("pre-ordenes/", **params)))
+        self.assertIn("parametros", self._get("pre-ordenes/resumen-estatus/", esperado=400, urgente="true"))
+        # ``?origen=`` inválido: 400 en el listado y sus resúmenes, ignorado en detalle y acciones.
+        for url in ("pre-ordenes/", "pre-ordenes/resumen/", "pre-ordenes/resumen-estatus/"):
+            self._get(url, esperado=400, origen="x")
+        self.assertEqual(self._get(f"pre-ordenes/{pre.pk}/", origen="x")["id"], pre.pk)
+        self._get(f"pre-ordenes/{pre.pk}/historial/", origen="x")
+        resp = self._c().post(f"{self.BASE}pre-ordenes/{pre.pk}/aceptar/?origen=x", {}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        self.assertEqual((resp.json()["id"], resp.json()["estatus"]), (pre.pk, "en_compra"))
+
+    def test_resumen_de_sm_con_cada_filtro_del_listado(self):
+        sm = self._sm("SM-06301")
+        for params in ({"origen": "OP"}, {"origen": "OB"}, {"op": self.op_real.pk},
+                       {"centro_confeccion": self.proveedor.pk}, {"search": "06301"}):
+            with self.subTest(**params):
+                self.assertEqual(self._total("salidas-maquila/resumen/", "salidas", **params),
+                                 len(self._get("salidas-maquila/", **params)))
+        self.assertTrue(sm.pk)
+
+    def test_atrasado_con_un_solo_instante_por_peticion(self):
+        """El reloj avanza una hora en cada lectura: filtro, orden y fila coinciden igual."""
+        from itertools import count
+        from unittest import mock
+        casi = self._especial(horas=23, cliente="Límite")
+        Pedido.objects.filter(pk=casi.pk).update(created_at=timezone.now() - timedelta(hours=23, minutes=30))
+        base = timezone.now()
+        pasos = count()
+        with mock.patch("django.utils.timezone.now", side_effect=lambda: base + timedelta(hours=next(pasos))):
+            filas = self._get(self.URL, ordering="-atrasado")
+            no_atrasados = self._get(self.URL, atrasado="false", ordering="-atrasado,folio")
+        marcados = [f["atrasado"] for f in filas]
+        self.assertEqual(marcados, sorted(marcados, reverse=True))
+        fila = next(f for f in filas if f["id"] == casi.pk)
+        self.assertEqual(fila["atrasado"], fila["horas_en_produccion"] >= 24)
+        self.assertTrue(all(not f["atrasado"] for f in no_atrasados))
+
+
+_sin_pruebas_heredadas(ArreglosRevisionEC1063Tests, PedidosEspecialesOrdenamientoYClientesEC1063Tests)

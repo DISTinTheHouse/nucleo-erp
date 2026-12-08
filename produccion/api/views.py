@@ -968,17 +968,17 @@ class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
             queryset = queryset.filter(fecha_entrega_estimada__gte=desde)
         if hasta:
             queryset = queryset.filter(fecha_entrega_estimada__lte=hasta)
-        if con_estatus:  # ``resumen/`` no acepta ``search``
-            texto = q_param(self.request, "search")
-            if texto:
-                # Folio de la OP, de su pedido principal o de cualquiera de sus pedidos
-                # ligados, y nombre del centro de confección. Sin fechas como texto.
-                queryset = queryset.filter(
-                    Q(folio_op__icontains=texto) | Q(centro_confeccion__nombre__icontains=texto)
-                    | Q(pedido__folio__icontains=texto)
-                    | Exists(OrdenProduccionPedido.objects.filter(
-                        op_id=OuterRef("pk"), pedido__folio__icontains=texto))
-                )
+        # También en ``resumen/`` (EC-1063): las tarjetas siguen al buscador.
+        texto = q_param(self.request, "search")
+        if texto:
+            # Folio de la OP, de su pedido principal o de cualquiera de sus pedidos
+            # ligados, y nombre del centro de confección. Sin fechas como texto.
+            queryset = queryset.filter(
+                Q(folio_op__icontains=texto) | Q(centro_confeccion__nombre__icontains=texto)
+                | Q(pedido__folio__icontains=texto)
+                | Exists(OrdenProduccionPedido.objects.filter(
+                    op_id=OuterRef("pk"), pedido__folio__icontains=texto))
+            )
         kpi = (params.get("kpi") or "").strip()
         if kpi:
             if kpi not in KPI_OP_CONJUNTOS:
@@ -1004,6 +1004,7 @@ class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
             OpenApiParameter("fecha_desde", OpenApiTypes.DATE, description="`fecha_entrega_estimada` ≥, como el listado."),
             OpenApiParameter("fecha_hasta", OpenApiTypes.DATE, description="`fecha_entrega_estimada` ≤, como el listado."),
             OpenApiParameter("kpi", OpenApiTypes.STR, description="Igual que en el listado."),
+            OpenApiParameter("search", OpenApiTypes.STR, description="EC-1063: igual que en el listado."),
         ],
         responses={200: OpenApiTypes.OBJECT},
         description=(
@@ -1015,7 +1016,7 @@ class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
     )
     @action(detail=False, methods=["get"], url_path="resumen")
     def resumen(self, request):
-        validar_parametros(request, {"sucursal", "pedido", "fecha_desde", "fecha_hasta", "kpi"})
+        validar_parametros(request, {"sucursal", "pedido", "fecha_desde", "fecha_hasta", "kpi", "search"})
         queryset = self._filtrar_listado(self.get_queryset(), con_estatus=False)
         return Response(_resumen_por_estatus(
             queryset, "estatus_op", OrdenProduccion.EstatusOrdenProduccion.choices, piezas=_cantidad_total_op(),
@@ -1820,8 +1821,9 @@ class _ListadoOrdenServicioMixin(ListadoEstrictoMixin):
         pedidos}]}``; ``total.pedidos`` cuenta cada pedido una vez aunque tenga
         órdenes en varios estatus. Dos consultas (la agrupada y la de pedidos
         distintos); parámetro no soportado (incluido el de estatus) → 400."""
-        validar_parametros(request, self.PARAMETROS_RESUMEN)
-        queryset = self._filtrar_listado(self.get_queryset(), con_estatus=False)
+        # Los filtros del listado salvo el de estatus (EC-1063: también ``cobertura``).
+        validar_parametros(request, {*self.PARAMETROS_RESUMEN, *(("cobertura",) if self.cobertura_sql else ())})
+        queryset = self._filtrar_cobertura(self._filtrar_listado(self.get_queryset(), con_estatus=False))
         return Response(_resumen_por_estatus(
             queryset, self.campo_estatus, self._estatus_choices(),
             piezas=_suma_renglones(self.modelo_detalle, self.fk_detalle),
@@ -1833,7 +1835,7 @@ class _ListadoOrdenServicioMixin(ListadoEstrictoMixin):
 @extend_schema_view(
     list=extend_schema(parameters=_params_listado_orden_servicio("estatus_bordado", ligero=True, folio="folio_bordado", cobertura=True, proveedor=True)),
     resumen=extend_schema(
-        parameters=_params_listado_orden_servicio("estatus_bordado", con_estatus=False),
+        parameters=_params_listado_orden_servicio("estatus_bordado", con_estatus=False, cobertura=True),
         responses={200: OpenApiTypes.OBJECT},
     ),
 )
@@ -2369,7 +2371,7 @@ class _OrdenServicioEditableMixin:
 @extend_schema_view(
     list=extend_schema(parameters=_params_listado_orden_servicio("estatus_reflejante", ligero=True, folio="folio_reflejante", cobertura=True, operador=True)),
     resumen=extend_schema(
-        parameters=_params_listado_orden_servicio("estatus_reflejante", con_estatus=False),
+        parameters=_params_listado_orden_servicio("estatus_reflejante", con_estatus=False, cobertura=True),
         responses={200: OpenApiTypes.OBJECT},
     ),
 )
@@ -3877,13 +3879,23 @@ class PedidoEspecialViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mixins.
                 default=Value(None), output_field=FloatField(),
             ),
             "orden_atrasado": Case(
-                When(_q_pedido_especial_atrasado(timezone.now()), then=Value(True)),
+                When(_q_pedido_especial_atrasado(self._ahora()), then=Value(True)),
                 default=Value(False), output_field=BooleanField(),
             ),
         }
 
     def get_serializer_class(self):
         return PedidoEspecialDetailSerializer if self.action == "retrieve" else PedidoEspecialListSerializer
+
+    def _ahora(self):
+        """Un solo instante por petición (EC-1063): el filtro ``atrasado``, el orden por
+        ``atrasado``, el ``resumen/`` y las horas de la fila miden contra el mismo."""
+        if not hasattr(self, "_instante"):
+            self._instante = timezone.now()
+        return self._instante
+
+    def get_serializer_context(self):
+        return {**super().get_serializer_context(), "ahora": self._ahora()}
 
     @action(detail=False, methods=["get"], url_path="resumen")
     def resumen(self, request):
@@ -3900,7 +3912,7 @@ class PedidoEspecialViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mixins.
         # ``FILTER`` perdería la referencia al pedido.
         qs = self.get_queryset().order_by().annotate(
             es_completo=bandera(_Q_PEDIDO_ESPECIAL_COMPLETO),
-            es_atrasado=bandera(_q_pedido_especial_atrasado(timezone.now())),
+            es_atrasado=bandera(_q_pedido_especial_atrasado(self._ahora())),
         )
         return Response(qs.aggregate(
             pedidos=Count("pk"),
@@ -3934,7 +3946,7 @@ class PedidoEspecialViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mixins.
             # EC-1046: filtros opcionales; sin ellos, lo de siempre. El orden
             # (``-atrasado`` incluido, EC-1063) lo aplica ``OrdenamientoDeVista``.
             qs = _filtrar_pedidos_especiales(
-                self.request, qs, timezone.now(), con_completo=self.action != "resumen",
+                self.request, qs, self._ahora(), con_completo=self.action != "resumen",
                 omitir=("cliente_nombre", "search") if self.action == "clientes" else (),
             )
         return qs
@@ -4460,7 +4472,10 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
         empresa = getattr(self.request.user, "empresa", None)
         if empresa is None:
             return PreOrdenProduccion.objects.none()
-        origen = _origen_pre_orden_param(self.request)
+        # ``?origen=`` filtra (y se valida) sólo en el listado y sus resúmenes; el
+        # detalle y las acciones lo ignoran, como antes (#1749).
+        origen = (_origen_pre_orden_param(self.request)
+                  if self.action in ("list", "resumen", "resumen_estatus") else None)
         if self.action == "resumen_estatus":
             # EC-1046: conteos por estatus y urgentes, con los filtros del listado
             # salvo ``estatus``; solo lo que piden la agrupación y el semáforo.

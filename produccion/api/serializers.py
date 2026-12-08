@@ -3264,7 +3264,10 @@ class PedidoEspecialListSerializer(serializers.ModelSerializer):
         # cuenta desde que se creó el pedido.
         if not obj.created_at:
             return None
-        return int((timezone.now() - obj.created_at).total_seconds() // 3600)
+        # El instante de la petición (EC-1063): el mismo con que la vista filtra y
+        # ordena por ``atrasado``.
+        ahora = self.context.get("ahora") or timezone.now()
+        return int((ahora - obj.created_at).total_seconds() // 3600)
 
     def get_sin_avance(self, obj):
         return not getattr(obj, "pre_orden_json", None) and not (getattr(obj, "ops_json", None) or [])
