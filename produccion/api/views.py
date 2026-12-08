@@ -3993,12 +3993,15 @@ class PedidoEspecialViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mixins.
         responses={200: inline_serializer("PedidosEspecialesClientes", {
             "clientes": serializers.ListField(child=serializers.CharField()),
             "truncado": serializers.BooleanField(),
+            "count": serializers.IntegerField(),
         })},
         description=(
             "EC-1063: opciones del filtro de cabecera \"Cliente\": los `cliente_nombre` distintos y no vacíos, "
             "tal cual (el filtro del listado es por igualdad exacta), en orden alfabético, de los pedidos "
             "especiales que ve el listado con sus mismos filtros salvo `cliente_nombre` (como `resumen/` "
-            "omite el estatus). `truncado`: había más de `limit`. Parámetro no soportado → 400."
+            "omite el estatus). `truncado`: había más de `limit`. `count` (#1785): cuántos nombres "
+            "coinciden en total (igual a `len(clientes)` sin `truncado`), para mostrar \"N más\". "
+            "Parámetro no soportado → 400."
         ),
     )
     @action(detail=False, methods=["get"], url_path="clientes")
@@ -4012,7 +4015,10 @@ class PedidoEspecialViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mixins.
             nombres = nombres.filter(cliente_nombre__icontains=texto)
         valores = nombres.order_by("cliente_nombre").values_list("cliente_nombre", flat=True).distinct()
         filas, truncado = recortar(valores, tope)
-        return Response({"clientes": filas, "truncado": truncado})
+        # ``count`` (#1785): el total de nombres, para "N más". Solo se cuenta aparte
+        # cuando hubo tope; sin él son las filas, sin consulta extra (``recortar``, #818).
+        count = valores.count() if truncado else len(filas)
+        return Response({"clientes": filas, "truncado": truncado, "count": count})
 
     def retrieve(self, request, *args, **kwargs):
         pedido = self.get_object()
