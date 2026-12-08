@@ -749,6 +749,25 @@ def _resumen_por_estatus(queryset, campo, choices, piezas=None, clave="ordenes",
     return {"total": total, "por_estatus": por_estatus}
 
 
+# EC-1068: "Fecha inicio" y "Fecha fin" de la tabla de OP, por día local (como
+# ``fecha_inicio_desde``/``fecha_inicio_hasta`` de OB/OR/OCM, EC-1046). Ambas son
+# ``DateTimeField``; ``fecha_fin`` es nula mientras la OP no termina, así que con
+# un filtro de fin presente esas filas quedan fuera.
+_FILTROS_FECHAS_OP = (
+    ("fecha_inicio", "fecha_inicio_desde", "fecha_inicio_hasta"),
+    ("fecha_fin", "fecha_fin_desde", "fecha_fin_hasta"),
+)
+_PARAMETROS_FECHAS_OP = frozenset(n for _, desde, hasta in _FILTROS_FECHAS_OP for n in (desde, hasta))
+_PARAMS_FECHAS_OP_SCHEMA = [
+    OpenApiParameter(nombre, OpenApiTypes.DATE, description=(
+        f"EC-1068: `{campo}` (día local, inclusivo) {signo}. Formato `YYYY-MM-DD`; inválida o "
+        f"`*_desde` posterior a `*_hasta` → 400."
+        + (" Las OP sin `fecha_fin` (no terminadas) quedan fuera." if campo == "fecha_fin" else "")))
+    for campo, desde, hasta in _FILTROS_FECHAS_OP
+    for nombre, signo in ((desde, "≥"), (hasta, "≤"))
+]
+
+
 class PaginacionOpcional(PageNumberPagination):
     """Solo pagina si el cliente manda ``page`` o ``page_size``: sin ellos el
     listado sigue devolviendo la lista completa (contrato previo)."""
@@ -765,6 +784,7 @@ class PaginacionOpcional(PageNumberPagination):
         "Cualquiera de sus pedidos, no solo el principal.")),
     OpenApiParameter("fecha_desde", OpenApiTypes.DATE, description="`fecha_entrega_estimada` ≥."),
     OpenApiParameter("fecha_hasta", OpenApiTypes.DATE, description="`fecha_entrega_estimada` ≤."),
+    *_PARAMS_FECHAS_OP_SCHEMA,
     OpenApiParameter("kpi", OpenApiTypes.STR, description="Conjunto de una tarjeta de `kpis/`."),
     OpenApiParameter("search", OpenApiTypes.STR, description=(
         "EC-1063: contiene, sin distinguir mayúsculas: folio de la OP, folio de su pedido principal o de "
@@ -790,7 +810,7 @@ class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
     filter_backends = [DjangoFilterBackend, BusquedaSoloListadoFilter, OrdenamientoDeVista]
     parametros_listado = frozenset({
         "estatus_op", "sucursal", "pedido", "fecha_desde", "fecha_hasta", "kpi", "search", "ordering",
-        "page", "page_size",
+        "page", "page_size", *_PARAMETROS_FECHAS_OP,
     })
     ordering_fields = [
         "folio_op", "pedido", "centro_confeccion", "fecha_pedido", "fecha_vence", "cantidad_total",
@@ -968,6 +988,12 @@ class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
             queryset = queryset.filter(fecha_entrega_estimada__gte=desde)
         if hasta:
             queryset = queryset.filter(fecha_entrega_estimada__lte=hasta)
+        for campo, nombre_desde, nombre_hasta in _FILTROS_FECHAS_OP:
+            desde, hasta = rango_fechas(self.request, nombre_desde, nombre_hasta)
+            if desde:
+                queryset = queryset.filter(**{f"{campo}__date__gte": desde})
+            if hasta:
+                queryset = queryset.filter(**{f"{campo}__date__lte": hasta})
         # También en ``resumen/`` (EC-1063): las tarjetas siguen al buscador.
         texto = q_param(self.request, "search")
         if texto:
@@ -1003,6 +1029,7 @@ class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
             OpenApiParameter("pedido", OpenApiTypes.INT, description="Igual que en el listado (cualquiera de sus pedidos)."),
             OpenApiParameter("fecha_desde", OpenApiTypes.DATE, description="`fecha_entrega_estimada` ≥, como el listado."),
             OpenApiParameter("fecha_hasta", OpenApiTypes.DATE, description="`fecha_entrega_estimada` ≤, como el listado."),
+            *_PARAMS_FECHAS_OP_SCHEMA,
             OpenApiParameter("kpi", OpenApiTypes.STR, description="Igual que en el listado."),
             OpenApiParameter("search", OpenApiTypes.STR, description="EC-1063: igual que en el listado."),
         ],
@@ -1016,7 +1043,9 @@ class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
     )
     @action(detail=False, methods=["get"], url_path="resumen")
     def resumen(self, request):
-        validar_parametros(request, {"sucursal", "pedido", "fecha_desde", "fecha_hasta", "kpi", "search"})
+        validar_parametros(request, {
+            "sucursal", "pedido", "fecha_desde", "fecha_hasta", "kpi", "search", *_PARAMETROS_FECHAS_OP,
+        })
         queryset = self._filtrar_listado(self.get_queryset(), con_estatus=False)
         return Response(_resumen_por_estatus(
             queryset, "estatus_op", OrdenProduccion.EstatusOrdenProduccion.choices, piezas=_cantidad_total_op(),

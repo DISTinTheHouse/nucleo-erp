@@ -13107,3 +13107,114 @@ class ArreglosRevisionEC1063Tests(PedidosEspecialesOrdenamientoYClientesEC1063Te
 
 
 _sin_pruebas_heredadas(ArreglosRevisionEC1063Tests, PedidosEspecialesOrdenamientoYClientesEC1063Tests)
+
+
+class FiltrosFechasOpEC1068Tests(ListaOpModoServidorEC1063Tests):
+    """EC-1068: ``fecha_inicio_desde``/``_hasta`` y ``fecha_fin_desde``/``_hasta`` en
+    la lista de OP y su ``resumen/``, con el helper de OB/OR/OCM (``rango_fechas``):
+    día local inclusivo, inválida o rango invertido → 400 y, con un filtro de fin,
+    fuera las OP sin ``fecha_fin`` (no terminadas)."""
+
+    PARAMS = {
+        "fecha_inicio": ("fecha_inicio_desde", "fecha_inicio_hasta"),
+        "fecha_fin": ("fecha_fin_desde", "fecha_fin_hasta"),
+    }
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        zona = timezone.get_current_timezone()
+        # 23:30 de México ya es el día siguiente en UTC: cuenta el día local.
+        OrdenProduccion.objects.filter(pk=cls.op_b.pk).update(fecha_inicio=datetime(2026, 2, 5, 23, 30, tzinfo=zona))
+        OrdenProduccion.objects.filter(pk=cls.op_c.pk).update(fecha_fin=datetime(2026, 3, 1, 23, 30, tzinfo=zona))
+        OrdenProduccion.objects.filter(pk=cls.op_d.pk).update(fecha_fin=datetime(2026, 3, 5, 0, 30, tzinfo=zona))
+
+    def _dia(self, fila, campo):
+        from django.utils.dateparse import parse_datetime
+        return timezone.localtime(parse_datetime(fila[campo])).date() if fila[campo] else None
+
+    def _esperado(self, filas, campo, desde=None, hasta=None):
+        return [f["op_id"] for f in filas if self._dia(f, campo) is not None
+                and (desde is None or self._dia(f, campo) >= desde)
+                and (hasta is None or self._dia(f, campo) <= hasta)]
+
+    def _casos(self):
+        return {
+            "fecha_inicio": [(date(2026, 2, 3), None), (None, date(2026, 2, 3)), (date(2026, 2, 3), date(2026, 2, 3)),
+                             (date(2026, 2, 2), date(2026, 2, 4)), (date(2026, 2, 5), date(2026, 2, 5))],
+            "fecha_fin": [(date(2026, 3, 1), None), (None, date(2026, 3, 1)), (date(2026, 3, 1), date(2026, 3, 1)),
+                          (date(2026, 3, 2), date(2026, 3, 5)), (date(2000, 1, 1), None), (None, date(2100, 1, 1))],
+        }
+
+    def _params(self, campo, desde, hasta):
+        nombre_desde, nombre_hasta = self.PARAMS[campo]
+        return {k: v.isoformat() for k, v in ((nombre_desde, desde), (nombre_hasta, hasta)) if v}
+
+    def test_limites_inclusivos_por_dia_local_y_sin_nulos(self):
+        filas = self._get()
+        self.assertIn(None, [f["fecha_fin"] for f in filas])
+        for campo, casos in self._casos().items():
+            for desde, hasta in casos:
+                params = self._params(campo, desde, hasta)
+                with self.subTest(**params):
+                    esperado = self._esperado(filas, campo, desde, hasta)
+                    self.assertEqual(self._ids(self._get(**params)), esperado)
+                    resumen = self.client.get(f"{self.URL}resumen/", params)
+                    self.assertEqual(resumen.status_code, 200, resumen.content[:300])
+                    self.assertEqual(resumen.json()["total"]["ordenes"], len(esperado))
+        # Bordes del día local: 23:30 del 5 de febrero y del 1 de marzo (ya otro día en UTC).
+        self.assertEqual(self._ids(self._get(fecha_inicio_desde="2026-02-05", fecha_inicio_hasta="2026-02-05")),
+                         [self.op_b.pk])
+        self.assertEqual(set(self._ids(self._get(fecha_fin_hasta="2026-03-01"))), {self.op_a.pk, self.op_c.pk})
+        self.assertEqual(self._ids(self._get(fecha_fin_desde="2026-03-02")), [self.op_d.pk])
+        # Con un filtro de fin, las OP sin ``fecha_fin`` quedan fuera.
+        self.assertEqual(set(self._ids(self._get(fecha_fin_desde="2000-01-01"))),
+                         {f["op_id"] for f in filas if f["fecha_fin"]})
+
+    def test_invalidas_y_rango_invertido_400(self):
+        for url in (self.URL, f"{self.URL}resumen/"):
+            for campo, (nombre_desde, nombre_hasta) in self.PARAMS.items():
+                for nombre in (nombre_desde, nombre_hasta):
+                    for valor in ("2026-02-30", "01/02/2026", "abc", "2026-02"):
+                        with self.subTest(url=url, **{nombre: valor}):
+                            resp = self.client.get(url, {nombre: valor})
+                            self.assertEqual(resp.status_code, 400, resp.content[:300])
+                            self.assertIn(nombre, resp.json())
+                with self.subTest(url=url, campo=campo, invertido=True):
+                    resp = self.client.get(url, {nombre_desde: "2026-02-04", nombre_hasta: "2026-02-03"})
+                    self.assertEqual(resp.status_code, 400, resp.content[:300])
+                    self.assertIn(nombre_desde, resp.json())
+
+    def test_combinados_con_estatus_busqueda_y_paginas(self):
+        filas = self._get()
+        en_curso = [f for f in filas if f["estatus_op"] in {1, 2, 3, 4, 6}]
+        esperado = self._esperado(en_curso, "fecha_inicio", date(2026, 2, 2))
+        self.assertTrue(esperado)
+        self.assertEqual(self._ids(self._get(estatus_op="1,2,3,4,6", fecha_inicio_desde="2026-02-02")), esperado)
+        pagina = self._get(estatus_op="1,2,3,4,6", fecha_inicio_desde="2026-02-02", page=1, page_size=1)
+        self.assertEqual((pagina["count"], self._ids(pagina)), (len(esperado), esperado[:1]))
+        self.assertEqual(self._ids(self._get(search="2026-OP", fecha_fin_hasta="2026-03-01")),
+                         self._esperado([f for f in filas if "2026-OP" in f["folio_op"]], "fecha_fin",
+                                        hasta=date(2026, 3, 1)))
+        self.assertEqual(self._ids(self._get(estatus_op="6", fecha_fin_desde="2026-03-01",
+                                             fecha_inicio_hasta="2026-02-02")), [self.op_c.pk])
+        resumen = self.client.get(f"{self.URL}resumen/", {"search": "2026-OP", "fecha_inicio_desde": "2026-02-02",
+                                                          "fecha_fin_hasta": "2026-03-05"})
+        self.assertEqual(resumen.json()["total"]["ordenes"],
+                         len(self._get(search="2026-OP", fecha_inicio_desde="2026-02-02", fecha_fin_hasta="2026-03-05")))
+
+    def test_vacios_igual_que_sin_parametros_y_mismas_consultas(self):
+        sin = self.client.get(self.URL)
+        vacios = {n: "" for par in self.PARAMS.values() for n in par}
+        self.assertEqual(self.client.get(self.URL, vacios).content, sin.content)
+        self.assertEqual(self.client.get(f"{self.URL}resumen/", vacios).content,
+                         self.client.get(f"{self.URL}resumen/").content)
+
+        def contar(**params):
+            with CaptureQueriesContext(connection) as ctx:
+                self._get(**params)
+            return len(ctx.captured_queries)
+        self.assertEqual(contar(fecha_inicio_desde="2026-02-01", fecha_fin_hasta="2026-03-05"), contar())
+
+
+_sin_pruebas_heredadas(FiltrosFechasOpEC1068Tests, ListaOpModoServidorEC1063Tests)
