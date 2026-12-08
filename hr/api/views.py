@@ -1,5 +1,5 @@
 from django.db import IntegrityError, transaction
-from django.db.models import ProtectedError, Sum, Count, Q, F, Value, DecimalField
+from django.db.models import Sum, Count, Q, F, Value, DecimalField
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 from datetime import datetime, timedelta
@@ -13,6 +13,7 @@ from rest_framework.permissions import SAFE_METHODS, BasePermission, IsAuthentic
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 
+from nucleo.borrado import ERRORES_DE_BORRADO, BorradoConDependencias, mensaje_borrado_protegido
 from nucleo.kpis import entero_param, error_de_parametro
 from nucleo.listados import BusquedaSoloListadoFilter
 from nucleo.selectores import PARAM_Q, PaginacionSelector, ids_param, q_param, respuesta_selector
@@ -68,15 +69,6 @@ from hr.api.serializers import (
 FILTER_BACKENDS = [DjangoFilterBackend, BusquedaSoloListadoFilter, filters.OrderingFilter]
 
 
-class RegistroConDependenciasError(APIException):
-    status_code = status.HTTP_409_CONFLICT
-    default_detail = (
-        "No se puede eliminar el registro porque existen registros relacionados "
-        "que dependen de él."
-    )
-    default_code = "registro_con_dependencias"
-
-
 class ChecadaYaRegistradaError(APIException):
     """La entrada o la salida del día ya está registrada; se corrige editando el registro."""
     status_code = status.HTTP_409_CONFLICT
@@ -118,7 +110,8 @@ class SoftDeleteDestroyMixin:
     Siempre soft-delete. Orden de prioridad:
     1) instance.soft_delete() (StatusLifecycleModel)
     2) instance.activo = False + save() (si tiene campo 'activo')
-    3) instance.delete() con ProtectedError → 409 (último recurso, no rompe)
+    3) instance.delete() con ProtectedError → 409 con el texto compartido de
+       ``nucleo.borrado`` (último recurso, no rompe; #1714, #1715)
     """
 
     def perform_destroy(self, instance):
@@ -131,21 +124,8 @@ class SoftDeleteDestroyMixin:
             return
         try:
             instance.delete()
-        except ProtectedError as exc:
-            raise RegistroConDependenciasError(self._mensaje_dependencias(exc)) from exc
-
-    @staticmethod
-    def _mensaje_dependencias(exc):
-        modelos = sorted({
-            str(obj._meta.verbose_name_plural)
-            for obj in exc.protected_objects
-        })
-        if not modelos:
-            return RegistroConDependenciasError.default_detail
-        return (
-            "No se puede eliminar el registro porque tiene dependencias en: "
-            f"{', '.join(modelos)}."
-        )
+        except ERRORES_DE_BORRADO as exc:
+            raise BorradoConDependencias(mensaje_borrado_protegido(exc)) from exc
 
 
 PARAM_IDS_SELECTOR = OpenApiParameter("ids", OpenApiTypes.STR, description=(

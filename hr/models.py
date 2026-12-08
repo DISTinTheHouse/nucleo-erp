@@ -197,7 +197,7 @@ class Area(StatusLifecycleModel):
     class Meta:
         db_table = "areas"
         verbose_name = "Area"
-        verbose_name_plural = "Areas"
+        verbose_name_plural = "Áreas"
 
     def __str__(self):
         return self.nombre
@@ -471,7 +471,7 @@ class ControlHoras(models.Model):
     class Meta:
         db_table = "control_horas"
         verbose_name = "Control Horas"
-        verbose_name_plural = "Control Horas"
+        verbose_name_plural = "Controles de horas"
 
     def __str__(self):
         return str(self.id)
@@ -545,7 +545,7 @@ class PermisoAusencia(models.Model):
     class Meta:
         db_table = "permisos_ausencias"
         verbose_name = "Permiso Ausencia"
-        verbose_name_plural = "Permisos Ausencias"
+        verbose_name_plural = "Permisos de ausencia"
 
     def __str__(self):
         return str(self.id)
@@ -682,7 +682,7 @@ class Nomina(models.Model):
     class Meta:
         db_table = "nominas"
         verbose_name = "Nomina"
-        verbose_name_plural = "Nominas"
+        verbose_name_plural = "Nóminas"
         constraints = [
             # A lo más una nómina vigente por empleado y periodo exacto. Es la
             # garantía real: la validación del serializer y el chequeo previo de
@@ -755,7 +755,7 @@ class NominaDetalle(models.Model):
     class Meta:
         db_table = "nomina_detalle"
         verbose_name = "Nomina Detalle"
-        verbose_name_plural = "Nominas Detalle"
+        verbose_name_plural = "Renglones de nómina"
 
     def __str__(self):
         return str(self.id)
@@ -801,7 +801,7 @@ class ProductividadDetalle(models.Model):
     class Meta:
         db_table = "productividad_detalle"
         verbose_name = "Productividad Detalle"
-        verbose_name_plural = "Productividad Detalle"
+        verbose_name_plural = "Renglones de productividad"
 
     def __str__(self):
         return str(self.id)

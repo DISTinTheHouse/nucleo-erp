@@ -269,7 +269,7 @@ class Poliza(CancelacionFinanzasMixin, models.Model):
     class Meta:
         db_table = "polizas"
         verbose_name = "Poliza"
-        verbose_name_plural = "Polizas"
+        verbose_name_plural = "Pólizas"
         indexes = [
             models.Index(fields=["empresa", "fecha"], name="ix_poliza_empresa_fecha"),
             # Póliza de un documento (factura, pago...): la buscan los reportes de inventario por renglón.
@@ -424,7 +424,7 @@ class FacturaDetalle(models.Model):
     class Meta:
         db_table = "factura_detalle"
         verbose_name = "Factura Detalle"
-        verbose_name_plural = "Facturas Detalle"
+        verbose_name_plural = "Renglones de factura"
     
     def __str__(self):
         return str(self.id)
@@ -472,7 +472,7 @@ class FacturaProveedor(CancelacionFinanzasMixin, models.Model):
     class Meta:
         db_table = "facturas_proveedor"
         verbose_name = "Factura Proveedor"
-        verbose_name_plural = "Facturas Proveedor"
+        verbose_name_plural = "Facturas de proveedor"
     
     def __str__(self):
         return str(self.id)
@@ -500,7 +500,7 @@ class FacturaProveedorDetalle(models.Model):
     class Meta:
         db_table = "factura_proveedor_detalle"
         verbose_name = "Factura Proveedor Detalle"
-        verbose_name_plural = "Facturas Proveedor Detalle"
+        verbose_name_plural = "Renglones de factura de proveedor"
 
     def __str__(self):
         return str(self.id)
@@ -817,7 +817,7 @@ class CobroDetalle(models.Model):
     class Meta:
         db_table = "cobro_detalle"
         verbose_name = "Cobro Detalle"
-        verbose_name_plural = "Cobros Detalle"
+        verbose_name_plural = "Renglones de cobro"
 
     def __str__(self):
         return str(self.id)
@@ -863,7 +863,7 @@ class PagoDetalle(models.Model):
     class Meta:
         db_table = "pago_detalle"
         verbose_name = "Pago Detalle"
-        verbose_name_plural = "Pagos Detalle"
+        verbose_name_plural = "Renglones de pago"
 
     
     def __str__(self):
@@ -1020,7 +1020,7 @@ class ConciliacionDetalle(models.Model):
     class Meta:
         db_table = "conciliacion_detalle"
         verbose_name = "Conciliacion Detalle"
-        verbose_name_plural = "Conciliaciones Detalle"
+        verbose_name_plural = "Renglones de conciliación"
 
     def __str__(self):
         return str(self.id)
@@ -1066,7 +1066,7 @@ class NotaCredito(CancelacionFinanzasMixin, models.Model):
     class Meta:
         db_table = "notas_creditos"
         verbose_name = "Nota Credito"
-        verbose_name_plural = "Notas Creditos"
+        verbose_name_plural = "Notas de crédito"
     
     def __str__(self):
         return str(self.id)
@@ -1083,7 +1083,7 @@ class NotaCreditoDetalle(models.Model):
     class Meta:
         db_table = "nota_credito_detalle"
         verbose_name = "Nota Credito Detalle"
-        verbose_name_plural = "Notas Creditos Detalle"
+        verbose_name_plural = "Renglones de nota de crédito"
     
     def __str__(self):
         return str(self.id)

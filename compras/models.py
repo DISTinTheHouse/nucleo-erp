@@ -690,7 +690,7 @@ class CalidadInspeccion(models.Model):
     class Meta:
         db_table = 'calidad_inspecciones'
         verbose_name = 'Calidad Inspección'
-        verbose_name_plural = 'Calidad Inspecciones'
+        verbose_name_plural = 'Inspecciones de calidad'
 
     def __str__(self):
         return str(self.id)
