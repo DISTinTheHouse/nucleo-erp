@@ -1512,32 +1512,41 @@ class CotizacionQFiltroNoRegresionTests(BusquedaGlobalBaseTestCase):
         self.assertEqual(resp.status_code, 400)
 
 
-class MesaControlUsaElAlcanceCanonicoTests(BusquedaGlobalBaseTestCase):
-    """Los ViewSets de mesa de control ya no llevan su propia copia del alcance."""
+class ClientesUsaElAlcanceCanonicoTests(BusquedaGlobalBaseTestCase):
+    """El listado de clientes (el de Mesa de Control desde EC-1049) usa el alcance
+    canónico. ``clientes-mesa-control`` reconstruía el suyo desde ``Cliente.objects``
+    (y servía borrados); ya no existe (#1764)."""
 
-    def _get(self, user, url):
+    URL = "/api/v1/terceros/clientes/"
+
+    def _get(self, user, url=None):
         client = APIClient()
         client.force_authenticate(user=user)
-        return client.get(url)
+        return client.get(url or self.URL)
 
-    def test_clientes_mesa_control_ya_no_sirve_borrados(self):
-        """Antes reconstruía desde ``Cliente.objects`` y perdía ``activo=True``."""
+    def test_no_sirve_borrados(self):
         self.a["cliente"].soft_delete()
-        resp = self._get(self.a["admin"], "/api/v1/terceros/clientes-mesa-control/")
+        resp = self._get(self.a["admin"])
         self.assertEqual(resp.status_code, 200)
         self.assertEqual([r["id"] for r in resp.json()], [])
 
-    def test_clientes_mesa_control_sigue_acotado_a_su_empresa(self):
-        resp = self._get(self.a["admin"], "/api/v1/terceros/clientes-mesa-control/")
+    def test_acotado_a_su_empresa(self):
+        resp = self._get(self.a["admin"])
         self.assertEqual(resp.status_code, 200)
         self.assertEqual([r["id"] for r in resp.json()], [self.a["cliente"].pk])
 
-    def test_clientes_mesa_control_no_da_nada_a_usuario_sin_empresa(self):
+    def test_no_da_nada_a_usuario_sin_empresa(self):
         # Con permiso de lectura (#1020); sin él es 403 antes de llegar al alcance.
         _grant_sin_empresa(self.sin_empresa, ["R-MESACONTROL-CLIENTES"])
-        resp = self._get(self.sin_empresa, "/api/v1/terceros/clientes-mesa-control/")
+        resp = self._get(self.sin_empresa)
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.json(), [])
+
+    def test_clientes_mesa_control_ya_no_existe(self):
+        base = "/api/v1/terceros/clientes-mesa-control/"
+        for url in (base, f"{base}{self.a['cliente'].pk}/"):
+            with self.subTest(url=url):
+                self.assertEqual(self._get(self.a["admin"], url).status_code, 404)
 
 
 class HealthChecksTests(TestCase):

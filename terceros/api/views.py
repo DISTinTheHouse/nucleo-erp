@@ -31,7 +31,6 @@ from terceros.api.serializers import (
 from nucleo.kpis import entero_param, error_de_parametro, rango_fechas, TOPE_DRILL_DOWN, validar_parametros
 from nucleo.listados import (
     OrdenamientoEstableFilter,
-    OrdenamientoNullsAlFinal,
     OrdenamientoPorColumnas,
     PaginacionOpcionalLimitOffset,
     booleano_param,
@@ -46,52 +45,6 @@ import logging
 from nucleo.permisos import CODIGOS_CLIENTES, CODIGOS_PEDIDO_NEUTRO, LecturaPorCodigo, permisos_de_la_peticion
 
 logger = logging.getLogger(__name__)
-
-
-class ClienteViewSetMesaControl(viewsets.ModelViewSet):
-    # OBSOLETO (EC-1048): ``GET /terceros/clientes/`` sirve los mismos datos con el
-    # mismo alcance, permisos y serializer, y además pagina y busca. Mesa de Control
-    # se cambia a ése en EC-1049; este endpoint sigue funcionando hasta entonces, con
-    # la misma forma de respuesta (arreglo plano, sin paginar).
-    # #1071: mismos códigos R-* que el listado y detalle de ``clientes`` (#1020).
-    permission_classes = [IsAuthenticated, LecturaPorCodigo]
-    codigos_lectura = {"list": CODIGOS_CLIENTES, "retrieve": CODIGOS_CLIENTES}
-    # Orden con lista blanca, como ``ClienteViewSet``: ``?ordering=vendedores``
-    # (M2M) duplicaba filas.
-    filter_backends = [
-        *[b for b in viewsets.ModelViewSet.filter_backends if b is not OrderingFilter],
-        OrdenamientoNullsAlFinal,
-    ]
-    ordering_fields = [
-        "id", "clave", "nombre", "razon_social", "rfc", "correo", "telefono", "ciudad", "estado",
-        "giro_empresarial", "dias_credito", "created_at", "fecha_ultima_compra",
-    ]
-    queryset = clientes_base()
-    # El mismo serializer que el listado/detalle de ``clientes``: una sola forma
-    # (y un solo componente en el schema OpenAPI, EC-853).
-    serializer_class = ClienteConUltimaCompraSerializer
-    http_method_names = ['get']
-
-    def get_queryset(self):
-        # Mismo alcance que ``ClienteViewSet`` y que el buscador global: una sola
-        # definición en ``terceros.scope``. Antes reconstruía desde
-        # ``Cliente.objects``, con lo que perdía el ``activo=True`` de su propio
-        # ``queryset`` de clase y servía clientes borrados; tampoco aplicaba el
-        # scope por ``vendedores`` ni la política de superusuario.
-        # ``vendedores`` en una sola consulta, igual que ``ClienteViewSet``: sin
-        # el prefetch era una consulta por cliente.
-        # ``fecha_ultima_compra``: ``ventas.scope.anotar_fecha_ultima_compra``, la
-        # única definición de la subquery (EC-853). Import local por el ciclo
-        # ``ventas`` -> ``terceros``.
-        from ventas.scope import anotar_fecha_ultima_compra
-
-        # Orden por defecto ``nombre``, ``id`` como ``ClienteViewSet`` (EC-1048): antes
-        # no tenía y el orden de las filas no estaba garantizado.
-        return anotar_fecha_ultima_compra(
-            clientes_visibles(super().get_queryset(), self.request.user)
-            .prefetch_related("vendedores")
-            .order_by("nombre", "id")
-        )
 
 
 class OrdenamientoClientes(OrdenamientoPorColumnas):
@@ -165,8 +118,8 @@ class ClienteViewSet(viewsets.ModelViewSet):
             .order_by("nombre", "id")
         )
         if self._con_ultima_compra():
-            # Misma subquery que Mesa de Control (una sola definición). Sólo
-            # anota: no cambia qué clientes se listan. Import local por el ciclo
+            # Una sola definición de la subquery (EC-853). Sólo anota: no
+            # cambia qué clientes se listan. Import local por el ciclo
             # ``ventas`` -> ``terceros``.
             from ventas.scope import anotar_fecha_ultima_compra
 
