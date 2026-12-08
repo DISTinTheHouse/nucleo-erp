@@ -12,6 +12,7 @@ from datetime import timedelta
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
+from django.db import transaction
 from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.utils import timezone
@@ -96,28 +97,42 @@ def _http_json(url, *, method="GET", data=None, json_data=None, headers=None, ti
         raise
 
 
+def _token_vigente(integration):
+    """El access token sirve al menos 2 minutos más."""
+    expires_at = getattr(integration, "token_expires_at", None)
+    return bool(integration.access_token and expires_at and expires_at > timezone.now() + timedelta(minutes=2))
+
+
 def _google_drive_refresh_token(integration):
     if not integration.refresh_token:
         return integration.access_token or ""
 
-    expires_at = getattr(integration, "token_expires_at", None)
-    if integration.access_token and expires_at and expires_at > timezone.now() + timedelta(minutes=2):
+    if _token_vigente(integration):
         return integration.access_token
 
-    token_data = _http_json(
-        "https://oauth2.googleapis.com/token",
-        method="POST",
-        data={
-            "client_id": (getattr(settings, "GOOGLE_DRIVE_CLIENT_ID", "") or "").strip(),
-            "client_secret": (getattr(settings, "GOOGLE_DRIVE_CLIENT_SECRET", "") or "").strip(),
-            "refresh_token": integration.refresh_token,
-            "grant_type": "refresh_token",
-        },
-    )
-    integration.access_token = token_data.get("access_token", "") or integration.access_token
-    expires_in = int(token_data.get("expires_in") or 3600)
-    integration.token_expires_at = timezone.now() + timedelta(seconds=expires_in)
-    integration.save(update_fields=["access_token", "token_expires_at", "updated_at"])
+    # #1719: un candado por integración. Sin él, dos peticiones a la vez (Gmail y
+    # Calendar al cargar una página) refrescaban cada una contra Google y la última
+    # escritura ganaba. Con la fila bloqueada, la que espera relee el token: si la
+    # otra ya lo refrescó, lo usa sin llamar a Google.
+    with transaction.atomic():
+        fila = CloudIntegration.objects.select_for_update().get(pk=integration.pk)
+        if not _token_vigente(fila):
+            token_data = _http_json(
+                "https://oauth2.googleapis.com/token",
+                method="POST",
+                data={
+                    "client_id": (getattr(settings, "GOOGLE_DRIVE_CLIENT_ID", "") or "").strip(),
+                    "client_secret": (getattr(settings, "GOOGLE_DRIVE_CLIENT_SECRET", "") or "").strip(),
+                    "refresh_token": fila.refresh_token,
+                    "grant_type": "refresh_token",
+                },
+            )
+            fila.access_token = token_data.get("access_token", "") or fila.access_token
+            expires_in = int(token_data.get("expires_in") or 3600)
+            fila.token_expires_at = timezone.now() + timedelta(seconds=expires_in)
+            fila.save(update_fields=["access_token", "token_expires_at", "updated_at"])
+    integration.access_token = fila.access_token
+    integration.token_expires_at = fila.token_expires_at
     return integration.access_token
 
 
