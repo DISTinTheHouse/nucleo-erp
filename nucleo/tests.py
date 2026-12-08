@@ -3165,3 +3165,117 @@ class MensajeBorradoProtegidoTests(SimpleTestCase):
         for modulo in (usuarios.api.api_views, usuarios.views, hr.api.views):
             with self.subTest(modulo=modulo.__name__):
                 self.assertNotIn("from finanzas", inspect.getsource(modulo))
+
+
+class OrdenamientoDeVistaYListadoEstrictoTests(SimpleTestCase):
+    """EC-1063: piezas compartidas de los listados estrictos (``nucleo.listados``).
+
+    ``OrdenamientoPorColumnasEstricto``/``validar_ordering`` se movieron de
+    ``inventarios.api.listados_estrictos`` (los imports de siempre siguen sirviendo);
+    ``OrdenamientoDeVista`` toma lista blanca, rutas, anotaciones por petición y
+    desempate fijo de la vista; ``ListadoEstrictoMixin`` rechaza parámetros
+    desconocidos sólo en ``list``."""
+
+    def _request(self, query=""):
+        from rest_framework.request import Request
+        from rest_framework.test import APIRequestFactory
+        return Request(APIRequestFactory().get(f"/x/?{query}"))
+
+    def _vista(self, **extra):
+        from django.db.models import Value
+        llamadas = []
+
+        class Vista:
+            detail = False
+            action = "list"
+            ordering_fields = ["folio", "calculado"]
+            ordering_rutas = {"folio": "email", "calculado": "orden_calculado"}
+            ordering_desempate = "-id"
+
+            def get_ordering_anotaciones(self, request):
+                llamadas.append(request)
+                return {"orden_calculado": Value(1)}
+
+        vista = Vista()
+        for k, v in extra.items():
+            setattr(vista, k, v)
+        return vista, llamadas
+
+    def _ordenar(self, query, **extra):
+        from nucleo.listados import OrdenamientoDeVista
+        vista, llamadas = self._vista(**extra)
+        qs = OrdenamientoDeVista().filter_queryset(self._request(query), Usuario.objects.order_by("pk"), vista)
+        return qs, llamadas
+
+    def test_los_imports_de_inventarios_siguen_sirviendo(self):
+        from inventarios.api import listados_estrictos
+        from nucleo import listados
+        self.assertIs(listados_estrictos.OrdenamientoPorColumnasEstricto, listados.OrdenamientoPorColumnasEstricto)
+        self.assertIs(listados_estrictos.validar_ordering, listados.validar_ordering)
+
+    def test_sin_ordering_conserva_el_orden_del_queryset_y_no_anota(self):
+        qs, llamadas = self._ordenar("")
+        self.assertEqual(qs.query.order_by, ("pk",))
+        self.assertNotIn("orden_calculado", qs.query.annotations)
+
+    def test_ruta_anotacion_por_peticion_y_desempate_fijo(self):
+        qs, llamadas = self._ordenar("ordering=calculado,-folio")
+        self.assertIn("orden_calculado", qs.query.annotations)
+        self.assertTrue(llamadas, "las anotaciones se arman con la petición")
+        primero, *resto = qs.query.order_by
+        self.assertEqual(primero.expression.name, "orden_calculado")
+        self.assertTrue(primero.nulls_last)  # una anotación cuenta como NULL-able
+        self.assertEqual(resto, ["-email", "-id"])
+
+    def test_desempate_configurable_por_pk(self):
+        qs, _ = self._ordenar("ordering=folio", ordering_desempate="-pk")
+        self.assertEqual([str(t) for t in qs.query.order_by], ["email", "-pk"])
+
+    def test_desempate_de_varios_terminos_sin_repetir_los_pedidos(self):
+        # El desempate son rutas del ORM (el orden por omisión de la vista).
+        qs, _ = self._ordenar("ordering=calculado", ordering_desempate=("-email", "-id"))
+        self.assertEqual(qs.query.order_by[0].expression.name, "orden_calculado")
+        self.assertEqual(list(qs.query.order_by[1:]), ["-email", "-id"])
+        # Una ruta ya pedida no se repite como desempate.
+        qs, _ = self._ordenar("ordering=folio", ordering_desempate=("-email", "-id"))
+        self.assertEqual(list(qs.query.order_by), ["email", "-id"])
+
+    def test_rutas_invertidas_ordenan_al_reves(self):
+        qs, _ = self._ordenar("ordering=-folio", ordering_invertidas=("email",))
+        self.assertEqual([str(t) for t in qs.query.order_by], ["email", "-id"])
+        qs, _ = self._ordenar("ordering=folio", ordering_invertidas=("email",))
+        self.assertEqual([str(t) for t in qs.query.order_by], ["-email", "-id"])
+
+    def test_nombre_fuera_de_la_lista_blanca_es_400(self):
+        from rest_framework.exceptions import ValidationError
+        for valor in ("noexiste", "folio,email", "get_estatus_display", "detalles", ","):
+            with self.subTest(valor=valor), self.assertRaises(ValidationError) as ctx:
+                self._ordenar(f"ordering={valor}")
+            self.assertIn("ordering", ctx.exception.detail)
+
+    def test_fuera_del_listado_no_valida_ni_ordena(self):
+        for extra in ({"detail": True, "action": "retrieve"}, {"action": "resumen"}):
+            with self.subTest(**extra):
+                qs, llamadas = self._ordenar("ordering=noexiste", **extra)
+                self.assertEqual(qs.query.order_by, ("pk",))
+                self.assertEqual(llamadas, [])
+
+    def test_listado_estricto_solo_en_list(self):
+        from rest_framework.exceptions import ValidationError
+        from nucleo.listados import ListadoEstrictoMixin
+
+        class Base:
+            def initial(self, request, *args, **kwargs):
+                pass
+
+        class Vista(ListadoEstrictoMixin, Base):
+            parametros_listado = frozenset({"ordering", "estatus"})
+
+        vista = Vista()
+        vista.action = "list"
+        vista.initial(self._request("ordering=folio&estatus=1&format=json"))
+        with self.assertRaises(ValidationError) as ctx:
+            vista.initial(self._request("estatus=1&foo=bar"))
+        self.assertIn("foo", str(ctx.exception.detail["parametros"][0]))
+        vista.action = "retrieve"
+        vista.initial(self._request("foo=bar"))

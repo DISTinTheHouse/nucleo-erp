@@ -11,36 +11,13 @@ from datetime import datetime, time, timedelta
 from django.utils import timezone
 
 from nucleo.kpis import error_de_parametro, rango_fechas
-from nucleo.listados import OrdenamientoPorColumnas, PaginacionOpcionalDocumentada
+# ``OrdenamientoPorColumnasEstricto`` y ``validar_ordering`` viven en ``nucleo.listados``
+# desde EC-1063 (los comparte Producción); se reexportan para los imports de siempre.
+from nucleo.listados import (  # noqa: F401
+    OrdenamientoPorColumnasEstricto, PaginacionOpcionalDocumentada, validar_ordering,
+)
 
 VISTA_LISTA = "lista"
-
-
-class OrdenamientoPorColumnasEstricto(OrdenamientoPorColumnas):
-    """``OrdenamientoPorColumnas`` (nulos al final, desempate por ``id``, nombres de
-    columna del front) que responde 400 si ``?ordering=`` trae un campo fuera de
-    ``ordering_fields`` de la vista. Sólo valida en acciones sin ``{id}``: en el
-    detalle el parámetro no ordena nada."""
-
-    def get_ordering(self, request, queryset, view):
-        if not getattr(view, "detail", False):
-            validar_ordering(request, view, self.ordering_param)
-        return super().get_ordering(request, queryset, view)
-
-
-def validar_ordering(request, view, nombre="ordering"):
-    """400 si ``?ordering=`` trae un campo fuera de ``view.ordering_fields``."""
-    valor = request.query_params.get(nombre)
-    if not valor:
-        return
-    campos = [c.strip() for c in valor.split(",") if c.strip()]
-    invalidos = [c for c in campos if c.lstrip("-") not in set(view.ordering_fields)]
-    if not campos or invalidos:
-        raise error_de_parametro(
-            nombre,
-            f"Campo de orden inválido: {', '.join(invalidos) or valor}. "
-            f"Admite: {', '.join(view.ordering_fields)} (con - para descendente).",
-        )
 
 
 class PaginacionEstricta(PaginacionOpcionalDocumentada):

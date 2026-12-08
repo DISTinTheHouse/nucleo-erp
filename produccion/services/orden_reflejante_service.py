@@ -5,10 +5,10 @@ from django.db import transaction
 from django.db.models import Sum, F
 from rest_framework.exceptions import ValidationError, APIException
 from produccion.models import OrdenesReflejante, OrdenReflejanteDetalle
-from ventas.models import Pedido, PedidoDetalleTalla
+from ventas.models import Pedido
 from ventas.services.retencion_service import bloquear_pedido_vivo
 from produccion.services.cancelacion_service import estatus_cancelado
-from produccion.services.common import exigir_tope_programado, EPS_CANTIDAD, cantidades_asignadas, crear_orden_con_guardia_duplicado, excluir_muestras_sin_sku, payload_duplicada, pendientes_por_linea, revisar_empresa, tallas_orden_trabajo_qs, tallas_para_alta
+from produccion.services.common import exigir_tope_programado, EPS_CANTIDAD, cantidades_asignadas, cobertura_completa_sql, tallas_contratadas_qs, crear_orden_con_guardia_duplicado, excluir_muestras_sin_sku, payload_duplicada, pendientes_por_linea, revisar_empresa, tallas_orden_trabajo_qs, tallas_para_alta
 from produccion.utils.folios import generate_or_folio
 
 
@@ -147,17 +147,20 @@ class OrdenReflejanteService:
         # Sin las muestras sin SKU, como ``_tallas_*_qs`` (alta y parcialidad del
         # detalle): así el listado y el detalle reportan la misma cobertura (EC-964).
         filas = (
-            excluir_muestras_sin_sku(PedidoDetalleTalla.objects.filter(
-                pedido_detalle__pedido_id__in=list(pedido_ids),
-                lleva_reflejante=True,
-                cantidad__gt=0,
-            ))
+            tallas_contratadas_qs("lleva_reflejante", pedido_detalle__pedido_id__in=list(pedido_ids))
             .values("pedido_detalle__pedido_id")
             .annotate(total=Sum("cantidad"))
         )
         return {
             f["pedido_detalle__pedido_id"]: float(f["total"] or 0) for f in filas
         }
+
+    @staticmethod
+    def cobertura_completa_sql():
+        """Gemela SQL de ``cobertura_por_orden(...)[pk]["completa"]`` (EC-1063): ordena
+        y filtra el listado por ``cobertura_completa``. Ver
+        ``common.cobertura_completa_sql``; la prueba de paridad la compara con esta."""
+        return cobertura_completa_sql(OrdenReflejanteDetalle, "orden_r", "lleva_reflejante", "estatus_reflejante", OrdenesReflejante.EstatusReflejante.CANCELADO)
 
     @staticmethod
     def cobertura_por_orden(ordenes, cubierto_override=None, contratado_override=None):

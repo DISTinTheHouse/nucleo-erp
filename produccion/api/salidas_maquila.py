@@ -54,7 +54,12 @@ from nucleo.selectores import q_param
 
 from compras.models import Recepcion
 from finanzas.models import FacturaProveedor
-from nucleo.listados import ListadoPaginableMixin, nombre_para_mostrar_usuario
+from django.db.models.functions import Coalesce
+from django_filters.rest_framework import DjangoFilterBackend
+from nucleo.listados import (
+    BusquedaSoloListadoFilter, ListadoEstrictoMixin, ListadoPaginableMixin, OrdenamientoDeVista,
+    nombre_para_mostrar_usuario,
+)
 from nucleo.models import SerieFolio
 from nucleo.permisos import CODIGOS_PRODUCCION_OB, CODIGOS_PRODUCCION_OP, LecturaPorCodigo, permisos_de_la_peticion
 from produccion.models import (
@@ -386,8 +391,20 @@ def _ultima_recepcion_folio():
     )
 
 
+_PARAM_ORDEN_SM = OpenApiParameter("ordering", OpenApiTypes.STR, description=(
+    "EC-1063: columnas separadas por coma, `-` para descendente: `folio`, `origen` (folio de la OP/OB/OR), "
+    "`centro_confeccion_nombre`, `fecha_envio`, `fecha_compromiso`, `total_piezas`, `recepcion_folio` y "
+    "`total` (sólo con `R-PRODUCCION-COSTOS`; sin él → 400). Nulos al final y desempate `-id`. Sin él, "
+    "la más reciente primero. Otro nombre (también `detalles`) → 400. Un parámetro que el listado no "
+    "soporta también → 400 (`parametros`)."))
+
+
 @extend_schema_view(
-    list=extend_schema(parameters=[_PARAM_BUSQUEDA_SM]),
+    list=extend_schema(parameters=[
+        *_PARAMS_FILTRO_SM,
+        OpenApiParameter("estatus", OpenApiTypes.STR, description="`ENVIADA`, `RECIBIDA` o `CANCELADA`."),
+        _PARAM_BUSQUEDA_SM, _PARAM_ORDEN_SM,
+    ]),
     resumen=extend_schema(
         parameters=[*_PARAMS_FILTRO_SM, _PARAM_BUSQUEDA_SM],
         responses={200: OpenApiTypes.OBJECT},
@@ -399,13 +416,37 @@ def _ultima_recepcion_folio():
         ),
     ),
 )
-class SalidaMaquilaViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin,
-                           mixins.CreateModelMixin, GenericViewSet):
+class SalidaMaquilaViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mixins.ListModelMixin,
+                           mixins.RetrieveModelMixin, mixins.CreateModelMixin, GenericViewSet):
     serializer_class = SalidaMaquilaSerializer
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
     codigos_lectura = {"list": CODIGOS_PRODUCCION_OP + CODIGOS_PRODUCCION_OB,
                        "retrieve": CODIGOS_PRODUCCION_OP + CODIGOS_PRODUCCION_OB,
                        "resumen": CODIGOS_PRODUCCION_OP + CODIGOS_PRODUCCION_OB}
+    # EC-1063: listado estricto y ``?ordering=`` con lista blanca explícita: sin
+    # ``detalles`` (anidado: repetiría filas) y ``total`` sólo con el permiso de costos.
+    filter_backends = [DjangoFilterBackend, BusquedaSoloListadoFilter, OrdenamientoDeVista]
+    parametros_listado = frozenset({
+        "origen", "op", "ob", "orden_r", "centro_confeccion", "estatus", "search", "ordering", "limit", "offset",
+    })
+    ordering_fields = [
+        "folio", "origen", "centro_confeccion_nombre", "fecha_envio", "fecha_compromiso", "total_piezas",
+        "recepcion_folio", "total",
+    ]
+    ordering_rutas = {"origen": "orden_origen", "centro_confeccion_nombre": "centro_confeccion__nombre"}
+
+    def get_ordering_anotaciones(self, request):
+        # ``origen_folio`` de la fila: la OB, la OR o la OP, en ese orden.
+        return {"orden_origen": Coalesce("ob__folio_bordado", "orden_r__folio_reflejante", "op__folio_op")}
+
+    def _validar_orden_por_total(self, request):
+        """``?ordering=total`` sin ``R-PRODUCCION-COSTOS`` → 400: ordenar por un importe que
+        la fila oculta dejaría deducirlo (como #837 en compras)."""
+        from produccion.api.serializers import PERMISO_COSTOS_PRODUCCION
+        pedidos = {c.strip().lstrip("-") for c in (request.query_params.get("ordering") or "").split(",")}
+        if "total" in pedidos and PERMISO_COSTOS_PRODUCCION not in permisos_de_la_peticion(request):
+            raise error_de_parametro(
+                "ordering", f"Ordenar por `total` requiere el permiso {PERMISO_COSTOS_PRODUCCION}.")
 
     def get_queryset(self):
         # EC-871: empresa activa + sucursales del usuario (la SM lleva la sucursal
@@ -472,7 +513,9 @@ class SalidaMaquilaViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mixins.
     def list(self, request, *args, **kwargs):
         # El listado no lleva renglones (sin consultas por fila); el folio de la
         # última recepción va en la misma consulta (#1239).
-        qs = self.get_queryset().annotate(recepcion_folio=_ultima_recepcion_folio())
+        self._validar_orden_por_total(request)
+        # ``?ordering=`` (EC-1063); sin él, el ``-id`` de siempre.
+        qs = self.filter_queryset(self.get_queryset().annotate(recepcion_folio=_ultima_recepcion_folio()))
         contexto = self.get_serializer_context()
         # ``?limit=&offset=`` opcional (EC-1025); sin ``limit``, el arreglo de siempre.
         page = self.paginate_queryset(qs)

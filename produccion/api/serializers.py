@@ -542,6 +542,32 @@ def estado_ruta_critica(ruta):
     }
 
 
+def etapas_completas_ruta_critica_sql(prefijo="ruta_critica__"):
+    """Cuántas etapas de ``estado_ruta_critica`` están en ``completo`` (0–5), como
+    expresión (EC-1063): la columna "Ruta crítica" de la lista de OP ordena por ese
+    conteo. Mismas condiciones de ``completo`` que la función (sin captura, todas
+    pendientes: 0). ``prefijo``: el camino a ``OrdenProduccionRutaCritica``."""
+    from django.db.models import Case, IntegerField, Q, Value, When
+
+    def campo(nombre):
+        return f"{prefijo}{nombre}"
+
+    completas = [
+        Q(**{f"{campo('fecha_liberacion_paquete_tecnico')}__isnull": False}),
+        Q(**{campo("kit_completo"): True}),
+        Q(**{f"{campo('fecha_trazo')}__isnull": False}),
+        # ``fecha_real_corte and cantidad_real_corte``: una cantidad 0 no cuenta.
+        Q(**{f"{campo('fecha_real_corte')}__isnull": False, f"{campo('cantidad_real_corte')}__isnull": False})
+        & ~Q(**{campo("cantidad_real_corte"): 0}),
+        Q(**{campo("corte_recibido"): True}),
+    ]
+    total = None
+    for condicion in completas:
+        uno = Case(When(condicion, then=Value(1)), default=Value(0), output_field=IntegerField())
+        total = uno if total is None else total + uno
+    return total
+
+
 class _FechasPedidoListadoMixin(serializers.Serializer):
     """``fecha_pedido`` (alta del pedido) y ``fecha_vence`` (la ``fecha_compromiso``
     de pedidos especiales/OP) para los listados de OB/OR/OCM y los detalles de
@@ -1397,6 +1423,35 @@ def _num(obj, attr):
     return float(getattr(obj, attr, 0) or 0)
 
 
+def porcentaje_avance(realizada, programada):
+    """``resumen_avance.porcentaje_avance`` de los listados de OB/OR/OCM: realizado
+    sobre programado, en %, a 2 decimales; 0 sin programado. Gemela SQL:
+    ``porcentaje_avance_sql`` (EC-1063)."""
+    return round(float(realizada) / float(programada) * 100.0, 2) if programada > 0 else 0.0
+
+
+def porcentaje_avance_sql(realizada, programada):
+    """``porcentaje_avance`` como expresión (EC-1063), para ordenar el listado por
+    ``avance`` en la consulta: ``ROUND(realizada / programada * 100, 2)`` o 0 sin
+    programado. ``realizada``/``programada`` son expresiones o alias ``float``.
+
+    Postgres redondea la mitad hacia arriba y ``round()`` de Python la mitad al par
+    sobre el binario: sólo difieren en un empate exacto en el tercer decimal
+    (p. ej. 0.125 %), y ahí el orden sólo cambia entre filas a menos de 0.01 puntos."""
+    from django.db.models import F, FloatField, Value
+    from django.db.models.functions import Coalesce, Greatest, NullIf, Round
+    realizada = F(realizada) if isinstance(realizada, str) else realizada
+    programada = F(programada) if isinstance(programada, str) else programada
+    # ``NULLIF(GREATEST(programada, 0), 0)``: sin programado (o negativo) la división es
+    # NULL → 0, y la subconsulta de lo programado se escribe una sola vez (repetida
+    # inflaba el costo estimado hasta disparar la compilación JIT).
+    divisor = NullIf(Greatest(programada, Value(0.0)), Value(0.0))
+    return Round(
+        Coalesce(realizada / divisor * Value(100.0), Value(0.0), output_field=FloatField()),
+        2,
+    )
+
+
 class _ResumenAvancePiezasListadoMixin(_FechasPedidoListadoMixin):
     """``resumen_avance`` del listado de OR/OCM: misma forma que el retrieve.
     Programado = renglones prefetcheados; realizado = ``av_cantidad`` anotada
@@ -1416,7 +1471,7 @@ class _ResumenAvancePiezasListadoMixin(_FechasPedidoListadoMixin):
         return {
             "cantidad_programada": programada,
             "cantidad_realizada_total": realizada,
-            "porcentaje_avance": round(realizada / programada * 100.0, 2) if programada > 0 else 0.0,
+            "porcentaje_avance": porcentaje_avance(realizada, programada),
         }
 
 
@@ -1449,8 +1504,7 @@ class _ResumenAvanceBordadoListadoMixin(_FechasPedidoListadoMixin):
         puntadas_total = int(_num(obj, "av_puntadas_total"))
         pp_den = _num(obj, "av_pp_den")
 
-        def pct(num, den):
-            return round(float(num) / float(den) * 100.0, 2) if den > 0 else 0.0
+        pct = porcentaje_avance
 
         return {
             "cantidad_programada": programada,
@@ -3210,7 +3264,10 @@ class PedidoEspecialListSerializer(serializers.ModelSerializer):
         # cuenta desde que se creó el pedido.
         if not obj.created_at:
             return None
-        return int((timezone.now() - obj.created_at).total_seconds() // 3600)
+        # El instante de la petición (EC-1063): el mismo con que la vista filtra y
+        # ordena por ``atrasado``.
+        ahora = self.context.get("ahora") or timezone.now()
+        return int((ahora - obj.created_at).total_seconds() // 3600)
 
     def get_sin_avance(self, obj):
         return not getattr(obj, "pre_orden_json", None) and not (getattr(obj, "ops_json", None) or [])

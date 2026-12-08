@@ -14,7 +14,9 @@ Centraliza lo que antes estaba triplicado verbatim en cada service:
 """
 
 from django.db import IntegrityError, transaction
-from django.db.models import Q, Sum
+from django.db.models import BooleanField, Case, FloatField, OuterRef, Q, Subquery, Sum, Value, When
+from django.db.models.functions import Coalesce, Floor, NullIf
+from django.db.models.lookups import GreaterThanOrEqual
 from rest_framework.exceptions import ValidationError
 
 from ventas.models import PedidoDetalleTalla
@@ -193,6 +195,55 @@ def excluir_muestras_sin_sku(qs):
     )
     sin_sku = Q(variante__isnull=True) & (Q(sku_muestra__isnull=True) | Q(sku_muestra=""))
     return qs.exclude(muestra & sin_sku)
+
+
+def tallas_contratadas_qs(lleva_field, **filtro):
+    """Tallas del pedido que cuentan como contratadas para la cobertura de una
+    OB/OR: ``lleva_field=True``, ``cantidad > 0`` y sin las muestras sin SKU
+    (EC-964). Única definición del denominador: la usan ``contratado_por_pedido``
+    (Python) y su gemela SQL ``cobertura_completa_sql`` (EC-1063)."""
+    return excluir_muestras_sin_sku(
+        PedidoDetalleTalla.objects.filter(**{lleva_field: True}, cantidad__gt=0, **filtro)
+    )
+
+
+def cobertura_completa_sql(modelo_detalle, fk, lleva_field, campo_estatus, estatus_cancelado):
+    """Gemela SQL de ``cobertura_por_orden(...)[pk]["completa"]`` de OB/OR (EC-1063),
+    para ordenar y filtrar el listado por ``cobertura_completa`` en la consulta:
+
+    ``contratado > 0 AND floor(cubierto + eps) >= contratado AND NOT cancelada``, con
+    ``contratado = floor(Σ cantidad de tallas_contratadas_qs(pedido) + eps)`` y
+    ``cubierto = Σ cantidad`` de los renglones de la orden. Es la misma bandera que
+    el Python (el tope ``min(cubierto, contratado)`` no cambia la comparación).
+    Correlaciona sólo con la orden (``OuterRef("pk")``) y SU pedido
+    (``OuterRef("pedido_id")``): no sale de la fila ya acotada."""
+    def suma(qs, columna):
+        return Coalesce(
+            Subquery(qs.order_by().values(columna).annotate(t=Sum("cantidad")).values("t")[:1],
+                     output_field=FloatField()),
+            Value(0.0), output_field=FloatField(),
+        )
+
+    cubierto = suma(modelo_detalle.objects.filter(**{fk: OuterRef("pk")}), fk)
+    contratado = suma(
+        tallas_contratadas_qs(lleva_field, pedido_detalle__pedido_id=OuterRef("pedido_id")),
+        "pedido_detalle__pedido_id",
+    )
+    contratado_int = Floor(contratado + Value(EPS_CANTIDAD))
+    cubierto_int = Floor(cubierto + Value(EPS_CANTIDAD))
+    # ``cubierto >= NULLIF(contratado, 0)``: con contratado 0 la comparación es NULL
+    # (no completa). Equivale a ``contratado > 0 AND cubierto >= contratado`` pero
+    # escribe la subconsulta de lo contratado una sola vez: repetida, el costo estimado
+    # cruzaba ``jit_above_cost`` con un par de miles de órdenes y la compilación JIT
+    # costaba más que la consulta (EC-1063).
+    return Case(
+        When(
+            Q(GreaterThanOrEqual(cubierto_int, NullIf(contratado_int, Value(0.0))))
+            & ~Q(**{campo_estatus: estatus_cancelado}),
+            then=Value(True),
+        ),
+        default=Value(False), output_field=BooleanField(),
+    )
 
 
 def tallas_orden_trabajo_qs(pedido_id, lleva_field):
