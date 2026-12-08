@@ -1168,3 +1168,124 @@ class BorrarUsuarioConHistorialTests(_DosEmpresasMixin, TestCase):
             (evento.id_registro, evento.empresa_id, evento.usuario_id, evento.modulo),
             (str(pk), self.empresa.pk, self.root.pk, "usuarios"),
         )
+
+
+class CatalogoYLecturaUsuariosTests(_DosEmpresasMixin, TestCase):
+    """#1667: ``GET /api/v1/usuarios/catalogo/`` y el permiso ``LecturaUsuarios``
+    (#1040): ``list`` exige ``R-CONFIGURACION``; ``retrieve`` también, salvo el propio
+    perfil; ``catalogo`` queda abierto a cualquier autenticado. Los demás casos de
+    ``/api/v1/usuarios/`` usan superusuario o admin de empresa, que pasan siempre."""
+
+    URL = "/api/v1/usuarios/"
+    CATALOGO = "/api/v1/usuarios/catalogo/"
+    CODIGO = "R-CONFIGURACION"
+
+    @classmethod
+    def setUpTestData(cls):
+        cls._crear_empresas()
+
+        def usuario(nombre, empresa, sucursal, **extra):
+            return Usuario.objects.create(
+                username=nombre, email=f"{nombre}@{empresa.codigo}.test", empresa=empresa,
+                sucursal_default=sucursal, **extra,
+            )
+
+        cls.ana = usuario("ana", cls.empresa, cls.sucursal, first_name="Ana", last_name="Pérez")
+        cls.sin_nombre = usuario("sin-nombre", cls.empresa, cls.sucursal)
+        # ``save()`` deriva ``is_active`` de ``estatus``: bloqueado → inactivo.
+        cls.baja = usuario("baja", cls.empresa, cls.sucursal, first_name="Baja", estatus=Usuario.Estatus.BLOQUEADO)
+        cls.lector = usuario("lector", cls.empresa, cls.sucursal, first_name="Zoe")
+        cls.ajeno = usuario("ajeno", cls.ajena, cls.sucursal_ajena, first_name="Ajeno")
+        cls.permiso = Permiso.objects.create(clave=cls.CODIGO, nombre=cls.CODIGO)
+
+    def _api(self, user):
+        api = APIClient()
+        api.force_authenticate(user=user)
+        return api
+
+    def _por_rol(self, user):
+        rol = Rol.objects.create(
+            empresa=self.empresa, codigo="CONFIG", nombre="Configuración", estatus=Rol.Estatus.ACTIVO,
+        )
+        rol.permisos.add(self.permiso)
+        UsuarioRol.objects.create(usuario=user, rol=rol, empresa=self.empresa)
+
+    def _override(self, user, tipo):
+        UsuarioPermiso.objects.create(usuario=user, permiso=self.permiso, tipo=tipo, empresa=self.empresa)
+
+    # --- catalogo ---------------------------------------------------------------
+
+    def test_catalogo_activos_de_la_empresa_activa_solo_id_y_nombre(self):
+        """Sin ``R-CONFIGURACION``: ni el inactivo ni el de otra empresa; sin nombre,
+        el email."""
+        resp = self._api(self.lector).get(self.CATALOGO)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json(), [
+            {"id": self.sin_nombre.pk, "nombre_completo": "sin-nombre@acme.test"},
+            {"id": self.ana.pk, "nombre_completo": "Ana Pérez"},
+            {"id": self.lector.pk, "nombre_completo": "Zoe"},
+        ])
+
+    def test_catalogo_sin_autenticar_401(self):
+        self.assertEqual(APIClient().get(self.CATALOGO).status_code, 401)
+
+    def test_catalogo_una_consulta_sin_importar_cuantos_usuarios(self):
+        api = self._api(self.lector)
+        with CaptureQueriesContext(connection) as antes:
+            self.assertEqual(len(api.get(self.CATALOGO).json()), 3)
+        for i in range(5):
+            Usuario.objects.create(
+                username=f"extra-{i}", email=f"extra-{i}@acme.test", empresa=self.empresa,
+                sucursal_default=self.sucursal,
+            )
+        with CaptureQueriesContext(connection) as despues:
+            self.assertEqual(len(api.get(self.CATALOGO).json()), 8)
+        self.assertEqual(len(antes), 1, [q["sql"] for q in antes.captured_queries])
+        self.assertEqual(len(despues), len(antes))
+
+    # --- LecturaUsuarios: list --------------------------------------------------
+
+    def test_listado_sin_r_configuracion_403(self):
+        resp = self._api(self.lector).get(self.URL)
+        self.assertEqual(resp.status_code, 403, resp.content)
+        self.assertEqual(resp.json(), {"detail": "No tienes permiso para consultar usuarios."})
+
+    def test_listado_con_r_configuracion_por_rol_o_grant(self):
+        for origen in ("rol", "grant"):
+            with self.subTest(origen=origen):
+                lector = Usuario.objects.create(
+                    username=f"lector-{origen}", email=f"lector-{origen}@acme.test", empresa=self.empresa,
+                    sucursal_default=self.sucursal,
+                )
+                if origen == "rol":
+                    self._por_rol(lector)
+                else:
+                    self._override(lector, UsuarioPermiso.TIPO_GRANT)
+                resp = self._api(lector).get(self.URL)
+                self.assertEqual(resp.status_code, 200, resp.content)
+                ids = {u["id"] for u in resp.json()}
+                self.assertIn(self.ana.pk, ids)
+                self.assertNotIn(self.ajeno.pk, ids)
+
+    def test_un_deny_quita_r_configuracion_del_rol(self):
+        self._por_rol(self.lector)
+        self.assertEqual(self._api(self.lector).get(self.URL).status_code, 200)
+        self._override(self.lector, UsuarioPermiso.TIPO_DENY)
+        self.assertEqual(self._api(self.lector).get(self.URL).status_code, 403)
+
+    # --- LecturaUsuarios: retrieve ----------------------------------------------
+
+    def test_detalle_propio_sin_permiso_200(self):
+        resp = self._api(self.lector).get(f"{self.URL}{self.lector.pk}/")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json()["id"], self.lector.pk)
+
+    def test_detalle_de_otro_sin_permiso_403_y_con_permiso_200(self):
+        url = f"{self.URL}{self.ana.pk}/"
+        resp = self._api(self.lector).get(url)
+        self.assertEqual(resp.status_code, 403, resp.content)
+        self.assertEqual(resp.json(), {"detail": "No tienes permiso para consultar usuarios."})
+        self._override(self.lector, UsuarioPermiso.TIPO_GRANT)
+        resp = self._api(self.lector).get(url)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json()["id"], self.ana.pk)
