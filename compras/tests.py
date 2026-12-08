@@ -1918,6 +1918,42 @@ class HistorialOCProveedorTests(TestCase):
         self.assertFalse(completa["proveedores_truncado"])
         self.assertFalse(completa["variantes_truncado"])
 
+    def test_onboarding_desempata_por_id_los_nombres_repetidos(self):
+        """#1721: con nombres repetidos en el tope, el recorte deja siempre los de menor
+        ``id``. Antes ordenaba solo por ``nombre`` y el empate lo decidía la tabla."""
+        base = self.proveedor
+
+        def ids_al_reves(modelo):
+            # Se insertan del mayor ``id`` al menor: en la tabla el orden ya no es el del ``id``.
+            inicio = (modelo.objects.order_by("-pk").values_list("pk", flat=True).first() or 0) + 1000
+            return [inicio + i for i in (2, 1, 0)]
+
+        proveedores = sorted((
+            Proveedor.objects.create(
+                pk=pk, empresa=self.empresa, nombre="A repetido", moneda=self.moneda,
+                sat_regimen_fiscal=base.sat_regimen_fiscal, sat_forma_pago=base.sat_forma_pago,
+                sat_metodo_pago=base.sat_metodo_pago, codigo=f"R{pk}", razon_social=f"R{pk}",
+                telefono="8100000000", contacto_principal="Ana", rfc="XAXX010101000", email=f"r{pk}@p.test",
+            )
+            for pk in ids_al_reves(Proveedor)
+        ), key=lambda p: p.pk)
+        productos = sorted((
+            Producto.objects.create(pk=pk, tipo=_tipo_producto(), empresa=self.empresa, nombre="A repetido")
+            for pk in ids_al_reves(Producto)
+        ), key=lambda p: p.pk)
+        client = APIClient()
+        client.force_authenticate(user=self.admin)
+        for tope in (1, 2):
+            with self.subTest(tope=tope):
+                busqueda = client.get(
+                    "/api/v1/compras/ordenes/onboarding/",
+                    {"proveedor_limit": tope, "producto_limit": tope},
+                ).json()["busqueda"]
+                self.assertEqual([p["id"] for p in busqueda["proveedores"]], [p.pk for p in proveedores[:tope]])
+                self.assertEqual([p["id"] for p in busqueda["productos"]], [p.pk for p in productos[:tope]])
+                self.assertTrue(busqueda["proveedores_truncado"])
+                self.assertTrue(busqueda["productos_truncado"])
+
 
 class OrdenCompraPutPlanoYFechaLocalTests(TestCase):
     """#329: PUT con encabezado plano valida igual que el anidado (400, no 500).

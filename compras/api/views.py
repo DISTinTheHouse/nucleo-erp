@@ -1055,12 +1055,14 @@ class OrdenCompraViewSet(viewsets.ReadOnlyModelViewSet):
                 Q(nombre__icontains=producto_q) | Q(descripcion__icontains=producto_q)
             )
 
-        proveedores_qs = proveedores_qs.order_by("nombre").values(
+        # ``id`` desempata los nombres repetidos: sin él, cuáles entran en el tope (y cuáles
+        # quedan fuera con ``*_truncado``) podía variar entre peticiones (#1721).
+        proveedores_qs = proveedores_qs.order_by("nombre", "id").values(
             "id", "codigo", "nombre", "razon_social", "rfc",
             # Moneda dada de alta en el proveedor: el front la preselecciona en la OC.
             "moneda_id", "moneda__codigo_iso",
         )
-        productos_qs = productos_qs.order_by("nombre").values(
+        productos_qs = productos_qs.order_by("nombre", "id").values(
             "id", "codigo", "cod_proscai", "nombre", "descripcion", "precio_base"
         )
 
