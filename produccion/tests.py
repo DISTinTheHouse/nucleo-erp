@@ -12589,6 +12589,21 @@ class PreOrdenesOrdenamientoEC1063Tests(ModoServidorPantallasProduccionEC1046Tes
                     self.assertEqual(self._ids(self.URL, ordering=termino),
                                      _orden_esperado(filas, [termino], self._valor))
 
+    def test_sin_semaforo_al_final_en_ambas_direcciones(self):
+        # #1783: la cancelada (sin semáforo) iba primero con ``-semaforo``: su rango era 9
+        # y no NULL. Sin depender de ``RANGO_SEMAFORO``: los colores en el orden de la
+        # columna y las sin semáforo al final, en ambas direcciones.
+        filas = {f["id"]: f["semaforo"] for f in self._get(self.URL)}
+        self.assertIn(None, filas.values())
+        colores = {"semaforo": ["rojo", "amarillo", "verde"], "-semaforo": ["verde", "amarillo", "rojo"]}
+        for termino, orden in colores.items():
+            with self.subTest(ordering=termino):
+                semaforos = [filas[i] for i in self._ids(self.URL, ordering=termino)]
+                sin = semaforos.count(None)
+                self.assertEqual(semaforos[-sin:], [None] * sin, semaforos)
+                con = semaforos[:-sin]
+                self.assertEqual(con, sorted(con, key=orden.index), semaforos)
+
     def test_combinaciones_y_paginas(self):
         filas = self._get(self.URL)
         for terminos in (["semaforo", "-fecha_compromiso"], ["-dias_en_estatus", "referencia"],

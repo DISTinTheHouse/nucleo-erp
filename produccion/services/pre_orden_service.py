@@ -206,22 +206,24 @@ def semaforo(estatus, faltantes, fecha_estimada, compromiso):
 
 
 #: Orden de la columna "Material" de la tabla de pre-órdenes (EC-1063): rojo,
-#: amarillo, verde y al final sin semáforo (cancelada).
-RANGO_SEMAFORO = {"rojo": 0, "amarillo": 1, "verde": 2, None: 9}
+#: amarillo, verde y al final sin semáforo (cancelada). Sin semáforo es ``None``
+#: (NULL en SQL): el listado pone los NULL al final en ambas direcciones. Con un
+#: rango propio (9), ``-semaforo`` mandaba las canceladas al principio (#1783).
+RANGO_SEMAFORO = {"rojo": 0, "amarillo": 1, "verde": 2, None: None}
 
 
 def semaforo_rango_sql(fecha_estimada, compromiso_expr):
     """Gemela SQL de ``RANGO_SEMAFORO[semaforo(...)]`` (EC-1063), para ordenar el
     listado por ``semaforo`` en la consulta. ``fecha_estimada`` y ``compromiso_expr``
     son expresiones (``fem`` y ``_compromiso_pre_orden()`` en la vista). Mismas
-    ramas que ``semaforo``: cancelada → 9; convertida o sin faltantes → verde;
-    sin alguna de las dos fechas → amarillo; material después del compromiso →
-    rojo; a menos de ``DIAS_AMARILLO`` días → amarillo; si no, verde."""
+    ramas que ``semaforo``: cancelada → NULL (#1783); convertida o sin faltantes →
+    verde; sin alguna de las dos fechas → amarillo; material después del
+    compromiso → rojo; a menos de ``DIAS_AMARILLO`` días → amarillo; si no, verde."""
     from django.db.models import Case, DateField, Func, IntegerField, Value, When
     from django.db.models.lookups import GreaterThan, IsNull
 
     def rango(valor):
-        return Value(RANGO_SEMAFORO[valor])
+        return Value(RANGO_SEMAFORO[valor], output_field=IntegerField())
 
     # ``fem > compromiso - DIAS_AMARILLO`` ⇔ ``fem + DIAS_AMARILLO > compromiso`` (``date + int``).
     fem_mas_margen = Func(fecha_estimada, template=f"(%(expressions)s + {int(DIAS_AMARILLO)})",

@@ -4657,10 +4657,28 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
             condiciones={"urgentes": _q_pre_orden_urgente()},
         ))
 
+    @extend_schema(
+        deprecated=True,
+        responses={200: inline_serializer("PreOrdenesResumenBadges", {
+            "urgentes": serializers.IntegerField(),
+            "por_validar": serializers.IntegerField(),
+            "en_compra": serializers.IntegerField(),
+            "listas": serializers.IntegerField(),
+        })},
+        description=(
+            "**Deprecado (#1784): usa `resumen-estatus/`.** Conteos de los badges de las pre-órdenes "
+            "abiertas de la empresa: `{urgentes, por_validar, en_compra, listas}`. `urgentes` cuenta solo "
+            "el semáforo rojo, no la regla de `?urgente=true` ni de `resumen-estatus/`. Solo lee `origen`: "
+            "cualquier otro parámetro se ignora. El frontend ya no lo llama (EC-1047). Se conserva sin "
+            "cambios mientras se confirma que ningún otro cliente lo usa."
+        ),
+    )
     @action(detail=False, methods=["get"], url_path="resumen")
     def resumen(self, request):
         """Conteos para los badges: ``{urgentes, por_validar, en_compra, listas}``.
-        ``urgentes`` = semáforo rojo. 1 consulta."""
+        ``urgentes`` = semáforo rojo. 1 consulta. Deprecado (#1784): el frontend usa
+        ``resumen-estatus/`` desde EC-1047; no se retira hasta confirmar que nadie más
+        lo llama."""
         from produccion.services.pre_orden_service import compromiso, semaforo
         E = PreOrdenProduccion.Estatus
         out = {"urgentes": 0, "por_validar": 0, "en_compra": 0, "listas": 0}
