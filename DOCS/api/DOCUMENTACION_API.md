@@ -1293,7 +1293,7 @@ Flujo guiado para que producción dé de alta un Producto y su(s) variante(s) (S
   - Sin `codigo` ni `cod_proscai`: `400` bajo `producto`.
 - Valida que la `talla` esté permitida para la categoría del `producto` (tabla puente `CategoriaProductoTalla`, ver abajo) — si no está permitida, `400`. Si la categoría no tiene ninguna talla configurada, **cualquier** talla se rechaza hasta que se configure.
 - Rechaza (`400` bajo `sku`) si ya hay una variante del producto con ese color y talla (en cualquier formato de SKU) o si el SKU resultante ya existe, también cuando otra alta lo gana a la vez.
-- Las claves Proscai de color y talla (`cod_proscai` en `/catalogo/color/` y `/catalogo/talla/`) las llenó `catalogo/0040` desde los SKU oficiales; un color nuevo del catálogo oficial necesita la suya antes de su primera variante.
+- Las claves Proscai de color y talla (`cod_proscai` en `/catalogo/color/` y `/catalogo/talla/`) las llenó `catalogo/0040` desde los SKU oficiales; un color nuevo del catálogo oficial necesita la suya antes de su primera variante. **Sin clave, color y talla dan `null`** (#1700), no `""` como `producto/` y su selector (ver arriba): al escribir, la clave se guarda sin espacios y en mayúsculas, y vacía o con solo espacios queda `null`. Ese `null` es el que deja varias filas sin clave bajo las restricciones únicas parciales `uq_color_cod_proscai`/`uq_talla_cod_proscai`, por eso no se unifica a `""`. Para saber si algo tiene clave, trata `""` y `null` igual.
 - `empresa` se toma de `producto.empresa` (no del usuario que hace la petición).
 - `producto` debe pertenecer a la empresa del usuario (`400` si no, salvo superusuario).
 
