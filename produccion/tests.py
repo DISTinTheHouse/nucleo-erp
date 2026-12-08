@@ -12640,3 +12640,97 @@ class PedidosEspecialesOrdenamientoYClientesEC1063Tests(ModoServidorPantallasPro
 
 
 _sin_pruebas_heredadas(PedidosEspecialesOrdenamientoYClientesEC1063Tests, ModoServidorPantallasProduccionEC1046Tests)
+
+
+class SalidasMaquilaOrdenamientoEC1063Tests(ModoServidorPantallasProduccionEC1046Tests):
+    """EC-1063: el listado de SM aplica ``?ordering=`` (antes, siempre ``-id``) con
+    una lista blanca explícita: ``detalles`` no (repetiría filas) y ``total`` sólo con
+    ``R-PRODUCCION-COSTOS`` (400 sin él). Sin ``ordering`` y sin ``limit`` responde
+    lo de siempre, también a ``SalidasMaquilaSection`` (``?op=``/``?ob=``/``?orden_r=``)."""
+
+    URL = "salidas-maquila/"
+    NOMBRES = ["folio", "origen", "centro_confeccion_nombre", "fecha_envio", "fecha_compromiso", "total_piezas",
+               "recepcion_folio", "total"]
+
+    def setUp(self):
+        super().setUp()
+        from compras.models import Recepcion
+        from inventarios.models import Almacen
+        from terceros.models import Proveedor
+        otro = Proveedor.objects.create(
+            empresa=self.empresa, nombre="Alfa Costura", moneda=self.moneda,
+            sat_regimen_fiscal=self.proveedor.sat_regimen_fiscal, sat_forma_pago=self.proveedor.sat_forma_pago,
+            sat_metodo_pago=self.proveedor.sat_metodo_pago, codigo="ALF63", es_maquilero=True)
+        hoy = date.today()
+        self.sm = {
+            "op": self._sm("SM-00003", total_piezas=Decimal("20"), total=Decimal("200"),
+                           fecha_compromiso=hoy + timedelta(days=5)),
+            "ob": self._sm("SM-00001", op=None, ob=self.ordenes[("ob", "foto")], centro_confeccion=otro,
+                           total_piezas=Decimal("5"), total=Decimal("900"), fecha_envio=hoy - timedelta(days=2)),
+            "or": self._sm("SM-00010", op=None, orden_r=self.ordenes[("or", "vivo")],
+                           total_piezas=Decimal("20"), total=Decimal("50"), fecha_compromiso=hoy),
+            "op2": self._sm("SM-00002", estatus=SalidaMaquila.Estatus.RECIBIDA, total_piezas=Decimal("7.5"),
+                            total=Decimal("75"), fecha_envio=hoy - timedelta(days=1)),
+        }
+        almacen = Almacen.objects.filter(empresa=self.empresa).first()
+        for sm, folio in ((self.sm["op2"], "RC-00002"), (self.sm["ob"], "RC-00001")):
+            Recepcion.objects.create(empresa=self.empresa, sucursal=self.sucursal, almacen=almacen,
+                                     usuario=self.usuario, folio=folio, fecha_recepcion=timezone.now(),
+                                     salida_maquila=sm)
+
+    @staticmethod
+    def _valor(fila, nombre):
+        if nombre == "origen":
+            return fila["origen_folio"]
+        if nombre in ("total_piezas", "total"):
+            return float(fila[nombre]) if fila.get(nombre) is not None else None
+        return _clave_collation(fila[nombre])
+
+    def test_cada_columna_ordena_como_la_tabla(self):
+        filas = self._get(self.URL)
+        for nombre in self.NOMBRES:
+            for termino in (nombre, f"-{nombre}"):
+                with self.subTest(ordering=termino):
+                    self.assertEqual(self._ids(self.URL, ordering=termino),
+                                     _orden_esperado(filas, [termino], self._valor))
+        terminos = ["-total_piezas", "fecha_envio"]
+        self.assertEqual(self._ids(self.URL, ordering=",".join(terminos)),
+                         _orden_esperado(filas, terminos, self._valor))
+        pagina = self._get(self.URL, ordering="-total", limit=2, offset=1)
+        self.assertEqual([f["id"] for f in pagina["results"]], _orden_esperado(filas, ["-total"], self._valor)[1:3])
+
+    def test_total_sin_permiso_de_costos_es_400(self):
+        self.assertNotIn("total", self._get(self.URL, user=self.lector)[0])
+        for valor in ("total", "-total", "folio,-total"):
+            with self.subTest(ordering=valor):
+                cuerpo = self._get(self.URL, user=self.lector, esperado=400, ordering=valor)
+                self.assertIn("R-PRODUCCION-COSTOS", cuerpo["ordering"][0])
+        self._get(self.URL, user=self.lector, ordering="-total_piezas")
+
+    def test_detalles_y_nombres_desconocidos_son_400(self):
+        for valor in ("detalles", "-detalles", "folio_display", "usuario_nombre", "id", "noexiste"):
+            with self.subTest(ordering=valor):
+                self.assertIn("ordering", self._get(self.URL, esperado=400, ordering=valor))
+        self.assertIn("parametros", self._get(self.URL, esperado=400, foo="1"))
+        self._get(self.URL, origen="OP", op=self.op_real.pk, centro_confeccion=self.proveedor.pk, estatus="ENVIADA",
+                  search="SM", ordering="folio", limit=5, offset=0, format="json")
+        resp = self._c().get(f"{self.BASE}{self.URL}{self.sm['op'].pk}/", {"foo": "1", "ordering": "x"})
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+
+    def test_sin_ordering_ni_limit_responde_lo_de_siempre(self):
+        filas = self._get(self.URL)
+        self.assertIsInstance(filas, list)
+        self.assertEqual([f["id"] for f in filas], sorted((s.pk for s in self.sm.values()), reverse=True))
+        # ``SalidasMaquilaSection``: uno de ``op``/``ob``/``orden_r``, sin ``limit``: arreglo plano.
+        for param, sm in (("op", "op"), ("ob", "ob"), ("orden_r", "or")):
+            with self.subTest(param=param):
+                origen = {"op": self.op_real.pk, "ob": self.ordenes[("ob", "foto")].pk,
+                          "orden_r": self.ordenes[("or", "vivo")].pk}[param]
+                respuesta = self._get(self.URL, **{param: origen})
+                self.assertIsInstance(respuesta, list)
+                self.assertIn(self.sm[sm].pk, [f["id"] for f in respuesta])
+        self.assertEqual(self._una_consulta(self.URL, ordering="origen"), self._una_consulta(self.URL))
+        self.assertEqual(self._una_consulta(self.URL, ordering="-recepcion_folio"), self._una_consulta(self.URL))
+
+
+_sin_pruebas_heredadas(SalidasMaquilaOrdenamientoEC1063Tests, ModoServidorPantallasProduccionEC1046Tests)
