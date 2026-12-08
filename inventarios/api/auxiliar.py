@@ -144,6 +144,8 @@ def kardex(user, variante_id, almacen_id=None, inicio_dt=None, final_dt=None, al
             *nombres_valores(),
             "id",
             "cantidad",
+            "cantidad_antes",
+            "cantidad_despues",
             "costo_unitario",
             "ubicacion_origen_id",
             "ubicacion_origen__almacen_id",
@@ -258,14 +260,21 @@ def kardex(user, variante_id, almacen_id=None, inicio_dt=None, final_dt=None, al
                 ))
             if not afectaciones:
                 signo = -cantidad if tipo == "SALIDA" else cantidad
+                # Documental, sin cambio de existencia (``cantidad_antes ==
+                # cantidad_despues``): la devolución a proveedor, su SALIDA al
+                # aplicarse y su ENTRADA al cancelarse (#1709). Sale en el kardex
+                # sin mover saldos, en el almacén de su recepción.
+                documental = m["cantidad_antes"] is not None and m["cantidad_antes"] == m["cantidad_despues"]
+                if documental:
+                    signo = CERO
                 if m["almacen_id"]:
                     # Existencia sin ubicación (pedido, factura): el almacén va en el detalle (#803).
                     afectaciones.append((m["almacen_id"], m["almacen__codigo"], m["almacen__nombre"], None, signo))
-                elif tipo == "ENTRADA" and m["movimiento_inventario__recepcion__almacen_id"]:
+                elif (tipo == "ENTRADA" or documental) and m["movimiento_inventario__recepcion__almacen_id"]:
                     afectaciones.append((
                         m["movimiento_inventario__recepcion__almacen_id"],
                         m["movimiento_inventario__recepcion__almacen__codigo"],
-                        m["movimiento_inventario__recepcion__almacen__nombre"], None, cantidad,
+                        m["movimiento_inventario__recepcion__almacen__nombre"], None, signo,
                     ))
                 else:
                     afectaciones.append((None, None, None, None, signo))

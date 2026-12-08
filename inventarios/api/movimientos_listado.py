@@ -32,6 +32,7 @@ from rest_framework import serializers
 
 from inventarios.models import Almacen, MovimientoInventario, MovimientoInventarioDetalle, TipoMovimiento
 from nucleo.kpis import entero_param
+from nucleo.models import Sucursal
 from nucleo.listados import BusquedaSoloListadoFilter, nombre_para_mostrar_sql
 from nucleo.scope import empresa_ids_lectura
 
@@ -390,8 +391,8 @@ def volumen(qs, user):
 
 
 def catalogos_filtros(qs):
-    """Tipos, usuarios y almacenes presentes en el conjunto (con los filtros, sin
-    ``search``): 3 consultas."""
+    """Tipos, usuarios, almacenes y sucursales presentes en el conjunto (con los
+    filtros, sin ``search``): 4 consultas. Las sucursales, como en ubicaciones (#1707)."""
     qs = qs.order_by()
     presentes = set(qs.values_list("tipo_movimiento", flat=True).distinct())
     usuarios = qs.values("usuario_id").annotate(nombre=USUARIO_NOMBRE).values("usuario_id", "nombre").distinct()
@@ -402,6 +403,7 @@ def catalogos_filtros(qs):
         Q(pk__in=renglones.filter(almacen_origen_res__isnull=False).values("almacen_origen_res"))
         | Q(pk__in=renglones.filter(almacen_destino_res__isnull=False).values("almacen_destino_res"))
     ).values("id_almacen", "nombre")
+    sucursales = Sucursal.objects.filter(pk__in=qs.values("sucursal_id")).values("id_sucursal", "nombre")
     return {
         "tipos": [t for t in TIPOS if t in presentes],
         "usuarios": sorted(
@@ -411,5 +413,9 @@ def catalogos_filtros(qs):
         "almacenes": sorted(
             ({"id": a["id_almacen"], "nombre": a["nombre"]} for a in almacenes),
             key=lambda a: ((a["nombre"] or "").upper(), a["id"]),
+        ),
+        "sucursales": sorted(
+            ({"id": s["id_sucursal"], "nombre": s["nombre"]} for s in sucursales),
+            key=lambda s: ((s["nombre"] or "").upper(), s["id"]),
         ),
     }

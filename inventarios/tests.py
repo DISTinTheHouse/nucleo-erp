@@ -1196,6 +1196,59 @@ class AlmacenPermiteEntradaTests(TestCase):
         self.assertIs(Almacen.objects.get(pk=resp.json()["id_almacen"]).permite_entrada, False)
 
 
+class AlmacenUbicacionEscrituraAlcanceTests(TestCase):
+    """#1702/#1706: alta y edición de almacenes y ubicaciones con la regla de su lectura.
+    El admin de empresa escribe en todas las sucursales de su empresa activa aunque solo
+    tenga ``sucursal_default`` (antes se revisaba solo el M2M); otra empresa, nunca."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="esc-1702", razon_social="Esc SA")
+        cls.s1 = Sucursal.objects.create(empresa=cls.empresa, codigo="E1", nombre="Uno")
+        cls.s2 = Sucursal.objects.create(empresa=cls.empresa, codigo="E2", nombre="Dos")
+        otra = Empresa.objects.create(codigo="esc-otra", razon_social="Otra SA")
+        cls.ajena = Sucursal.objects.create(empresa=otra, codigo="EO", nombre="Ajena")
+        cls.almacen_ajeno = Almacen.objects.create(empresa=otra, sucursal=cls.ajena, codigo="EOA", nombre="Ajeno")
+        cls.admin = Usuario.objects.create(
+            username="esc-admin", email="esc-admin@x.test", empresa=cls.empresa, sucursal_default=cls.s1,
+            is_admin_empresa=True,
+        )
+
+    def setUp(self):
+        self.api = APIClient()
+        self.api.force_authenticate(self.admin)
+
+    def test_admin_con_solo_sucursal_default_crea_y_edita(self):
+        for sucursal in (self.s1, self.s2):
+            with self.subTest(sucursal.codigo):
+                resp = self.api.post(
+                    "/api/v1/inventarios/almacenes/",
+                    {"sucursal": sucursal.pk, "codigo": f"A-{sucursal.codigo}", "nombre": "Nuevo"}, format="json",
+                )
+                self.assertEqual(resp.status_code, 201, resp.content)
+                almacen_id = resp.json()["id_almacen"]
+                resp = self.api.patch(f"/api/v1/inventarios/almacenes/{almacen_id}/", {"nombre": "Otro"}, format="json")
+                self.assertEqual(resp.status_code, 200, resp.content)
+                resp = self.api.post("/api/v1/inventarios/ubicaciones/", {"almacen": almacen_id, "pasillo": "1"}, format="json")
+                self.assertEqual(resp.status_code, 201, resp.content)
+                resp = self.api.patch(
+                    f"/api/v1/inventarios/ubicaciones/{resp.json()['id_ubicacion']}/", {"rack": "02"}, format="json",
+                )
+                self.assertEqual(resp.status_code, 200, resp.content)
+
+    def test_otra_empresa_sigue_rechazada(self):
+        resp = self.api.post(
+            "/api/v1/inventarios/almacenes/", {"sucursal": self.ajena.pk, "codigo": "X", "nombre": "X"}, format="json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        resp = self.api.post(
+            "/api/v1/inventarios/ubicaciones/", {"almacen": self.almacen_ajeno.pk, "pasillo": "1"}, format="json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertFalse(Almacen.objects.filter(codigo="X").exists())
+        self.assertFalse(Ubicacion.objects.filter(almacen=self.almacen_ajeno).exists())
+
+
 class AuxiliarMovimientosTests(TestCase):
     """``GET movimientos/auxiliar/``: kardex de una variante."""
 
@@ -1281,6 +1334,35 @@ class AuxiliarMovimientosTests(TestCase):
         )
         self.assertEqual(filas[0]["costo_promedio"], "5.00")
         self.assertEqual(data["resumen"]["saldo_final"], data["resumen"]["existencia_actual"])
+
+    def test_devolucion_a_proveedor_no_mueve_saldos(self):
+        """#1709: la devolución a proveedor aplicada (SALIDA) y cancelada (ENTRADA) no cambia
+        la existencia (``cantidad_antes == cantidad_despues``): sale en su almacén sin mover saldos."""
+        sucursal = self.alm1.sucursal
+        recepcion = Recepcion.objects.create(
+            empresa=self.empresa, sucursal=sucursal, almacen=self.alm1, usuario=self.user,
+            folio="REC-1709", fecha_recepcion=timezone.now(),
+        )
+        antes = self._get(producto_variante=self.variante.pk).json()
+        for tipo in ("SALIDA", "ENTRADA"):
+            m = MovimientoInventario.objects.create(
+                empresa=self.empresa, sucursal=sucursal, tipo_movimiento=tipo, usuario=self.user, recepcion=recepcion,
+            )
+            MovimientoInventarioDetalle.objects.create(
+                movimiento_inventario=m, producto=self.variante.producto, producto_variante=self.variante,
+                cantidad="4", costo_unitario="0", cantidad_antes="9", cantidad_despues="9",
+            )
+        data = self._get(producto_variante=self.variante.pk).json()
+        saldo = antes["results"][-1]["saldo"]
+        self.assertEqual(
+            [(f["tm"], f["almacen_codigo"], f["entradas"], f["salidas"], f["efecto"], f["saldo"]) for f in data["results"][-2:]],
+            [("SALIDA", "A1", "0.0000", "0.0000", "SIN_CAMBIO", saldo), ("ENTRADA", "A1", "0.0000", "0.0000", "SIN_CAMBIO", saldo)],
+        )
+        self.assertEqual(data["resumen"]["total_registros"], antes["resumen"]["total_registros"] + 2)
+        data["resumen"].pop("total_registros"), antes["resumen"].pop("total_registros")
+        self.assertEqual(data["resumen"], antes["resumen"])
+        por_almacen = self._get(producto_variante=self.variante.pk, almacen=self.alm1.pk).json()["resumen"]
+        self.assertEqual(por_almacen["saldo_final"], por_almacen["existencia_actual"])
 
     def test_filtro_por_almacen(self):
         filas = self._get(producto_variante=self.variante.pk, almacen=self.alm2.pk).json()["results"]
@@ -3672,8 +3754,16 @@ class MovimientosListadoServidorTests(TestCase):
         self.assertEqual(datos["tipos"], ["ENTRADA", "SALIDA", "AJUSTE", "TRANSFERENCIA"])
         self.assertEqual(datos["usuarios"], [{"id": self.admin.pk, "nombre": "Ana Admin"}])
         self.assertEqual(datos["almacenes"], [{"id": self.a1.pk, "nombre": "Alfa"}, {"id": self.a2.pk, "nombre": "Beta"}])
+        # #1707: las sucursales presentes, como en ubicaciones; el operador solo ve S1.
+        self.assertEqual(datos["sucursales"], [{"id": self.s1.pk, "nombre": "Uno"}])
+        self.assertEqual(
+            self._get("filtros/", user=self.admin).json()["sucursales"],
+            [{"id": self.s2.pk, "nombre": "Dos"}, {"id": self.s1.pk, "nombre": "Uno"}],
+        )
         datos = self._get("filtros/", tipo="SALIDA").json()
         self.assertEqual((datos["tipos"], datos["almacenes"]), (["SALIDA"], [{"id": self.a2.pk, "nombre": "Beta"}]))
+        self.assertEqual(self._get("filtros/", user=self.admin, sucursal=self.s2.pk).json()["sucursales"],
+                         [{"id": self.s2.pk, "nombre": "Dos"}])
 
     # --- alcance ---------------------------------------------------------------
 
@@ -3708,8 +3798,15 @@ class MovimientosListadoServidorTests(TestCase):
         for ruta in ("", "resumen/", "filtros/", f"{self.m1.pk}/", f"{self.m1.pk}/detalles/", f"formal/{self.m1.pk}/detalles/"):
             with self.subTest(ruta):
                 self.assertEqual(self._get(ruta, user=self.lector).status_code, 403)
-        # ``auxiliar/`` sigue sin código (fuera de EC-1038).
+
+    def test_auxiliar_exige_reportes(self):
+        # #1704: el kardex con el código de los demás reportes de inventario.
+        for usuario in (self.lector, self.operador):  # R-CONFIGURACION no basta
+            with self.subTest(usuario.username):
+                self.assertEqual(self._get("auxiliar/", user=usuario).status_code, 403)
+        self._otorgar(self.lector, "R-CORE-REPORTES")
         self.assertNotEqual(self._get("auxiliar/", user=self.lector).status_code, 403)
+        self.assertNotEqual(self._get("auxiliar/", user=self.admin).status_code, 403)
 
     def test_configuracion_abre_listado_resumen_filtros_y_detalle(self):
         self._otorgar(self.lector, "R-CONFIGURACION")
@@ -3781,10 +3878,19 @@ class UbicacionesListadoServidorTests(TestCase):
         cls.lector = Usuario.objects.create(
             username="ub-lector", email="ub-lector@x.test", empresa=cls.empresa, sucursal_default=cls.s1,
         )
+        # Usuario por defecto: común, con R-CONFIGURACION y solo la sucursal 1 (el admin
+        # ve todas las de la empresa, #1706).
+        cls.operador = Usuario.objects.create(
+            username="ub-operador", email="ub-operador@x.test", empresa=cls.empresa, sucursal_default=cls.s1,
+        )
+        permiso, _ = Permiso.objects.get_or_create(clave="R-CONFIGURACION", defaults={"nombre": "R-CONFIGURACION"})
+        UsuarioPermiso.objects.create(
+            usuario=cls.operador, permiso=permiso, tipo=UsuarioPermiso.TIPO_GRANT, empresa=cls.empresa,
+        )
 
     def _get(self, url="", user=None, **params):
         api = APIClient()
-        api.force_authenticate(user or self.admin)
+        api.force_authenticate(user or self.operador)
         return api.get(f"{UBICACIONES_URL}{url}", params)
 
     def _ids(self, user=None, **params):
@@ -3801,7 +3907,7 @@ class UbicacionesListadoServidorTests(TestCase):
         self.assertEqual((fila["almacen_nombre"], fila["nombre_completo"]), ("Alfa", "Alfa - A-01--"))
 
     def test_sin_limit_todas_las_visibles_y_con_limit_sobre(self):
-        # Sucursal 1 para el admin (no superusuario); el desempate es ``-id_ubicacion``.
+        # Sucursal 1 para el operador; el desempate es ``-id_ubicacion``.
         self.assertEqual(self._ids(), [self.u3.pk, self.u2.pk, self.u1.pk])
         self.assertEqual(self._ids(self.root), [self.u4.pk, self.u3.pk, self.u2.pk, self.u1.pk])
         datos = self._get(limit=2, vista="lista").json()
@@ -3876,6 +3982,20 @@ class UbicacionesListadoServidorTests(TestCase):
         self.assertEqual(self._get(f"{self.u4.pk}/").status_code, 404)
         self.assertEqual(self._get(f"{self.ajena.pk}/", user=self.root).status_code, 404)
         self.assertNotIn(self.ajena.pk, self._ids(self.root))
+
+    def test_admin_ve_todas_las_sucursales_de_su_empresa(self):
+        # #1706: admin con ``sucursal_default`` = S1 y sin M2M, como en Movimientos y Traspasos.
+        self.assertEqual(self._ids(self.admin), [self.u4.pk, self.u3.pk, self.u2.pk, self.u1.pk])
+        self.assertEqual(self._get(f"{self.u4.pk}/", user=self.admin).status_code, 200)
+        self.assertEqual(self._get(f"{self.ajena.pk}/", user=self.admin).status_code, 404)
+        self.assertEqual(
+            self._get("filtros/", user=self.admin).json()["sucursales"],
+            [{"id": self.s2.pk, "nombre": "Dos"}, {"id": self.s1.pk, "nombre": "Uno"}],
+        )
+        api = APIClient()
+        api.force_authenticate(self.admin)
+        almacenes = {f["id_almacen"] for f in api.get("/api/v1/inventarios/almacenes/").json()}
+        self.assertEqual(almacenes, {self.a1.pk, self.a2.pk, self.a3.pk})
 
     def test_codigo_de_lectura(self):
         for ruta in ("", "filtros/", f"{self.u1.pk}/"):
