@@ -3262,6 +3262,19 @@ class OrdenamientoDeVistaYListadoEstrictoTests(SimpleTestCase):
                 self._ordenar(f"ordering={valor}")
             self.assertIn("ordering", ctx.exception.detail)
 
+    def test_mas_de_un_guion_es_400(self):
+        # #1782: ``lstrip("-")`` dejaba pasar ``--folio`` y ``OrderingFilter`` (que quita
+        # un solo ``-``) lo descartaba en silencio: 200 con el orden por omisión.
+        from rest_framework.exceptions import ValidationError
+        for valor in ("--folio", "---calculado", "folio,--calculado", "-folio,--folio"):
+            with self.subTest(valor=valor), self.assertRaises(ValidationError) as ctx:
+                self._ordenar(f"ordering={valor}")
+            mensaje = str(ctx.exception.detail["ordering"][0])
+            self.assertTrue(mensaje.startswith(f"Campo de orden inválido: {valor.split(',')[-1]}."), mensaje)
+        # Un solo ``-`` sigue siendo descendente.
+        qs, _ = self._ordenar("ordering=-folio")
+        self.assertEqual([str(t) for t in qs.query.order_by], ["-email", "-id"])
+
     def test_fuera_del_listado_no_valida_ni_ordena(self):
         for extra in ({"detail": True, "action": "retrieve"}, {"action": "resumen"}):
             with self.subTest(**extra):
