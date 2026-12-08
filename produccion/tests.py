@@ -12043,3 +12043,322 @@ class ModoServidorPantallasProduccionEC1046Tests(_OpRealEC880Base):
             with self.subTest(valor=valor):
                 self.assertIn("siguiente_paso", self._get("pedidos-especiales/", esperado=400, siguiente_paso=valor))
         self.assertEqual(self._una_consulta("pedidos-especiales/resumen/", siguiente_paso="sku,op"), 1)
+
+
+def _orden_esperado(filas, terminos, valor, desempate="id"):
+    """Ids de ``filas`` ordenadas como ``?ordering=terminos`` (EC-1063): cada término
+    con nulos al final en ambas direcciones y, al final, ``-id`` (``desempate``)
+    fijo. ``valor(fila, nombre)`` es el valor que ordena el frontend en esa columna."""
+    from functools import cmp_to_key
+
+    def cmp(a, b):
+        for termino in terminos:
+            nombre, desc = termino.lstrip("-"), termino.startswith("-")
+            va, vb = valor(a, nombre), valor(b, nombre)
+            if va == vb:
+                continue
+            if va is None or vb is None:
+                return 1 if va is None else -1
+            menor = va < vb
+            return (1 if menor else -1) if desc else (-1 if menor else 1)
+        return 0
+
+    base = sorted(filas, key=lambda f: f[desempate], reverse=True)
+    return [f[desempate] for f in sorted(base, key=cmp_to_key(cmp))]
+
+
+class OrdenamientoYFiltrosOrdenesServicioEC1063Tests(_DetallesOrdenesEC880Base):
+    """EC-1063: ``?ordering=`` por las columnas de OB/OR/OCM con lista blanca curada
+    (otro nombre → 400, #1747), ``?cobertura=`` en OB/OR, listado estricto (#1748) y
+    paridad de las gemelas SQL (cobertura, avance, fechas) con lo que la fila
+    calcula en Python: ordenar en el servidor da el mismo orden que ordenar las
+    filas por el valor que muestra la tabla."""
+
+    BASE = "/api/v1/produccion/"
+    TIPOS = {
+        "ob": dict(url="orden-bordado/", folio="folio_bordado", estatus="estatus_bordado",
+                   detalle=OrdenBordadoDetalle, fk="ob", avance=(BordadoAvances, "cantidad_bordada"),
+                   modelo=OrdenesBordado, cobertura=True, operador=False, proveedor=True),
+        "or": dict(url="orden-reflejante/", folio="folio_reflejante", estatus="estatus_reflejante",
+                   detalle=OrdenReflejanteDetalle, fk="orden_r", avance=(ReflejanteAvances, "cantidad_aplicada"),
+                   modelo=OrdenesReflejante, cobertura=True, operador=True, proveedor=False),
+        "ocm": dict(url="orden-corte-manga/", folio="folio_ocm", estatus="estatus_corte",
+                    detalle=OrdenCorteMangaDetalle, fk="ocm", avance=(CorteMangaAvances, "cantidad"),
+                    modelo=OrdenesCorteManga, cobertura=False, operador=True, proveedor=False),
+    }
+    COMUNES = [
+        "pedido_folio", "pedido__folio", "sucursal_nombre", "sucursal__nombre", "fecha_pedido", "fecha_vence",
+        "cantidad_total", "avance", "fecha_inicio", "prioridad", "observaciones",
+    ]
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        from terceros.models import Proveedor
+        cls.norte = Sucursal.objects.create(empresa=cls.empresa, codigo="E63N", nombre="Norte")
+        cls.ana = Usuario.objects.create(username="ana63@acme.test", email="ana63@acme.test", empresa=cls.empresa,
+                                         first_name="Ana", last_name="Uno")
+        cls.beto = Usuario.objects.create(username="beto63@acme.test", email="beto63@acme.test",
+                                          empresa=cls.empresa, first_name="Beto", last_name="Dos")
+        sat = dict(
+            moneda=cls.moneda,
+            sat_regimen_fiscal=SatRegimenFiscal.objects.get_or_create(
+                codigo="601", defaults={"descripcion": "General de Ley"})[0],
+            sat_forma_pago=SatFormaPago.objects.get_or_create(codigo="03", defaults={"descripcion": "Transf"})[0],
+            sat_metodo_pago=SatMetodoPago.objects.get_or_create(codigo="PUE", defaults={"descripcion": "PUE"})[0],
+        )
+        zeta = Proveedor.objects.create(empresa=cls.empresa, codigo="Z63", nombre="Zeta Maquila", **sat)
+        alfa = Proveedor.objects.create(empresa=cls.empresa, codigo="A63", nombre="Alfa Maquila", **sat)
+        ch, m = Talla.objects.create(nombre="CH63"), Talla.objects.create(nombre="M63")
+        zona = timezone.get_current_timezone()
+        # pA: A desde 2026-01-10 (vence 15); pB: C desde 2026-01-02 (vence 17); los de la base, sin clasificación.
+        cls.pa, cls.pb = cls._pedido(), cls._pedido()
+        Pedido.objects.filter(pk=cls.pa.pk).update(
+            folio="P-00002-2026", clasificacion="A", fecha_clasificacion=date(2026, 1, 10),
+            created_at=datetime(2026, 1, 5, 23, 30, tzinfo=zona))
+        Pedido.objects.filter(pk=cls.pb.pk).update(
+            folio="P-00001-2026", clasificacion="C", fecha_clasificacion=date(2026, 1, 2),
+            created_at=datetime(2026, 1, 1, 0, 30, tzinfo=zona))
+        linea_a = PedidoDetalle.objects.create(pedido=cls.pa, producto_nombre_externo="")
+        linea_b = PedidoDetalle.objects.create(pedido=cls.pb, producto_nombre_externo="")
+        todo = dict(lleva_bordado=True, lleva_reflejante=True, lleva_corte_manga=True)
+        PedidoDetalleTalla.objects.create(pedido_detalle=linea_a, talla=ch, cantidad=10, **todo)
+        PedidoDetalleTalla.objects.create(pedido_detalle=linea_a, talla=m, cantidad=5, lleva_bordado=True)
+        PedidoDetalleTalla.objects.create(pedido_detalle=linea_b, talla=ch, cantidad=8, **todo)
+        # Una talla sin marcar y una con cantidad 0 no cuentan como contratadas.
+        PedidoDetalleTalla.objects.create(pedido_detalle=linea_b, talla=m, cantidad=50)
+        # (pedido, renglones, avances, cancelada, prioridad, observaciones, sucursal, operador, proveedor)
+        plan = [
+            (cls.pa, [10, 5], [3], False, 3, "Zurcir", cls.sucursal, cls.ana, zeta),   # contratado OB 15 / OR 10
+            (cls.pa, [9.6], [], False, 1, None, cls.norte, cls.beto, alfa),             # fraccionaria: no completa
+            (cls.pb, [0.1, 0.2, 7.7], [8], True, 2, "Antes", cls.sucursal, None, None),  # completa pero cancelada
+            (cls.pb, [8], [1], False, 2, "", cls.norte, cls.ana, None),                  # completa, avance 12.5
+            (cls.pedido_vivo, [3], [3], False, 1, "Medio", cls.sucursal, None, None),   # contratado 0
+        ]
+        cls.creadas = {}
+        for tipo, cfg in cls.TIPOS.items():
+            cancelado = cfg["modelo"]._meta.get_field(cfg["estatus"]).choices[-1][0]
+            for i, (pedido, renglones, avances, cancelada, prioridad, obs, sucursal, operador, prov) in enumerate(plan):
+                extra = {"proveedor": prov} if cfg["proveedor"] else {}
+                orden = cfg["modelo"].objects.create(
+                    pedido=pedido, empresa=cls.empresa, sucursal=sucursal, prioridad=prioridad,
+                    observaciones=obs, usuario_asignado=operador,
+                    **{cfg["folio"]: f"2026-{tipo.upper()}-0{i + 10:04d}", **extra},
+                )
+                if cancelada:
+                    cfg["modelo"].objects.filter(pk=orden.pk).update(**{cfg["estatus"]: cancelado})
+                for cantidad in renglones:
+                    cfg["detalle"].objects.create(**{cfg["fk"]: orden, "pedido_detalle": linea_a, "cantidad": cantidad})
+                modelo_av, campo_av = cfg["avance"]
+                for cantidad in avances:
+                    modelo_av.objects.create(**{cfg["fk"]: orden, "usuario": cls.usuario, campo_av: cantidad})
+                # Altas en días distintos (la tabla también ordena por ``fecha_inicio``).
+                cfg["modelo"].objects.filter(pk=orden.pk).update(
+                    fecha_inicio=datetime(2026, 2, 1 + (i * 3) % 7, 12, tzinfo=zona))
+                cls.creadas[(tipo, i)] = orden
+        # Otra empresa: mismo folio de pedido, nunca entra al conjunto.
+        otra = Empresa.objects.create(codigo="ec1063b", razon_social="Otra 63")
+        otra_suc = Sucursal.objects.create(empresa=otra, codigo="O63", nombre="Otra")
+        ajeno = Pedido.objects.create(
+            empresa=otra, sucursal=otra_suc, cliente=Cliente.objects.create(empresa=otra, nombre="Ajeno"),
+            moneda=cls.moneda, persona_pagos="P", correo_facturas="f@otra.test", telefono_pagos="8100000001",
+            forma_pago="03", metodo_pago="PUE", uso_cfdi="G03", folio="P-00000-2026")
+        OrdenesBordado.objects.create(folio_bordado="2026-OB-00001", pedido=ajeno, empresa=otra, sucursal=otra_suc)
+
+    def _get(self, tipo, esperado=200, **params):
+        resp = self.client.get(self.BASE + self.TIPOS[tipo]["url"], params)
+        self.assertEqual(resp.status_code, esperado, (tipo, params, resp.content[:400]))
+        return resp.json()
+
+    def _valor(self, tipo):
+        cfg = self.TIPOS[tipo]
+
+        def valor(fila, nombre):
+            if nombre in (cfg["folio"], cfg["estatus"], "fecha_inicio", "prioridad", "observaciones",
+                          "fecha_pedido", "fecha_vence", "usuario_nombre"):
+                return fila[nombre]
+            if nombre in ("pedido_folio", "pedido__folio"):
+                return fila["pedido_folio"]
+            if nombre in ("sucursal_nombre", "sucursal__nombre"):
+                return fila["sucursal_nombre"]
+            if nombre == "cantidad_total":
+                return fila["resumen_avance"]["cantidad_programada"]
+            if nombre == "avance":
+                return fila["resumen_avance"]["porcentaje_avance"]
+            if nombre == "cobertura":
+                return fila["cobertura_completa"]
+            if nombre == "proveedor_nombre":
+                return fila["proveedor_nombre"] or "Interno"
+            raise AssertionError(nombre)
+        return valor
+
+    def _nombres(self, tipo):
+        cfg = self.TIPOS[tipo]
+        nombres = [cfg["folio"], cfg["estatus"], *self.COMUNES]
+        if cfg["cobertura"]:
+            nombres.append("cobertura")
+        if cfg["operador"]:
+            nombres.append("usuario_nombre")
+        if cfg["proveedor"]:
+            nombres.append("proveedor_nombre")
+        return nombres
+
+    def _ids(self, filas):
+        return [f["id"] for f in (filas["results"] if isinstance(filas, dict) else filas)]
+
+    def test_cada_columna_ordena_como_la_tabla_en_ambas_direcciones(self):
+        for tipo in self.TIPOS:
+            filas = self._get(tipo)
+            valor = self._valor(tipo)
+            for nombre in self._nombres(tipo):
+                for termino in (nombre, f"-{nombre}"):
+                    with self.subTest(tipo=tipo, ordering=termino):
+                        self.assertEqual(
+                            self._ids(self._get(tipo, ordering=termino)),
+                            _orden_esperado(filas, [termino], valor),
+                        )
+
+    def test_fila_ligera_y_paginada_ordenan_igual(self):
+        for tipo in self.TIPOS:
+            completas = self._get(tipo)
+            for termino in ("cantidad_total", "-avance", "fecha_vence"):
+                with self.subTest(tipo=tipo, ordering=termino):
+                    esperado = _orden_esperado(completas, [termino], self._valor(tipo))
+                    self.assertEqual(self._ids(self._get(tipo, ordering=termino, ligero="true")), esperado)
+                    pagina = self._get(tipo, ordering=termino, limit=3, offset=2)
+                    self.assertEqual(self._ids(pagina), esperado[2:5])
+                    self.assertEqual(pagina["count"], len(esperado))
+
+    def test_combinaciones_de_columnas(self):
+        for tipo in self.TIPOS:
+            filas, valor = self._get(tipo), self._valor(tipo)
+            combinaciones = [["-fecha_vence", "cantidad_total"], ["sucursal_nombre", "-avance", "pedido_folio"]]
+            if self.TIPOS[tipo]["cobertura"]:
+                combinaciones.append(["-cobertura", "-cantidad_total"])
+            for terminos in combinaciones:
+                with self.subTest(tipo=tipo, ordering=terminos):
+                    self.assertEqual(self._ids(self._get(tipo, ordering=",".join(terminos))),
+                                     _orden_esperado(filas, terminos, valor))
+
+    def test_nombres_fuera_de_la_lista_blanca_son_400_y_no_500_ni_filas_repetidas(self):
+        for tipo, cfg in self.TIPOS.items():
+            invalidos = ["noexiste", f"get_{cfg['estatus']}_display", "detalles", "-detalles", "id",
+                         "pedido", "empresa__razon_social", "folio_bordado,noexiste"]
+            if not cfg["cobertura"]:
+                invalidos.append("cobertura")
+            if not cfg["operador"]:
+                invalidos.append("usuario_nombre")
+            if not cfg["proveedor"]:
+                invalidos.append("proveedor_nombre")
+            for valor in invalidos:
+                with self.subTest(tipo=tipo, ordering=valor):
+                    cuerpo = self._get(tipo, esperado=400, ordering=valor)
+                    self.assertIn("ordering", cuerpo)
+                    self._get(tipo, esperado=400, ordering=valor, ligero="true")
+
+    def test_listado_estricto_en_list_y_no_en_detalle(self):
+        for tipo, cfg in self.TIPOS.items():
+            with self.subTest(tipo=tipo):
+                # ``?estatus=`` en lugar de ``?estatus_bordado=``: antes 200 sin filtrar (#1748).
+                for params in ({"foo": "bar"}, {"estatus": "3"}, {"_t": "123"}):
+                    self.assertIn("parametros", self._get(tipo, esperado=400, **params))
+                if not cfg["cobertura"]:
+                    self._get(tipo, esperado=400, cobertura="true")
+                aceptados = {cfg["estatus"]: "1", "sucursal": self.sucursal.pk, "pedido": self.pa.pk,
+                             "usuario_asignado": self.ana.pk, "fecha_inicio_desde": "2026-01-01",
+                             "fecha_inicio_hasta": "2026-12-31", "con_observaciones": "true", "search": "2026",
+                             "ligero": "false", "ordering": "avance", "limit": 5, "offset": 0, "format": "json"}
+                self._get(tipo, **aceptados)
+                orden = self.creadas[(tipo, 0)]
+                resp = self.client.get(f"{self.BASE}{cfg['url']}{orden.pk}/", {"foo": "bar", "ordering": "noexiste"})
+                self.assertEqual(resp.status_code, 200, resp.content[:300])
+
+    def test_filtro_de_cobertura_es_la_bandera_de_la_fila(self):
+        for tipo in ("ob", "or"):
+            filas = self._get(tipo)
+            for valor in (True, False):
+                with self.subTest(tipo=tipo, cobertura=valor):
+                    esperado = [f["id"] for f in filas if f["cobertura_completa"] is valor]
+                    self.assertEqual(self._ids(self._get(tipo, cobertura=str(valor).lower())), esperado)
+                    self.assertEqual(self._ids(self._get(tipo, cobertura=str(valor).lower(), ligero="true")), esperado)
+            self._get(tipo, esperado=400, cobertura="parcial")
+        completas_ob = {f["folio_bordado"] for f in self._get("ob", cobertura="true")}
+        # Completa: cubre lo contratado (15 de 15; 8 de 8). No: 9.6 de 15, cancelada, contratado 0.
+        self.assertEqual(completas_ob, {"2026-OB-00010", "2026-OB-00013"})
+
+    def test_paridad_sql_de_cobertura_con_cobertura_por_orden(self):
+        for servicio, modelo in ((OrdenBordadoService, OrdenesBordado), (OrdenReflejanteService, OrdenesReflejante)):
+            ordenes = list(modelo.objects.filter(empresa=self.empresa).annotate(
+                completa_sql=servicio.cobertura_completa_sql()))
+            python = servicio.cobertura_por_orden(ordenes)
+            with self.subTest(modelo=modelo.__name__):
+                self.assertTrue(any(o.completa_sql for o in ordenes))
+                self.assertTrue(any(not o.completa_sql for o in ordenes))
+                for orden in ordenes:
+                    self.assertEqual(orden.completa_sql, python[orden.pk]["completa"], orden.pk)
+
+    def test_paridad_sql_de_avance_y_fechas_con_las_filas(self):
+        from django.db.models import Value
+        from django.db.models.functions import TruncDate
+        from produccion.api.serializers import porcentaje_avance, porcentaje_avance_sql
+        from produccion.api.views import _suma_avances, _suma_renglones
+        from ventas.services.clasificacion_service import rango_fecha_entrega_sql
+        for tipo, cfg in self.TIPOS.items():
+            filas = {f["id"]: f for f in self._get(tipo)}
+            modelo_av, campo_av = cfg["avance"]
+            qs = cfg["modelo"].objects.filter(pk__in=filas).annotate(
+                av=_suma_avances(modelo_av, cfg["fk"], campo_av),
+                pct=porcentaje_avance_sql("av", _suma_renglones(cfg["detalle"], cfg["fk"])),
+                f_pedido=TruncDate("pedido__created_at"), f_vence=rango_fecha_entrega_sql("pedido__")[1],
+            )
+            for orden in qs:
+                fila = filas[orden.pk]
+                with self.subTest(tipo=tipo, id=orden.pk):
+                    self.assertEqual(orden.pct, fila["resumen_avance"]["porcentaje_avance"])
+                    self.assertEqual(orden.f_pedido.isoformat() if orden.f_pedido else None, fila["fecha_pedido"])
+                    self.assertEqual(orden.f_vence.isoformat() if orden.f_vence else None, fila["fecha_vence"])
+        # La regla Python y la SQL con los mismos números.
+        for realizada, programada in ((1, 8), (3, 15), (0, 0), (7, 3), (2, 3)):
+            with self.subTest(realizada=realizada, programada=programada):
+                valor = OrdenesBordado.objects.annotate(
+                    x=porcentaje_avance_sql(Value(float(realizada)), Value(float(programada)))).values_list(
+                    "x", flat=True).first()
+                self.assertEqual(valor, porcentaje_avance(realizada, programada))
+        # ``created_at`` a las 23:30 del 5 de enero en México es el día 5, no el 6 UTC.
+        self.assertEqual(self._get("ob", pedido=self.pa.pk)[0]["fecha_pedido"], "2026-01-05")
+
+    def test_consultas_constantes_al_ordenar_por_columnas_calculadas(self):
+        calculadas = ["cantidad_total", "avance", "fecha_vence", "fecha_pedido", "cobertura", "usuario_nombre",
+                      "proveedor_nombre"]
+
+        def contar(tipo, **params):
+            with CaptureQueriesContext(connection) as ctx:
+                self._get(tipo, **params)
+            return len(ctx.captured_queries)
+
+        for tipo, cfg in self.TIPOS.items():
+            nombres = [n for n in calculadas if n in self._nombres(tipo)]
+            base = {n: contar(tipo, ordering=n) for n in nombres}
+            sin_orden = contar(tipo)
+            for n in nombres:
+                with self.subTest(tipo=tipo, ordering=n):
+                    self.assertEqual(base[n], sin_orden)
+            # Más filas, mismas consultas.
+            for i in range(3):
+                orden = cfg["modelo"].objects.create(
+                    pedido=self.pa, empresa=self.empresa, sucursal=self.sucursal,
+                    **{cfg["folio"]: f"2026-{tipo.upper()}-9{i:04d}"})
+                cfg["detalle"].objects.create(**{cfg["fk"]: orden, "pedido_detalle": PedidoDetalle.objects.filter(
+                    pedido=self.pa).first(), "cantidad": 2})
+            for n in nombres:
+                with self.subTest(tipo=tipo, ordering=n, filas="mas"):
+                    self.assertEqual(contar(tipo, ordering=n), base[n])
+
+    def test_sin_parametros_nuevos_el_orden_y_la_fila_no_cambian(self):
+        for tipo, cfg in self.TIPOS.items():
+            filas = self._get(tipo)
+            with self.subTest(tipo=tipo):
+                esperado = list(cfg["modelo"].objects.filter(empresa=self.empresa, activo=True)
+                                .order_by("-fecha_inicio", "-id").values_list("id", flat=True))
+                self.assertEqual(self._ids(filas), esperado)
+                self.assertFalse(any(k.startswith("orden_") for k in filas[0]))

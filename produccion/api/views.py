@@ -6,6 +6,7 @@ from decimal import ROUND_HALF_UP, Decimal
 
 from django.db.models import Sum, Count, Exists, F, IntegerField, OuterRef, Prefetch, Q, Subquery, Value, prefetch_related_objects
 from django.db.models.functions import Coalesce
+from django_filters.rest_framework import DjangoFilterBackend
 from django.db import IntegrityError, transaction
 from collections import defaultdict
 from django.utils import timezone
@@ -30,7 +31,10 @@ from nucleo.kpis import entero_param, error_de_parametro, rango_fechas, TOPE_DRI
 from nucleo.selectores import q_param
 from nucleo.errores import errores_por_renglon
 from nucleo.listados import (
+    BusquedaSoloListadoFilter,
+    ListadoEstrictoMixin,
     ListadoPaginableMixin,
+    OrdenamientoDeVista,
     booleano_param,
     estatus_param,
     nombre_para_mostrar_sql,
@@ -1514,7 +1518,8 @@ def _suma_avances(modelo, fk, campo, **filtro):
 # Filtros del listado de OB/OR/OCM y de su ``resumen/`` (EC-1046): los lee
 # ``_ListadoOrdenServicioMixin._filtrar_listado``. Se publican en el OpenAPI aquí
 # porque ``get_queryset`` los lee a mano (sin ``filterset_fields``/``search_fields``).
-def _params_listado_orden_servicio(campo_estatus, con_estatus=True, ligero=False):
+def _params_listado_orden_servicio(campo_estatus, con_estatus=True, ligero=False, folio=None, cobertura=False,
+                                   operador=False, proveedor=False):
     params = []
     if con_estatus:
         params.append(OpenApiParameter(campo_estatus, OpenApiTypes.STR, description=(
@@ -1539,6 +1544,21 @@ def _params_listado_orden_servicio(campo_estatus, con_estatus=True, ligero=False
             "`true`: cada fila sin `detalles`, con `num_partidas` (entero) y `resumen_avance` / "
             "cobertura calculados en la consulta; el resto de los campos no cambia. Por omisión "
             "`false`. Otro valor → 400.")))
+    if cobertura:
+        params.append(OpenApiParameter("cobertura", OpenApiTypes.BOOL, description=(
+            "EC-1063: `true`: `cobertura_completa`; `false`: no completa (parcial, cancelada o sin "
+            "piezas contratadas). Otro valor → 400.")))
+    if folio:
+        nombres = [
+            folio, "pedido_folio", "sucursal_nombre", "fecha_pedido", "fecha_vence", "cantidad_total", "avance",
+            *(["cobertura"] if cobertura else []), *(["usuario_nombre"] if operador else []),
+            *(["proveedor_nombre"] if proveedor else []), "fecha_inicio", campo_estatus, "prioridad",
+            "observaciones", "pedido__folio", "sucursal__nombre",
+        ]
+        params.append(OpenApiParameter("ordering", OpenApiTypes.STR, description=(
+            "EC-1063: columnas separadas por coma, `-` para descendente: " + ", ".join(f"`{n}`" for n in nombres)
+            + ". Nulos al final y desempate `-id`. Sin él, alta más reciente primero. Otro nombre → 400. "
+            "Un parámetro que el listado no soporta también → 400 (`parametros`).")))
     return params
 
 
@@ -1551,9 +1571,11 @@ _ESPACIOS_JS = "".join(map(chr, (
 _REGEX_EN_BLANCO_JS = f"^[{_ESPACIOS_JS}]*$"
 
 
-class _ListadoOrdenServicioMixin:
+class _ListadoOrdenServicioMixin(ListadoEstrictoMixin):
     """Listado de OB/OR/OCM en modo servidor (EC-1046): filtros, búsqueda, fila
-    ligera (``?ligero=true``) y ``resumen/`` por estatus.
+    ligera (``?ligero=true``) y ``resumen/`` por estatus. EC-1063: ``?ordering=``
+    por las columnas de la tabla (lista blanca curada; otro nombre → 400),
+    ``?cobertura=`` en OB/OR y parámetro desconocido en el listado → 400.
 
     Sin ningún parámetro el listado responde exactamente lo de antes. Cada
     viewset declara su modelo de renglón y sus campos."""
@@ -1563,10 +1585,94 @@ class _ListadoOrdenServicioMixin:
     modelo_detalle = None
     fk_detalle = None
     busca_proveedor = False
+    #: Gemela SQL de ``cobertura_completa`` (``Orden*Service.cobertura_completa_sql``);
+    #: ``None`` en OCM, que no tiene cobertura en el listado.
+    cobertura_sql = None
+    #: OR y OCM tienen columna Operador; OB no (EC-1063).
+    ordena_operador = False
     PARAMETROS_RESUMEN = frozenset({
         "sucursal", "pedido", "usuario_asignado", "fecha_inicio_desde", "fecha_inicio_hasta",
         "con_observaciones", "search",
     })
+    filter_backends = [DjangoFilterBackend, BusquedaSoloListadoFilter, OrdenamientoDeVista]
+
+    def get_parametros_listado(self):
+        parametros = {
+            *self.PARAMETROS_RESUMEN, self.campo_estatus, "ligero", "ordering", "limit", "offset",
+        }
+        if self.cobertura_sql:
+            parametros.add("cobertura")
+        return parametros
+
+    # --- ``?ordering=`` (EC-1063) ------------------------------------------------
+    # Nombres públicos = ids de columna del frontend; más los de siempre que
+    # funcionaban (``folio_*``, ``fecha_inicio``, ``estatus_*``, ``pedido__folio``,
+    # ``sucursal__nombre``, ``prioridad``, ``observaciones``). Sin ``get_*_display`` ni
+    # ``detalles`` (#1747). Los calculados se anotan sólo si el orden los pide.
+
+    @property
+    def ordering_fields(self):
+        campos = [
+            self.campo_folio, "pedido_folio", "pedido__folio", "sucursal_nombre", "sucursal__nombre",
+            "fecha_pedido", "fecha_vence", "cantidad_total", "avance", "fecha_inicio", self.campo_estatus,
+            "prioridad", "observaciones",
+        ]
+        if self.cobertura_sql:
+            campos.append("cobertura")
+        if self.ordena_operador:
+            campos.append("usuario_nombre")
+        if self.busca_proveedor:
+            campos.append("proveedor_nombre")
+        return campos
+
+    @property
+    def ordering_rutas(self):
+        # En la fila ligera lo programado ya viene anotado: se reusa.
+        return {
+            "pedido_folio": "pedido__folio",
+            "sucursal_nombre": "sucursal__nombre",
+            "fecha_pedido": "orden_fecha_pedido",
+            "fecha_vence": "orden_fecha_vence",
+            "cantidad_total": "cantidad_programada_orden" if self._es_listado_ligero() else "orden_cantidad_total",
+            "avance": "orden_avance",
+            "cobertura": "orden_cobertura",
+            "usuario_nombre": "orden_usuario_nombre",
+            "proveedor_nombre": "orden_proveedor_nombre",
+        }
+
+    def get_ordering_anotaciones(self, request):
+        from django.db.models.functions import TruncDate
+        from produccion.api.serializers import porcentaje_avance_sql
+        from ventas.services.clasificacion_service import rango_fecha_entrega_sql
+        programada = (
+            F("cantidad_programada_orden") if self._es_listado_ligero()
+            else _suma_renglones(self.modelo_detalle, self.fk_detalle)
+        )
+        anotaciones = {
+            "orden_cantidad_total": _suma_renglones(self.modelo_detalle, self.fk_detalle),
+            # ``fecha_pedido`` = ``localdate(pedido.created_at)``: ``TruncDate`` usa la zona actual.
+            "orden_fecha_pedido": TruncDate("pedido__created_at"),
+            "orden_fecha_vence": rango_fecha_entrega_sql("pedido__")[1],
+            # ``resumen_avance.porcentaje_avance``: ``av_cantidad`` ya viene anotada en el listado.
+            "orden_avance": porcentaje_avance_sql("av_cantidad", programada),
+            "orden_usuario_nombre": nombre_para_mostrar_sql("usuario_asignado"),
+            # La columna "Centro" muestra ``proveedor_nombre ?? "Interno"``.
+            "orden_proveedor_nombre": Coalesce("proveedor__nombre", Value("Interno")),
+        }
+        if self.cobertura_sql:
+            anotaciones["orden_cobertura"] = self.cobertura_sql()
+        return anotaciones
+
+    def _filtrar_cobertura(self, queryset):
+        """``?cobertura=true|false`` (EC-1063, OB/OR): ``cobertura_completa`` de la fila
+        en la consulta. ``false`` = no completa: incluye canceladas y las de
+        contratado 0, como el filtro "Parcial" del frontend. Otro valor → 400."""
+        if not self.cobertura_sql:
+            return queryset
+        valor = booleano_param(self.request, "cobertura", None)
+        if valor is None:
+            return queryset
+        return queryset.alias(filtro_cobertura=self.cobertura_sql()).filter(filtro_cobertura=valor)
 
     def _estatus_choices(self):
         return self.queryset.model._meta.get_field(self.campo_estatus).choices
@@ -1646,7 +1752,7 @@ class _ListadoOrdenServicioMixin:
 
 
 @extend_schema_view(
-    list=extend_schema(parameters=_params_listado_orden_servicio("estatus_bordado", ligero=True)),
+    list=extend_schema(parameters=_params_listado_orden_servicio("estatus_bordado", ligero=True, folio="folio_bordado", cobertura=True, proveedor=True)),
     resumen=extend_schema(
         parameters=_params_listado_orden_servicio("estatus_bordado", con_estatus=False),
         responses={200: OpenApiTypes.OBJECT},
@@ -1664,6 +1770,7 @@ class OrdenBordadoViewSet(_ListadoOrdenServicioMixin, ListadoPaginableMixin, _Es
     modelo_detalle = OrdenBordadoDetalle
     fk_detalle = "ob"
     busca_proveedor = True
+    cobertura_sql = staticmethod(OrdenBordadoService.cobertura_completa_sql)
 
     def perform_update(self, serializer):
         """Guarda y responde con la orden recién leída y precargada (EC-889).
@@ -1749,7 +1856,7 @@ class OrdenBordadoViewSet(_ListadoOrdenServicioMixin, ListadoPaginableMixin, _Es
         # Listado más reciente primero; ``-id`` como desempate estable.
         qs = qs.order_by("-fecha_inicio", "-id")
         if self.action == "list":
-            qs = self._filtrar_listado(qs)
+            qs = self._filtrar_cobertura(self._filtrar_listado(qs))
             if ligero:
                 qs = qs.annotate(
                     **self._anotaciones_ligeras(),
@@ -2181,7 +2288,7 @@ class _OrdenServicioEditableMixin:
 
 
 @extend_schema_view(
-    list=extend_schema(parameters=_params_listado_orden_servicio("estatus_reflejante", ligero=True)),
+    list=extend_schema(parameters=_params_listado_orden_servicio("estatus_reflejante", ligero=True, folio="folio_reflejante", cobertura=True, operador=True)),
     resumen=extend_schema(
         parameters=_params_listado_orden_servicio("estatus_reflejante", con_estatus=False),
         responses={200: OpenApiTypes.OBJECT},
@@ -2208,6 +2315,8 @@ class OrdenReflejanteViewSet(
     campo_folio = "folio_reflejante"
     modelo_detalle = OrdenReflejanteDetalle
     fk_detalle = "orden_r"
+    cobertura_sql = staticmethod(OrdenReflejanteService.cobertura_completa_sql)
+    ordena_operador = True
 
     def get_queryset(self):
         """Aislamiento multi-tenant: empresa + sucursal.
@@ -2248,7 +2357,7 @@ class OrdenReflejanteViewSet(
         # Listado más reciente primero; ``-id`` como desempate estable.
         qs = qs.order_by("-fecha_inicio", "-id")
         if self.action == "list":
-            qs = self._filtrar_listado(qs)
+            qs = self._filtrar_cobertura(self._filtrar_listado(qs))
             if ligero:
                 qs = qs.annotate(**self._anotaciones_ligeras())
             qs = qs.annotate(av_cantidad=_suma_avances(ReflejanteAvances, "orden_r", "cantidad_aplicada"))
@@ -2645,7 +2754,7 @@ class ReflejanteIncidenciasViewSet(_EscrituraConCodigoMixin, _OrdenPadreTenantSc
         instance.soft_delete()
 
 @extend_schema_view(
-    list=extend_schema(parameters=_params_listado_orden_servicio("estatus_corte", ligero=True)),
+    list=extend_schema(parameters=_params_listado_orden_servicio("estatus_corte", ligero=True, folio="folio_ocm", operador=True)),
     resumen=extend_schema(
         parameters=_params_listado_orden_servicio("estatus_corte", con_estatus=False),
         responses={200: OpenApiTypes.OBJECT},
@@ -2673,6 +2782,7 @@ class OrdenesCorteMangaViewSet(
     campo_folio = "folio_ocm"
     modelo_detalle = OrdenCorteMangaDetalle
     fk_detalle = "ocm"
+    ordena_operador = True
 
     def get_queryset(self):
         """Aislamiento multi-tenant: empresa + sucursal.
@@ -2711,7 +2821,7 @@ class OrdenesCorteMangaViewSet(
         # Listado más reciente primero; ``-id`` como desempate estable.
         qs = qs.order_by("-fecha_inicio", "-id")
         if self.action == "list":
-            qs = self._filtrar_listado(qs)
+            qs = self._filtrar_cobertura(self._filtrar_listado(qs))
             if ligero:
                 qs = qs.annotate(**self._anotaciones_ligeras())
             qs = qs.annotate(av_cantidad=_suma_avances(CorteMangaAvances, "ocm", "cantidad"))
