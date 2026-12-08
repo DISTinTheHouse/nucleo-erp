@@ -113,7 +113,29 @@ class TransferenciaService:
             for row in transferencia_detalle_rows
         ]
         saldos_origen.precargar(claves)
-        destino_existente = ExistenciaService.get_existencia_por_clave(almacen_destino, claves)
+        # Destino (#1716): un renglón con ``ubicacion_destino`` va a la fila de esa
+        # ubicación (o a una nueva con ella); sin ubicación, a la de menor pk del
+        # almacén, como siempre (las TR de picking nunca traen ubicación).
+        claves_sin_ubicacion = [
+            clave for clave, row in zip(claves, transferencia_detalle_rows)
+            if row.get("ubicacion_destino") is None
+        ]
+        pares_con_ubicacion = [
+            (clave, row["ubicacion_destino"].pk) for clave, row in zip(claves, transferencia_detalle_rows)
+            if row.get("ubicacion_destino") is not None
+        ]
+        destino_existente = (
+            ExistenciaService.get_existencia_por_clave(almacen_destino, claves_sin_ubicacion)
+            if claves_sin_ubicacion else {}
+        )
+        destino_en_ubicacion = (
+            ExistenciaService.get_existencia_por_clave_y_ubicacion(almacen_destino, pares_con_ubicacion)
+            if pares_con_ubicacion else {}
+        )
+        # Una sola instancia por fila de BD: un renglón sin ubicación y otro con la
+        # ubicación de esa misma fila suman sobre el mismo objeto (si no, el segundo
+        # ``bulk_update`` pisaría al primero).
+        destinos_por_pk = {}
 
         for row in transferencia_detalle_rows:
             producto = row.get("producto")
@@ -133,7 +155,7 @@ class TransferenciaService:
 
             disponible = saldos_origen.disponible(producto, producto_variante, muestra)
             _asignaciones, faltante = saldos_origen.consumir(
-                producto, producto_variante, cantidad, muestra
+                producto, producto_variante, cantidad, muestra, ubicacion=row.get("ubicacion_origen")
             )
             if faltante > Decimal("0"):
                 raise ValidationError(
@@ -142,23 +164,32 @@ class TransferenciaService:
                 )
 
             clave = SaldoExistenciaAlmacen._clave(producto, producto_variante, muestra)
-            if clave not in destinos_por_clave:
-                existencia_destino = destino_existente.get(clave)
+            ubicacion_destino = row.get("ubicacion_destino")
+            destino = (clave, getattr(ubicacion_destino, "pk", None))
+            if destino not in destinos_por_clave:
+                if ubicacion_destino is None:
+                    existencia_destino = destino_existente.get(clave)
+                else:
+                    existencia_destino = destino_en_ubicacion.get(destino)
                 if existencia_destino is None:
                     existencia_destino = Existencia(
                         producto=producto,
                         producto_variante=producto_variante,
                         variante_produccion=muestra,
                         almacen=almacen_destino,
+                        ubicacion=ubicacion_destino,
                         stock=0,
                         cantidad=Decimal("0"),
                     )
+                elif existencia_destino.pk in destinos_por_pk:
+                    existencia_destino = destinos_por_pk[existencia_destino.pk]
                 else:
                     existencia_destino.cantidad = TransferenciaService._normalize(
                         existencia_destino.cantidad
                     )
-                destinos_por_clave[clave] = existencia_destino
-            destinos_por_clave[clave].cantidad += cantidad
+                    destinos_por_pk[existencia_destino.pk] = existencia_destino
+                destinos_por_clave[destino] = existencia_destino
+            destinos_por_clave[destino].cantidad += cantidad
 
         # 2. Crear transferencia
         transferencia = Transferencia.objects.create(

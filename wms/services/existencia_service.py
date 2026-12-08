@@ -212,6 +212,35 @@ class ExistenciaService:
         return resultado
 
     @classmethod
+    def get_existencia_por_clave_y_ubicacion(cls, almacen, pares):
+        """``{(clave, ubicacion_id): fila destino}``: la fila de menor pk de la clave
+        **en esa ubicación** (``None`` si no hay), para los renglones que traen
+        ``ubicacion_destino`` (#1716). Una consulta que bloquea en orden de pk."""
+        pares = list(dict.fromkeys((tuple(cls._partes(clave)), ubicacion_id) for clave, ubicacion_id in pares))
+        resultado = dict.fromkeys(pares)
+        validas = cls._claves_en_lote([clave for clave, _ in pares])
+        if not validas:
+            return resultado
+        filas = (
+            Existencia.objects.select_for_update()
+            .filter(
+                almacen_id=getattr(almacen, "pk", almacen),
+                ubicacion_id__in={ubicacion_id for _, ubicacion_id in pares},
+            )
+            .filter(cls._filtro_claves(validas))
+            .order_by("pk")
+        )
+        for fila in filas:
+            for clave, ubicacion_id in pares:
+                if (
+                    resultado[(clave, ubicacion_id)] is None
+                    and fila.ubicacion_id == ubicacion_id
+                    and cls._fila_es_de_clave(fila, clave)
+                ):
+                    resultado[(clave, ubicacion_id)] = fila
+        return resultado
+
+    @classmethod
     def get_existencia(cls, almacen, producto, producto_variante, variante_produccion=None):
         """Una sola fila de ``Existencia`` de la clave (la de menor pk).
 
@@ -574,8 +603,12 @@ class SaldoExistenciaAlmacen:
             Decimal("0"),
         )
 
-    def consumir(self, producto, producto_variante, cantidad, variante_produccion=None):
+    def consumir(self, producto, producto_variante, cantidad, variante_produccion=None, ubicacion=None):
         """Reparte ``cantidad`` entre las filas de la clave, en orden de pk.
+
+        Con ``ubicacion`` (la ``ubicacion_origen`` del renglón, #1716) se consumen
+        primero las filas de esa ubicación y se completa con las demás, todas en
+        orden de pk. Sin ella, el orden de siempre (el mismo que la reserva).
 
         Devuelve ``(asignaciones, faltante)`` donde ``asignaciones`` es una lista
         de ``(fila, cantidad_tomada)``. Si el saldo no alcanza no consume nada y
@@ -587,6 +620,10 @@ class SaldoExistenciaAlmacen:
         disponible = sum((self._saldo_por_pk[fila.pk] for fila in filas), Decimal("0"))
         if disponible < cantidad:
             return [], cantidad - disponible
+        ubicacion_id = getattr(ubicacion, "pk", ubicacion)
+        if ubicacion_id is not None:
+            # ``sorted`` es estable: dentro de cada grupo se conserva el orden de pk.
+            filas = sorted(filas, key=lambda fila: fila.ubicacion_id != ubicacion_id)
 
         asignaciones = []
         pendiente = cantidad
