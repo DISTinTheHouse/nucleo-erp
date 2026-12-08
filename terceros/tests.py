@@ -2625,3 +2625,49 @@ class ClienteBusquedaTelefonoTests(TestCase):
 
     def test_los_demas_campos_siguen_buscando(self):
         self.assertEqual(self._ids(search="Dos"), {self.corrido.pk})
+
+
+class ClienteBusquedaCelularYOrdenMesaTests(TestCase):
+    """EC-1048: ``?search=`` de ``/clientes/`` también busca en ``celular`` (Mesa de
+    Control muestra ``telefono || celular``), y ``clientes-mesa-control`` (obsoleto)
+    ordena por ``nombre``, ``id`` sin cambiar su forma (arreglo plano)."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="ec1048c", razon_social="EC1048 SA")
+        cls.otra = Empresa.objects.create(codigo="ec1048c-otra", razon_social="Otra EC1048 SA")
+        cls.admin = Usuario.objects.create(
+            username="admin-ec1048c", email="admin@ec1048c.test", empresa=cls.empresa, is_admin_empresa=True,
+        )
+        cls.solo_celular = Cliente.objects.create(empresa=cls.empresa, nombre="Beta", telefono="", celular="55 9876 0001")
+        cls.ambos = Cliente.objects.create(empresa=cls.empresa, nombre="alfa", telefono="8100000000", celular="5598760002")
+        cls.mismo_nombre = Cliente.objects.create(empresa=cls.empresa, nombre="Beta", celular=None)
+        cls.ajeno = Cliente.objects.create(empresa=cls.otra, nombre="Ajeno", celular="5598760003")
+
+    def _get(self, url, **params):
+        api = APIClient()
+        api.force_authenticate(user=self.admin)
+        resp = api.get(url, params)
+        self.assertEqual(resp.status_code, 200, resp.data)
+        return resp.data
+
+    def test_busca_por_celular(self):
+        ids = {f["id"] for f in self._get("/api/v1/terceros/clientes/", search="9876")}
+        self.assertEqual(ids, {self.solo_celular.pk, self.ambos.pk})
+        pagina = self._get("/api/v1/terceros/clientes/", search="9876 0001", limit=10)
+        self.assertEqual([f["id"] for f in pagina["results"]], [self.solo_celular.pk])
+        # Nunca amplía el alcance: el celular de otra empresa no aparece.
+        self.assertEqual(self._get("/api/v1/terceros/clientes/", search="5598760003"), [])
+
+    def test_mesa_control_ordena_por_nombre_e_id(self):
+        filas = self._get("/api/v1/terceros/clientes-mesa-control/")
+        self.assertIsInstance(filas, list)
+        # ``nombre`` con la colación de la BD y ``id`` desempata los "Beta".
+        esperado = list(
+            Cliente.objects.filter(empresa=self.empresa, activo=True).order_by("nombre", "id").values_list("id", flat=True)
+        )
+        self.assertEqual([f["id"] for f in filas], esperado)
+        betas = [f["id"] for f in filas if f["nombre"] == "Beta"]
+        self.assertEqual(betas, sorted(betas))
+        # Mesa de Control no busca (sigue igual que antes): ``search`` no filtra.
+        self.assertEqual(len(self._get("/api/v1/terceros/clientes-mesa-control/", search="9876")), len(esperado))

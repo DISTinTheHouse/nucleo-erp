@@ -262,6 +262,9 @@ CODIGOS_STOCK_DIGITAL = (
     "R-CRM", "R-CRM-COTIZACIONES", "R-CRM-PEDIDOS",
     "R-MESACONTROL", "R-MESACONTROL-COTI", "R-MESACONTROL-PEDIDOS",
 )
+# Pedidos programados de Mesa de Control (``/operations/scheduled-orders``, EC-1048):
+# el código de la pantalla y el del módulo, como las demás rutas de ``/operations``.
+CODIGOS_PEDIDOS_PROGRAMADOS = ("R-MESACONTROL", "R-MESACONTROL-PEDIDOS")
 CODIGOS_OPORTUNIDADES = ("R-CRM", "R-CRM-OPORTUNIDADES")
 CODIGOS_CLIENTES = (
     # CRM (clientes, y el selector de las cotizaciones/oportunidades), Mesa de Control

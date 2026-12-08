@@ -1320,7 +1320,7 @@ Una categoría sin ninguna talla configurada rechaza el alta de variante por com
 
 ### Clientes en Mesa de Control
 
-- **Endpoint**: `GET /api/v1/terceros/clientes-mesa-control/` (y `{id}/`). Mismos campos y alcance que `GET /clientes/` (listado y detalle), incluido:
+- **Endpoint**: `GET /api/v1/terceros/clientes-mesa-control/` (y `{id}/`). **Obsoleto (EC-1048)**: Mesa de Control pasa a `GET /terceros/clientes/` en EC-1049; sigue funcionando hasta entonces, sin paginar ni buscar, ordenado por `nombre`, `id` (antes el orden no estaba garantizado). Mismos campos y alcance que `GET /clientes/` (listado y detalle), incluido:
   - `fecha_ultima_compra`: fecha ISO (`"2026-10-28"`, hora local) de creación (`created_at`) del pedido más reciente del cliente que sea **venta real** — activo, de la empresa del cliente, y que no sea `tipo_pedido` MUESTRA ni PEDIDO DE ERROR ni esté en `estatus` BORRADOR, POR AUTORIZAR o CANCELADO (EC-830) — o `null` si no tiene ninguna venta real. Columna "Última Compra". Se calcula en la misma consulta del listado. La regla vive en `ventas.scope.pedidos_venta_real` y es la misma de la herramienta `get_last_cliente_compra` del asistente. Desde EC-853 la anotación es una sola (`ventas.scope.anotar_fecha_ultima_compra`) para este endpoint y para el listado/detalle de `GET /clientes/`, así que los dos dan siempre la misma fecha.
 
 ### Detalle de Cliente (con resumen comercial)
@@ -1523,7 +1523,7 @@ Una categoría sin ninguna talla configurada rechaza el alta de variante por com
     - Clientes: `id`, `clave`, `nombre`, `razon_social`, `rfc`, `correo`, `telefono`, `ciudad`, `estado`, `giro_empresarial`, `dias_credito`, `created_at` (fecha de alta, EC-817), `fecha_ultima_compra` (EC-853, ver abajo). Los NULL van al final en ambas direcciones: los clientes con `created_at` o `clave` NULL quedan al fondo también con `-created_at`/`-clave`. Solo los NULL: una cadena vacía (`clave: ""`) es un valor y se ordena como tal (con `clave` va al principio, con `-clave` antes de los NULL); por eso hoy los clientes "sin clave" pueden quedar repartidos entre ambos extremos (normalización `""`→NULL en EC-831). `fecha_alta` y `updated_at` no son campos de `Cliente`: estaban en la lista y respondían `500`; desde EC-826 se ignoran como cualquier campo fuera de la lista y queda el orden por defecto. `fecha_ultima_compra` volvió en EC-853, ahora como anotación real: el listado y el detalle de `GET /clientes/` traen `fecha_ultima_compra` (fecha ISO local o `null`, la misma de `clientes-mesa-control/`) y `?ordering=fecha_ultima_compra`/`-fecha_ultima_compra` deja los clientes sin compras (`null`) al final en ambas direcciones. Ordena por el **momento** de la compra (`created_at` del pedido), no por la fecha que se muestra: dentro del mismo día, `-fecha_ultima_compra` pone primero la compra más reciente, e `id` solo desempata momentos idénticos. Alta y edición (`POST`/`PATCH`/`PUT`) no traen el campo, igual que `finanzas/clientes-contabilidad/`.
     - Cotizaciones: `id`, `estatus`, `tipo_pedido`, `oc`, `created_at`, `updated_at`, `autorizada_at`, `cliente__nombre`, `cliente__razon_social`.
     - Pedidos: `id`, `folio`, `estatus`, `clasificacion`, `oc`, `created_at`, `updated_at`, `fecha_confirmacion`, `cliente_nombre`, `cliente_razon_social`, `cliente_rfc` y, desde EC-782, `piezas`, `piezas_programadas`, `piezas_surtidas`, `vendedor_nombre`, `subtotal`, `gran_total`.
-  - Búsqueda: clientes `?search=` (nombre, razón social, RFC, clave, correo y, desde EC-853, `telefono` tal cual se guardó: sin normalizar espacios ni guiones, y sin `celular`/`telefono_2`); pedidos `?q=` ahora busca en folio, OC, nombre, razón social y RFC del cliente (`?folio=` sigue solo por folio); cotizaciones `?q=` sin cambios (OC, cliente, id).
+  - Búsqueda: clientes `?search=` (nombre, razón social, RFC, clave, correo y, desde EC-853, `telefono` tal cual se guardó: sin normalizar espacios ni guiones; desde EC-1048 también `celular`, igual de literal; `telefono_2` no); pedidos `?q=` ahora busca en folio, OC, nombre, razón social y RFC del cliente (`?folio=` sigue solo por folio); cotizaciones `?q=` sin cambios (OC, cliente, id).
   - Todo se combina con `?search=`.
   - **KPIs de Mesa de Control — `GET /api/v1/ventas/mesa-control/kpis/` (EC-1061)**: mismo payload que `cotizaciones/kpis/` (`generado_en`, `total`, `por_estatus[]` con los 5 estatus y su `por_moneda[]`, `por_moneda[]`; `gran_total` en texto con dos decimales, por código de moneda, `null` al final). Alcance: el del listado de Mesa de Control, toda la empresa activa para el operador de mesa (no el sub-alcance por vendedor de `cotizaciones/kpis/`). Cuenta **todos** los estatus, no solo el `[2, 5]` del listado `mesa-control/`. Acepta los mismos filtros que el listado (`q`, `estatus`, `cliente`, `vendedor`, `fecha_desde`, `fecha_hasta`); cualquier otro parámetro (`ordering`, `limit`…) → `400`. Sin `?estatus=` trae los totales de cada estatus. Mismo permiso que el listado; quien no es de mesa de control, o no tiene empresa activa, recibe todo en cero (`200`), aun con filtros inválidos.
 
@@ -2811,6 +2811,53 @@ Pantalla de cola para mesa de control: una tabla con todos los pedidos y su esta
 - Cada renglón es de solo lectura en estas tablas; para editar (clasificar, confirmar fecha, programar), se abre el detalle del pedido y se usa el `PATCH`/`programar` normal descritos arriba.
 
 ---
+
+### Pedidos programados por parcialidad — `GET /api/v1/ventas/pedidos/parcialidades/` (EC-1048)
+
+Una fila por **parcialidad** (un elemento de `programacion_conf.programaciones`) de los pedidos **AUTORIZADA (3) y EN PROCESO (4)** de la empresa activa, paginada, filtrada y ordenada en el servidor. Reemplaza bajar `pedidos/?estatus=3,4&programado=true` completo y aplanarlo en el navegador: mismas filas, mismo `indice` y `total_parcialidades` (sólo cuentan los elementos que son objeto, como `getProgramacionesValidas` del front). Las parcialidades no tienen tabla: se leen de la vista SQL `pedido_parcialidades` (migración `ventas.0067`), que expande el JSON en cada consulta; `programar` no cambia.
+
+- **Permiso**: `R-MESACONTROL` o `R-MESACONTROL-PEDIDOS` (superusuario y admin de empresa siempre); sin ellos, `403`. Alcance: `pedidos_visibles` (empresa activa, superusuario incluido; sin empresa, vacío).
+- **Siempre paginado**: `{count, total_pedidos, next, previous, results}`. `count` = parcialidades, `total_pedidos` = pedidos distintos del conjunto filtrado. `limit` por defecto **50**, tope **500**; `limit`/`offset` inválidos → `400`.
+- **Fila**:
+  - Parcialidad: `id` (`"<pedido_id>-<indice>"`), `pedido_id`, `indice` (desde 0), `total_parcialidades`, `destino`, `cantidad`, `comentarios` (`""` si falta), `fecha`, `usuario_nombre` (`fecha`/`usuario_nombre` `null` en datos viejos sin sello).
+  - Pedido (se repite en sus filas): `ultima_programacion` (la `fecha` más reciente de sus parcialidades) y `ultima_programacion_usuario` (el usuario de ésa), `folio`, `oc`, `estatus`, `estatus_display`, `cliente_id`, `cliente_razon_social`, `clasificacion`, `clasificacion_display`, `fecha_entrega_min`, `fecha_entrega_max` (calculadas en SQL, idénticas a las del listado), `created_at`, `fecha_confirmacion`, `subtotal`, `moneda` (id).
+  - `subtotal` sólo para quien ve importes (`puede_ver_contabilidad`, EC-784); al resto se le quita del renglón, como en el listado.
+- **Búsqueda**: `search` (palabras; todas deben aparecer) y `q` (la frase completa) en folio, OC, cliente (razón social y nombre del pedido), destino (código y etiqueta: `manga` encuentra `CORTE_MANGA`) y comentarios. Un byte nulo → `400`.
+- **Filtros** (inválidos → `400`; cualquier otro parámetro → `400`):
+
+| Parámetro | Valor | Sobre |
+| --- | --- | --- |
+| `cliente` | id | cliente del pedido |
+| `clasificacion` | una o varias, `A,D` | pedido |
+| `mes` | `AAAA-MM` | creación del pedido |
+| `mes_entrega` | `AAAA-MM` o `sin_fecha` | `fecha_entrega_min` |
+| `mes_programacion` | `AAAA-MM` o `sin_fecha` | `ultima_programacion` (hora de México) |
+| `destino` | uno o varios de `BORDADO`, `REFLEJANTE`, `CORTE_MANGA`, `EMBARQUE`, `APARTADO` | parcialidad |
+| `parcialidades` | `unica` / `varias` | `total_parcialidades` = 1 / > 1 |
+| `comentarios` | `con` / `sin` | con texto que no sea sólo espacios / sin él |
+| `cantidad_min` / `cantidad_max` | entero | parcialidad; mínimo inclusivo, máximo exclusivo |
+| `subtotal_min` / `subtotal_max` | número | subtotal del pedido; se **ignoran** sin permiso de importes |
+
+- **Orden** — `?ordering=` con uno o varios de `folio`, `destino`, `cantidad`, `cliente`, `entrega` (`fecha_entrega_min`), `clasificacion`, `programacion` (`ultima_programacion`), `created_at`, `subtotal` (`-` descendente; NULL al final en ambos sentidos). Otro campo → `400`. `subtotal` se ignora sin permiso de importes. Siempre desempata con el orden por defecto **`-created_at, -pedido_id, indice`**: las parcialidades de un pedido quedan juntas y en orden, y las páginas no repiten ni pierden filas.
+- **Consultas**: permisos, un `aggregate` (`count` y `total_pedidos`) y la página; no crecen con las filas.
+
+#### Opciones — `GET /api/v1/ventas/pedidos/parcialidades/opciones/`
+
+Mismo permiso. Sobre **todas** las parcialidades visibles (no reaccionan a los filtros), en una consulta; cualquier parámetro → `400`. Forma de `pedidos/opciones/` (`[{value, label}]`):
+
+```json
+{
+  "cliente": [{"value": 12, "label": "Alfa Textil SA"}],
+  "clasificacion": [{"value": "A", "label": "A - 2 a 5 días"}],
+  "mes": [{"value": "2026-11", "label": "Noviembre 2026"}],
+  "mes_entrega": [{"value": "2026-12", "label": "Diciembre 2026"}, {"value": "sin_fecha", "label": "Sin fecha de entrega"}],
+  "mes_programacion": [{"value": "2026-11", "label": "Noviembre 2026"}, {"value": "sin_fecha", "label": "Sin guardar"}],
+  "destino": [{"value": "CORTE_MANGA", "label": "Corte de manga"}],
+  "puede_ver_importes": true
+}
+```
+
+`sin_fecha` aparece sólo si hay filas sin esa fecha. Los meses van del más reciente al más antiguo; los destinos, en el orden del catálogo.
 
 ## 🔐 Seguridad y Reglas
 

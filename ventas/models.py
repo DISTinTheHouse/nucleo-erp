@@ -351,6 +351,8 @@ class CotizacionServicioExtra(models.Model):
         return str(self.id)
 
 class Pedido(StatusLifecycleModel):
+    # ``id`` y ``programacion_conf`` los usa la vista SQL ``pedido_parcialidades``
+    # (``PedidoParcialidad``, EC-1048): alterarlos exige recrear la vista.
     class FormaPago(models.TextChoices):
         EFECTIVO = '01', '01 - EFECTIVO'
         TRANSFERENCIA = '03', '03 - TRANSFERENCIA'
@@ -475,6 +477,9 @@ class Pedido(StatusLifecycleModel):
     # solo manda destino/cantidad.
     # Solo editable desde ``PATCH /pedidos/{id}/programar/``; de solo lectura en el
     # resto de la API (incluido ``editar-mesa-control``).
+    # La vista SQL ``pedido_parcialidades`` (``PedidoParcialidad``, EC-1048) lee esta
+    # columna y ``id``: una migración que las altere, renombre o borre debe borrar la
+    # vista antes y recrearla después (ver ``ventas.0067``).
     programacion_conf = models.JSONField(
         default=dict,
         blank=True,
@@ -601,6 +606,59 @@ class Pedido(StatusLifecycleModel):
         if empresa_cliente != self.empresa_id:
             from django.core.exceptions import ValidationError
             raise ValidationError({"cliente": "El cliente no pertenece a la empresa del pedido."})
+
+class PedidoParcialidad(models.Model):
+    """Una parcialidad de la programación de un pedido (EC-1048): un elemento de
+    ``Pedido.programacion_conf.programaciones``, que NO tiene tabla propia. Modelo de
+    sólo lectura sobre la vista SQL ``pedido_parcialidades`` (migración
+    ``0067_pedido_parcialidades_vista``), que expande el arreglo JSON con
+    ``jsonb_array_elements ... WITH ORDINALITY``. ``programar`` sigue escribiendo el
+    JSON como siempre; la vista lo lee en cada consulta, así que nunca se desfasa.
+
+    Misma regla que ``getProgramacionesValidas`` del front: sólo cuentan los
+    elementos que son objeto, ``indice`` es la posición (desde 0) entre ellos y
+    ``total_parcialidades`` cuántos son; ``comentarios`` ausente o no texto → ``""``.
+    Un valor de tipo inesperado queda en ``NULL`` en lugar de romper la consulta.
+
+    ``fecha`` sin desfase se toma como hora de México; una fecha inválida y una
+    ``cantidad`` que no es número ni texto numérico quedan en NULL
+    (``pedido_parcialidad_fecha``, misma migración).
+
+    Depende de ``pedidos.id`` y ``pedidos.programacion_conf``: una migración que
+    altere, renombre o borre esas columnas debe borrar ``pedido_parcialidades`` antes
+    y recrearla después; si no, PostgreSQL rechaza el ``ALTER`` y falla el deploy.
+
+    ``ultima_programacion``/``ultima_programacion_usuario``: la ``fecha`` más reciente
+    del pedido y el usuario de esa parcialidad (la primera, si empatan), como
+    ``getUltimaProgramacion`` del front. Son del pedido: se repiten en sus filas.
+    """
+
+    id = models.CharField(primary_key=True, max_length=40)  # "<pedido_id>-<indice>"
+    pedido = models.ForeignKey(
+        Pedido, on_delete=models.DO_NOTHING, db_constraint=False, related_name="+",
+    )
+    indice = models.IntegerField()
+    total_parcialidades = models.IntegerField()
+    destino = models.CharField(max_length=50, null=True)
+    cantidad = models.BigIntegerField(null=True)
+    comentarios = models.TextField()
+    fecha = models.DateTimeField(null=True)
+    usuario_nombre = models.TextField(null=True)
+    ultima_programacion = models.DateTimeField(null=True)
+    ultima_programacion_usuario = models.TextField(null=True)
+
+    class Meta:
+        managed = False
+        db_table = "pedido_parcialidades"
+        verbose_name = "Parcialidad de pedido"
+        verbose_name_plural = "Parcialidades de pedido"
+
+    def save(self, *args, **kwargs):
+        raise NotImplementedError("PedidoParcialidad es de sólo lectura: se programa con PATCH /pedidos/{id}/programar/.")
+
+    def delete(self, *args, **kwargs):
+        raise NotImplementedError("PedidoParcialidad es de sólo lectura.")
+
 
 class PedidoServicioExtra(models.Model):
     pedido = models.ForeignKey(Pedido, on_delete=models.CASCADE, related_name="servicios_extras")
