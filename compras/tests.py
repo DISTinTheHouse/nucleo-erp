@@ -9844,3 +9844,102 @@ class BackfillMovimientosCalidad1040Tests(TestCase):
         with self.assertRaises(self.bf.BackfillError):
             self.bf.aplicar(self.apps, None)
         self.assertFalse(CalidadInspeccion.objects.filter(movimiento_inventario__isnull=False).exists())
+
+
+class OpReabiertaPorCalidadTests(TestCase):
+    """#1787: ``RecepcionViewSet._actualizar_estatus_op`` (tras un rechazo o una
+    reversa de Calidad) regresaba la OP Completada a Revisión sin limpiar
+    ``fecha_fin``: quedaba abierta con la fecha del primer cierre y, al completarla
+    otra vez, la conservaba. Ahora reabre como la cancelación de la recepción
+    (#1326): Revisión y sin ``fecha_fin``; el cierre siguiente sella la fecha nueva."""
+
+    @classmethod
+    def setUpTestData(cls):
+        from catalogo.models import Talla
+        from nucleo.models import UnidadMedida
+        from produccion.models import ListaMaterialBom, OrdenProduccion, OrdenProduccionDetalle
+
+        cls.empresa = Empresa.objects.create(codigo="i1787", razon_social="I1787 SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="I87", nombre="I1787 1")
+        almacen = Almacen.objects.create(empresa=cls.empresa, sucursal=cls.sucursal, codigo="A87", nombre="A87")
+        cls.usuario = Usuario.objects.create(username="u@i1787.test", email="u@i1787.test", empresa=cls.empresa)
+        departamento = Departamento.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, codigo="CAL87", nombre="Calidad",
+        )
+        cls.inspector = Empleado.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, departamento=departamento,
+            puesto=Puesto.objects.create(empresa=cls.empresa, nombre="Inspector"),
+            numero_empleado="EMP-1787", nombre="Ana", apellido_paterno="Lopez", fecha_ingreso=timezone.localdate(),
+        )
+        playera = Producto.objects.create(tipo=_tipo_producto(), empresa=cls.empresa, nombre="Playera 1787")
+        variante = ProductoVariante.objects.create(
+            producto=playera, empresa=cls.empresa,
+            color=Color.objects.create(nombre="Negro 1787", codigo="N87", codigo_hex="#000000"),
+            talla=Talla.objects.create(nombre="M-1787"), sku="PLA-1787-M", precio_base="1",
+        )
+        cls.op = OrdenProduccion.objects.create(empresa=cls.empresa, sucursal=cls.sucursal, folio_op="OP-1787-1")
+        renglon = OrdenProduccionDetalle.objects.create(
+            op=cls.op, cantidad=10, producto_variante=variante,
+            unidad=UnidadMedida.objects.create(clave="PZA-1787", nombre="Pieza"),
+            bom=ListaMaterialBom.objects.create(empresa=cls.empresa, producto_variante=variante, activo=True),
+        )
+        # La recepción que cerró la OP: las 10 piezas.
+        recepcion = Recepcion.objects.create(
+            tipo_origen=Recepcion.TipoOrigen.ORDEN_PRODUCCION, op=cls.op, empresa=cls.empresa,
+            sucursal=cls.sucursal, almacen=almacen, usuario=cls.usuario, folio="RC-1787",
+            fecha_recepcion=timezone.now(), estatus=Recepcion.EstatusRecepcion.CERRADA,
+        )
+        cls.recibido = RecepcionDetalle.objects.create(
+            recepcion=recepcion, orden_produccion_detalle=renglon, producto=playera, producto_variante=variante,
+            cantidad_recibida=10,
+        )
+
+    def _completada(self, fecha_fin):
+        from produccion.models import OrdenProduccion
+
+        OrdenProduccion.objects.filter(pk=self.op.pk).update(
+            estatus_op=OrdenProduccion.EstatusOrdenProduccion.COMPLETADO, fecha_fin=fecha_fin,
+        )
+        return OrdenProduccion.objects.get(pk=self.op.pk)
+
+    def _rechazo(self, piezas):
+        inspeccion = CalidadInspeccion.objects.create(
+            recepcion=self.recibido.recepcion, inspector=self.inspector, fecha=timezone.localdate(),
+            estado="rechazada",
+        )
+        CalidadInspeccionDetalle.objects.create(
+            calidad_inspeccion=inspeccion, recepcion_detalle=self.recibido, cantidad_inspeccionada=10,
+            cantidad_aprobada=10 - piezas, cantidad_rechazada=piezas, resultado="rechazo", motivo_rechazo="Prueba",
+        )
+
+    def test_el_rechazo_reabre_sin_fecha_fin_y_el_nuevo_cierre_la_sella(self):
+        from produccion.models import OrdenProduccion
+        from produccion.services import estatus_op_service
+
+        E = OrdenProduccion.EstatusOrdenProduccion
+        primer_cierre = timezone.now() - timedelta(days=17)
+        op = self._completada(primer_cierre)
+        self._rechazo(4)  # 4 piezas vuelven a estar pendientes
+
+        RecepcionViewSet()._actualizar_estatus_op(op)
+
+        op.refresh_from_db()
+        self.assertEqual((op.estatus_op, op.fecha_fin), (E.REVISION, None))
+        # Completarla otra vez (``estatus/``) sella la fecha nueva, no la del primer cierre.
+        estatus_op_service.cambiar_estatus(op.pk, OrdenProduccion.objects.all(), self.usuario, E.COMPLETADO)
+        op.refresh_from_db()
+        self.assertEqual(op.estatus_op, E.COMPLETADO)
+        self.assertGreater(op.fecha_fin, primer_cierre)
+
+    def test_sin_pendiente_conserva_estatus_y_fecha_fin(self):
+        from produccion.models import OrdenProduccion
+
+        cierre = timezone.now() - timedelta(days=3)
+        op = self._completada(cierre)
+
+        RecepcionViewSet()._actualizar_estatus_op(op)  # todo recibido, nada rechazado
+
+        op.refresh_from_db()
+        self.assertEqual(
+            (op.estatus_op, op.fecha_fin), (OrdenProduccion.EstatusOrdenProduccion.COMPLETADO, cierre),
+        )

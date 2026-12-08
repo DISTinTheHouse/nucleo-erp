@@ -2465,8 +2465,13 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
                 total_pendiente += pendiente
 
         if total_pendiente > 0:
+            # Reabrir limpia ``fecha_fin``, como la cancelación de la recepción (#1326).
+            # Sin esto la OP quedaba abierta con la fecha del primer cierre: los
+            # filtros ``fecha_fin_*`` (EC-1068) y el KPI de cumplimiento la contaban
+            # como terminada, y al completarla otra vez conservaba esa fecha (#1787).
             op.estatus_op = OrdenProduccion.EstatusOrdenProduccion.REVISION
-            op.save(update_fields=["estatus_op"])
+            op.fecha_fin = None
+            op.save(update_fields=["estatus_op", "fecha_fin"])
 
     def handle_get_onboarding(self, request):
         """``?vista=lista`` (EC-987): las mismas órdenes sin ``detalle`` y sin buscar SM,
