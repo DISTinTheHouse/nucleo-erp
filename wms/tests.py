@@ -9441,3 +9441,163 @@ class TransferenciasListadoServidorTests(TestCase):
             consultas(limit=1, search="a", ordering="usuario_nombre"),
             consultas(limit=4, search="a", ordering="usuario_nombre"),
         )
+
+
+class TransferenciaUbicacionesTests(TestCase):
+    """#1716: la TR aplica a ``Existencia`` las ubicaciones de cada renglón.
+
+    Destino con ``ubicacion_destino``: la fila de esa ubicación (o una nueva con ella),
+    no la de menor pk del almacén. Origen con ``ubicacion_origen``: consume primero esa
+    ubicación y completa con las demás en orden de pk. Sin ubicaciones, igual que antes
+    (las TR de picking nunca traen). Cada ubicación debe ser de su almacén (400)."""
+
+    URL = "/api/v1/wms/transferencias/"
+
+    @classmethod
+    def setUpTestData(cls):
+        from inventarios.models import Almacen, Existencia, Ubicacion
+        from nucleo.models import SerieFolio
+
+        cls.empresa = Empresa.objects.create(codigo="tr-ub", razon_social="TR Ubicaciones SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="MTZ", nombre="Matriz")
+        cls.admin = Usuario.objects.create(
+            username="tr-ub-admin", email="tr-ub-admin@example.com",
+            empresa=cls.empresa, sucursal_default=cls.sucursal, is_admin_empresa=True,
+        )
+        SerieFolio.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, tipo_documento="Transferencia", serie="A", prefijo="TR",
+        )
+        kw = dict(empresa=cls.empresa, sucursal=cls.sucursal, permite_salida=True, permite_entrada=True)
+        cls.origen = Almacen.objects.create(codigo="GER", nombre="Geraldino", **kw)
+        cls.destino = Almacen.objects.create(codigo="PT", nombre="Producto terminado", **kw)
+        cls.u1 = Ubicacion.objects.create(almacen=cls.origen, pasillo="O1")
+        cls.u2 = Ubicacion.objects.create(almacen=cls.origen, pasillo="O2")
+        cls.d1 = Ubicacion.objects.create(almacen=cls.destino, pasillo="D1")
+        cls.d2 = Ubicacion.objects.create(almacen=cls.destino, pasillo="D2")
+        cls.producto = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=cls.empresa, nombre="Playera", codigo="TRUB"
+        )
+        # Origen: U1 tiene la fila de menor pk; U2 la otra.
+        cls.ex_u1 = Existencia.objects.create(
+            producto=cls.producto, almacen=cls.origen, ubicacion=cls.u1, stock=5, cantidad=Decimal("5")
+        )
+        cls.ex_u2 = Existencia.objects.create(
+            producto=cls.producto, almacen=cls.origen, ubicacion=cls.u2, stock=5, cantidad=Decimal("5")
+        )
+        # Destino: la fila de menor pk está en D1 (antes, todo caía aquí).
+        cls.ex_d1 = Existencia.objects.create(
+            producto=cls.producto, almacen=cls.destino, ubicacion=cls.d1, stock=2, cantidad=Decimal("2")
+        )
+
+    def _api(self):
+        api = APIClient()
+        api.force_authenticate(self.admin)
+        return api
+
+    def _alta(self, *renglones):
+        return self._api().post(self.URL, {
+            "almacen_origen": self.origen.pk, "almacen_destino": self.destino.pk,
+            "transferencia_detalle": [
+                {"producto": self.producto.pk, "cantidad": str(cantidad), **extra}
+                for cantidad, extra in renglones
+            ],
+        }, format="json")
+
+    def _saldos(self, almacen):
+        """``{ubicacion_id: cantidad}`` de las filas del producto en el almacén."""
+        from inventarios.models import Existencia
+        saldos = {}
+        for e in Existencia.objects.filter(producto=self.producto, almacen=almacen):
+            saldos[e.ubicacion_id] = saldos.get(e.ubicacion_id, Decimal("0")) + e.cantidad
+        return saldos
+
+    def test_destino_con_ubicacion_crea_la_fila_en_esa_ubicacion(self):
+        resp = self._alta((3, {"ubicacion_origen": self.u2.pk, "ubicacion_destino": self.d2.pk}))
+        self.assertEqual(resp.status_code, 201, resp.content)
+        # Antes: las 3 piezas se sumaban a la fila de D1 (menor pk) y D2 no recibía nada.
+        self.assertEqual(self._saldos(self.destino), {self.d1.pk: Decimal("2"), self.d2.pk: Decimal("3")})
+
+    def test_destino_con_ubicacion_suma_a_la_fila_de_esa_ubicacion(self):
+        from inventarios.models import Existencia
+        ex_d2 = Existencia.objects.create(
+            producto=self.producto, almacen=self.destino, ubicacion=self.d2, stock=1, cantidad=Decimal("1")
+        )
+        resp = self._alta((3, {"ubicacion_destino": self.d2.pk}))
+        self.assertEqual(resp.status_code, 201, resp.content)
+        ex_d2.refresh_from_db()
+        self.ex_d1.refresh_from_db()
+        self.assertEqual((self.ex_d1.cantidad, ex_d2.cantidad), (Decimal("2"), Decimal("4")))
+        self.assertEqual(Existencia.objects.filter(producto=self.producto, almacen=self.destino).count(), 2)
+
+    def test_origen_con_ubicacion_consume_primero_esa_ubicacion(self):
+        resp = self._alta((3, {"ubicacion_origen": self.u2.pk}))
+        self.assertEqual(resp.status_code, 201, resp.content)
+        # Antes: salían de U1 (menor pk) aunque el renglón dijera U2.
+        self.assertEqual(self._saldos(self.origen), {self.u1.pk: Decimal("5"), self.u2.pk: Decimal("2")})
+
+    def test_origen_con_ubicacion_sin_saldo_completa_con_las_demas(self):
+        resp = self._alta((7, {"ubicacion_origen": self.u2.pk}))
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(self._saldos(self.origen), {self.u1.pk: Decimal("3"), self.u2.pk: Decimal("0")})
+
+    def test_sin_ubicaciones_conserva_el_reparto_por_pk(self):
+        resp = self._alta((3, {}))
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(self._saldos(self.origen), {self.u1.pk: Decimal("2"), self.u2.pk: Decimal("5")})
+        self.assertEqual(self._saldos(self.destino), {self.d1.pk: Decimal("5")})
+
+    def test_renglones_con_y_sin_ubicacion_a_la_misma_fila_no_pierden_piezas(self):
+        # El renglón sin ubicación cae en la fila de menor pk (D1) y el otro pide D1:
+        # es la misma fila y debe recibir las dos cantidades, no solo la última.
+        resp = self._alta((2, {}), (3, {"ubicacion_destino": self.d1.pk}))
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(self._saldos(self.destino), {self.d1.pk: Decimal("7")})
+        self.assertEqual(sum(self._saldos(self.origen).values()), Decimal("5"))
+
+    def test_ubicacion_de_otro_almacen_responde_400_sin_mover_nada(self):
+        from wms.models import Transferencia
+        resp = self._alta(
+            (1, {}),
+            (1, {"ubicacion_origen": self.d1.pk, "ubicacion_destino": self.u1.pk}),
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"transferencia_detalle": {"1": {
+            "ubicacion_origen": ["La ubicación no pertenece al almacén de origen."],
+            "ubicacion_destino": ["La ubicación no pertenece al almacén de destino."],
+        }}})
+        self.assertFalse(Transferencia.objects.filter(empresa=self.empresa).exists())
+        self.assertEqual(self._saldos(self.origen), {self.u1.pk: Decimal("5"), self.u2.pk: Decimal("5")})
+
+    def test_la_reversa_devuelve_a_las_ubicaciones_del_renglon(self):
+        from wms.models import Transferencia
+        resp = self._alta((3, {"ubicacion_origen": self.u2.pk, "ubicacion_destino": self.d2.pk}))
+        self.assertEqual(resp.status_code, 201, resp.content)
+        tr = Transferencia.objects.get(pk=resp.json()["id"])
+        resp = self._api().post(f"{self.URL}{tr.pk}/revertir/", {"motivo": "Prueba #1716"}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        # La reversa sale de D2 (no de D1, la de menor pk) y vuelve a U2.
+        self.assertEqual(self._saldos(self.destino), {self.d1.pk: Decimal("2"), self.d2.pk: Decimal("0")})
+        self.assertEqual(self._saldos(self.origen), {self.u1.pk: Decimal("5"), self.u2.pk: Decimal("5")})
+
+    def test_consultas_las_ubicaciones_solo_suman_la_lectura_de_la_ubicacion(self):
+        """Lo que cuesta de más un renglón con ubicación es leerla del payload (DRF); el
+        destino por ubicación reemplaza a la consulta de la fila de menor pk. Solo una TR
+        que mezcla renglones con y sin ``ubicacion_destino`` hace las dos (+1)."""
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        def consultas(*renglones):
+            with CaptureQueriesContext(connection) as ctx:
+                resp = self._alta(*renglones)
+            self.assertEqual(resp.status_code, 201, resp.content)
+            return len(ctx.captured_queries)
+
+        consultas((1, {}))  # calienta lo que se lee una vez por proceso
+        sin = consultas((1, {}))
+        self.assertEqual(consultas((1, {"ubicacion_origen": self.u2.pk})), sin + 1)
+        self.assertEqual(consultas((1, {"ubicacion_destino": self.d2.pk})), sin + 1)
+        self.assertEqual(
+            consultas((1, {"ubicacion_origen": self.u2.pk, "ubicacion_destino": self.d2.pk})), sin + 2
+        )
+        dos = consultas((1, {}), (1, {}))
+        self.assertEqual(consultas((1, {}), (1, {"ubicacion_destino": self.d2.pk})), dos + 2)

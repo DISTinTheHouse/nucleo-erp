@@ -9,6 +9,7 @@ from catalogo.models import Producto, ProductoVariante
 from inventarios.models import Almacen
 from logistica.models import Envio
 from hr.models import Empleado
+from nucleo.errores import errores_por_renglon
 from nucleo.listados import nombre_para_mostrar_usuario as _nombre_usuario
 from wms.models import (
     Despacho,
@@ -92,6 +93,22 @@ class TransferenciaSerializer(serializers.ModelSerializer):
                     ]
                 }
             )
+
+        # #1716: cada ubicación del renglón debe ser de su almacén; la TR la aplica a
+        # la existencia (sale de ``ubicacion_origen``, llega a ``ubicacion_destino``).
+        errores = {}
+        for idx, row in enumerate(attrs.get("transferencia_detalle") or []):
+            error = {}
+            ubicacion_origen = row.get("ubicacion_origen")
+            ubicacion_destino = row.get("ubicacion_destino")
+            if ubicacion_origen is not None and ubicacion_origen.almacen_id != getattr(almacen_origen, "pk", None):
+                error["ubicacion_origen"] = "La ubicación no pertenece al almacén de origen."
+            if ubicacion_destino is not None and ubicacion_destino.almacen_id != getattr(almacen_destino, "pk", None):
+                error["ubicacion_destino"] = "La ubicación no pertenece al almacén de destino."
+            if error:
+                errores[idx] = error
+        if errores:
+            raise serializers.ValidationError({"transferencia_detalle": errores_por_renglon(errores)})
 
         return attrs
 
