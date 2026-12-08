@@ -546,7 +546,8 @@ PARAMS_ONBOARDING_COTIZACION = [
     _param_onboarding("solo", (
         "`productos`: sólo `busqueda.productos` y `busqueda.productos_truncado`. `contexto`: todo "
         "lo demás, con `busqueda.productos` vacío y `productos_truncado` en `false`, sin consultar "
-        "productos ni variantes. Otro valor se ignora."
+        "productos ni variantes; los parámetros de productos (`producto_q`, `producto_limit`, "
+        "`limit`, `producto_ids`) se ignoran, también si son inválidos. Otro valor se ignora."
     )),
 ]
 
@@ -1432,71 +1433,74 @@ class CotizacionViewSet(viewsets.ModelViewSet):
         empresa = getattr(user, "empresa", None)
         qp = request.query_params
 
-        # EC-1044. ``producto_limit`` topa sólo productos; ``limit`` queda como su
-        # alias y ya no recorta ``clientes``. Sin ninguno de los dos, sin tope.
-        nombre_tope = "limit" if vacio(qp.get("producto_limit")) else "producto_limit"
-        producto_limit = _tope_onboarding(qp.get(nombre_tope), nombre_tope)
-        # ``producto_ids=1,2``: resolver lo ya elegido (editar una cotización) sin
-        # bajar el catálogo. Mismo parser y tope que ``?ids=`` de los ``selector/``.
-        # Separados por comas o repetidos (``producto_ids=1&producto_ids=2``), como
-        # ``_ids_filtro`` del catálogo; el tope y el 400 aplican a la lista completa.
-        crudos_ids = [c for c in qp.getlist("producto_ids") if not vacio(c)]
-        if crudos_ids:
-            producto_ids = ids_de_tokens([t for c in crudos_ids for t in c.split(",")], "producto_ids")
-        elif "producto_ids" in qp:
-            # Presente y vacío: "resuelve estos 0 ids" es ninguno, no el catálogo
-            # completo (#1733). ``pk__in=[]`` no consulta.
-            producto_ids = []
-        else:
-            producto_ids = None
         # ``solo=productos``: sólo ``busqueda.productos`` y ``productos_truncado``,
         # para la búsqueda en servidor. ``solo=contexto`` (#1734): lo demás, con
-        # ``busqueda.productos`` vacío; ``none()`` no consulta productos ni
-        # variantes. Otro valor se ignora.
+        # ``busqueda.productos`` vacío, sin consultar productos ni variantes; sus
+        # parámetros (``producto_limit``/``limit``, ``producto_ids``, ``producto_q``)
+        # tampoco se leen, así que uno inválido ya no es 400 (#1757). Otro valor
+        # se ignora.
         solo = (qp.get("solo") or "").strip()
         solo_productos = solo == "productos"
 
-        # El superusuario ya no elige otra empresa con ``?empresa_id=`` (EC-798).
-        # Solo la empresa activa, superusuario incluido (EC-798): sin empresa,
-        # catálogos vacíos (antes el superusuario sin empresa veía todos).
-        productos_qs = (
-            Producto.objects.filter(empresa=empresa)
-            if empresa and solo != "contexto"
-            else Producto.objects.none()
-        )
-        if producto_ids is not None:
-            # Por id: también inactivos o sin variantes activas (con ``activo`` y
-            # ``variantes`` posiblemente vacía), sin ``producto_q`` ni tope. Un id de
-            # otra empresa responde igual que uno inexistente.
-            productos_qs = productos_qs.filter(pk__in=producto_ids)
-            tope = None
+        if solo == "contexto":
+            productos, productos_truncado = [], False
         else:
-            productos_qs = productos_qs.filter(activo=True, variantes__activo=True).distinct()
-            producto_q = q_param(request, "producto_q")
-            if producto_q:
-                # ``cod_proscai`` y ``codigo`` también: los nombres del catálogo
-                # oficial no traen el código y se repiten entre productos.
-                productos_qs = productos_qs.filter(
-                    Q(nombre__icontains=producto_q)
-                    | Q(descripcion__icontains=producto_q)
-                    | Q(cod_proscai__icontains=producto_q)
-                    | Q(codigo__icontains=producto_q)
-                )
-            tope = producto_limit
+            # EC-1044. ``producto_limit`` topa sólo productos; ``limit`` queda como su
+            # alias y ya no recorta ``clientes``. Sin ninguno de los dos, sin tope.
+            nombre_tope = "limit" if vacio(qp.get("producto_limit")) else "producto_limit"
+            producto_limit = _tope_onboarding(qp.get(nombre_tope), nombre_tope)
+            # ``producto_ids=1,2``: resolver lo ya elegido (editar una cotización) sin
+            # bajar el catálogo. Mismo parser y tope que ``?ids=`` de los ``selector/``.
+            # Separados por comas o repetidos (``producto_ids=1&producto_ids=2``), como
+            # ``_ids_filtro`` del catálogo; el tope y el 400 aplican a la lista completa.
+            crudos_ids = [c for c in qp.getlist("producto_ids") if not vacio(c)]
+            if crudos_ids:
+                producto_ids = ids_de_tokens([t for c in crudos_ids for t in c.split(",")], "producto_ids")
+            elif "producto_ids" in qp:
+                # Presente y vacío: "resuelve estos 0 ids" es ninguno, no el catálogo
+                # completo (#1733). ``pk__in=[]`` no consulta.
+                producto_ids = []
+            else:
+                producto_ids = None
+            # El superusuario ya no elige otra empresa con ``?empresa_id=`` (EC-798).
+            # Solo la empresa activa, superusuario incluido (EC-798): sin empresa,
+            # catálogos vacíos (antes el superusuario sin empresa veía todos).
+            productos_qs = (
+                Producto.objects.filter(empresa=empresa) if empresa else Producto.objects.none()
+            )
+            if producto_ids is not None:
+                # Por id: también inactivos o sin variantes activas (con ``activo`` y
+                # ``variantes`` posiblemente vacía), sin ``producto_q`` ni tope. Un id de
+                # otra empresa responde igual que uno inexistente.
+                productos_qs = productos_qs.filter(pk__in=producto_ids)
+                tope = None
+            else:
+                productos_qs = productos_qs.filter(activo=True, variantes__activo=True).distinct()
+                producto_q = q_param(request, "producto_q")
+                if producto_q:
+                    # ``cod_proscai`` y ``codigo`` también: los nombres del catálogo
+                    # oficial no traen el código y se repiten entre productos.
+                    productos_qs = productos_qs.filter(
+                        Q(nombre__icontains=producto_q)
+                        | Q(descripcion__icontains=producto_q)
+                        | Q(cod_proscai__icontains=producto_q)
+                        | Q(codigo__icontains=producto_q)
+                    )
+                tope = producto_limit
 
-        productos_qs = productos_qs.order_by("nombre", "id").values(
-            "id",
-            "codigo",
-            "cod_proscai",
-            "nombre",
-            "descripcion",
-            "precio_base",
-            "activo",
-            # Para filtrar procesos/ubicaciones por línea con
-            # ``catalogos.matriz_compatibilidad`` (EC-575).
-            "categoria_producto",
-        )
-        productos, productos_truncado = _recortar_onboarding(productos_qs, tope)
+            productos_qs = productos_qs.order_by("nombre", "id").values(
+                "id",
+                "codigo",
+                "cod_proscai",
+                "nombre",
+                "descripcion",
+                "precio_base",
+                "activo",
+                # Para filtrar procesos/ubicaciones por línea con
+                # ``catalogos.matriz_compatibilidad`` (EC-575).
+                "categoria_producto",
+            )
+            productos, productos_truncado = _recortar_onboarding(productos_qs, tope)
 
         # Annotate each product with its variants (sku + color + talla) from variantes_producto
         from catalogo.models import ProductoVariante

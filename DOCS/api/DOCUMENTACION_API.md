@@ -1639,10 +1639,11 @@ El vendedor realiza el onboarding desde **Cotizaciones**. Al guardar la cotizaci
   - `cliente_q`: busca clientes por razón social, nombre o RFC.
   - `cliente_id` (o `cliente`): llena `busqueda.direcciones_envio` con las direcciones activas de ese cliente.
   - `producto_q`: busca productos por subcadena (sin distinguir mayúsculas) en `nombre`, `descripcion`, `cod_proscai` o `codigo`. Ya no coincide por id ni por precio (EC-1044).
-  - `producto_limit`: tope de productos, 1–1000; `all`, `0` o `-1` = todos; un valor no entero cuenta como 20. **Sin `producto_limit` ni `limit` no hay tope**: regresa todos los productos, como siempre. Con más filas que el tope, `busqueda.productos_truncado` es `true`.
+  - `producto_limit`: tope de productos, 1–1000; `all`, `0` o `-1` = todos; un valor no entero responde `400` con la clave del parámetro (#1732). **Sin `producto_limit` ni `limit` no hay tope**: regresa todos los productos, como siempre. Con más filas que el tope, `busqueda.productos_truncado` es `true`.
   - `limit`: alias de `producto_limit` (si vienen los dos, manda `producto_limit`). **No topa `clientes`**: siempre llegan completos (EC-1044).
   - `producto_ids`: ids separados por comas (máx. 500), p. ej. `producto_ids=12,40`, para resolver productos ya elegidos (editar una cotización) sin bajar el catálogo. Regresa esos productos de la empresa activa **activos o no y aun sin variantes activas** (`activo` lo indica; `variantes` puede venir vacía), sin aplicar `producto_q` ni el tope. Un id de otra empresa responde igual que uno inexistente (no viene). Un token inválido o más de 500 ids: `400 {"producto_ids": [...]}`.
   - `solo=productos`: respuesta ligera con sólo `busqueda.productos` y `busqueda.productos_truncado` (sin `vendedor`, `catalogos`, `clientes` ni `direcciones_envio`). Se combina con `producto_q`/`producto_limit` o con `producto_ids`. Otro valor se ignora.
+  - `solo=contexto` (#1734): todo lo demás (`vendedor`, `catalogos`, `busqueda.clientes`, `busqueda.direcciones_envio`), con `busqueda.productos` vacío y `busqueda.productos_truncado` en `false`, sin consultar productos ni variantes. Los parámetros de productos (`producto_q`, `producto_limit`, `limit`, `producto_ids`) se ignoran: uno inválido ya no responde `400` (#1757).
 - **Productos**: sin `producto_ids`, sólo activos con al menos una variante activa. Orden `nombre`, luego `id` (determinista para el tope). En `variantes`, sólo las activas; dentro de cada color, tallas en orden canónico.
 - **Respuesta (resumen)**:
   ```json
