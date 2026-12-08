@@ -5977,6 +5977,19 @@ class OrdenProduccionKpisTests(TestCase):
         self.assertIn(self.op_vencida.pk, atrasadas_ids)
         self.assertIn(self.op_vencida_sucursal_2.pk, atrasadas_ids)
 
+    def test_listado_y_detalle_sin_kpi_tambien_acotan_por_sucursal(self):
+        # #1786: el listado (con o sin ``kpi``) y el detalle usan el alcance de los
+        # KPIs: el usuario de MTY no ve la OP de CDMX; el admin ve las dos.
+        for query in ("", "?kpi=atrasadas"):
+            with self.subTest(query=query):
+                ids = [o["op_id"] for o in self._listado(self.usuario, query).data]
+                self.assertIn(self.op_vencida.pk, ids)
+                self.assertNotIn(self.op_vencida_sucursal_2.pk, ids)
+                ids_admin = [o["op_id"] for o in self._listado(self.admin_empresa, query).data]
+                self.assertIn(self.op_vencida_sucursal_2.pk, ids_admin)
+        self.assertEqual(self._listado(self.usuario, f"{self.op_vencida_sucursal_2.pk}/").status_code, 404)
+        self.assertEqual(self._listado(self.admin_empresa, f"{self.op_vencida_sucursal_2.pk}/").status_code, 200)
+
     def test_superuser_sin_empresa_no_ve_nada(self):
         # #361: alcance = SIEMPRE la empresa activa, ni el superusuario se
         # salva -- igual que list/detail de OP, que tampoco le da vista
@@ -6008,12 +6021,15 @@ class OrdenProduccionKpisTests(TestCase):
             with self.subTest(valor=valor):
                 resp = self._get(self.usuario, f"?meta_otd={valor}")
                 self.assertEqual(resp.status_code, 400)
+                # #1781: el mensaje en lista, como los demás parámetros.
+                self.assertEqual(resp.json(), {"meta_otd": ["Debe ser un número entre 0 y 100."]})
 
     def test_meta_otd_fuera_de_rango_es_400(self):
         for valor in ("-1", "101"):
             with self.subTest(valor=valor):
                 resp = self._get(self.usuario, f"?meta_otd={valor}")
                 self.assertEqual(resp.status_code, 400)
+                self.assertEqual(resp.json(), {"meta_otd": ["Debe ser un número entre 0 y 100."]})
 
     # --- #358: fecha_fin en el drill-down usa hora local, no UTC ---------------
 
@@ -6054,6 +6070,7 @@ class OrdenProduccionKpisTests(TestCase):
     def test_meta_otd_invalida_es_400(self):
         resp = self._get(self.usuario, "?meta_otd=abc")
         self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.json(), {"meta_otd": ["Debe ser un número."]})
 
     def test_usuario_sin_empresa_no_ve_nada(self):
         resp = self._get(self.sin_empresa)
@@ -6168,7 +6185,14 @@ class OrdenProduccionKpisTests(TestCase):
                 self.assertIn("estatus_op", resp.data)
 
     def test_listado_kpi_desconocido_es_400(self):
-        self.assertEqual(self._listado(self.usuario, "?kpi=otro").status_code, 400)
+        # #1781: el listado y ``resumen/`` responden el mensaje en lista, como los
+        # demás filtros (``error_de_parametro``), no como texto.
+        esperado = {"kpi": ["Debe ser uno de: terminadas, a_tiempo, tardias, sin_clasificar, atrasadas."]}
+        for ruta in ("?kpi=otro", "resumen/?kpi=otro"):
+            with self.subTest(ruta=ruta):
+                resp = self._listado(self.usuario, ruta)
+                self.assertEqual(resp.status_code, 400)
+                self.assertEqual(resp.json(), esperado)
 
     def test_listado_filtra_por_estatus_sucursal_y_fechas(self):
         completadas = self._listado(self.admin_empresa, f"?estatus_op={OrdenProduccion.EstatusOrdenProduccion.COMPLETADO}").data
@@ -12844,6 +12868,23 @@ class SalidasMaquilaOrdenamientoEC1063Tests(ModoServidorPantallasProduccionEC104
                   search="SM", ordering="folio", limit=5, offset=0, format="json")
         resp = self._c().get(f"{self.BASE}{self.URL}{self.sm['op'].pk}/", {"foo": "1", "ordering": "x"})
         self.assertEqual(resp.status_code, 200, resp.content[:300])
+
+    def test_filtros_de_origen_no_enteros_son_400(self):
+        # #1780: ``isdigit()`` aceptaba dígitos no ASCII: ``²`` daba 500 en ``int()`` y
+        # ``٣`` filtraba como ``3``. Ahora ``entero_param``: el 400 de los demás filtros.
+        for param in ("op", "ob", "orden_r", "centro_confeccion"):
+            for valor in ("²", "٣", "５", "abc", "1.5", "-1", "1_0", "+1"):
+                with self.subTest(param=param, valor=valor):
+                    self.assertEqual(self._get(self.URL, esperado=400, **{param: valor}),
+                                     {param: ["Debe ser un entero válido."]})
+            with self.subTest(resumen=param):
+                self.assertEqual(self._get(f"{self.URL}resumen/", esperado=400, **{param: "²"}),
+                                 {param: ["Debe ser un entero válido."]})
+        # Un entero ASCII sigue filtrando; vacío o solo espacios, como ausente.
+        self.assertEqual(self._ids(self.URL, ob=self.ordenes[("ob", "foto")].pk), [self.sm["ob"].pk])
+        for vacio in ("", " "):
+            with self.subTest(vacio=vacio):
+                self.assertEqual(self._ids(self.URL, op=vacio), self._ids(self.URL))
 
     def test_sin_ordering_ni_limit_responde_lo_de_siempre(self):
         filas = self._get(self.URL)
