@@ -265,6 +265,19 @@ CODIGOS_STOCK_DIGITAL = (
 # Pedidos programados de Mesa de Control (``/operations/scheduled-orders``, EC-1048):
 # el código de la pantalla y el del módulo, como las demás rutas de ``/operations``.
 CODIGOS_PEDIDOS_PROGRAMADOS = ("R-MESACONTROL", "R-MESACONTROL-PEDIDOS")
+# Pedidos (#1740): los códigos de las rutas del frontend que leen ``/ventas/pedidos/``.
+# Las pantallas de pedidos de Ventas, Mesa de Control, WMS y Compras: sus KPIs,
+# indicadores, opciones de filtros y exportación. El detalle y lo que cuelga de él
+# (cotización, trazabilidad, documentos, stock) son ``/orders/[id]``
+# (``CODIGOS_PEDIDO_NEUTRO``).
+CODIGOS_PEDIDOS = ("R-CRM-PEDIDOS", "R-MESACONTROL-PEDIDOS", "R-WMS-PEDIDOS", "R-COMPRAS-PEDIDOS")
+# El listado lo leen además los selectores de pedido: la OC (``R-COMPRAS-OC``), el
+# resurtido de pre-órdenes (``C-PRODUCCION-OP``), facturación y CxC (su código de
+# sección o ``R-CONTABILIDAD``) y los movimientos de inventario (``R-CONFIGURACION``).
+CODIGOS_PEDIDOS_LISTADO = (
+    *CODIGOS_PEDIDOS, "R-COMPRAS-OC", "C-PRODUCCION-OP",
+    "R-CONTABILIDAD-FACTURACION", "R-CONTABILIDAD-CXC", "R-CONTABILIDAD", "R-CONFIGURACION",
+)
 CODIGOS_OPORTUNIDADES = ("R-CRM", "R-CRM-OPORTUNIDADES")
 CODIGOS_CLIENTES = (
     # CRM (clientes, y el selector de las cotizaciones/oportunidades), Mesa de Control

@@ -1835,12 +1835,28 @@ El vendedor realiza el onboarding desde **Cotizaciones**. Al guardar la cotizaci
 
 Gestión de pedidos generados a partir de cotizaciones autorizadas.
 
+### Permisos de lectura (#1740)
+
+Como cotizaciones y clientes (#1020), las lecturas de `/api/v1/ventas/pedidos/` piden el código de la ruta del frontend que las hace (`nucleo.permisos`). Antes bastaba la sesión: cualquier usuario con empresa leía los pedidos de toda su empresa, sus KPIs y la exportación.
+
+| Lectura | Códigos (cualquiera) |
+|---|---|
+| Listado `GET pedidos/` | Los de las pantallas de pedidos (`R-CRM-PEDIDOS`, `R-MESACONTROL-PEDIDOS`, `R-WMS-PEDIDOS`, `R-COMPRAS-PEDIDOS`) y los de los selectores de pedido: OC (`R-COMPRAS-OC`), resurtido de pre-órdenes (`C-PRODUCCION-OP`), facturación y CxC (`R-CONTABILIDAD-FACTURACION`, `R-CONTABILIDAD-CXC`, `R-CONTABILIDAD`) y movimientos de inventario (`R-CONFIGURACION`) |
+| Detalle `GET pedidos/{id}/`, `cotizacion/`, `trazabilidad/`, `documentos/`, `stock-detalle/` | Los de `/orders/[id]` (`CODIGOS_PEDIDO_NEUTRO`: las 4 pantallas de pedidos, `R-PRODUCCION-OB`, `R-PRODUCCION-OR`, `R-PRODUCCION-CM`, `R-PRODUCCION-OP`, `R-COMPRAS-OC`, `R-WMS-PICKING`, `R-WMS-PACKING`, `R-WMS-ENVIO`) |
+| `kpis/`, `kpis-mesa/`, `opciones/`, `exportar/` | Los de las 4 pantallas de pedidos |
+
+- Sin ninguno → `403 {"detail": "No tienes permiso para consultar esta información."}`. Superusuario y admin de empresa pasan siempre. Un `DENY` del código lo quita.
+- El alcance no cambia: con el código se sigue viendo solo la empresa activa (otra empresa → `404`).
+- Sin empresa activa no hay códigos (son por empresa) → `403`, salvo un permiso concedido sin empresa (#1038).
+- `GET/PATCH programar/` y `GET editar-mesa-control-contexto/` conservan su regla de Mesa de Control (`400 {"permiso": ...}`); las escrituras, la suya.
+- Para quien no es admin cuesta una consulta fija por petición (resolver sus códigos), no por fila.
+
 ### KPIs de Mis Pedidos (EC-420)
 
 - **Endpoint**: `GET /api/v1/ventas/pedidos/kpis/`
 - Siempre es "MIS pedidos" (igual que `?mis_pedidos=true`): filtra por `cotizacion.vendedor = usuario autenticado`. Sin query params.
 - Solo **`pedidos_activos`** trae datos reales. `otif`, `lead_time_promedio` y `pedidos_en_riesgo` responden `"disponible": false` + `"motivo"` — el sistema no registra fecha/cantidad de entrega ni fecha compromiso del pedido. **Pinta esos 3 como "próximamente", no los ocultes ni los calcules en frontend.**
-- Sin empresa asignada → 200 con los 4 bloques en `disponible: false` y `puede_ver_importes: false`.
+- Pide un código de las pantallas de pedidos (#1740, ver "Permisos de lectura"). Sin empresa asignada no hay códigos → `403`; con un permiso concedido sin empresa, 200 con los 4 bloques en `disponible: false` y `puede_ver_importes: false`.
 - **Importes (EC-784)**: misma regla que el listado y el detalle de pedidos. Trae `"puede_ver_importes": true|false`; sin permiso se omiten `valor` de `por_moneda[]` y `gran_total` de `drill_down[]` (conteos, folios y estatus no cambian) y el drill-down son los 20 activos más recientes (`-id`), no los de mayor monto. Usa `puede_ver_importes` para decidir si pintar montos.
 
 ```json

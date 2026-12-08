@@ -36,6 +36,7 @@ from inventarios.models import (
 )
 from ventas.api.views import ACCIONES_BLOQUEO_MESA_CONTROL, CotizacionViewSet, PedidoViewSet
 from nucleo.models import Empresa, Moneda, SerieFolio, Sucursal
+from nucleo.permisos import CODIGOS_PEDIDO_NEUTRO, CODIGOS_PEDIDOS, CODIGOS_PEDIDOS_LISTADO
 from produccion.models import (
     BordadoAvances,
     OrdenBordadoDetalle,
@@ -95,6 +96,17 @@ def _grant_sin_empresa(usuario, claves):
         )
 
 
+def _lectura_pedidos(*usuarios, clave="R-CRM-PEDIDOS"):
+    """GRANT de ``clave`` en la empresa de cada usuario (sin empresa, ``empresa=NULL``,
+    #1038): las lecturas de ``/ventas/pedidos/`` piden el código de una pantalla de
+    pedidos (#1740) a quien no es superusuario ni admin de empresa. Para las pruebas
+    que miden otra cosa (alcance, importes, filtros) con un usuario sin rol."""
+    for usuario in usuarios:
+        UsuarioPermiso.objects.create(
+            usuario=usuario, permiso=_permiso(clave), tipo=UsuarioPermiso.TIPO_GRANT, empresa=usuario.empresa
+        )
+
+
 def _tipo_producto():
     """Tipo de producto obligatorio (#871); PT tiene pk=3 como en producción."""
     return TipoProducto.objects.get_or_create(codigo="PT", defaults={"pk": 3, "nombre": "Producto terminado"})[0]
@@ -135,6 +147,7 @@ class PedidoViewSetScopeTenantTests(TestCase):
         usuario = Usuario.objects.create(
             username=email, email=email, empresa=empresa, sucursal_default=sucursal
         )
+        _lectura_pedidos(usuario)  # #1740: aquí se prueba el alcance, no el código
         pedido = Pedido.objects.create(
             empresa=empresa,
             sucursal=sucursal,
@@ -159,6 +172,8 @@ class PedidoViewSetScopeTenantTests(TestCase):
         cls.sin_empresa = Usuario.objects.create(
             username="huerfano", email="huerfano@nowhere.test"
         )
+        # Con el código (#1740; sin empresa, #1038), el alcance sigue sin darle filas.
+        _lectura_pedidos(cls.sin_empresa)
         cls.superuser = Usuario.objects.create(
             username="root", email="root@nowhere.test", is_superuser=True
         )
@@ -277,6 +292,7 @@ class PedidoMisPedidosFilterTests(TestCase):
         cls.vendedor_b = Usuario.objects.create(
             username="vendedor_b", email="vendedor.b@acme.test", empresa=cls.empresa
         )
+        _lectura_pedidos(cls.vendedor_a, cls.vendedor_b)  # el código de "Mis pedidos" (#1740)
 
         cls.pedido_a = cls._pedido("PED-A", cotizacion=cls._cotizacion(cls.vendedor_a))
         cls.pedido_b = cls._pedido("PED-B", cotizacion=cls._cotizacion(cls.vendedor_b))
@@ -5227,13 +5243,15 @@ class PedidoKpisTests(TestCase):
         )
         # Rol de Ventas: ``valor`` y el drill-down con importes exigen contabilidad
         # (EC-784); sin ella se prueban en ``ImportesPedidoPorPerfilTests``.
-        rol_ventas = Rol.objects.create(
+        # Con el código de su pantalla, como el rol real de Ventas (#1740).
+        rol_ventas = _con_claves(Rol.objects.create(
             empresa=cls.empresa, codigo="VENTAS-KPIS", nombre="Ventas",
             estatus=Rol.Estatus.ACTIVO, clave_departamento="VENTAS",
-        )
+        ), ("R-CRM-PEDIDOS",))
         for vendedor in (cls.vendedor_a, cls.vendedor_b):
             UsuarioRol.objects.create(usuario=vendedor, rol=rol_ventas, empresa=cls.empresa)
         cls.sin_empresa = Usuario.objects.create(username="se", email="se@nowhere.test")
+        _lectura_pedidos(cls.sin_empresa)  # sin empresa (#1038): se prueba el KPI vacío, no el código
 
         cot_a = cls._cotizacion(cls.vendedor_a)
         cot_b = cls._cotizacion(cls.vendedor_b)
@@ -5317,6 +5335,142 @@ class PedidoKpisTests(TestCase):
 
         self.assertEqual(resp.status_code, 200)
         self.assertFalse(resp.data["pedidos_activos"]["disponible"])
+
+
+class PedidoLecturaPorCodigoTests(TestCase):
+    """#1740: las lecturas de ``/ventas/pedidos/`` piden el código de la pantalla del
+    frontend que las hace, como cotizaciones y clientes (#1020). Antes cualquier usuario
+    con empresa leía los pedidos de toda su empresa, sus KPIs y la exportación sin
+    ningún código. ``programar``, su contexto de Mesa de Control y las escrituras
+    siguen con su propia regla."""
+
+    LECTURAS_DE_PEDIDOS = ("kpis/", "kpis-mesa/", "opciones/", "exportar/")
+    LECTURAS_DEL_DETALLE = ("", "cotizacion/", "trazabilidad/", "documentos/", "stock-detalle/")
+
+    @classmethod
+    def _pedido(cls, empresa, sucursal, cliente, folio):
+        cotizacion = Cotizacion.objects.create(
+            empresa=empresa, sucursal=sucursal, cliente=cliente, moneda=cls.moneda,
+        )
+        return Pedido.objects.create(
+            empresa=empresa, sucursal=sucursal, cliente=cliente, moneda=cls.moneda, cotizacion=cotizacion,
+            folio=folio, estatus=3, persona_pagos="Pagos", correo_facturas="pagos@acme.test",
+            telefono_pagos="8100000000", forma_pago="03", metodo_pago="PUE", uso_cfdi="G03",
+        )
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.moneda = Moneda.objects.create(codigo_iso="MXN", nombre="Peso")
+        cls.empresa = Empresa.objects.create(codigo="acme-1740", razon_social="ACME SA")
+        sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="MTY", nombre="MTY")
+        cliente = Cliente.objects.create(empresa=cls.empresa, nombre="Cliente ACME")
+        otra = Empresa.objects.create(codigo="otra-1740", razon_social="Otra SA")
+        otra_sucursal = Sucursal.objects.create(empresa=otra, codigo="GDL", nombre="GDL")
+        otro_cliente = Cliente.objects.create(empresa=otra, nombre="Cliente Otra")
+        cls.pedido = cls._pedido(cls.empresa, sucursal, cliente, "P-1740")
+        cls.pedido_otra = cls._pedido(otra, otra_sucursal, otro_cliente, "P-OTRA")
+        cls.sin_codigo = Usuario.objects.create(
+            username="sin-codigo", email="sin-codigo@1740.test", empresa=cls.empresa
+        )
+
+    def _usuario(self, *claves, **extra):
+        usuario = Usuario.objects.create(
+            username=f"u{Usuario.objects.count()}", email=f"u{Usuario.objects.count()}@1740.test",
+            empresa=self.empresa, **extra,
+        )
+        for clave in claves:
+            UsuarioPermiso.objects.create(
+                usuario=usuario, permiso=_permiso(clave), tipo=UsuarioPermiso.TIPO_GRANT, empresa=self.empresa
+            )
+        return usuario
+
+    def _get(self, user, ruta):
+        client = APIClient()
+        client.force_authenticate(user=user)
+        return client.get(f"{PEDIDOS_URL}{ruta}")
+
+    def _lecturas(self, pedido_id):
+        return ("", *(self.LECTURAS_DE_PEDIDOS), *(f"{pedido_id}/{r}" for r in self.LECTURAS_DEL_DETALLE))
+
+    def test_sin_codigo_cada_lectura_es_403(self):
+        for ruta in self._lecturas(self.pedido.pk):
+            with self.subTest(ruta=ruta):
+                resp = self._get(self.sin_codigo, ruta)
+                self.assertEqual(resp.status_code, 403, resp.content)
+                self.assertEqual(str(resp.data["detail"]), "No tienes permiso para consultar esta información.")
+
+    def test_cada_codigo_del_listado_abre_el_listado_de_su_empresa(self):
+        for clave in CODIGOS_PEDIDOS_LISTADO:
+            with self.subTest(clave=clave):
+                resp = self._get(self._usuario(clave), "")
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertEqual([p["id"] for p in resp.data], [self.pedido.pk])
+
+    def test_cada_codigo_de_orders_id_abre_el_detalle(self):
+        for clave in CODIGOS_PEDIDO_NEUTRO:
+            usuario = self._usuario(clave)
+            for ruta in self.LECTURAS_DEL_DETALLE:
+                with self.subTest(clave=clave, ruta=ruta):
+                    resp = self._get(usuario, f"{self.pedido.pk}/{ruta}")
+                    self.assertEqual(resp.status_code, 200, resp.content)
+
+    def test_kpis_opciones_y_exportar_con_codigo_de_pedidos(self):
+        for clave in CODIGOS_PEDIDOS:
+            usuario = self._usuario(clave)
+            for ruta in self.LECTURAS_DE_PEDIDOS:
+                with self.subTest(clave=clave, ruta=ruta):
+                    self.assertEqual(self._get(usuario, ruta).status_code, 200)
+
+    def test_los_selectores_solo_abren_el_listado(self):
+        """La OC, el resurtido de pre-órdenes, facturación/CxC y los movimientos de
+        inventario eligen un pedido del listado: con eso no se abren los KPIs, los
+        filtros ni la exportación de pedidos, ni el detalle si su pantalla no abre
+        ``/orders/[id]`` (la OC sí)."""
+        for clave in ("R-COMPRAS-OC", "C-PRODUCCION-OP", "R-CONTABILIDAD-FACTURACION", "R-CONFIGURACION"):
+            usuario = self._usuario(clave)
+            with self.subTest(clave=clave):
+                self.assertEqual(self._get(usuario, "").status_code, 200)
+                for ruta in self.LECTURAS_DE_PEDIDOS:
+                    self.assertEqual(self._get(usuario, ruta).status_code, 403, ruta)
+                detalle = self._get(usuario, f"{self.pedido.pk}/").status_code
+                self.assertEqual(detalle, 200 if clave in CODIGOS_PEDIDO_NEUTRO else 403)
+
+    def test_sin_empresa_no_hay_codigos(self):
+        """Los códigos son por empresa: sin empresa activa, 403 (antes ``kpis/`` daba 200 vacío)."""
+        sin_empresa = Usuario.objects.create(username="se-1740", email="se@1740.test")
+        for ruta in ("", "kpis/"):
+            with self.subTest(ruta=ruta):
+                self.assertEqual(self._get(sin_empresa, ruta).status_code, 403)
+
+    def test_un_deny_quita_el_codigo(self):
+        usuario = self._usuario("R-CRM-PEDIDOS")
+        UsuarioPermiso.objects.create(
+            usuario=usuario, permiso=_permiso("R-CRM-PEDIDOS"), tipo=UsuarioPermiso.TIPO_DENY, empresa=self.empresa
+        )
+        self.assertEqual(self._get(usuario, "").status_code, 403)
+
+    def test_admin_y_superusuario_leen_sin_codigos(self):
+        for usuario in (self._usuario(is_admin_empresa=True), self._usuario(is_superuser=True)):
+            for ruta in self._lecturas(self.pedido.pk):
+                with self.subTest(usuario=usuario.username, ruta=ruta):
+                    self.assertEqual(self._get(usuario, ruta).status_code, 200)
+
+    def test_con_codigo_no_lee_otra_empresa(self):
+        usuario = self._usuario(*dict.fromkeys((*CODIGOS_PEDIDOS_LISTADO, *CODIGOS_PEDIDO_NEUTRO)))
+        self.assertNotIn(self.pedido_otra.pk, [p["id"] for p in self._get(usuario, "").data])
+        for ruta in self.LECTURAS_DEL_DETALLE:
+            with self.subTest(ruta=ruta):
+                self.assertEqual(self._get(usuario, f"{self.pedido_otra.pk}/{ruta}").status_code, 404)
+
+    def test_programar_y_su_contexto_siguen_con_la_regla_de_mesa_de_control(self):
+        """Sin el rol de Mesa de Control, 400 ``permiso`` como antes, no el 403 de lectura;
+        un código de pedidos tampoco los abre."""
+        for usuario in (self.sin_codigo, self._usuario(*CODIGOS_PEDIDOS)):
+            for ruta in ("programar/", "editar-mesa-control-contexto/"):
+                with self.subTest(usuario=usuario.username, ruta=ruta):
+                    resp = self._get(usuario, f"{self.pedido.pk}/{ruta}")
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertIn("permiso", resp.data)
 
 
 class PedidoRetenidoPorNombreTests(TestCase):
@@ -5898,6 +6052,8 @@ class PedidoTrazabilidadTests(TestCase):
             username="op@acme.test", email="op@acme.test",
             empresa=cls.empresa, sucursal_default=cls.sucursal,
         )
+        # Un operador de WMS: abre el pedido (``/orders/[id]``) desde su pantalla (#1740).
+        _lectura_pedidos(cls.usuario, clave="R-WMS-PEDIDOS")
         cls.admin = Usuario.objects.create(
             username="admin@acme.test", email="admin@acme.test",
             empresa=cls.empresa, sucursal_default=cls.sucursal, is_admin_empresa=True,
@@ -6156,6 +6312,7 @@ class PedidoTrazabilidadTests(TestCase):
     def test_pedido_de_otra_empresa_da_404(self):
         otra = Empresa.objects.create(codigo="globex", razon_social="Globex SA")
         intruso = Usuario.objects.create(username="b@globex.test", email="b@globex.test", empresa=otra)
+        _lectura_pedidos(intruso)  # con el código (#1740), el alcance sigue dando 404
         self.assertEqual(self._get(self._pedido(), intruso).status_code, 404)
 
     def test_queries_constantes_sin_importar_ordenes(self):
@@ -6345,10 +6502,12 @@ class PedidoDocumentosTests(TestCase):
         self.assertIsNone(data["cobros"])
 
     def _con_grants(self, username, *claves):
+        """Usuario con ``claves`` y el código de una pantalla que abre ``/orders/[id]``
+        (``R-WMS-PEDIDOS``): sin uno, ``documentos/`` responde 403 (#1740)."""
         user = Usuario.objects.create(
             username=username, email=username, empresa=self.empresa, sucursal_default=self.sucursal,
         )
-        for clave in claves:
+        for clave in dict.fromkeys(("R-WMS-PEDIDOS", *claves)):
             UsuarioPermiso.objects.create(
                 usuario=user, permiso=_permiso(clave), tipo=UsuarioPermiso.TIPO_GRANT, empresa=self.empresa,
             )
@@ -6928,10 +7087,19 @@ class PedidoDocumentosTests(TestCase):
     def test_cotizaciones_y_op_con_el_permiso_de_su_modulo(self):
         """#1311: sin el código de su módulo, null (como salidas de maquila);
         cotizaciones, además, solo las del vendedor para quien no es admin."""
+        from nucleo.permisos import PermisosEfectivos
+        from ventas.services.trazabilidad_service import documentos_pedido
+
         pedido = self._pedido()
         propios = self._documentos_de_produccion_y_compras(pedido)
-        data = self._data(pedido, self.usuario)
+        # Sin ningún código, null; el endpoint ya responde 403 antes de llegar aquí (#1740).
+        data = documentos_pedido(pedido, user=self.usuario, permisos=PermisosEfectivos(todo=False, claves=frozenset()))
         self.assertIsNone(data["cotizaciones"])
+        self.assertIsNone(data["ordenes_produccion"])
+        # Quien abre ``/orders/[id]`` (aquí con ``R-WMS-PEDIDOS``) ve las cotizaciones del
+        # pedido de las que es vendedor (la de este) y, sin ``R-PRODUCCION-OP``, no las OP.
+        data = self._data(pedido, self.usuario)
+        self.assertEqual([c["id"] for c in data["cotizaciones"]], propios["cotizaciones"])
         self.assertIsNone(data["ordenes_produccion"])
         self.assertEqual([o["id"] for o in data["ordenes_compra"]], propios["ordenes_compra"])
 
@@ -9514,6 +9682,7 @@ class ImporteIvaTests(TestCase):
     @classmethod
     def setUpTestData(cls):
         PedidoMesaControlUpdateTests.setUpTestData.__func__(cls)
+        _lectura_pedidos(cls.usuario_sin_permiso)  # el vendedor, con el código de su pantalla (#1740)
 
     def test_desglose(self):
         from ventas.api.serializers import importes_iva
@@ -10582,6 +10751,8 @@ class ImportesPedidoFixture:
             (cls.sin_permiso, False), (cls.ventas, True), (cls.compras, True),
             (cls.contabilidad, True), (cls.superusuario, True),
         )
+        # Las lecturas de pedidos piden un código R-* (#1740); aquí se prueban importes.
+        _lectura_pedidos(cls.sin_permiso, cls.ventas, cls.compras, cls.contabilidad)
         # Cada perfil es vendedor de un pedido propio, para que ``kpis/`` (que sólo
         # cuenta "mis pedidos") tenga algo que mostrar.
         cls.pedidos = {
@@ -10599,11 +10770,16 @@ class ImportesPedidoFixture:
         return api
 
     def _consultas_de_roles(self, peticion):
-        """Cuántas veces ``peticion()`` lee los roles del usuario (``usuarios_roles``)."""
+        """``(departamento, permisos)``: cuántas consultas de ``peticion()`` leen las claves
+        de departamento del usuario (``usuarios_roles``) y cuántas sus permisos efectivos
+        (``LecturaPorCodigo``, #1740: roles y overrides en un solo ``UNION`` con
+        ``usuarios_permisos``)."""
         with CaptureQueriesContext(connection) as consultas:
             resp = peticion()
         self.assertLess(resp.status_code, 300, getattr(resp, "content", resp))
-        return sum('"usuarios_roles"' in q["sql"] for q in consultas.captured_queries)
+        de_roles = [q["sql"] for q in consultas.captured_queries if '"usuarios_roles"' in q["sql"]]
+        permisos = sum('"usuarios_permisos"' in sql for sql in de_roles)
+        return len(de_roles) - permisos, permisos
 
 
 class ImportesPedidoPorPerfilTests(ImportesPedidoFixture, TestCase):
@@ -10627,7 +10803,7 @@ class ImportesPedidoPorPerfilTests(ImportesPedidoFixture, TestCase):
         (``force_authenticate`` lo reutiliza), cada petición consulta sus roles una vez."""
         api = self._api(self.compras)
         url = f"{PEDIDOS_URL}{self.pedidos[self.compras.pk].pk}/"
-        self.assertEqual([self._consultas_de_roles(lambda: api.get(url)) for _ in range(2)], [1, 1])
+        self.assertEqual([self._consultas_de_roles(lambda: api.get(url)) for _ in range(2)], [(1, 1), (1, 1)])
 
     def test_rol_quitado_entre_peticiones_se_ve_en_la_siguiente(self):
         """Sin señales ni contadores: un rol quitado (incluso con un ``.delete()`` de
@@ -10665,18 +10841,20 @@ class ImportesPedidoPorPerfilTests(ImportesPedidoFixture, TestCase):
 
     def test_claves_del_usuario_se_consultan_una_vez_por_peticion(self):
         """El alcance, la regla de lectura, la de escritura y los documentos del
-        detalle comparten las claves de departamento: una sola consulta de roles."""
+        detalle comparten las claves de departamento: una sola consulta de roles. Las
+        lecturas resuelven además el código de pantalla (#1740) en otra, fija; la
+        escritura no lo pide."""
         pedido = self.pedidos[self.compras.pk]
         api = self._api(self.compras)
         url = f"{PEDIDOS_URL}{pedido.pk}/"
-        for nombre, peticion in (
-            ("listado", lambda: api.get(f"{PEDIDOS_URL}?q=EC784")),
-            ("kpis", lambda: api.get(f"{PEDIDOS_URL}kpis/")),
-            ("detalle", lambda: api.get(url)),
-            ("patch", lambda: api.patch(url, {"oc": "OC-EC784"}, format="json")),
+        for nombre, peticion, permisos in (
+            ("listado", lambda: api.get(f"{PEDIDOS_URL}?q=EC784"), 1),
+            ("kpis", lambda: api.get(f"{PEDIDOS_URL}kpis/"), 1),
+            ("detalle", lambda: api.get(url), 1),
+            ("patch", lambda: api.patch(url, {"oc": "OC-EC784"}, format="json"), 0),
         ):
             with self.subTest(peticion=nombre):
-                self.assertEqual(self._consultas_de_roles(peticion), 1)
+                self.assertEqual(self._consultas_de_roles(peticion), (1, permisos))
 
     def test_filtro_del_detalle_falla_cerrado(self):
         """Un valor que ``deepcopy`` no puede copiar hacía que el filtro devolviera
@@ -11013,6 +11191,7 @@ class ImportesPedidoPorPerfilTests(ImportesPedidoFixture, TestCase):
 
     def test_kpis_sin_empresa_declara_sin_importes(self):
         sin_empresa = self._usuario("se")
+        _lectura_pedidos(sin_empresa)  # sin empresa (#1038): se prueba el KPI vacío, no el código
         resp = self._api(sin_empresa).get(f"{PEDIDOS_URL}kpis/")
         self.assertEqual(resp.status_code, 200)
         self.assertIs(resp.data["puede_ver_importes"], False)
@@ -11058,6 +11237,9 @@ class _PedidosModoServidorBase:
             username="beto@acme-782.test", email="beto@acme-782.test", empresa=cls.empresa,
             first_name="Beto", last_name="Arce",
         )
+        # El código de la pantalla de cada uno (#1740): WMS y los vendedores.
+        _lectura_pedidos(cls.sin_importes, clave="R-WMS-PEDIDOS")
+        _lectura_pedidos(cls.ana, cls.beto)
         cls.cliente_a = Cliente.objects.create(empresa=cls.empresa, nombre="Alfa", razon_social="Alfa SA")
         cls.cliente_b = Cliente.objects.create(empresa=cls.empresa, nombre="Beta", razon_social="")
         cls.cliente_globex = Cliente.objects.create(empresa=cls.empresa_b, nombre="Secreto", razon_social="Secreto SA")
@@ -11447,6 +11629,7 @@ class PedidoKpisMesaTests(_PedidosModoServidorBase, TestCase):
         data = self._get(self.URL, user=self.admin_b).json()
         self.assertEqual((data["total"], data["confirmados"]), (1, 1))
         sin_empresa = Usuario.objects.create(username="se@782.test", email="se@782.test")
+        _lectura_pedidos(sin_empresa)  # con el código (#1740), el alcance sigue vacío
         data = self._get(self.URL, user=sin_empresa).json()
         self.assertEqual((data["total"], data["por_moneda"], data["puede_ver_importes"]), (0, [], False))
 
@@ -11515,6 +11698,7 @@ class PedidoOpcionesFiltrosTests(_PedidosModoServidorBase, TestCase):
         self.assertEqual([c["value"] for c in data["clasificacion"]], ["C"])
         self.assertNotIn("Secreto SA", str(self._get(self.URL).json()))
         sin_empresa = Usuario.objects.create(username="se2@782.test", email="se2@782.test")
+        _lectura_pedidos(sin_empresa)  # con el código (#1740), el alcance sigue vacío
         data = self._get(self.URL, user=sin_empresa).json()
         self.assertEqual((data["cliente"], data["mes"], data["mes_confirmacion"]), ([], [], []))
 
