@@ -895,18 +895,40 @@ def _instante_param(request, nombre):
     return instante
 
 
-def _error_de_google_calendar(exc):
+def _error_de_google(exc, *, rechazo, reconectar, caida):
     """#1717: el código del ``HTTPError`` de Google decide la respuesta: su 400 es un
-    error de la consulta, 401/403 piden reconectar (como ``_get_integration``) y el
-    resto (5xx, 429…) es un 502."""
+    error de la petición (``rechazo``), 401/403 piden reconectar (``reconectar``, como la
+    integración sin permisos) y el resto (5xx, 429…) es un 502 (``caida``). Lo comparten
+    Calendar y Gmail (#1790)."""
     if exc.code == 400:
-        return Response(
-            {"ok": False, "error": "Google Calendar rechazó los parámetros de la consulta."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
+        return Response({"ok": False, "error": rechazo}, status=status.HTTP_400_BAD_REQUEST)
     if exc.code in (401, 403):
-        return Response(CALENDARIO_RECONECTAR, status=status.HTTP_400_BAD_REQUEST)
-    return Response(CALENDARIO_SIN_RESPUESTA, status=status.HTTP_502_BAD_GATEWAY)
+        return Response(reconectar, status=status.HTTP_400_BAD_REQUEST)
+    return Response(caida, status=status.HTTP_502_BAD_GATEWAY)
+
+
+def _token_de_google(integration, *, reconectar, caida):
+    """``(access_token, None)``, o ``(None, Response)`` si Google no refresca el token.
+    Su 400 es ``invalid_grant`` (refresh token revocado o vencido) y pide reconectar;
+    otro ``HTTPError``, sin red o sin respuesta a tiempo, 502. Antes la excepción salía
+    como un 500 sin manejar (#1717 en Calendar, #1790 en Gmail)."""
+    try:
+        return _google_drive_refresh_token(integration), None
+    except urllib.error.HTTPError as e:
+        if e.code == 400:
+            return None, Response(reconectar, status=status.HTTP_400_BAD_REQUEST)
+        return None, Response(caida, status=status.HTTP_502_BAD_GATEWAY)
+    except (urllib.error.URLError, TimeoutError):  # sin red o sin respuesta a tiempo
+        return None, Response(caida, status=status.HTTP_502_BAD_GATEWAY)
+
+
+def _error_de_google_calendar(exc):
+    return _error_de_google(
+        exc,
+        rechazo="Google Calendar rechazó los parámetros de la consulta.",
+        reconectar=CALENDARIO_RECONECTAR,
+        caida=CALENDARIO_SIN_RESPUESTA,
+    )
 
 
 class GoogleCalendarEventsAPIView(APIView):
@@ -975,16 +997,11 @@ class GoogleCalendarEventsAPIView(APIView):
         )
 
         # Ya con los parámetros validados: uno inválido no refresca el token.
-        try:
-            access_token = _google_drive_refresh_token(integration)
-        except urllib.error.HTTPError as e:
-            # 400 del endpoint de tokens: Google ya no acepta el refresh token
-            # (``invalid_grant``: revocado o vencido). Antes era un 500 sin manejar.
-            if e.code == 400:
-                return Response(CALENDARIO_RECONECTAR, status=status.HTTP_400_BAD_REQUEST)
-            return Response(CALENDARIO_SIN_RESPUESTA, status=status.HTTP_502_BAD_GATEWAY)
-        except (urllib.error.URLError, TimeoutError):  # sin red o sin respuesta a tiempo
-            return Response(CALENDARIO_SIN_RESPUESTA, status=status.HTTP_502_BAD_GATEWAY)
+        access_token, error = _token_de_google(
+            integration, reconectar=CALENDARIO_RECONECTAR, caida=CALENDARIO_SIN_RESPUESTA
+        )
+        if error:
+            return error
 
         try:
             response = _http_json(
@@ -1385,6 +1402,27 @@ def _gmail_integration_or_error(user):
     return integration, None
 
 
+# #1790: Gmail responde los errores de Google como ``calendar/events`` (#1717). Antes
+# cualquier ``HTTPError`` de Gmail era un 502 y un refresh fallido, un 500.
+GMAIL_RECONECTAR = {
+    "ok": False,
+    "error": "Google rechazó el acceso a tu correo. Desconecta y vuelve a conectar tu cuenta de Google.",
+    "reconnect_required": True,
+}
+
+
+def _token_de_gmail(integration, sin_respuesta):
+    return _token_de_google(
+        integration, reconectar=GMAIL_RECONECTAR, caida={"ok": False, "error": sin_respuesta}
+    )
+
+
+def _error_de_gmail(exc, *, rechazo, sin_respuesta):
+    return _error_de_google(
+        exc, rechazo=rechazo, reconectar=GMAIL_RECONECTAR, caida={"ok": False, "error": sin_respuesta}
+    )
+
+
 def _gmail_headers_dict(message_payload: dict) -> dict:
     headers = {}
     for h in (message_payload.get("headers") or []):
@@ -1472,7 +1510,10 @@ class GoogleGmailMessagesAPIView(APIView):
         if error:
             return Response(error, status=status.HTTP_400_BAD_REQUEST)
 
-        access_token = _google_drive_refresh_token(integration)
+        sin_respuesta = "Error al consultar Gmail."
+        access_token, error = _token_de_gmail(integration, sin_respuesta)
+        if error:
+            return error
         max_results_raw = (request.query_params.get("maxResults") or "").strip()
         q = (request.query_params.get("q") or "").strip()
         page_token = (request.query_params.get("pageToken") or "").strip()
@@ -1497,8 +1538,10 @@ class GoogleGmailMessagesAPIView(APIView):
                 url,
                 headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
             )
-        except urllib.error.HTTPError:
-            return Response({"ok": False, "error": "Error al consultar Gmail."}, status=status.HTTP_502_BAD_GATEWAY)
+        except urllib.error.HTTPError as e:
+            return _error_de_gmail(
+                e, rechazo="Gmail rechazó los parámetros de la consulta.", sin_respuesta=sin_respuesta
+            )
         except Exception:
             return Response({"ok": False, "error": "Error inesperado al consultar Gmail."}, status=status.HTTP_502_BAD_GATEWAY)
 
@@ -1527,14 +1570,19 @@ class GoogleGmailMessageDetailAPIView(APIView):
         if error:
             return Response(error, status=status.HTTP_400_BAD_REQUEST)
 
-        access_token = _google_drive_refresh_token(integration)
+        sin_respuesta = "No pude cargar el correo."
+        access_token, error = _token_de_gmail(integration, sin_respuesta)
+        if error:
+            return error
         try:
             msg_detail = _http_json(
                 f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{msg_id}",
                 headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
             )
-        except urllib.error.HTTPError:
-            return Response({"ok": False, "error": "No pude cargar el correo."}, status=status.HTTP_502_BAD_GATEWAY)
+        except urllib.error.HTTPError as e:
+            return _error_de_gmail(
+                e, rechazo="Gmail rechazó el identificador del correo.", sin_respuesta=sin_respuesta
+            )
         except Exception:
             return Response({"ok": False, "error": "Error inesperado al cargar el correo."}, status=status.HTTP_502_BAD_GATEWAY)
 
@@ -1650,8 +1698,6 @@ class GoogleGmailSendAPIView(APIView):
         if error:
             return Response(error, status=status.HTTP_400_BAD_REQUEST)
 
-        access_token = _google_drive_refresh_token(integration)
-
         to_email = (request.data.get("to") or "").strip()
         subject = (request.data.get("subject") or "(Sin asunto)").strip()
         body = request.data.get("body") or ""
@@ -1663,6 +1709,12 @@ class GoogleGmailSendAPIView(APIView):
         attachments, attach_error = _parse_gmail_attachments(request.data.get("attachments"))
         if attach_error:
             return Response(attach_error, status=status.HTTP_400_BAD_REQUEST)
+
+        # Ya validada la petición, como ``calendar/events``: una inválida no refresca el token.
+        sin_respuesta = "Error al enviar el correo."
+        access_token, error = _token_de_gmail(integration, sin_respuesta)
+        if error:
+            return error
 
         try:
             message = EmailMessage()
@@ -1689,8 +1741,11 @@ class GoogleGmailSendAPIView(APIView):
                 headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
                 json_data={"raw": encoded_message},
             )
-        except urllib.error.HTTPError:
-            return Response({"ok": False, "error": "Error al enviar el correo."}, status=status.HTTP_502_BAD_GATEWAY)
+        except urllib.error.HTTPError as e:
+            return _error_de_gmail(
+                e, rechazo="Gmail rechazó el correo. Revisa el destinatario y el contenido.",
+                sin_respuesta=sin_respuesta,
+            )
         except Exception:
             return Response({"ok": False, "error": "Error inesperado al enviar el correo."}, status=status.HTTP_502_BAD_GATEWAY)
 

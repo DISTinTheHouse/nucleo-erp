@@ -134,6 +134,12 @@ Estos endpoints requieren que el usuario ya haya conectado Google con el flujo a
   ```json
   { "to": "cliente@dominio.com", "subject": "Hola", "body": "Mensaje..." }
   ```
+  Valida `to`, `body` y `attachments` antes de refrescar el token: una petición inválida responde su `400` sin llamar a Google.
+- **Errores de Google (#1790)**: los tres endpoints siguen la regla de `calendar/events` (#1717).
+  - Un `400` de Gmail responde `400 {"ok": false, "error": ...}`: Gmail rechazó la petición (p. ej. un `pageToken` o un `id` que no acepta, o un destinatario inválido).
+  - Un `401`/`403` de Gmail, o un refresh token que Google ya no acepta (`invalid_grant`), responde `400` con `"reconnect_required": true`, igual que sin cuenta conectada o sin el permiso de Gmail.
+  - Un `5xx` o `429`, sin red o sin respuesta a tiempo (también al refrescar el token) responde `502` sin `reconnect_required`.
+  - Antes, todo error de Gmail era un `502` y un refresh fallido, un `500`.
 
 ### Calendar (API)
 

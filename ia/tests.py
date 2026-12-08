@@ -534,3 +534,121 @@ class GoogleCalendarEventosErroresTests(TestCase):
                 self.assertEqual(resp.status_code, 502, resp.content)
                 self.assertNotIn("reconnect_required", resp.json())
                 http_json.assert_not_called()
+
+
+class GmailErroresDeGoogleTests(TestCase):
+    """#1790: los tres endpoints de Gmail responden el error de Google como
+    ``calendar/events`` (#1717): refresh con ``invalid_grant`` y 401/403 de Gmail →
+    400 ``reconnect_required``; 400 de Gmail → 400 sin él; caída, 429, sin red o sin
+    respuesta a tiempo (también en el refresh) → 502 sin él. Antes, cualquier
+    ``HTTPError`` de Gmail era 502 y un refresh fallido, 500."""
+
+    LISTA = "/api/v1/ai/google/gmail/messages/"
+    DETALLE = "/api/v1/ai/google/gmail/messages/m1/"
+    ENVIO = "/api/v1/ai/google/gmail/send/"
+    RUTAS = (LISTA, DETALLE, ENVIO)
+    CORREO = {"to": "ana@x.mx", "subject": "Hola", "body": "Texto"}
+
+    def setUp(self):
+        from rest_framework.test import APIClient
+
+        from ia.models import CloudIntegration
+        from usuarios.models import Usuario
+
+        user = Usuario.objects.create(username="gmail-1790", email="gmail-1790@test.local")
+        CloudIntegration.objects.create(
+            user=user, provider=CloudIntegration.PROVIDER_GOOGLE_DRIVE, access_token="tok",
+            account_email="yo@x.mx",
+            metadata={"scope": "https://www.googleapis.com/auth/gmail.modify"},
+        )
+        self.api = APIClient()
+        self.api.force_authenticate(user=user)
+
+    def _llamar(self, ruta, *, google=None, refresh=None, datos=None):
+        """``ruta`` con Google simulado: ``google`` y ``refresh`` son la excepción que
+        lanzan la llamada a Gmail y el refresh del token."""
+        from unittest.mock import MagicMock
+
+        http_json = MagicMock(side_effect=google, return_value={"messages": [], "id": "m1", "payload": {}})
+        refrescar = MagicMock(side_effect=refresh, return_value="tok")
+        with patch("ia.api.views._http_json", http_json), \
+                patch("ia.api.views._google_drive_refresh_token", refrescar):
+            if ruta == self.ENVIO:
+                resp = self.api.post(ruta, datos if datos is not None else self.CORREO, format="json")
+            else:
+                resp = self.api.get(ruta)
+        return resp, http_json, refrescar
+
+    @staticmethod
+    def _http_error(codigo):
+        import urllib.error
+
+        return urllib.error.HTTPError("https://gmail.googleapis.com/", codigo, "error", None, None)
+
+    def test_sin_errores_responden_como_antes(self):
+        esperado = {self.LISTA: 200, self.DETALLE: 200, self.ENVIO: 201}
+        for ruta in self.RUTAS:
+            with self.subTest(ruta=ruta):
+                resp, _, _ = self._llamar(ruta)
+                self.assertEqual(resp.status_code, esperado[ruta], resp.content)
+                self.assertIs(resp.json()["ok"], True)
+
+    def test_401_y_403_de_gmail_piden_reconectar(self):
+        for ruta in self.RUTAS:
+            with self.subTest(ruta=ruta):
+                for codigo in (401, 403):
+                    resp, _, _ = self._llamar(ruta, google=self._http_error(codigo))
+                    self.assertEqual(resp.status_code, 400, (codigo, resp.content))
+                    self.assertIs(resp.json()["reconnect_required"], True)
+                    self.assertIs(resp.json()["ok"], False)
+
+    def test_400_de_gmail_es_error_de_la_peticion(self):
+        for ruta in self.RUTAS:
+            with self.subTest(ruta=ruta):
+                resp, _, _ = self._llamar(ruta, google=self._http_error(400))
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIs(resp.json()["ok"], False)
+                self.assertNotIn("reconnect_required", resp.json())
+
+    def test_caida_de_gmail_o_sin_red_es_502_sin_pedir_reconectar(self):
+        import urllib.error
+
+        for ruta in self.RUTAS:
+            with self.subTest(ruta=ruta):
+                for error in (self._http_error(500), self._http_error(503), self._http_error(429),
+                              urllib.error.URLError("caído")):
+                    resp, _, _ = self._llamar(ruta, google=error)
+                    self.assertEqual(resp.status_code, 502, (error, resp.content))
+                    self.assertNotIn("reconnect_required", resp.json())
+                    self.assertNotIn("reconect", resp.json()["error"].lower())
+
+    def test_refresh_token_revocado_pide_reconectar(self):
+        # ``invalid_grant`` (400) del endpoint de tokens: antes un 500 sin manejar.
+        for ruta in self.RUTAS:
+            with self.subTest(ruta=ruta):
+                resp, http_json, _ = self._llamar(ruta, refresh=self._http_error(400))
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIs(resp.json()["reconnect_required"], True)
+                http_json.assert_not_called()
+
+    def test_refresh_sin_respuesta_es_502(self):
+        import urllib.error
+
+        for ruta in self.RUTAS:
+            with self.subTest(ruta=ruta):
+                for error in (self._http_error(503), urllib.error.URLError("caído"), TimeoutError("lento")):
+                    resp, http_json, _ = self._llamar(ruta, refresh=error)
+                    self.assertEqual(resp.status_code, 502, (error, resp.content))
+                    self.assertNotIn("reconnect_required", resp.json())
+                    http_json.assert_not_called()
+
+    def test_envio_valida_antes_de_refrescar_el_token(self):
+        # Como ``calendar/events``: una petición incompleta no toca el token.
+        for datos in ({"to": "", "body": "x"}, {"to": "ana@x.mx", "body": ""},
+                      {**self.CORREO, "attachments": "no-lista"}):
+            with self.subTest(datos=datos):
+                resp, http_json, refrescar = self._llamar(self.ENVIO, datos=datos, refresh=self._http_error(400))
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertNotIn("reconnect_required", resp.json())
+                refrescar.assert_not_called()
+                http_json.assert_not_called()
