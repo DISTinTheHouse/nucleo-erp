@@ -3231,6 +3231,15 @@ class OrdenamientoDeVistaYListadoEstrictoTests(SimpleTestCase):
         qs, _ = self._ordenar("ordering=folio", ordering_desempate="-pk")
         self.assertEqual([str(t) for t in qs.query.order_by], ["email", "-pk"])
 
+    def test_desempate_de_varios_terminos_sin_repetir_los_pedidos(self):
+        # El desempate son rutas del ORM (el orden por omisión de la vista).
+        qs, _ = self._ordenar("ordering=calculado", ordering_desempate=("-email", "-id"))
+        self.assertEqual(qs.query.order_by[0].expression.name, "orden_calculado")
+        self.assertEqual(list(qs.query.order_by[1:]), ["-email", "-id"])
+        # Una ruta ya pedida no se repite como desempate.
+        qs, _ = self._ordenar("ordering=folio", ordering_desempate=("-email", "-id"))
+        self.assertEqual(list(qs.query.order_by), ["email", "-id"])
+
     def test_rutas_invertidas_ordenan_al_reves(self):
         qs, _ = self._ordenar("ordering=-folio", ordering_invertidas=("email",))
         self.assertEqual([str(t) for t in qs.query.order_by], ["email", "-id"])

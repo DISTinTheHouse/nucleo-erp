@@ -277,7 +277,8 @@ class OrdenamientoDeVista(OrdenamientoPorColumnasEstricto):
     - ``get_ordering_anotaciones(request)``: ``{alias: expresión}``; cada una se
       anota sólo si el orden la pide.
     - ``ordering_desempate``: término fijo al final (``-id``; ``-pk`` donde la PK no
-      se llama ``id``), en lugar del ``id`` en la dirección del primer campo.
+      se llama ``id``), en lugar del ``id`` en la dirección del primer campo; o
+      varios (el orden por omisión de la vista), sin repetir los ya pedidos.
     - ``ordering_invertidas``: rutas que ordenan al revés de su nombre (``dias_en_estatus``
       sale de una fecha: más días = fecha anterior).
 
@@ -302,6 +303,7 @@ class OrdenamientoDeVista(OrdenamientoPorColumnasEstricto):
         if not ordering:
             return ordering
         desempate = getattr(view, "ordering_desempate", "-id")
+        desempates = [desempate] if isinstance(desempate, str) else list(desempate)
         invertidas = getattr(view, "ordering_invertidas", ())
         terminos = []
         for campo in ordering:
@@ -311,7 +313,8 @@ class OrdenamientoDeVista(OrdenamientoPorColumnasEstricto):
             if ruta in invertidas:
                 campo = ruta if campo.startswith("-") else f"-{ruta}"
             terminos.append(campo)
-        return [*terminos, desempate]
+        usadas = {t.lstrip("-") for t in terminos}
+        return [*terminos, *[d for d in desempates if d.lstrip("-") not in usadas]]
 
 
 class ListadoEstrictoMixin:

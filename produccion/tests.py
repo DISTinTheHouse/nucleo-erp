@@ -12063,8 +12063,9 @@ def _orden_esperado(filas, terminos, valor, desempate="id"):
             return (1 if menor else -1) if desc else (-1 if menor else 1)
         return 0
 
-    base = sorted(filas, key=lambda f: f[desempate], reverse=True)
-    return [f[desempate] for f in sorted(base, key=cmp_to_key(cmp))]
+    # ``desempate=None``: los empates conservan el orden de ``filas`` (el por omisión).
+    base = list(filas) if desempate is None else sorted(filas, key=lambda f: f[desempate], reverse=True)
+    return [f["id"] for f in sorted(base, key=cmp_to_key(cmp))]
 
 
 class OrdenamientoYFiltrosOrdenesServicioEC1063Tests(_DetallesOrdenesEC880Base):
@@ -12497,3 +12498,145 @@ class PreOrdenesOrdenamientoEC1063Tests(ModoServidorPantallasProduccionEC1046Tes
 
 
 _sin_pruebas_heredadas(PreOrdenesOrdenamientoEC1063Tests, ModoServidorPantallasProduccionEC1046Tests)
+
+
+class PedidosEspecialesOrdenamientoYClientesEC1063Tests(ModoServidorPantallasProduccionEC1046Tests):
+    """EC-1063: ``?ordering=`` de pedidos especiales por las columnas de la tabla
+    (``siguiente_paso`` y ``pre_orden`` por etapa, ``-atrasado`` combinable, empates
+    en el orden por omisión), listado estricto y el catálogo ``clientes/`` del
+    filtro de cabecera (facetado, mismo alcance y permiso que el listado)."""
+
+    URL = "pedidos-especiales/"
+    NOMBRES = ["folio", "cliente_nombre", "clasificacion", "fecha_compromiso", "piezas_total", "siguiente_paso",
+               "pre_orden", "sku_avance", "fecha_confirmacion", "atrasado"]
+
+    def setUp(self):
+        super().setUp()
+        from produccion.models import PreOrdenProduccion
+        hace = lambda dias: timezone.now() - timedelta(days=dias)  # noqa: E731
+        self.p = {}
+        self.p["sin_sku"] = self._especial(cliente="Zapata", clasificacion="A", confirmado=hace(1), horas=30)
+        self.p["sin_folio"] = self._especial(cliente="Álvarez", clasificacion="C", folio="", confirmado=hace(2))
+        self.p["sin_folio_2"] = self._especial(cliente="Álvarez", clasificacion="C", folio="", confirmado=hace(2))
+        etapas = {"validar": "pendiente_validar", "material": "en_compra", "op": "lista"}
+        for n, (clave, estatus) in enumerate(etapas.items()):
+            pedido = self._especial(cliente=f"Cliente {n}", clasificacion="BCA"[n], confirmado=hace(3 + n),
+                                    folio=f"P-0{90 + n:04d}-2026", horas=10)
+            VarianteProductoProduccion.objects.create(
+                empresa=self.empresa, pedido_detalle=pedido.muestra, talla=self.talla_m, sku=f"MP-63-{clave}")
+            PreOrdenProduccion.objects.create(empresa=self.empresa, sucursal=self.sucursal, pedido=pedido,
+                                              estatus=estatus)
+            self.p[clave] = pedido
+        self.p["produccion"] = self._especial(cliente="", clasificacion="F", confirmado=hace(9), folio="P-00050-2026")
+        VarianteProductoProduccion.objects.create(
+            empresa=self.empresa, pedido_detalle=self.p["produccion"].muestra, talla=self.talla_m, sku="MP-63-prod")
+        abierta = OrdenProduccion.objects.create(empresa=self.empresa, sucursal=self.sucursal, folio_op="OP-63A",
+                                                 estatus_op=3)
+        OrdenProduccionPedido.objects.create(op=abierta, pedido=self.p["produccion"])
+        self.p["atrasado_2"] = self._especial(cliente="Beta", clasificacion="B", confirmado=hace(1), horas=48)
+        # Otra empresa: su cliente nunca aparece en el catálogo.
+        ajeno = Pedido.objects.create(
+            empresa=self.otra, sucursal=self.otra_suc, cliente=Cliente.objects.create(empresa=self.otra, nombre="Ajeno"),
+            moneda=self.moneda, persona_pagos="P", correo_facturas="f@otra.test", telefono_pagos="8100000001",
+            forma_pago="03", metodo_pago="PUE", uso_cfdi="G03", clasificacion="A", fecha_confirmacion=timezone.now(),
+            cliente_nombre="Cliente Ajeno 63")
+        muestra = PedidoDetalle.objects.create(pedido=ajeno, producto_nombre_externo="Muestra ajena")
+        PedidoDetalleTalla.objects.create(pedido_detalle=muestra, talla=self.talla_m, cantidad=1)
+
+    def _valor(self, fila, nombre):
+        if nombre == "folio":
+            return _clave_natural(fila["folio"] or f"Pedido #{fila['id']}")
+        if nombre == "siguiente_paso":
+            paso = self._paso_front(fila)
+            return None if paso is None else ["sku", "validar", "material", "op", "produccion", "terminado"].index(paso)
+        if nombre == "pre_orden":
+            from produccion.models import PreOrdenProduccion
+            pre = fila["pre_orden"]
+            return PreOrdenProduccion.Estatus.values.index(pre["estatus"]) if pre else None
+        if nombre == "sku_avance":
+            return fila["tallas_con_sku"] / fila["tallas_total"] if fila["tallas_total"] else None
+        if nombre == "atrasado":
+            return bool(fila["activo"] and fila["atrasado"])
+        return _clave_collation(fila[nombre])
+
+    def test_cada_columna_ordena_como_la_tabla_con_los_empates_en_el_orden_por_omision(self):
+        filas = self._get(self.URL)
+        self.assertGreater(len({self._paso_front(f) for f in filas}), 3)
+        for nombre in self.NOMBRES:
+            for termino in (nombre, f"-{nombre}"):
+                with self.subTest(ordering=termino):
+                    self.assertEqual(self._ids(self.URL, ordering=termino),
+                                     _orden_esperado(filas, [termino], self._valor, desempate=None))
+
+    def test_atrasado_se_combina_y_solo_sigue_igual(self):
+        filas = self._get(self.URL)
+        atrasados = [f["id"] for f in filas if f["activo"] and f["atrasado"]]
+        self.assertEqual(len(atrasados), 2)
+        # Solo: atrasados primero y, en cada grupo, el orden por omisión (contrato de EC-1046).
+        self.assertEqual(self._ids(self.URL, ordering="-atrasado"),
+                         atrasados + [f["id"] for f in filas if f["id"] not in atrasados])
+        for terminos in (["-atrasado", "folio"], ["-atrasado", "-siguiente_paso", "cliente_nombre"],
+                         ["clasificacion", "-atrasado"], ["pre_orden", "-sku_avance"]):
+            with self.subTest(ordering=terminos):
+                self.assertEqual(self._ids(self.URL, ordering=",".join(terminos)),
+                                 _orden_esperado(filas, terminos, self._valor, desempate=None))
+        pagina = self._get(self.URL, ordering="-atrasado,folio", limit=3, offset=1)
+        self.assertEqual([f["id"] for f in pagina["results"]],
+                         _orden_esperado(filas, ["-atrasado", "folio"], self._valor, desempate=None)[1:4])
+
+    def test_nombres_fuera_de_la_lista_blanca_y_parametros_desconocidos_son_400(self):
+        for valor in ("noexiste", "tallas_total", "ordenes_produccion", "trabajo", "atrasado,id"):
+            with self.subTest(ordering=valor):
+                self.assertIn("ordering", self._get(self.URL, esperado=400, ordering=valor))
+        self.assertIn("parametros", self._get(self.URL, esperado=400, cliente="x"))
+        self._get(self.URL, cliente_nombre="Zapata", clasificacion="A", fecha_confirmacion_mes="2026-01",
+                  atrasado="false", completo="false", siguiente_paso="sku", search="P", ordering="-atrasado,folio",
+                  limit=5, offset=0, format="json")
+        resp = self._c().get(f"{self.BASE}{self.URL}{self.p['sin_sku'].pk}/", {"foo": "1"})
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+
+    def test_consultas_constantes_al_ordenar(self):
+        sin_orden = self._una_consulta(self.URL)
+        for nombre in ("folio", "fecha_compromiso", "siguiente_paso", "pre_orden", "sku_avance", "-atrasado,folio"):
+            with self.subTest(ordering=nombre):
+                self.assertEqual(self._una_consulta(self.URL, ordering=nombre), sin_orden)
+
+    # --- clientes/ ---
+
+    def test_catalogo_de_clientes_facetado_con_tope_y_busqueda(self):
+        url = f"{self.URL}clientes/"
+        filas = self._get(self.URL)
+        todos = sorted({f["cliente_nombre"] for f in filas if f["cliente_nombre"]}, key=_clave_collation)
+        cuerpo = self._get(url)
+        self.assertEqual(cuerpo, {"clientes": todos, "truncado": False})
+        self.assertNotIn("Cliente Ajeno 63", cuerpo["clientes"])
+        self.assertNotIn("", cuerpo["clientes"])
+        self.assertEqual(cuerpo["clientes"].count("Álvarez"), 1)
+        # Facetado: los filtros del listado salvo ``cliente_nombre``.
+        for params in ({"clasificacion": "C"}, {"atrasado": "true"}, {"siguiente_paso": "validar,material"},
+                       {"completo": "false"}):
+            with self.subTest(**params):
+                esperado = sorted({f["cliente_nombre"] for f in self._get(self.URL, **params) if f["cliente_nombre"]},
+                                  key=_clave_collation)
+                self.assertEqual(self._get(url, **params)["clientes"], esperado)
+        self.assertIn("parametros", self._get(url, esperado=400, cliente_nombre="Zapata"))
+        self.assertIn("parametros", self._get(url, esperado=400, ordering="cliente_nombre"))
+        # ``search`` busca en el nombre del cliente, no en folios.
+        self.assertEqual(self._get(url, search="ALVA")["clientes"], [])
+        self.assertEqual(self._get(url, search="álva")["clientes"], ["Álvarez"])
+        self.assertEqual(self._get(url, search="cliente")["clientes"],
+                         [c for c in todos if "cliente" in c.lower()])
+        dos = self._get(url, limit=2)
+        self.assertEqual(dos, {"clientes": todos[:2], "truncado": True})
+        self.assertEqual(len(self._get(url, limit=500)["clientes"]), len(todos))
+        for valor in ("0", "-1", "x"):
+            self.assertIn("limit", self._get(url, esperado=400, limit=valor))
+
+    def test_catalogo_con_el_permiso_y_alcance_del_listado(self):
+        url = f"{self.URL}clientes/"
+        self._get(url, user=self.sin_codigos, esperado=403)
+        self.assertEqual(self._get(url, user=self.lector), self._get(url))
+        self.assertEqual(self._una_consulta(url), 1)
+
+
+_sin_pruebas_heredadas(PedidosEspecialesOrdenamientoYClientesEC1063Tests, ModoServidorPantallasProduccionEC1046Tests)

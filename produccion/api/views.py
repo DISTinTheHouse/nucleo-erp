@@ -10,7 +10,7 @@ from django_filters.rest_framework import DjangoFilterBackend
 from django.db import IntegrityError, transaction
 from collections import defaultdict
 from django.utils import timezone
-from rest_framework import status, viewsets, mixins
+from rest_framework import serializers, status, viewsets, mixins
 from rest_framework.decorators import action
 from rest_framework.viewsets import GenericViewSet
 from rest_framework.response import Response
@@ -39,6 +39,7 @@ from nucleo.listados import (
     estatus_param,
     nombre_para_mostrar_sql,
     nombre_para_mostrar_usuario,
+    recortar,
 )
 from nucleo.permisos import (
     CODIGOS_PRODUCCION_ALTA_OP,
@@ -87,6 +88,7 @@ from produccion.models import (
 )
 
 from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import inline_serializer
 from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema, extend_schema_view
 
 from produccion.api.serializers import (
@@ -3547,7 +3549,17 @@ _Q_PEDIDO_ESPECIAL_COMPLETO = Q(tallas_total__gt=0, tallas_con_sku__gte=F("talla
 PASOS_PEDIDO_ESPECIAL = ("sku", "validar", "material", "op", "produccion", "terminado")
 
 
-def _siguiente_paso_pedido_especial():
+def _estatus_pre_orden_vigente():
+    """Estatus de la pre-orden vigente del pedido (``OuterRef("pk")``): la más
+    reciente no cancelada, la misma que ``_pre_orden_json`` muestra en la fila."""
+    E = PreOrdenProduccion.Estatus
+    return Subquery(
+        PreOrdenProduccion.objects.filter(pedido_id=OuterRef("pk")).exclude(estatus=E.CANCELADA)
+        .order_by("-id").values("estatus")[:1]
+    )
+
+
+def _siguiente_paso_pedido_especial(valores=None):
     """``getSiguientePaso`` del frontend como expresión (EC-1046), sobre
     ``tallas_total``/``tallas_con_sku`` (``_contadores_tallas_especiales``):
 
@@ -3557,28 +3569,54 @@ def _siguiente_paso_pedido_especial():
        ``pendiente_validar`` → ``validar``; ``faltan_materiales``/``en_compra``
        → ``material``; cualquier otro o sin pre-orden → ``op``;
     3. todas sus OP activas Completadas o Canceladas → ``terminado``; si no,
-       ``produccion``."""
+       ``produccion``.
+
+    ``valores`` (EC-1063) cambia lo que devuelve cada paso: ``{paso: n}`` da su
+    etapa para ordenar (``_RANGO_SIGUIENTE_PASO``) con la misma regla."""
     from django.db.models import Case, CharField, When
+    from django.db.models.lookups import Exact, In
     E = PreOrdenProduccion.Estatus
-    estatus_pre = Subquery(
-        PreOrdenProduccion.objects.filter(pedido_id=OuterRef("pk")).exclude(estatus=E.CANCELADA)
-        .order_by("-id").values("estatus")[:1]
-    )
+    valores = valores or {paso: paso for paso in PASOS_PEDIDO_ESPECIAL}
+    salida = IntegerField() if isinstance(valores["sku"], int) else CharField()
+    estatus_pre = _estatus_pre_orden_vigente()
     ops = OrdenProduccionPedido.objects.filter(pedido_id=OuterRef("pk"), op__activo=True)
     cerrados = [OrdenProduccion.EstatusOrdenProduccion.COMPLETADO, OrdenProduccion.EstatusOrdenProduccion.CANCELADO]
+
+    def paso(clave):
+        return Value(valores[clave])
+
     return Case(
-        When(Q(tallas_total__gt=0) & Q(tallas_con_sku__lt=F("tallas_total")), then=Value("sku")),
+        When(Q(tallas_total__gt=0) & Q(tallas_con_sku__lt=F("tallas_total")), then=paso("sku")),
         When(~Exists(ops), then=Case(
-            When(Q(paso_estatus_pre=E.PENDIENTE_VALIDAR), then=Value("validar")),
-            When(Q(paso_estatus_pre__in=[E.FALTAN_MATERIALES, E.EN_COMPRA]), then=Value("material")),
-            default=Value("op"), output_field=CharField(),
+            When(Exact(estatus_pre, E.PENDIENTE_VALIDAR), then=paso("validar")),
+            When(In(estatus_pre, [E.FALTAN_MATERIALES, E.EN_COMPRA]), then=paso("material")),
+            default=paso("op"), output_field=salida,
         )),
-        When(~Exists(ops.exclude(op__estatus_op__in=cerrados)), then=Value("terminado")),
-        default=Value("produccion"), output_field=CharField(),
-    ), estatus_pre
+        When(~Exists(ops.exclude(op__estatus_op__in=cerrados)), then=paso("terminado")),
+        default=paso("produccion"), output_field=salida,
+    )
 
 
-def _filtrar_pedidos_especiales(request, qs, ahora, con_completo=True):
+#: Etapa de cada "Siguiente paso" para ordenar (EC-1063): el orden del proceso.
+_RANGO_SIGUIENTE_PASO = {paso: n for n, paso in enumerate(PASOS_PEDIDO_ESPECIAL)}
+
+
+def _rango_pre_orden_vigente():
+    """Etapa de la pre-orden vigente del pedido para ordenar la columna "Pre-orden"
+    (EC-1063): el orden de ``PreOrdenProduccion.Estatus`` (por aceptar → validar →
+    faltan materiales → en compra → lista → convertida…), no su etiqueta. Sin
+    pre-orden, ``NULL`` (al final)."""
+    from django.db.models import Case, When
+    from django.db.models.lookups import Exact
+    estatus_pre = _estatus_pre_orden_vigente()
+    return Case(
+        *[When(Exact(estatus_pre, valor), then=Value(n))
+          for n, valor in enumerate(PreOrdenProduccion.Estatus.values)],
+        default=Value(None), output_field=IntegerField(),
+    )
+
+
+def _filtrar_pedidos_especiales(request, qs, ahora, con_completo=True, omitir=()):
     """Filtros opcionales del listado de pedidos especiales y de su ``resumen/``
     (EC-1046), los de la tabla del frontend. Inválido → 400 ``{param: [mensaje]}``.
 
@@ -3597,7 +3635,9 @@ def _filtrar_pedidos_especiales(request, qs, ahora, con_completo=True):
     from django.db.models.functions import Cast, Concat, NullIf
     from produccion.models import OrdenesBordado, OrdenesCorteManga, OrdenesReflejante
     params = request.query_params
-    clientes = [c for c in params.getlist("cliente_nombre") if c != ""]
+    # ``omitir`` (EC-1063): el catálogo ``clientes/`` aplica los filtros del listado
+    # salvo ``cliente_nombre`` (es lo que lista) y su propio ``search``.
+    clientes = [] if "cliente_nombre" in omitir else [c for c in params.getlist("cliente_nombre") if c != ""]
     if any("\x00" in c for c in clientes):
         raise error_de_parametro("cliente_nombre", "No se permiten caracteres nulos.")
     if clientes:
@@ -3635,9 +3675,8 @@ def _filtrar_pedidos_especiales(request, qs, ahora, con_completo=True):
         if not lista or any(p not in PASOS_PEDIDO_ESPECIAL for p in lista):
             raise error_de_parametro(
                 "siguiente_paso", f"Paso inexistente. Opciones: {', '.join(PASOS_PEDIDO_ESPECIAL)}.")
-        paso, estatus_pre = _siguiente_paso_pedido_especial()
-        qs = qs.alias(paso_estatus_pre=estatus_pre).alias(siguiente_paso_calc=paso).filter(siguiente_paso_calc__in=lista)
-    texto = q_param(request, "search")
+        qs = qs.alias(siguiente_paso_calc=_siguiente_paso_pedido_especial()).filter(siguiente_paso_calc__in=lista)
+    texto = None if "search" in omitir else q_param(request, "search")
     if texto:
         def folio_de(modelo, campo):
             return Exists(modelo.objects.filter(pedido_id=OuterRef("pk"), activo=True, **{f"{campo}__icontains": texto}))
@@ -3675,8 +3714,14 @@ _PARAMS_PEDIDOS_ESPECIALES = [
             "EC-1046: `true`: todas sus tallas con cantidad tienen SKU de producción (pestaña \"Completos\"); "
             "`false`: \"En proceso\". Otro valor → 400.")),
         OpenApiParameter("ordering", OpenApiTypes.STR, description=(
-            "Además de los campos de siempre, `-atrasado` (EC-1046): primero los atrasados y, en cada grupo, "
-            "el orden por omisión (`-fecha_confirmacion`, `-id`).")),
+            "EC-1063: columnas separadas por coma, `-` para descendente: `folio` (sin folio, `Pedido #id` "
+            "con el id en orden numérico), `cliente_nombre`, `clasificacion`, `fecha_compromiso`, "
+            "`piezas_total`, `siguiente_paso` (por etapa: sku, validar, material, op, producción, "
+            "terminado), `pre_orden` (por etapa de su estatus), `sku_avance` (`tallas_con_sku / "
+            "tallas_total`), `fecha_confirmacion` y `atrasado` (EC-1046; ahora se combina: "
+            "`-atrasado,folio`). Nulos al final; cada empate en el orden por omisión "
+            "(`-fecha_confirmacion`, `-id`). Otro nombre → 400. Un parámetro que el listado no soporta "
+            "también → 400 (`parametros`).")),
     ]),
     resumen=extend_schema(
         parameters=_PARAMS_PEDIDOS_ESPECIALES,
@@ -3688,7 +3733,8 @@ _PARAMS_PEDIDOS_ESPECIALES = [
         ),
     ),
 )
-class PedidoEspecialViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet):
+class PedidoEspecialViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mixins.ListModelMixin,
+                            mixins.RetrieveModelMixin, GenericViewSet):
     """Pedidos con produccion especial (muestras sin SKU de catalogo).
 
     Especial = al menos una linea con ``producto_nombre_externo`` (ver
@@ -3703,8 +3749,60 @@ class PedidoEspecialViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mixins
     """
 
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
-    codigos_lectura = _lectura(CODIGOS_PRODUCCION_ALTA_OP, "resumen")  # EC-1046
-    ORDEN_ATRASADOS = "-atrasado"
+    codigos_lectura = _lectura(CODIGOS_PRODUCCION_ALTA_OP, "resumen", "clientes")  # EC-1046, EC-1063
+    # EC-1063: listado estricto y ``?ordering=`` por las columnas de la tabla.
+    filter_backends = [DjangoFilterBackend, BusquedaSoloListadoFilter, OrdenamientoDeVista]
+    parametros_listado = frozenset({
+        "cliente_nombre", "clasificacion", "fecha_confirmacion_mes", "atrasado", "completo", "siguiente_paso",
+        "search", "ordering", "limit", "offset",
+    })
+    #: Filtros del listado que acota ``clientes/`` (sin ``cliente_nombre``: es lo que lista).
+    PARAMETROS_CLIENTES = frozenset({
+        "clasificacion", "fecha_confirmacion_mes", "atrasado", "completo", "siguiente_paso", "search", "limit",
+    })
+    TOPE_CLIENTES = 50
+    ordering_fields = [
+        "folio", "cliente_nombre", "clasificacion", "fecha_compromiso", "piezas_total", "siguiente_paso",
+        "pre_orden", "sku_avance", "fecha_confirmacion", "atrasado",
+    ]
+    ordering_rutas = {
+        "folio": "orden_folio",
+        "fecha_compromiso": "orden_compromiso",
+        "siguiente_paso": "orden_siguiente_paso",
+        "pre_orden": "orden_pre_orden",
+        "sku_avance": "orden_sku_avance",
+        "atrasado": "orden_atrasado",
+    }
+    # Dentro de cada empate, el orden por omisión: así ``?ordering=-atrasado`` sigue
+    # dando "atrasados primero y, en cada grupo, ``-fecha_confirmacion, -id``" (EC-1046),
+    # y es el orden en que la tabla deja los empates (su sort es estable).
+    ordering_desempate = ("-fecha_confirmacion", "-id")
+
+    def get_ordering_anotaciones(self, request):
+        from django.db.models import BooleanField, Case, CharField, FloatField, When
+        from django.db.models.functions import Cast, Concat, LPad, NullIf
+        from ventas.services.clasificacion_service import rango_fecha_entrega_sql
+        return {
+            # ``folio || "Pedido #id"``, con el id en orden numérico.
+            "orden_folio": Coalesce(
+                NullIf("folio", Value("")),
+                Concat(Value("Pedido #"), LPad(Cast("pk", CharField()), 12, Value("0"))),
+                output_field=CharField(),
+            ),
+            # ``fecha_compromiso`` de la fila: ``rango_fecha_entrega(pedido)[1]``.
+            "orden_compromiso": rango_fecha_entrega_sql("")[1],
+            "orden_siguiente_paso": _siguiente_paso_pedido_especial(_RANGO_SIGUIENTE_PASO),
+            "orden_pre_orden": _rango_pre_orden_vigente(),
+            # ``tallas_con_sku / tallas_total``; sin tallas, sin valor (al final).
+            "orden_sku_avance": Case(
+                When(tallas_total__gt=0, then=Cast("tallas_con_sku", FloatField()) / Cast("tallas_total", FloatField())),
+                default=Value(None), output_field=FloatField(),
+            ),
+            "orden_atrasado": Case(
+                When(_q_pedido_especial_atrasado(timezone.now()), then=Value(True)),
+                default=Value(False), output_field=BooleanField(),
+            ),
+        }
 
     def get_serializer_class(self):
         return PedidoEspecialDetailSerializer if self.action == "retrieve" else PedidoEspecialListSerializer
@@ -3750,23 +3848,51 @@ class PedidoEspecialViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mixins
             .only("id", "folio", "cliente_nombre", "clasificacion", "fecha_confirmacion", "fecha_clasificacion", "activo", "estatus", "created_at", "empresa", "cotizacion")
             # Contadores y resumen sólo los lee el listado: el detalle y el alta
             # de variantes no pagan sus subconsultas (EC-1025).
-            .annotate(**(_contadores_tallas_especiales() if self.action in ("list", "resumen") else {}))
+            .annotate(**(_contadores_tallas_especiales() if self.action in ("list", "resumen", "clientes") else {}))
             .annotate(**(_resumen_pedido_especial() if self.action == "list" else {}))
             .order_by("-fecha_confirmacion", "-id")
         )
-        if self.action in ("list", "resumen"):
-            # EC-1046: filtros opcionales y ``?ordering=-atrasado``; sin ellos, lo de siempre.
-            ahora = timezone.now()
-            qs = _filtrar_pedidos_especiales(self.request, qs, ahora, con_completo=self.action == "list")
-            if self.action == "list" and self.request.query_params.get("ordering") == self.ORDEN_ATRASADOS:
-                # ``-atrasado`` no es campo del serializer: ``OrdenamientoEstableFilter``
-                # lo descarta y conserva este orden.
-                from django.db.models import BooleanField, Case, When
-                qs = qs.alias(atrasado_orden=Case(
-                    When(_q_pedido_especial_atrasado(ahora), then=Value(True)),
-                    default=Value(False), output_field=BooleanField(),
-                )).order_by("-atrasado_orden", "-fecha_confirmacion", "-id")
+        if self.action in ("list", "resumen", "clientes"):
+            # EC-1046: filtros opcionales; sin ellos, lo de siempre. El orden
+            # (``-atrasado`` incluido, EC-1063) lo aplica ``OrdenamientoDeVista``.
+            qs = _filtrar_pedidos_especiales(
+                self.request, qs, timezone.now(), con_completo=self.action != "resumen",
+                omitir=("cliente_nombre", "search") if self.action == "clientes" else (),
+            )
         return qs
+
+    @extend_schema(
+        parameters=[
+            OpenApiParameter("search", OpenApiTypes.STR, description=(
+                "Contiene, sin distinguir mayúsculas, en el nombre del cliente. (No es el `search` del "
+                "listado.)")),
+            OpenApiParameter("limit", OpenApiTypes.INT, description="Tope de clientes, 1 a 50 (por omisión 50)."),
+            *[p for p in _PARAMS_PEDIDOS_ESPECIALES if p.name not in ("cliente_nombre", "search")],
+            OpenApiParameter("completo", OpenApiTypes.BOOL, description="Igual que en el listado."),
+        ],
+        responses={200: inline_serializer("PedidosEspecialesClientes", {
+            "clientes": serializers.ListField(child=serializers.CharField()),
+            "truncado": serializers.BooleanField(),
+        })},
+        description=(
+            "EC-1063: opciones del filtro de cabecera \"Cliente\": los `cliente_nombre` distintos y no vacíos, "
+            "tal cual (el filtro del listado es por igualdad exacta), en orden alfabético, de los pedidos "
+            "especiales que ve el listado con sus mismos filtros salvo `cliente_nombre` (como `resumen/` "
+            "omite el estatus). `truncado`: había más de `limit`. Parámetro no soportado → 400."
+        ),
+    )
+    @action(detail=False, methods=["get"], url_path="clientes")
+    def clientes(self, request):
+        validar_parametros(request, self.PARAMETROS_CLIENTES)
+        tope = entero_param(request, "limit", positivo=True)
+        tope = min(tope or self.TOPE_CLIENTES, self.TOPE_CLIENTES)
+        nombres = self.get_queryset().exclude(cliente_nombre__isnull=True).exclude(cliente_nombre="")
+        texto = q_param(request, "search")
+        if texto:
+            nombres = nombres.filter(cliente_nombre__icontains=texto)
+        valores = nombres.order_by("cliente_nombre").values_list("cliente_nombre", flat=True).distinct()
+        filas, truncado = recortar(valores, tope)
+        return Response({"clientes": filas, "truncado": truncado})
 
     def retrieve(self, request, *args, **kwargs):
         pedido = self.get_object()
