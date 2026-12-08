@@ -4397,6 +4397,9 @@ class PedidoViewSet(viewsets.ModelViewSet):
         return {
             "pedido_id": pedido.pk,
             "folio": pedido.folio,
+            # La sucursal cuyo ALM-00 da ``stock_disponible`` (#1805): el front abre
+            # Stock digital con ``?sucursal=`` sin pedir el detalle. Sin consulta extra.
+            "sucursal": pedido.sucursal_id,
             "almacen_surtido": self.ALMACEN_SURTIDO,
             "total_piezas": sum(r["cantidad"] for r in renglones),
             # Mismo criterio que ``destinos_aplicables``, sin volver a consultar.

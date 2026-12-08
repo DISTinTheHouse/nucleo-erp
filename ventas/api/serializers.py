@@ -820,6 +820,8 @@ class PedidoListSerializer(serializers.ModelSerializer):
             "activo",
             "cliente",
             "moneda",
+            # Id de la sucursal del pedido (#1805): columna de la fila, sin consulta extra.
+            "sucursal",
             "piezas",
             "piezas_programables",
             "piezas_muestra",
