@@ -12999,3 +12999,387 @@ class StockDigitalTests(TestCase):
         self._recepcion_oc(3, estatus=Recepcion.EstatusRecepcion.EN_CALIDAD)
         self._recepcion_oc(1, folio="RC-SD-OC2", estatus=Recepcion.EstatusRecepcion.BORRADOR)
         self.assertEqual([consultas(url) for url in urls], antes)
+
+
+PARCIALIDADES_URL = "/api/v1/ventas/pedidos/parcialidades/"
+
+
+def _aplanar_como_el_front(pedidos):
+    """``flattenScheduledParcialidades`` del front: una fila por elemento-objeto de
+    ``programacion_conf.programaciones``, ``indice`` entre los válidos."""
+    filas = []
+    for pedido in pedidos:
+        programaciones = (pedido.get("programacion_conf") or {}).get("programaciones")
+        validas = [p for p in programaciones if isinstance(p, dict)] if isinstance(programaciones, list) else []
+        for indice, p in enumerate(validas):
+            filas.append({
+                "id": f"{pedido['id']}-{indice}", "pedido_id": pedido["id"], "indice": indice,
+                "total_parcialidades": len(validas), "destino": p.get("destino"), "cantidad": p.get("cantidad"),
+                "comentarios": p.get("comentarios") if isinstance(p.get("comentarios"), str) else "",
+                "folio": pedido["folio"], "oc": pedido["oc"], "estatus": pedido["estatus"],
+                "estatus_display": pedido["estatus_display"], "cliente_id": pedido["cliente"],
+                "cliente_razon_social": pedido["cliente_razon_social"], "clasificacion": pedido["clasificacion"],
+                "clasificacion_display": pedido["clasificacion_display"],
+                "fecha_entrega_min": pedido["fecha_entrega_min"], "fecha_entrega_max": pedido["fecha_entrega_max"],
+                "created_at": pedido["created_at"], "fecha_confirmacion": pedido["fecha_confirmacion"],
+                "moneda": pedido["moneda"], **({"subtotal": pedido["subtotal"]} if "subtotal" in pedido else {}),
+            })
+    return filas
+
+
+class PedidoParcialidadesTests(TestCase):
+    """``GET /ventas/pedidos/parcialidades/`` (EC-1048): pedidos programados (estatus 3
+    y 4) por parcialidad, paginados, filtrados y ordenados en SQL sobre la vista
+    ``pedido_parcialidades``."""
+
+    @classmethod
+    def _usuario(cls, nombre, empresa, clave_departamento=None, codigos=(), **extra):
+        usuario = Usuario.objects.create(
+            username=f"{nombre}-ec1048", email=f"{nombre}@ec1048.test", empresa=empresa, **extra,
+        )
+        if clave_departamento:
+            rol = Rol.objects.create(
+                empresa=empresa, codigo=f"EC1048-{nombre}", nombre=nombre,
+                estatus=Rol.Estatus.ACTIVO, clave_departamento=clave_departamento,
+            )
+            _con_claves(rol, codigos)
+            UsuarioRol.objects.create(usuario=usuario, rol=rol, empresa=empresa)
+        return usuario
+
+    @classmethod
+    def _pedido(cls, folio, programaciones, *, empresa=None, cliente=None, estatus=Pedido.ESTATUS_AUTORIZADA,
+                clasificacion=None, subtotal="0.00", creado=None, oc=None, **extra):
+        empresa = empresa or cls.empresa
+        cliente = cliente or cls.alfa
+        pedido = Pedido.objects.create(
+            empresa=empresa, sucursal=cls.sucursales[empresa.pk], cliente=cliente, moneda=cls.moneda,
+            folio=folio, oc=oc, estatus=estatus, clasificacion=clasificacion,
+            subtotal=Decimal(subtotal), gran_total=Decimal(subtotal),
+            cliente_razon_social=cliente.razon_social, cliente_nombre=cliente.nombre,
+            programacion_conf={"programaciones": programaciones} if programaciones is not None else {},
+            persona_pagos="Pagos", correo_facturas="pagos@ec1048.test", telefono_pagos="8100000000",
+            forma_pago="03", metodo_pago="PUE", uso_cfdi="G03", **extra,
+        )
+        if creado:
+            # ``save()`` sella ``fecha_clasificacion`` con hoy; se fija al día de alta.
+            Pedido.objects.filter(pk=pedido.pk).update(
+                created_at=creado, fecha_clasificacion=timezone.localdate(creado) if clasificacion else None,
+            )
+        return pedido
+
+    @staticmethod
+    def _p(destino, cantidad, comentarios=None, fecha="2026-11-03T19:31:34.671301+00:00", usuario="Ana"):
+        p = {"destino": destino, "cantidad": cantidad, "fecha": fecha, "usuario_id": 1, "usuario_nombre": usuario}
+        if comentarios is not None:
+            p["comentarios"] = comentarios
+        return p
+
+    @classmethod
+    def setUpTestData(cls):
+        tz = timezone.get_current_timezone()
+        cls.moneda = Moneda.objects.create(codigo_iso="XPP", nombre="Moneda EC-1048")
+        cls.empresa = Empresa.objects.create(codigo="ec1048", razon_social="EC1048 SA")
+        cls.otra = Empresa.objects.create(codigo="ec1048-otra", razon_social="Otra EC1048 SA")
+        cls.sucursales = {
+            e.pk: Sucursal.objects.create(empresa=e, codigo=f"S{e.codigo}", nombre=e.codigo)
+            for e in (cls.empresa, cls.otra)
+        }
+        cls.alfa = Cliente.objects.create(empresa=cls.empresa, nombre="Alfa", razon_social="Alfa Textil SA")
+        cls.beta = Cliente.objects.create(empresa=cls.empresa, nombre="Beta", razon_social="Beta Uniformes SA")
+        cls.ajeno = Cliente.objects.create(empresa=cls.otra, nombre="Ajeno", razon_social="Ajeno SA")
+
+        cls.mesa = cls._usuario("mesa", cls.empresa, "MESACONTROL", ("R-MESACONTROL-PEDIDOS",))
+        cls.sin_importes = cls._usuario("wms", cls.empresa, "WMS", ("R-MESACONTROL",))
+        cls.sin_codigo = cls._usuario("nocodigo", cls.empresa, "WMS", ("R-WMS-PEDIDOS",))
+        cls.mesa_otra = cls._usuario("mesa-otra", cls.otra, "MESACONTROL", ("R-MESACONTROL-PEDIDOS",))
+        cls.super_sin_empresa = cls._usuario("super", None, is_superuser=True)
+
+        cls.p1 = cls._pedido(
+            "PED-001", [cls._p("BORDADO", 10, "urgente"), cls._p("EMBARQUE", 5, "")],
+            clasificacion="A", subtotal="1000.00", oc="OC-ALFA-9", creado=datetime(2026, 10, 5, 12, tzinfo=tz),
+        )
+        cls.p2 = cls._pedido(
+            "PED-002", [cls._p("APARTADO", 600, "   ", fecha="2026-12-01T05:00:00+00:00", usuario="Beto")],
+            cliente=cls.beta, estatus=Pedido.ESTATUS_EN_PROCESO, clasificacion="D", subtotal="50000.00",
+            creado=datetime(2026, 11, 10, 12, tzinfo=tz),
+        )
+        # Elementos que no son objeto no cuentan (``getProgramacionesValidas``); una
+        # parcialidad sin ``fecha`` ni ``comentarios`` (datos viejos).
+        cls.p3 = cls._pedido(
+            "PED-003",
+            ["basura", cls._p("CORTE_MANGA", 51), None,
+             {"destino": "REFLEJANTE", "cantidad": 500}, cls._p("EMBARQUE", 1, "Cliente pidió cambio")],
+            subtotal="20000.00", creado=datetime(2026, 11, 20, 12, tzinfo=tz),
+        )
+        # Fuera: estatus 1 y 5, borrado, sin programación, otra empresa.
+        cls._pedido("PED-BOR", [cls._p("BORDADO", 1)], estatus=Pedido.ESTATUS_BORRADOR)
+        cls._pedido("PED-CAN", [cls._p("BORDADO", 1)], estatus=Pedido.ESTATUS_CANCELADO)
+        cls._pedido("PED-INA", [cls._p("BORDADO", 1)], activo=False)
+        cls._pedido("PED-SIN", None)
+        cls.p_otra = cls._pedido("PED-OTRA", [cls._p("BORDADO", 7)], empresa=cls.otra, cliente=cls.ajeno)
+
+    def _get(self, usuario=None, url=PARCIALIDADES_URL, estado=200, **params):
+        api = APIClient()
+        api.force_authenticate(usuario or self.mesa)
+        resp = api.get(url, params)
+        self.assertEqual(resp.status_code, estado, getattr(resp, "data", resp))
+        return resp.json()  # lo que recibe el cliente (fechas en texto)
+
+    def _ids(self, usuario=None, **params):
+        return [f["id"] for f in self._get(usuario, **params)["results"]]
+
+    # --- Filas, alcance y permisos ------------------------------------------------
+
+    def test_mismas_filas_que_el_listado_aplanado(self):
+        listado = self._get(url=PEDIDOS_URL, estatus="3,4", programado="true")
+        esperado = _aplanar_como_el_front(listado)
+        datos = self._get()
+        self.assertEqual(datos["count"], 6)
+        self.assertEqual(datos["total_pedidos"], 3)
+        filas = [{k: f[k] for k in esperado[0]} for f in datos["results"]]
+        # Mismo orden por defecto que el listado: ``-created_at, -id`` y el arreglo.
+        self.assertEqual(filas, esperado)
+        p3 = [f for f in datos["results"] if f["pedido_id"] == self.p3.pk]
+        self.assertEqual([f["destino"] for f in p3], ["CORTE_MANGA", "REFLEJANTE", "EMBARQUE"])
+        sin_fecha = p3[1]
+        self.assertEqual((sin_fecha["comentarios"], sin_fecha["fecha"], sin_fecha["usuario_nombre"]), ("", None, None))
+        # La última programación es del pedido: se repite en todas sus filas.
+        self.assertEqual({f["ultima_programacion_usuario"] for f in p3}, {"Ana"})
+
+    def test_ultima_programacion_es_la_fecha_mas_reciente_del_pedido(self):
+        pedido = self._pedido("PED-ULT", [
+            self._p("BORDADO", 1, fecha="2026-11-01T10:00:00+00:00", usuario="Viejo"),
+            self._p("EMBARQUE", 1, fecha="2026-11-05T10:00:00+00:00", usuario="Nuevo"),
+            self._p("APARTADO", 1, fecha="2026-11-05T10:00:00+00:00", usuario="Empate"),
+            self._p("APARTADO", 1, fecha="no-es-fecha", usuario="Roto"),
+        ])
+        filas = [f for f in self._get(limit=500)["results"] if f["pedido_id"] == pedido.pk]
+        self.assertEqual(len(filas), 4)
+        for fila in filas:
+            self.assertEqual(fila["ultima_programacion"][:19], "2026-11-05T04:00:00")  # hora de México
+            self.assertEqual(fila["ultima_programacion_usuario"], "Nuevo")
+        self.assertIsNone(filas[3]["fecha"])
+
+    def test_aislamiento_por_empresa(self):
+        self.assertEqual(self._ids(self.mesa_otra), [f"{self.p_otra.pk}-0"])
+        datos = self._get(self.super_sin_empresa)
+        self.assertEqual((datos["count"], datos["total_pedidos"], datos["results"]), (0, 0, []))
+        self.assertNotIn(f"{self.p_otra.pk}-0", self._ids(limit=500))
+
+    def test_codigo_de_lectura(self):
+        self._get(self.sin_codigo, estado=403)
+        self._get(self.sin_codigo, url=PARCIALIDADES_URL + "opciones/", estado=403)
+        self.assertEqual(self._get(self.sin_importes)["count"], 6)
+        self._get(self.sin_importes, url=PARCIALIDADES_URL + "opciones/")
+
+    def test_no_choca_con_el_detalle_de_pedidos(self):
+        self.assertEqual(self._get(url=f"{PEDIDOS_URL}{self.p1.pk}/")["folio"], "PED-001")
+
+    # --- Paginación --------------------------------------------------------------
+
+    def test_paginacion(self):
+        todos = self._ids()
+        self.assertEqual(len(todos), 6)
+        pagina = self._get(limit=2, offset=2)
+        self.assertEqual([f["id"] for f in pagina["results"]], todos[2:4])
+        self.assertEqual((pagina["count"], pagina["total_pedidos"]), (6, 3))
+        self.assertIn("offset=4", pagina["next"])
+        self.assertIn("limit=500", self._get(limit=1000, offset=1)["previous"])  # tope
+        for params in ({"limit": 0}, {"limit": "x"}, {"offset": -1}):
+            with self.subTest(**params):
+                self._get(estado=400, **params)
+
+    def test_limite_por_defecto(self):
+        pedido = self._pedido("PED-MUCHAS", [self._p("APARTADO", 1) for _ in range(55)])
+        datos = self._get()
+        self.assertEqual((datos["count"], datos["total_pedidos"], len(datos["results"])), (61, 4, 50))
+        self.assertTrue(all(f["pedido_id"] == pedido.pk for f in datos["results"]))  # el más reciente
+        self.assertEqual([f["indice"] for f in datos["results"]], list(range(50)))
+
+    def test_consultas_no_crecen_con_las_filas(self):
+        def consultas():
+            with CaptureQueriesContext(connection) as ctx:
+                self._get(limit=500)
+            return len(ctx)
+
+        antes = consultas()
+        for i in range(5):
+            self._pedido(f"PED-X{i}", [self._p("BORDADO", 2), self._p("EMBARQUE", 3)], clasificacion="B")
+        self.assertEqual(consultas(), antes)
+
+    # --- Filtros -----------------------------------------------------------------
+
+    def test_filtros_del_pedido(self):
+        p1, p2, p3 = self.p1.pk, self.p2.pk, self.p3.pk
+        casos = [
+            ({"cliente": self.beta.pk}, {p2}),
+            ({"clasificacion": "a,d"}, {p1, p2}),
+            ({"clasificacion": "D"}, {p2}),
+            ({"mes": "2026-11"}, {p2, p3}),
+            ({"mes": "2026-10"}, {p1}),
+            ({"mes_entrega": "2026-10"}, {p1}),
+            ({"mes_entrega": "sin_fecha"}, {p3}),
+            # p2: 2026-12-01 05:00 UTC = 30 de noviembre, 23:00, en México.
+            ({"mes_programacion": "2026-11"}, {p1, p2, p3}),
+            ({"mes_programacion": "2026-12"}, set()),
+            ({"subtotal_min": "20000"}, {p2, p3}),
+            ({"subtotal_max": "20000"}, {p1}),
+        ]
+        for params, esperado in casos:
+            with self.subTest(**params):
+                filas = self._get(**params)["results"]
+                self.assertEqual({f["pedido_id"] for f in filas}, esperado)
+        # ``mes_entrega`` del pedido p1 sale de ``fecha_entrega_min``, la misma del listado.
+        self.assertEqual(self._get(mes_entrega="2026-10")["results"][0]["fecha_entrega_min"][:7], "2026-10")
+
+    def test_mes_programacion_sin_fecha(self):
+        pedido = self._pedido("PED-SF", [{"destino": "EMBARQUE", "cantidad": 3}])
+        self.assertEqual(self._ids(mes_programacion="sin_fecha"), [f"{pedido.pk}-0"])
+
+    def test_filtros_de_la_parcialidad(self):
+        p1, p2, p3 = self.p1.pk, self.p2.pk, self.p3.pk
+        casos = [
+            ({"destino": "EMBARQUE"}, [f"{p3}-2", f"{p1}-1"]),
+            ({"destino": "BORDADO,APARTADO"}, [f"{p2}-0", f"{p1}-0"]),
+            ({"parcialidades": "unica"}, [f"{p2}-0"]),
+            ({"parcialidades": "varias"}, [f"{p3}-0", f"{p3}-1", f"{p3}-2", f"{p1}-0", f"{p1}-1"]),
+            ({"comentarios": "con"}, [f"{p3}-2", f"{p1}-0"]),  # "   " no cuenta
+            ({"comentarios": "sin"}, [f"{p3}-0", f"{p3}-1", f"{p2}-0", f"{p1}-1"]),
+            ({"cantidad_min": 51}, [f"{p3}-0", f"{p3}-1", f"{p2}-0"]),
+            ({"cantidad_min": 51, "cantidad_max": 501}, [f"{p3}-0", f"{p3}-1"]),
+            ({"cantidad_max": 51}, [f"{p3}-2", f"{p1}-0", f"{p1}-1"]),
+        ]
+        for params, esperado in casos:
+            with self.subTest(**params):
+                self.assertEqual(self._ids(**params), esperado)
+
+    def test_busqueda(self):
+        p1, p3 = self.p1.pk, self.p3.pk
+        casos = [
+            ({"search": "ped-001"}, [f"{p1}-0", f"{p1}-1"]),
+            ({"search": "oc-alfa"}, [f"{p1}-0", f"{p1}-1"]),
+            ({"search": "uniformes"}, [f"{self.p2.pk}-0"]),
+            ({"search": "urgente"}, [f"{p1}-0"]),
+            ({"search": "manga"}, [f"{p3}-0"]),  # etiqueta "Corte de manga"
+            ({"search": "embarque alfa"}, [f"{p3}-2", f"{p1}-1"]),  # todas las palabras
+            ({"q": "pidió cambio"}, [f"{p3}-2"]),
+            ({"q": "cambio pidió"}, []),  # ``q`` es la frase completa
+        ]
+        for params, esperado in casos:
+            with self.subTest(**params):
+                self.assertEqual(self._ids(**params), esperado)
+        self._get(estado=400, q="a\x00b")
+
+    # --- Orden -------------------------------------------------------------------
+
+    def test_orden_y_desempate(self):
+        p1, p2, p3 = self.p1.pk, self.p2.pk, self.p3.pk
+        self.assertEqual(
+            self._ids(ordering="cantidad"),
+            [f"{p3}-2", f"{p1}-1", f"{p1}-0", f"{p3}-0", f"{p3}-1", f"{p2}-0"],
+        )
+        # Mismo destino: desempata ``-created_at, -pedido_id, indice``.
+        self.assertEqual(self._ids(ordering="-destino")[:3], [f"{p3}-1", f"{p3}-2", f"{p1}-1"])
+        self.assertEqual(self._ids(ordering="folio"), [f"{p1}-0", f"{p1}-1", f"{p2}-0", f"{p3}-0", f"{p3}-1", f"{p3}-2"])
+        self.assertEqual(self._ids(ordering="-subtotal")[0], f"{p2}-0")
+        # NULL al final en ambos sentidos (p3 sin clasificación ni entrega).
+        for campo in ("entrega", "-entrega", "clasificacion", "-clasificacion"):
+            with self.subTest(ordering=campo):
+                self.assertEqual(self._ids(ordering=campo)[-3:], [f"{p3}-0", f"{p3}-1", f"{p3}-2"])
+        for campo in ("cliente", "programacion", "created_at", "-created_at,cantidad"):
+            with self.subTest(ordering=campo):
+                self.assertEqual(len(self._ids(ordering=campo)), 6)
+        self._get(estado=400, ordering="id")
+        self._get(estado=400, ordering="cantidad,nope")
+
+    # --- Importes ----------------------------------------------------------------
+
+    def test_sin_permiso_de_importes(self):
+        filas = self._get(self.sin_importes)["results"]
+        self.assertTrue(filas)
+        self.assertTrue(all("subtotal" not in f for f in filas))
+        self.assertIn("subtotal", self._get()["results"][0])
+        # Filtros y orden por importe se ignoran: mismas filas y mismo orden.
+        todos = self._ids(self.sin_importes)
+        self.assertEqual(self._ids(self.sin_importes, subtotal_min="20000"), todos)
+        self.assertEqual(self._ids(self.sin_importes, subtotal_max="x"), todos)
+        self.assertEqual(self._ids(self.sin_importes, ordering="-subtotal"), todos)
+        self.assertFalse(self._get(self.sin_importes, url=PARCIALIDADES_URL + "opciones/")["puede_ver_importes"])
+
+    # --- Parámetros inválidos --------------------------------------------------------
+
+    def test_parametros_invalidos(self):
+        for params in (
+            {"nope": "1"}, {"estatus": "3"}, {"programado": "true"}, {"cliente": "x"}, {"clasificacion": "Z"},
+            {"mes": "2026-13"}, {"mes": "sin_fecha"}, {"mes_entrega": "2026/10"}, {"mes_programacion": "x"},
+            {"destino": "PLAYA"}, {"destino": "embarque"}, {"parcialidades": "dos"}, {"comentarios": "si"},
+            {"cantidad_min": "1.5"}, {"cantidad_max": "x"}, {"subtotal_min": "abc"},
+        ):
+            with self.subTest(**params):
+                self._get(estado=400, **params)
+
+    # --- Opciones ------------------------------------------------------------------
+
+    def test_opciones(self):
+        self._pedido("PED-SF", [{"destino": "EMBARQUE", "cantidad": 3}], cliente=self.beta)
+        datos = self._get(url=PARCIALIDADES_URL + "opciones/")
+        self.assertEqual(datos["cliente"], [
+            {"value": self.alfa.pk, "label": "Alfa Textil SA"}, {"value": self.beta.pk, "label": "Beta Uniformes SA"},
+        ])
+        self.assertEqual([c["value"] for c in datos["clasificacion"]], ["A", "D"])
+        self.assertEqual(datos["clasificacion"][0]["label"], "A - 2 a 5 días")
+        self.assertEqual([m["value"] for m in datos["mes"]], [timezone.localdate().strftime("%Y-%m"), "2026-11", "2026-10"])
+        self.assertEqual(datos["mes"][1]["label"], "Noviembre 2026")
+        self.assertEqual(datos["mes_entrega"][-1], {"value": "sin_fecha", "label": "Sin fecha de entrega"})
+        self.assertEqual(datos["mes_programacion"], [
+            {"value": "2026-11", "label": "Noviembre 2026"}, {"value": "sin_fecha", "label": "Sin guardar"},
+        ])
+        self.assertEqual([d["value"] for d in datos["destino"]], ["BORDADO", "REFLEJANTE", "CORTE_MANGA", "EMBARQUE", "APARTADO"])
+        self.assertEqual(datos["destino"][2]["label"], "Corte de manga")
+        self.assertTrue(datos["puede_ver_importes"])
+        self._get(url=PARCIALIDADES_URL + "opciones/", estado=400, cliente=1)
+        vacio = self._get(self.super_sin_empresa, url=PARCIALIDADES_URL + "opciones/")
+        self.assertEqual((vacio["cliente"], vacio["destino"], vacio["mes"]), ([], [], []))
+
+
+class RangoFechaEntregaSqlTests(TestCase):
+    """``rango_fecha_entrega_sql`` (EC-1048) da lo mismo que ``rango_fecha_entrega``
+    para cada clasificación, con y sin ``fecha_clasificacion`` y con fechas cerca de la
+    medianoche (UTC vs. hora de México)."""
+
+    def test_paridad_con_rango_fecha_entrega(self):
+        from ventas.services.clasificacion_service import rango_fecha_entrega, rango_fecha_entrega_sql
+
+        moneda = Moneda.objects.create(codigo_iso="XRF", nombre="Moneda rango")
+        empresa = Empresa.objects.create(codigo="ec1048-rango", razon_social="Rango SA")
+        sucursal = Sucursal.objects.create(empresa=empresa, codigo="RNG", nombre="Rango")
+        cliente = Cliente.objects.create(empresa=empresa, nombre="Rango")
+        from datetime import timezone as dt_timezone
+
+        momentos = (
+            # 03:00 UTC del 30 = 29 en México: la base local cambia de día.
+            dict(fecha_clasificacion=None, fecha_confirmacion=datetime(2026, 11, 30, 3, tzinfo=dt_timezone.utc)),
+            dict(fecha_clasificacion=None, fecha_confirmacion=None, created_at=datetime(2026, 12, 31, 23, 30, tzinfo=dt_timezone.utc)),
+            dict(fecha_clasificacion=date(2026, 2, 27), fecha_confirmacion=datetime(2026, 1, 1, 12, tzinfo=dt_timezone.utc)),
+            dict(fecha_clasificacion=None, fecha_confirmacion=None, created_at=None),
+        )
+        pks = []
+        for clasificacion in [*Pedido.Clasificacion.values, None]:
+            for momento in momentos:
+                pedido = Pedido.objects.create(
+                    empresa=empresa, sucursal=sucursal, cliente=cliente, moneda=moneda, clasificacion=clasificacion,
+                    persona_pagos="Pagos", correo_facturas="pagos@ec1048.test", telefono_pagos="8100000000",
+                    forma_pago="03", metodo_pago="PUE", uso_cfdi="G03",
+                )
+                Pedido.objects.filter(pk=pedido.pk).update(**momento)  # ``update`` no vuelve a sellar
+                pks.append(pedido.pk)
+        minimo, maximo = rango_fecha_entrega_sql()
+        pedidos = Pedido.objects.filter(pk__in=pks).annotate(sql_min=minimo, sql_max=maximo)
+        self.assertEqual(len(pedidos), len(pks))
+        con_fecha = 0
+        for pedido in pedidos:
+            with self.subTest(clasificacion=pedido.clasificacion, pk=pedido.pk):
+                esperado = rango_fecha_entrega(pedido)
+                self.assertEqual((pedido.sql_min, pedido.sql_max), esperado)
+                con_fecha += esperado[0] is not None
+        self.assertEqual(con_fecha, 6 * 3)  # A–F con base; X, sin clasificación y sin base: NULL

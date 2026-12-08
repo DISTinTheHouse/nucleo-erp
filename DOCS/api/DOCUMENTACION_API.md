@@ -2812,6 +2812,53 @@ Pantalla de cola para mesa de control: una tabla con todos los pedidos y su esta
 
 ---
 
+### Pedidos programados por parcialidad — `GET /api/v1/ventas/pedidos/parcialidades/` (EC-1048)
+
+Una fila por **parcialidad** (un elemento de `programacion_conf.programaciones`) de los pedidos **AUTORIZADA (3) y EN PROCESO (4)** de la empresa activa, paginada, filtrada y ordenada en el servidor. Reemplaza bajar `pedidos/?estatus=3,4&programado=true` completo y aplanarlo en el navegador: mismas filas, mismo `indice` y `total_parcialidades` (sólo cuentan los elementos que son objeto, como `getProgramacionesValidas` del front). Las parcialidades no tienen tabla: se leen de la vista SQL `pedido_parcialidades` (migración `ventas.0067`), que expande el JSON en cada consulta; `programar` no cambia.
+
+- **Permiso**: `R-MESACONTROL` o `R-MESACONTROL-PEDIDOS` (superusuario y admin de empresa siempre); sin ellos, `403`. Alcance: `pedidos_visibles` (empresa activa, superusuario incluido; sin empresa, vacío).
+- **Siempre paginado**: `{count, total_pedidos, next, previous, results}`. `count` = parcialidades, `total_pedidos` = pedidos distintos del conjunto filtrado. `limit` por defecto **50**, tope **500**; `limit`/`offset` inválidos → `400`.
+- **Fila**:
+  - Parcialidad: `id` (`"<pedido_id>-<indice>"`), `pedido_id`, `indice` (desde 0), `total_parcialidades`, `destino`, `cantidad`, `comentarios` (`""` si falta), `fecha`, `usuario_nombre` (`fecha`/`usuario_nombre` `null` en datos viejos sin sello).
+  - Pedido (se repite en sus filas): `ultima_programacion` (la `fecha` más reciente de sus parcialidades) y `ultima_programacion_usuario` (el usuario de ésa), `folio`, `oc`, `estatus`, `estatus_display`, `cliente_id`, `cliente_razon_social`, `clasificacion`, `clasificacion_display`, `fecha_entrega_min`, `fecha_entrega_max` (calculadas en SQL, idénticas a las del listado), `created_at`, `fecha_confirmacion`, `subtotal`, `moneda` (id).
+  - `subtotal` sólo para quien ve importes (`puede_ver_contabilidad`, EC-784); al resto se le quita del renglón, como en el listado.
+- **Búsqueda**: `search` (palabras; todas deben aparecer) y `q` (la frase completa) en folio, OC, cliente (razón social y nombre del pedido), destino (código y etiqueta: `manga` encuentra `CORTE_MANGA`) y comentarios. Un byte nulo → `400`.
+- **Filtros** (inválidos → `400`; cualquier otro parámetro → `400`):
+
+| Parámetro | Valor | Sobre |
+| --- | --- | --- |
+| `cliente` | id | cliente del pedido |
+| `clasificacion` | una o varias, `A,D` | pedido |
+| `mes` | `AAAA-MM` | creación del pedido |
+| `mes_entrega` | `AAAA-MM` o `sin_fecha` | `fecha_entrega_min` |
+| `mes_programacion` | `AAAA-MM` o `sin_fecha` | `ultima_programacion` (hora de México) |
+| `destino` | uno o varios de `BORDADO`, `REFLEJANTE`, `CORTE_MANGA`, `EMBARQUE`, `APARTADO` | parcialidad |
+| `parcialidades` | `unica` / `varias` | `total_parcialidades` = 1 / > 1 |
+| `comentarios` | `con` / `sin` | con texto que no sea sólo espacios / sin él |
+| `cantidad_min` / `cantidad_max` | entero | parcialidad; mínimo inclusivo, máximo exclusivo |
+| `subtotal_min` / `subtotal_max` | número | subtotal del pedido; se **ignoran** sin permiso de importes |
+
+- **Orden** — `?ordering=` con uno o varios de `folio`, `destino`, `cantidad`, `cliente`, `entrega` (`fecha_entrega_min`), `clasificacion`, `programacion` (`ultima_programacion`), `created_at`, `subtotal` (`-` descendente; NULL al final en ambos sentidos). Otro campo → `400`. `subtotal` se ignora sin permiso de importes. Siempre desempata con el orden por defecto **`-created_at, -pedido_id, indice`**: las parcialidades de un pedido quedan juntas y en orden, y las páginas no repiten ni pierden filas.
+- **Consultas**: permisos, un `aggregate` (`count` y `total_pedidos`) y la página; no crecen con las filas.
+
+#### Opciones — `GET /api/v1/ventas/pedidos/parcialidades/opciones/`
+
+Mismo permiso. Sobre **todas** las parcialidades visibles (no reaccionan a los filtros), en una consulta; cualquier parámetro → `400`. Forma de `pedidos/opciones/` (`[{value, label}]`):
+
+```json
+{
+  "cliente": [{"value": 12, "label": "Alfa Textil SA"}],
+  "clasificacion": [{"value": "A", "label": "A - 2 a 5 días"}],
+  "mes": [{"value": "2026-11", "label": "Noviembre 2026"}],
+  "mes_entrega": [{"value": "2026-12", "label": "Diciembre 2026"}, {"value": "sin_fecha", "label": "Sin fecha de entrega"}],
+  "mes_programacion": [{"value": "2026-11", "label": "Noviembre 2026"}, {"value": "sin_fecha", "label": "Sin guardar"}],
+  "destino": [{"value": "CORTE_MANGA", "label": "Corte de manga"}],
+  "puede_ver_importes": true
+}
+```
+
+`sin_fecha` aparece sólo si hay filas sin esa fecha. Los meses van del más reciente al más antiguo; los destinos, en el orden del catálogo.
+
 ## 🔐 Seguridad y Reglas
 
 - Acciones de mesa de control (autorizar/rechazar/aceptar-cambios/rechazar-cambios/editar pedido) requieren usuario con `is_superuser`, `is_admin_empresa` o rol activo `MESA-DE-CONTROL`.
