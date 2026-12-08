@@ -4043,6 +4043,9 @@ def _filtrar_busqueda_pre_ordenes(request, qs):
 
 
 @extend_schema_view(list=extend_schema(parameters=[
+    OpenApiParameter("estatus", OpenApiTypes.STR, description=(
+        "Uno o varios separados por coma (`lista,en_compra`). Un valor fuera de "
+        "`PreOrdenProduccion.Estatus` → 400 (#1736).")),
     OpenApiParameter("urgente", OpenApiTypes.BOOL, description=(
         "EC-1046: `true`: solo las urgentes (pestaña \"Urgentes\": abiertas y pendientes de aceptar, listas, "
         "de vuelta por consumo con faltantes o con semáforo rojo); `false`: las demás. Otro valor → 400.")),
@@ -4147,7 +4150,15 @@ class PreOrdenProduccionViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mi
                 qs = qs.filter(pedido_id=pedido)
             estatus_q = (self.request.query_params.get("estatus") or "").strip()
             if estatus_q:
-                qs = qs.filter(estatus__in=[e for e in estatus_q.split(",") if e])
+                # Uno o varios separados por coma; uno inexistente es 400 y no
+                # ``200 []`` (#1736), como ``estatus_param`` de los demás listados.
+                estatus = [e.strip() for e in estatus_q.split(",") if e.strip()]
+                validos = PreOrdenProduccion.Estatus.values
+                if not estatus or any(e not in validos for e in estatus):
+                    raise error_de_parametro(
+                        "estatus", f"Estatus inexistente. Válidos: {', '.join(validos)}."
+                    )
+                qs = qs.filter(estatus__in=estatus)
             # EC-1046, opcionales: ``?urgente=`` (la pestaña "Urgentes") y ``?search=``.
             urgente = booleano_param(self.request, "urgente", None)
             if urgente is not None:
@@ -4397,10 +4408,11 @@ class PreOrdenProduccionViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mi
         y ``?offset=``. Un renglón por producto con sus variantes activas y el
         ``tipo_linea`` de cada una (``fabricado``/``compra``/``null``). 4 consultas.
 
-        ``?skus=`` (separados por coma o espacio, hasta 200) resuelve de una vez los
-        SKU pegados de Excel, sin bajar el catálogo: cada producto trae solo esas
-        variantes, con el mismo criterio que el alta (SKU exacto, variante activa de
-        la empresa), y ``no_encontrados`` lista los que no existen."""
+        ``?skus=`` (separados por coma, punto y coma o cualquier espacio en blanco,
+        incluido el salto de línea; hasta 200 distintos, más → 400) resuelve de una
+        vez los SKU pegados de Excel, sin bajar el catálogo: cada producto trae solo
+        esas variantes (SKU exacto, variante activa de un producto activo de la
+        empresa), y ``no_encontrados`` lista los que no casan en ninguna página."""
         from catalogo.models import Producto, ProductoVariante
         from produccion.services.pre_orden_service import clasificar_variantes, es_comprable
         empresa = getattr(request.user, "empresa", None)
@@ -4417,7 +4429,11 @@ class PreOrdenProduccionViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mi
                 Q(nombre__icontains=q) | Q(codigo__icontains=q) | Q(cod_proscai__icontains=q)
                 | Exists(ProductoVariante.objects.filter(producto_id=OuterRef("pk"), activo=True, sku__icontains=q))
             )
-        skus = list(dict.fromkeys(s for s in re.split(r"[\s,;]+", p.get("skus") or "") if s))[:200]
+        skus = list(dict.fromkeys(s for s in re.split(r"[\s,;]+", p.get("skus") or "") if s))
+        if len(skus) > 200:
+            # Antes se recortaba en silencio y los sobrantes no salían ni en
+            # ``no_encontrados`` (#1723).
+            raise error_de_parametro("skus", f"Máximo 200 SKUs por consulta (llegaron {len(skus)}).")
         variantes_qs = ProductoVariante.objects.filter(activo=True)
         if skus:
             variantes_qs = variantes_qs.filter(sku__in=skus)
@@ -4454,7 +4470,14 @@ class PreOrdenProduccionViewSet(ListadoPaginableMixin, mixins.ListModelMixin, mi
             })
         respuesta = {"count": total, "results": resultados}
         if skus:
-            encontrados = {v.sku for v in variantes}
+            if offset == 0 and total <= limit:
+                encontrados = {v.sku for v in variantes}
+            else:
+                # La página no trae todos los productos: los SKU de otra página
+                # existen (#1724). Una consulta más, solo al paginar.
+                encontrados = set(
+                    variantes_qs.filter(producto__in=qs.values("pk")).values_list("sku", flat=True)
+                )
             respuesta["no_encontrados"] = [s for s in skus if s not in encontrados]
         return Response(respuesta)
 
