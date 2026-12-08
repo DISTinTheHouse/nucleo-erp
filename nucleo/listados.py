@@ -242,12 +242,17 @@ class OrdenamientoPorColumnas(OrdenamientoNullsAlFinal):
 
 
 def validar_ordering(request, view, nombre="ordering"):
-    """400 si ``?ordering=`` trae un campo fuera de ``view.ordering_fields`` (EC-1038)."""
+    """400 si ``?ordering=`` trae un campo fuera de ``view.ordering_fields`` (EC-1038).
+
+    Quita a lo sumo un ``-``, como ``OrderingFilter``: con ``lstrip("-")``, ``--campo``
+    pasaba aquí y DRF lo descartaba en silencio (200 con el orden por omisión, #1782).
+    """
     valor = request.query_params.get(nombre)
     if not valor:
         return
     campos = [c.strip() for c in valor.split(",") if c.strip()]
-    invalidos = [c for c in campos if c.lstrip("-") not in set(view.ordering_fields)]
+    permitidos = set(view.ordering_fields)
+    invalidos = [c for c in campos if (c[1:] if c.startswith("-") else c) not in permitidos]
     if not campos or invalidos:
         raise error_de_parametro(
             nombre,

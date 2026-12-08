@@ -13731,6 +13731,8 @@ class PedidoParcialidadesTests(TestCase):
                 self.assertEqual(len(self._ids(ordering=campo)), 6)
         self._get(estado=400, ordering="id")
         self._get(estado=400, ordering="cantidad,nope")
+        # #1782: más de un ``-`` es 400 (antes ``--cantidad`` ordenaba como ``-cantidad``).
+        self._get(estado=400, ordering="--cantidad")
 
     # --- Importes ----------------------------------------------------------------
 

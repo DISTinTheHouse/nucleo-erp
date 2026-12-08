@@ -12613,8 +12613,9 @@ class PreOrdenesOrdenamientoEC1063Tests(ModoServidorPantallasProduccionEC1046Tes
             self.assertEqual(sql[pk], RANGO_SEMAFORO[color], (pk, color))
 
     def test_nombres_fuera_de_la_lista_blanca_son_400_y_no_500(self):
+        # ``--semaforo``/``--referencia``: más de un ``-`` (#1782; antes 200 sin ordenar).
         for valor in ("get_origen_display", "get_estatus_display", "op__get_estatus_op_display", "noexiste",
-                      "pedidos_vinculados", "origen", "semaforo,id"):
+                      "pedidos_vinculados", "origen", "semaforo,id", "--semaforo", "--referencia"):
             with self.subTest(ordering=valor):
                 self.assertIn("ordering", self._get(self.URL, esperado=400, ordering=valor))
 
@@ -13027,7 +13028,8 @@ class ListaOpModoServidorEC1063Tests(_DetallesOrdenesEC880Base):
                          [f["op_id"] for f in filas if "2026-OP" in f["folio_op"]])
 
     def test_estricto_y_nombres_fuera_de_la_lista_blanca(self):
-        for valor in ("get_estatus_op_display", "id", "op_id", "noexiste", "centro_confeccion__nombre"):
+        for valor in ("get_estatus_op_display", "id", "op_id", "noexiste", "centro_confeccion__nombre",
+                      "--folio_op"):  # #1782
             with self.subTest(ordering=valor):
                 self.assertIn("ordering", self._get(esperado=400, ordering=valor))
         for params in ({"foo": "1"}, {"limit": "5"}, {"estatus": "1"}):
