@@ -70,7 +70,7 @@ from ventas.api.serializers import (
     errores_montos_guardados,
 )
 
-from nucleo.kpis import entero_param, rango_fechas, validar_parametros, vacio
+from nucleo.kpis import entero_estricto, entero_param, rango_fechas, validar_parametros, vacio
 from nucleo.listados import PaginacionOpcionalLimitOffset, estatus_param
 from ventas.services import subtotales
 from ventas.services.retencion_service import registrar_bitacora, retenido_por_nombre
@@ -511,17 +511,14 @@ PARAMETROS_FILTRO_COTIZACIONES = list(cotizaciones_listado.PARAMETROS_FILTRO_OPE
 
 # Onboarding de cotización (EC-1044): tope OPCIONAL de productos. Sin
 # ``producto_limit``/``limit`` regresa el catálogo completo, como antes; el front
-# actual lo llama sin parámetros. Misma lectura del tope que el onboarding de OC
-# (``OrdenCompraViewSet.handle_get_onboarding``), copiada para no tocar aquél.
-def _tope_onboarding(raw, default=None):
-    if vacio(raw):
-        return default
-    if raw in ("all", "ALL", "0", "-1"):
+# actual lo llama sin parámetros. Un valor inválido es 400 con la clave del
+# parámetro (``entero_estricto``, #1732); el onboarding de OC todavía lo cambia por 20.
+def _tope_onboarding(raw, nombre):
+    if vacio(raw) or raw in ("all", "ALL"):
         return None
-    try:
-        valor = int(raw)
-    except Exception:
-        valor = 20
+    valor = entero_estricto(raw, nombre, con_signo=True)
+    if valor in (0, -1):
+        return None
     return max(1, min(valor, 1000))
 
 
@@ -537,13 +534,14 @@ PARAMS_ONBOARDING_COTIZACION = [
         "sin distinguir mayúsculas)."
     )),
     _param_onboarding("producto_limit", (
-        "Tope de productos (1–1000; `all`, `0` o `-1`: todos; inválido: 20). Sin él (ni "
+        "Tope de productos (1–1000; `all`, `0` o `-1`: todos; no entero: 400). Sin él (ni "
         "`limit`), todos. Con más filas, `busqueda.productos_truncado` es `true`. Nunca topa clientes."
     )),
     _param_onboarding("limit", "Alias de `producto_limit` (`producto_limit` manda). No topa clientes."),
     _param_onboarding("producto_ids", (
         "Ids separados por comas (máx. 500): esos productos de la empresa, activos o no y aun "
-        "sin variantes activas, sin aplicar `producto_q` ni el tope. Un token inválido: 400."
+        "sin variantes activas, sin aplicar `producto_q` ni el tope. Un token inválido: 400. "
+        "Presente y vacío (`producto_ids=`): ningún producto."
     )),
     _param_onboarding("solo", (
         "`productos`: sólo `busqueda.productos` y `busqueda.productos_truncado`. Otro valor se ignora."
@@ -1424,7 +1422,8 @@ class CotizacionViewSet(viewsets.ModelViewSet):
 
     def handle_get_onboarding(self, request):
         from catalogo.models import Producto, Color
-        from terceros.models import Cliente, DireccionCliente
+        from terceros.models import DireccionCliente
+        from terceros.scope import clientes_base, clientes_visibles
         from nucleo.models import SatRegimenFiscal
 
         user = request.user
@@ -1433,18 +1432,21 @@ class CotizacionViewSet(viewsets.ModelViewSet):
 
         # EC-1044. ``producto_limit`` topa sólo productos; ``limit`` queda como su
         # alias y ya no recorta ``clientes``. Sin ninguno de los dos, sin tope.
-        producto_limit = _tope_onboarding(
-            qp.get("producto_limit"), _tope_onboarding(qp.get("limit"))
-        )
+        nombre_tope = "limit" if vacio(qp.get("producto_limit")) else "producto_limit"
+        producto_limit = _tope_onboarding(qp.get(nombre_tope), nombre_tope)
         # ``producto_ids=1,2``: resolver lo ya elegido (editar una cotización) sin
         # bajar el catálogo. Mismo parser y tope que ``?ids=`` de los ``selector/``.
         # Separados por comas o repetidos (``producto_ids=1&producto_ids=2``), como
         # ``_ids_filtro`` del catálogo; el tope y el 400 aplican a la lista completa.
         crudos_ids = [c for c in qp.getlist("producto_ids") if not vacio(c)]
-        producto_ids = (
-            ids_de_tokens([t for c in crudos_ids for t in c.split(",")], "producto_ids")
-            if crudos_ids else None
-        )
+        if crudos_ids:
+            producto_ids = ids_de_tokens([t for c in crudos_ids for t in c.split(",")], "producto_ids")
+        elif "producto_ids" in qp:
+            # Presente y vacío: "resuelve estos 0 ids" es ninguno, no el catálogo
+            # completo (#1733). ``pk__in=[]`` no consulta.
+            producto_ids = []
+        else:
+            producto_ids = None
         # ``solo=productos``: sólo ``busqueda.productos`` y ``productos_truncado``,
         # para la búsqueda en servidor. Otro valor se ignora.
         solo_productos = (qp.get("solo") or "").strip() == "productos"
@@ -1549,15 +1551,11 @@ class CotizacionViewSet(viewsets.ModelViewSet):
         cliente_q = q_param(request, "cliente_q")
         cliente_id_raw = (qp.get("cliente_id") or qp.get("cliente") or "").strip()
 
-        clientes_qs = Cliente.objects.filter(activo=True)
-        if empresa:
-            clientes_qs = clientes_qs.filter(empresa=empresa)
-        else:
-            clientes_qs = clientes_qs.none()
-        if not getattr(user, "is_superuser", False) and not getattr(
-            user, "is_admin_empresa", False
-        ):
-            clientes_qs = clientes_qs.filter(vendedores__id=getattr(user, "id", None))
+        # El alcance de clientes del ERP (``terceros.scope.clientes_visibles``):
+        # empresa activa; admin, Mesa de Control y Contabilidad, todos; el resto,
+        # sus asignados. También acota las direcciones de envío (#1720).
+        clientes_visibles_qs = clientes_visibles(clientes_base(), user)
+        clientes_qs = clientes_visibles_qs
 
         if cliente_q:
             clientes_qs = (
@@ -1604,7 +1602,7 @@ class CotizacionViewSet(viewsets.ModelViewSet):
                 cliente_id = None
             if cliente_id:
                 direcciones_qs = DireccionCliente.objects.filter(
-                    activo=True, cliente_id=cliente_id
+                    activo=True, cliente_id=cliente_id, cliente__in=clientes_visibles_qs
                 )
                 direcciones_qs = direcciones_qs.filter(empresa=empresa)
                 direcciones_envio = list(
@@ -4462,6 +4460,22 @@ class PedidoViewSet(viewsets.ModelViewSet):
         # de ventas; compras los ve pero no recompra (EC-784).
         if not puede_modificar_importes_pedido(request.user):
             raise PermissionDenied("No tienes permiso para recomprar pedidos.")
+        # La cotización solo acepta productos activos al guardarse y no se puede
+        # borrar: con un producto dado de baja quedaría un borrador imposible de
+        # guardar. Se rechaza antes de crear nada (#1737). Una consulta.
+        inactivos = list(
+            PedidoDetalle.objects.filter(pedido=pedido, producto__activo=False)
+            .values_list("producto_id", "producto__nombre")
+            .order_by("producto_id")
+            .distinct()
+        )
+        if inactivos:
+            # ``Response`` y no ``ValidationError``: DRF convertiría los ids a texto.
+            return Response({
+                "detalle": "El pedido tiene productos dados de baja: "
+                + ", ".join(nombre or str(pid) for pid, nombre in inactivos),
+                "productos_inactivos": [{"id": pid, "nombre": nombre} for pid, nombre in inactivos],
+            }, status=status.HTTP_400_BAD_REQUEST)
 
         with transaction.atomic():
             cotizacion = Cotizacion.objects.create(

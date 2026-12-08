@@ -202,12 +202,19 @@ def _save_cotizacion_detalle(cotizacion_obj, rows, empresa, user, validar_matriz
     # Misma razón con ``categoria_producto``: el pedido no la tiene, así que las
     # ediciones que parten de él (mesa de control) no la traen. Se conserva la de la
     # línea previa con la misma llave cuando la fila no menciona el campo.
-    categoria_previa = {
-        (d.producto_id, d.producto_nombre_externo, d.color_id): d.categoria_producto_id
-        for d in CotizacionDetalle.objects.filter(
-            cotizacion=cotizacion_obj, categoria_producto__isnull=False
+    previos = list(
+        CotizacionDetalle.objects.filter(cotizacion=cotizacion_obj).values_list(
+            "producto_id", "producto_nombre_externo", "color_id", "categoria_producto_id"
         )
+    )
+    categoria_previa = {
+        (producto_id, nombre_externo, color_id): categoria_id
+        for producto_id, nombre_externo, color_id, categoria_id in previos
+        if categoria_id is not None
     }
+    # Un producto dado de baja solo se admite si la cotización ya lo tenía (#1738),
+    # como la categoría (#429): Mesa de Control reenvía todas las líneas del pedido.
+    productos_previos = {fila[0] for fila in previos if fila[0] is not None}
     CotizacionDetalle.objects.filter(cotizacion=cotizacion_obj).delete()
     # Antes de agrupar: ``_merge_detalle`` rellena la clave con ``None`` y ya no se
     # distinguiría "no vino" de "vino vacía".
@@ -234,10 +241,10 @@ def _save_cotizacion_detalle(cotizacion_obj, rows, empresa, user, validar_matriz
     # el mismo orden por renglón.
     es_superuser = getattr(user, "is_superuser", False)
     productos_qs = Producto.objects.filter(
+        Q(activo=True) | Q(pk__in=productos_previos),
         pk__in=_ids_validos(
             r.get("producto") for r in rows if not r.get("producto_nombre_externo")
         ),
-        activo=True,
     )
     if not es_superuser and empresa:
         productos_qs = productos_qs.filter(empresa=empresa)
@@ -523,11 +530,19 @@ def _save_pedido_detalle(pedido_obj, rows, empresa, user):
             except Exception:
                 producto_id = None
             if producto_id:
-                producto = Producto.objects.filter(pk=producto_id, activo=True).first()
+                # La línea que ya tenía este producto lo conserva aunque se haya dado
+                # de baja (#1738): Mesa de Control reenvía todas las líneas al
+                # guardar. Solo un producto nuevo o cambiado tiene que estar activo.
+                try:
+                    previo = existing_detalles.get(int(detalle_id))
+                except (TypeError, ValueError):
+                    previo = None
+                filtro = {"pk": producto_id}
+                if previo is None or previo.producto_id != producto_id:
+                    filtro["activo"] = True
                 if not getattr(user, "is_superuser", False) and empresa:
-                    producto = Producto.objects.filter(
-                        pk=producto_id, empresa=empresa, activo=True
-                    ).first()
+                    filtro["empresa"] = empresa
+                producto = Producto.objects.filter(**filtro).first()
                 if not producto:
                     raise ValidationError({"detalle": f"Producto inválido: {producto_id}"})
 
