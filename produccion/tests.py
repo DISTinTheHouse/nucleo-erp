@@ -10824,6 +10824,25 @@ class CatalogoResurtidoSkusTests(TestCase):
             client.get(self.URL, {"skus": "B00066M/R2XC,B00066M/RCH,A00007M/R2XC,NO-EXISTE"})
         self.assertEqual(len(varios.captured_queries), len(uno.captured_queries))
 
+    def test_mas_de_200_skus_responde_400(self):
+        # #1723: antes recortaba a 200 en silencio. Repetidos cuentan una vez.
+        client = APIClient()
+        client.force_authenticate(self.usuario)
+        skus = [f"SKU-{i}" for i in range(201)]
+        resp = client.get(self.URL, {"skus": ",".join(skus)})
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(set(resp.json()), {"skus"})
+        self.assertEqual(self._get(skus=",".join(skus[:200] + skus[:5]))["count"], 0)
+
+    def test_no_encontrados_no_depende_de_la_pagina(self):
+        # #1724: con ``limit=1`` el SKU del otro producto existe aunque no venga en la página.
+        skus = "B00066M/R2XC,A00007M/R2XC,NO-EXISTE"
+        for params in ({"limit": 1}, {"limit": 1, "offset": 1}, {"offset": 5}):
+            with self.subTest(**params):
+                data = self._get(skus=skus, **params)
+                self.assertEqual(data["count"], 2)
+                self.assertEqual(data["no_encontrados"], ["NO-EXISTE"])
+
 
 class SalidaMaquilaPermisoBordadoTests(SalidaMaquilaOrigenServicioTests):
     """Almacén de bordados (R/C-PRODUCCION-OB, sin O.P. ni departamento Producción):
@@ -11818,6 +11837,17 @@ class ModoServidorPantallasProduccionEC1046Tests(_OpRealEC880Base):
             with self.subTest(texto=texto):
                 self.assertEqual(set(self._ids("pre-ordenes/", search=texto)), front(texto))
         self.assertIn("search", self._get("pre-ordenes/", esperado=400, search="\x00"))
+
+    def test_estatus_de_pre_ordenes_valida_cada_valor(self):
+        # #1736: un estatus mal escrito respondía ``200 []``.
+        self._pre_ordenes_variadas()
+        filas = self._get("pre-ordenes/")
+        esperado = {p["id"] for p in filas if p["estatus"] in ("lista", "en_compra")}
+        self.assertTrue(esperado)
+        self.assertEqual(set(self._ids("pre-ordenes/", estatus="lista, en_compra")), esperado)
+        for valor in ("convertidas", "lista,nope", ",", "LISTA"):
+            with self.subTest(estatus=valor):
+                self.assertEqual(set(self._get("pre-ordenes/", esperado=400, estatus=valor)), {"estatus"})
 
     # --- pedidos especiales ---
 
