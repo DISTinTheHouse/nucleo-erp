@@ -5807,12 +5807,13 @@ class EstatusDeListadosFinanzasTests(FinanzasBase):
         client = self._client(self.a["usuario"])
         for ruta, validos in self.LISTADOS.items():
             mensaje = f"Estatus inexistente. Usa {', '.join(validos)}."
-            for valor in ("Nope", validos[0].lower(), f"{validos[0]},Nope", ","):
+            for valor in ("Nope", validos[0].lower(), f"{validos[0]},Nope"):
                 with self.subTest(ruta=ruta, valor=valor):
                     resp = client.get(f"{self.BASE}{ruta}", {"estatus": valor})
                     self.assertEqual(resp.status_code, 400, resp.content[:300])
                     self.assertEqual(resp.json(), {"estatus": [mensaje]})
-            for valor in ("", "  ", validos[0], ",".join(validos[:2]), f" {validos[0]} , {validos[1]} "):
+            # Solo comas y espacios es un filtro vacío: no filtra, como vacío (#1636).
+            for valor in ("", "  ", ",", " , , ", validos[0], ",".join(validos[:2]), f" {validos[0]} , {validos[1]} "):
                 with self.subTest(ruta=ruta, valor=valor):
                     self.assertEqual(client.get(f"{self.BASE}{ruta}", {"estatus": valor}).status_code, 200)
 
@@ -5838,6 +5839,7 @@ class EstatusDeListadosFinanzasTests(FinanzasBase):
         self.assertEqual(ids("Parcial"), {cxc["Parcial"].pk})
         self.assertEqual(ids("Pendiente,Pagada"), {cxc["Pendiente"].pk, cxc["Pagada"].pk})
         self.assertEqual(ids(""), set(c.pk for c in cxc.values()))
+        self.assertEqual(ids(" , "), set(c.pk for c in cxc.values()))
 
 
 class OpenApiFiltrosFinanzasTests(TestCase):
@@ -13518,14 +13520,15 @@ class SucursalCobrosPagosTests(FinanzasBase):
         resp = self._cobro(self.ambas, [self._cxc(self.mty), self._cxc(self.slt)])
 
         self.assertEqual(resp.status_code, 400, resp.data)
-        self.assertIn("varias sucursales", str(resp.data["sucursal"]))
+        # El front lee una lista de strings (#1647).
+        self.assertEqual(resp.json()["sucursal"], ["Las facturas son de varias sucursales: haz un cobro por sucursal."])
         self.assertEqual(Cobro.objects.count(), 0)
 
     def test_sucursal_enviada_distinta_de_las_facturas_400(self):
         resp = self._cobro(self.ambas, [self._cxc(self.mty)], sucursal=self.slt.pk)
 
         self.assertEqual(resp.status_code, 400, resp.data)
-        self.assertIn("no coincide", str(resp.data["sucursal"]))
+        self.assertEqual(resp.json()["sucursal"], ["La sucursal del cobro no coincide con la de sus facturas."])
         self.assertEqual(Cobro.objects.count(), 0)
 
     def test_sucursal_enviada_igual_a_la_de_las_facturas(self):
@@ -13677,14 +13680,14 @@ class SucursalCobrosPagosTests(FinanzasBase):
         resp = self._pago(self.su, [self._cxp(self.mty), self._cxp(self.slt)])
 
         self.assertEqual(resp.status_code, 400, resp.data)
-        self.assertIn("varias sucursales", str(resp.data["sucursal"]))
+        self.assertEqual(resp.json()["sucursal"], ["Las facturas son de varias sucursales: haz un pago por sucursal."])
         self.assertEqual(Pago.objects.count(), 0)
 
     def test_pago_con_sucursal_enviada_distinta_400(self):
         resp = self._pago(self.solo_mty, [self._cxp(self.slt)], sucursal=self.mty.pk)
 
         self.assertEqual(resp.status_code, 400, resp.data)
-        self.assertIn("no coincide", str(resp.data["sucursal"]))
+        self.assertEqual(resp.json()["sucursal"], ["La sucursal del pago no coincide con la de sus facturas."])
         self.assertEqual(Pago.objects.count(), 0)
 
     def test_pago_sin_lineas_queda_sin_sucursal(self):
@@ -13812,8 +13815,8 @@ class SucursalCobrosPagosTests(FinanzasBase):
         self.assertEqual((cobro.status_code, pago.status_code), (201, 201), (cobro.data, pago.data))
         self.assertEqual((cobro.data["sucursal"], pago.data["sucursal"]), (inactiva.pk, inactiva.pk))
         self.assertEqual((cobro_otra.status_code, pago_otra.status_code), (400, 400))
-        self.assertIn("no coincide", str(cobro_otra.data["sucursal"]))
-        self.assertIn("no coincide", str(pago_otra.data["sucursal"]))
+        self.assertEqual(cobro_otra.json()["sucursal"], ["La sucursal del cobro no coincide con la de sus facturas."])
+        self.assertEqual(pago_otra.json()["sucursal"], ["La sucursal del pago no coincide con la de sus facturas."])
 
     def test_editar_reenviando_la_sucursal_inactiva_actual(self):
         """PATCH y PUT que reenvían la sucursal (inactiva) que el documento ya tiene."""
@@ -15037,7 +15040,7 @@ class ResponsableProveedorEC1014Tests(ResponsableProveedorBase):
     """``responsable`` en CxP y facturas de proveedor, e importes de la factura en CxP."""
 
     NUEVOS_FP = {"responsable", "responsable_nombre"}
-    NUEVOS_CXP = NUEVOS_FP | {"subtotal", "impuestos"}
+    NUEVOS_CXP = NUEVOS_FP | {"subtotal", "descuento", "impuestos"}
 
     def _assert_responsable(self, cxp, usuario, nombre, client=None):
         """El mismo en el listado y el detalle de los dos endpoints."""
@@ -15083,9 +15086,13 @@ class ResponsableProveedorEC1014Tests(ResponsableProveedorBase):
 
     def test_cxp_trae_los_importes_guardados(self):
         # Con descuento, ``subtotal`` va como está guardado: no se recalcula.
+        # #1635: ``descuento`` también, para que la fila cuadre: 100 - 10 + 16 = 106.
         cxp = self._cxp(descuento=Decimal("10.00"), total=Decimal("106.00"))
         for data in (self._fila(self.CXP_URL, cxp.pk), self.client_a.get(f"{self.CXP_URL}{cxp.pk}/").data):
-            self.assertEqual((data["subtotal"], data["impuestos"], data["total"]), ("100.00", "16.00", "106.00"))
+            self.assertEqual(
+                (data["subtotal"], data["descuento"], data["impuestos"], data["total"]),
+                ("100.00", "10.00", "16.00", "106.00"),
+            )
 
     def test_cxp_con_factura_de_otra_empresa_deja_null_los_campos(self):
         # Factura y OC de la misma empresa ajena: la OC sola no basta para mostrarlos.
@@ -15103,7 +15110,7 @@ class ResponsableProveedorEC1014Tests(ResponsableProveedorBase):
         self.assertEqual(set(self._fila(self.CXP_URL, cxp.pk)), base | self.NUEVOS_CXP)
         self.assertEqual(set(self.client_a.get(url).data), base | self.NUEVOS_CXP)
         resp = self.client_a.patch(
-            url, {"observaciones": "ok", "subtotal": "1.00", "impuestos": "1.00",
+            url, {"observaciones": "ok", "subtotal": "1.00", "descuento": "1.00", "impuestos": "1.00",
                   "responsable": self.a["usuario"].pk, "responsable_nombre": "x"}, format="json")
         self.assertEqual(resp.status_code, 200, resp.data)
         self.assertEqual(set(resp.data), base)
@@ -17555,3 +17562,57 @@ class FacturasEliminadasFueraDelListadoTests(FinanzasBase):
                 self.assertIn("activo", resp.json())
                 # El detalle de una eliminada sigue respondiendo.
                 self.assertEqual(self.client_a.get(f"{url}{eliminada.pk}/").status_code, 200)
+
+
+class TotalDeLaCxCIgualAlDeSuFacturaTests(FinanzasBase):
+    """#1637: ``CuentaPorCobrar.total`` es el ``total`` de su factura. Un ``CheckConstraint``
+    no cruza tablas: lo copian los caminos que crean CxC, la API no deja editar ninguno de
+    los dos totales y ``CuentaPorCobrar.clean`` lo exige en el admin. La emisión
+    (``FacturaEmisionService``) la cubre ``EmitirFacturaTests``."""
+
+    def _registrar(self):
+        resp = self._client(self.a["usuario"]).post(PENDIENTE_COBRO_URL, {
+            "cliente": self.a["cliente"].pk, "moneda": self.moneda.pk, "folio": "F-1637",
+            "subtotal": "100.00", "descuento": "10.00", "impuestos": "14.40", "total": "104.40",
+        }, format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        return CuentaPorCobrar.objects.select_related("factura").get()
+
+    def test_registrar_pendiente_cobro_copia_el_total_con_descuento(self):
+        cxc = self._registrar()
+        self.assertEqual((cxc.total, cxc.saldo, cxc.factura.total), (Decimal("104.40"),) * 3)
+
+    def test_la_api_no_cambia_ninguno_de_los_dos_totales(self):
+        cxc = self._registrar()
+        client = self._client(self.a["usuario"])
+        # Los importes de la factura son de solo lectura: se ignoran.
+        resp = client.patch(f"{FACTURAS_URL}{cxc.factura_id}/", {"subtotal": "1.00", "total": "1.00"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        resp = client.patch(f"{CXC_URL}{cxc.pk}/", {"total": "1.00"}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(list(resp.data), ["total"])
+        cxc.refresh_from_db()
+        cxc.factura.refresh_from_db()
+        self.assertEqual((cxc.total, cxc.factura.total), (Decimal("104.40"), Decimal("104.40")))
+
+    def test_el_admin_exige_el_total_de_la_factura(self):
+        from django.forms import modelform_factory
+
+        cxc = self._registrar()
+        mensaje = {"total": [CuentaPorCobrar.MENSAJE_TOTAL_DE_LA_FACTURA]}
+        # Alta: con otro total no; con el de la factura, sí.
+        with self.assertRaises(DjangoValidationError) as ctx:
+            CuentaPorCobrar(cliente=cxc.cliente, factura=cxc.factura, total=Decimal("1.00")).clean()
+        self.assertEqual(ctx.exception.message_dict, mensaje)
+        CuentaPorCobrar(cliente=cxc.cliente, factura=cxc.factura, total=Decimal("104.4")).clean()
+        # Edición desde el formulario del admin (``full_clean``): otro total no.
+        formulario = modelform_factory(CuentaPorCobrar, fields=("total", "observaciones"))
+        form = formulario(data={"total": "1.00", "observaciones": ""}, instance=cxc)
+        self.assertFalse(form.is_valid())
+        self.assertEqual(form.errors, mensaje)
+        # Una fila antigua que no cuadra: editar otro campo no exige corregirla, y
+        # llevarla al total de la factura sí se puede.
+        CuentaPorCobrar.objects.filter(pk=cxc.pk).update(total=Decimal("99.00"))
+        antigua = CuentaPorCobrar.objects.get(pk=cxc.pk)
+        self.assertTrue(formulario(data={"total": "99.00", "observaciones": "nota"}, instance=antigua).is_valid())
+        self.assertTrue(formulario(data={"total": "104.40", "observaciones": ""}, instance=antigua).is_valid())

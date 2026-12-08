@@ -221,14 +221,14 @@ def _exigir_rango(fecha_inicio, fecha_fin):
 def _estatus_param(qp, modelo):
     """``?estatus=`` de los listados de finanzas (#1586, #1591, #1595): uno o varios
     separados por coma (como OC y recepciones, EC-782), cada uno del catálogo del modelo
-    con su mayúscula exacta (``Pendiente``). Ausente o vacío → ``None`` (no filtra); un
-    valor fuera del catálogo → 400: antes respondía 200 vacío, igual que "no hay nada"."""
-    valor = (qp.get("estatus") or "").strip()
-    if not valor:
+    con su mayúscula exacta (``Pendiente``). Ausente, vacío o con solo comas y espacios
+    (``?estatus=,``, #1636) → ``None`` (no filtra); un valor fuera del catálogo → 400:
+    antes respondía 200 vacío, igual que "no hay nada"."""
+    lista = [parte.strip() for parte in (qp.get("estatus") or "").split(",") if parte.strip()]
+    if not lista:
         return None
     validos = [clave for clave, _ in modelo._meta.get_field("estatus").choices]
-    lista = [parte.strip() for parte in valor.split(",") if parte.strip()]
-    if not lista or any(v not in validos for v in lista):
+    if any(v not in validos for v in lista):
         raise error_de_parametro("estatus", f"Estatus inexistente. Usa {', '.join(validos)}.")
     return lista
 
