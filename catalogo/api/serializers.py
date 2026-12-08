@@ -141,6 +141,11 @@ class ProductoSerializer(EmpresaResueltaEnServidorMixin, serializers.ModelSerial
             'empresa': {'required': False},
         }
 
+    def validate_cod_proscai(self, value):
+        # Sin espacios y en mayúsculas, como color y talla (``ClaveProscaiUnicaMixin``)
+        # y como lo usa el SKU oficial de ``producto-variante/onboarding/`` (#1699).
+        return (value or "").strip().upper()
+
     def _empresa_id_resuelta(self, attrs):
         # Misma resolución que el ViewSet: en update ``empresa`` es de sólo
         # lectura (sale de la instancia); en create ``perform_create`` inyecta
@@ -163,10 +168,11 @@ class ProductoSerializer(EmpresaResueltaEnServidorMixin, serializers.ModelSerial
         return attrs
 
 class CodigoRecortadoField(serializers.CharField):
-    """Cadena sin espacios alrededor; vacía (``""``) si no hay valor."""
+    """Cadena sin espacios alrededor y en mayúsculas, como la usa el SKU oficial del
+    onboarding de variante (#1699); vacía (``""``) si no hay valor."""
 
     def to_representation(self, value):
-        return (value or "").strip()
+        return (value or "").strip().upper()
 
 
 class ProductoSelectorSerializer(serializers.ModelSerializer):
@@ -204,8 +210,9 @@ class ProductoOnboardingSerializer(serializers.ModelSerializer):
 
 class ProductoVarianteOnboardingSerializer(serializers.ModelSerializer):
     """Alta simplificada de ProductoVariante: producto + color + talla + precio, el SKU se calcula en el server.
-    talla es opcional: materia prima (tipo != Producto Terminado) no la exige, ver onboarding() en views.py."""
-    producto = serializers.PrimaryKeyRelatedField(queryset=Producto.objects.all())
+    talla es opcional: materia prima (tipo != Producto Terminado) no la exige, ver onboarding() en views.py.
+    Solo productos activos (#1690): uno dado de baja es 400, igual que uno inexistente."""
+    producto = serializers.PrimaryKeyRelatedField(queryset=Producto.objects.filter(activo=True))
     color = serializers.PrimaryKeyRelatedField(queryset=Color.objects.all())
     talla = serializers.PrimaryKeyRelatedField(queryset=Talla.objects.all(), required=False, allow_null=True)
     precio_base = serializers.DecimalField(max_digits=10, decimal_places=2)

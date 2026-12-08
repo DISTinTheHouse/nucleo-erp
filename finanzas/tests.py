@@ -663,6 +663,8 @@ class FacturaDesglose(FinanzasBase):
         self.assertEqual(len(data["conceptos"]), 1)
         concepto = data["conceptos"][0]
         self.assertEqual(concepto["producto"]["id"], self.a["producto"].pk)
+        # #1688: el catálogo oficial se identifica por ``cod_proscai``.
+        self.assertEqual(concepto["producto"]["cod_proscai"], self.a["producto"].cod_proscai)
         self.assertEqual(concepto["cantidad"], 3)
         self.assertEqual(concepto["subtotal"], "320.00")
         self.assertEqual(concepto["impuesto"], "51.20")
@@ -12396,6 +12398,16 @@ class FacturaProveedorDatosPdfTests(DatosPdfBase):
         linea = self.client_a.get(f"{FACTURAS_PROVEEDOR_URL}{self.fp.pk}/").data["factura_proveedor_detalles"][0]
         self.assertEqual(linea["producto_nombre"], "Insumo Test")
         self.assertIsNone(linea["producto_codigo"])
+
+    def test_producto_oficial_trae_cod_proscai(self):
+        # #1688: sin ``codigo`` (catálogo oficial), el identificador es ``cod_proscai``.
+        Producto.objects.filter(pk=self.producto.pk).update(codigo=None, cod_proscai="B00066")
+        FacturaProveedorDetalle.objects.create(
+            factura_proveedor=self.fp, oc_detalle=self.oc_detalle, recepcion_detalle=self.recepcion_detalle,
+            producto=self.producto, cantidad=1, precio_unitario=Decimal("10.00"),
+        )
+        linea = self.client_a.get(f"{FACTURAS_PROVEEDOR_URL}{self.fp.pk}/").data["factura_proveedor_detalles"][0]
+        self.assertEqual((linea["producto_codigo"], linea["producto_cod_proscai"]), (None, "B00066"))
 
     def test_consultas_constantes(self):
         pocas = self._factura(1)
