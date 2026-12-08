@@ -2780,7 +2780,9 @@ class DocumentosWmsAlcanceSuperusuarioTests(TestCase):
             empresa=self.ajena["empresa"],
             sucursal_default=sucursal,
         )
-        _conceder_codigos(user, "R-WMS-PACKING")  # EC-986
+        # Packings (EC-986) y el listado de traspasos (EC-1038). La prueba es de alcance,
+        # no de permisos: con los códigos de lectura, lo que no ve es por sucursal o empresa.
+        _conceder_codigos(user, "R-WMS-PACKING", "R-CONFIGURACION")
         return user
 
     def test_usuario_normal_ve_su_sucursal_y_no_otra_empresa(self):
