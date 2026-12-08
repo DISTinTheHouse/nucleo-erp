@@ -1438,16 +1438,16 @@ def porcentaje_avance_sql(realizada, programada):
     Postgres redondea la mitad hacia arriba y ``round()`` de Python la mitad al par
     sobre el binario: sólo difieren en un empate exacto en el tercer decimal
     (p. ej. 0.125 %), y ahí el orden sólo cambia entre filas a menos de 0.01 puntos."""
-    from django.db.models import Case, F, FloatField, Value, When
-    from django.db.models.functions import Round
-    from django.db.models.lookups import GreaterThan
+    from django.db.models import F, FloatField, Value
+    from django.db.models.functions import Coalesce, Greatest, NullIf, Round
     realizada = F(realizada) if isinstance(realizada, str) else realizada
     programada = F(programada) if isinstance(programada, str) else programada
+    # ``NULLIF(GREATEST(programada, 0), 0)``: sin programado (o negativo) la división es
+    # NULL → 0, y la subconsulta de lo programado se escribe una sola vez (repetida
+    # inflaba el costo estimado hasta disparar la compilación JIT).
+    divisor = NullIf(Greatest(programada, Value(0.0)), Value(0.0))
     return Round(
-        Case(
-            When(GreaterThan(programada, 0), then=realizada / programada * Value(100.0)),
-            default=Value(0.0), output_field=FloatField(),
-        ),
+        Coalesce(realizada / divisor * Value(100.0), Value(0.0), output_field=FloatField()),
         2,
     )
 

@@ -15,8 +15,8 @@ Centraliza lo que antes estaba triplicado verbatim en cada service:
 
 from django.db import IntegrityError, transaction
 from django.db.models import BooleanField, Case, FloatField, OuterRef, Q, Subquery, Sum, Value, When
-from django.db.models.functions import Coalesce, Floor
-from django.db.models.lookups import GreaterThan, GreaterThanOrEqual
+from django.db.models.functions import Coalesce, Floor, NullIf
+from django.db.models.lookups import GreaterThanOrEqual
 from rest_framework.exceptions import ValidationError
 
 from ventas.models import PedidoDetalleTalla
@@ -231,9 +231,14 @@ def cobertura_completa_sql(modelo_detalle, fk, lleva_field, campo_estatus, estat
     )
     contratado_int = Floor(contratado + Value(EPS_CANTIDAD))
     cubierto_int = Floor(cubierto + Value(EPS_CANTIDAD))
+    # ``cubierto >= NULLIF(contratado, 0)``: con contratado 0 la comparación es NULL
+    # (no completa). Equivale a ``contratado > 0 AND cubierto >= contratado`` pero
+    # escribe la subconsulta de lo contratado una sola vez: repetida, el costo estimado
+    # cruzaba ``jit_above_cost`` con un par de miles de órdenes y la compilación JIT
+    # costaba más que la consulta (EC-1063).
     return Case(
         When(
-            Q(GreaterThan(contratado_int, 0)) & Q(GreaterThanOrEqual(cubierto_int, contratado_int))
+            Q(GreaterThanOrEqual(cubierto_int, NullIf(contratado_int, Value(0.0))))
             & ~Q(**{campo_estatus: estatus_cancelado}),
             then=Value(True),
         ),

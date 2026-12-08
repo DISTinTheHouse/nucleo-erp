@@ -3683,13 +3683,14 @@ def _rango_pre_orden_vigente():
     (EC-1063): el orden de ``PreOrdenProduccion.Estatus`` (por aceptar → validar →
     faltan materiales → en compra → lista → convertida…), no su etiqueta. Sin
     pre-orden, ``NULL`` (al final)."""
-    from django.db.models import Case, When
-    from django.db.models.lookups import Exact
-    estatus_pre = _estatus_pre_orden_vigente()
-    return Case(
-        *[When(Exact(estatus_pre, valor), then=Value(n))
-          for n, valor in enumerate(PreOrdenProduccion.Estatus.values)],
-        default=Value(None), output_field=IntegerField(),
+    from django.contrib.postgres.fields import ArrayField
+    from django.db.models import CharField, Func
+    # ``array_position`` (desde 1) escribe la subconsulta una sola vez; un ``CASE``
+    # por estatus la repetía hasta ocho veces por fila.
+    return Func(
+        Value(PreOrdenProduccion.Estatus.values, output_field=ArrayField(CharField())),
+        _estatus_pre_orden_vigente(),
+        function="array_position", output_field=IntegerField(),
     )
 
 
