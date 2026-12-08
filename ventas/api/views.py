@@ -121,7 +121,13 @@ from ventas.services.pedido_field_filter_service import (
     puede_ver_contabilidad,
     quitar_campos_contabilidad_pedido,
 )
-from nucleo.permisos import CODIGOS_COTIZACIONES, CODIGOS_PEDIDO_NEUTRO, LecturaPorCodigo
+from nucleo.permisos import (
+    CODIGOS_COTIZACIONES,
+    CODIGOS_PEDIDO_NEUTRO,
+    CODIGOS_PEDIDOS,
+    CODIGOS_PEDIDOS_LISTADO,
+    LecturaPorCodigo,
+)
 from rest_framework.permissions import IsAuthenticated
 from nucleo.importes import quitar_montos
 from nucleo.scope import exigir_empresa_activa
@@ -2950,6 +2956,24 @@ PARAMETROS_LISTADO_PEDIDOS = [
 
 
 class PedidoViewSet(viewsets.ModelViewSet):
+    # #1740: lecturas con los códigos de las rutas del frontend que las piden, como
+    # cotizaciones y clientes (#1020); sin ninguno, 403. ``programar`` y el contexto de
+    # edición de Mesa de Control conservan su propia regla (``_require_mesa_control``),
+    # y las escrituras la suya.
+    permission_classes = [IsAuthenticated, LecturaPorCodigo]
+    acciones_sin_codigo = ("programar", "editar_mesa_control_contexto")
+    codigos_lectura = {
+        "list": CODIGOS_PEDIDOS_LISTADO,
+        "retrieve": CODIGOS_PEDIDO_NEUTRO,
+        "cotizacion": CODIGOS_PEDIDO_NEUTRO,
+        "trazabilidad": CODIGOS_PEDIDO_NEUTRO,
+        "documentos": CODIGOS_PEDIDO_NEUTRO,
+        "stock_detalle": CODIGOS_PEDIDO_NEUTRO,
+        "kpis": CODIGOS_PEDIDOS,
+        "kpis_mesa": CODIGOS_PEDIDOS,
+        "opciones": CODIGOS_PEDIDOS,
+        "exportar": CODIGOS_PEDIDOS,
+    }
     pagination_class = PaginacionOpcionalLimitOffset  # sin ?limit= regresa la lista completa
     ordering_fields = [
         "id", "folio", "estatus", "clasificacion", "oc", "created_at", "updated_at", "fecha_confirmacion",
