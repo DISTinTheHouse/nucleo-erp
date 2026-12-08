@@ -8650,6 +8650,32 @@ class PolizaListadoEC1006Tests(FinanzasBase):
         self.assertEqual(self._ids(self.client_a.get(POLIZAS_URL, {"ordering": "concepto"})), [b.pk, a.pk])
         self.assertEqual(self._ids(self.client_a.get(POLIZAS_URL, {"ordering": "-concepto"})), [a.pk, b.pk])
 
+    def test_las_lineas_salen_por_orden_y_luego_por_id(self):
+        """Las líneas en el orden de ``PolizaService`` (``orden``, ``id``; sin ``orden`` al
+        final) en el listado, su página y el detalle. Sin ``ORDER BY`` salían en el orden
+        físico de la tabla y el listado y su página podían diferir."""
+        poliza = Poliza.objects.create(empresa=self.a["empresa"], sucursal=self.a["sucursal"], centro_costo=self.centro)
+
+        def linea(orden, cuenta, **importe):
+            return PolizaDetalle.objects.create(poliza=poliza, cuenta_contable=cuenta, orden=orden, **importe).pk
+
+        sin_orden = linea(None, self.abono, abono=Decimal("10.00"))
+        segunda = linea(2, self.abono, abono=Decimal("40.00"))
+        primera = linea(1, self.cargo, cargo=Decimal("50.00"))
+        empate = linea(2, self.cargo, cargo=Decimal("0.01"))
+        esperado = [primera, segunda, empate, sin_orden]
+        respuestas = {
+            "listado": self.client_a.get(POLIZAS_URL),
+            "página": self.client_a.get(POLIZAS_URL, {"limit": 1}),
+            "detalle": self.client_a.get(f"{POLIZAS_URL}{poliza.pk}/"),
+        }
+        for nombre, resp in respuestas.items():
+            with self.subTest(nombre):
+                self.assertEqual(resp.status_code, 200, resp.data)
+                data = resp.json()
+                data = data["results"][0] if nombre == "página" else data[0] if nombre == "listado" else data
+                self.assertEqual([d["id"] for d in data["poliza_detalles"]], esperado)
+
     def test_ningun_listado_de_finanzas_ordena_por_sus_lineas(self):
         """La regla vive en la base: cobros, pagos y notas de crédito tampoco aceptan sus líneas."""
         from finanzas.api.views import (
