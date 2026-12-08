@@ -1137,6 +1137,25 @@ class PedidoMesaControlUpdateTests(TestCase):
             ],
         }
 
+    def test_sku_sin_variante_usa_cod_proscai_y_sin_codigo_no_inventa_uno(self):
+        """#1686: el catálogo oficial no tiene ``codigo``; color + talla no es un SKU."""
+        color = Color.objects.create(nombre="Azul 1686", codigo="703", codigo_hex="#00f")
+        oficial = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=self.empresa, nombre="Oficial 1686", codigo=None, cod_proscai="B00066",
+        )
+        sin_codigo = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=self.empresa, nombre="Sin código 1686", codigo=None, cod_proscai="",
+        )
+        filas = [
+            {"producto": p.pk, "color": color.pk, "precio_lista": "1", "precio_unitario": "1",
+             "tallas": [{"talla": self.talla_m.pk, "cantidad": 1}]}
+            for p in (oficial, sin_codigo)
+        ]
+        _save_cotizacion_detalle(self.cotizacion, filas, self.empresa, self.admin_mesa)
+        skus = dict(CotizacionDetalleTalla.objects.filter(cotizacion_detalle__cotizacion=self.cotizacion)
+                    .values_list("cotizacion_detalle__producto_id", "sku"))
+        self.assertEqual(skus, {oficial.pk: "B00066703M", sin_codigo.pk: None})
+
     def test_usuario_sin_permiso_recibe_error(self):
         response = self._client(self.usuario_sin_permiso).post(
             pedido_editar_mesa_control_url(self.pedido.pk),
@@ -2373,6 +2392,28 @@ class CotizacionOnboardingTopeProductosTests(TestCase):
 
         # Otro valor de ``solo`` se ignora: respuesta completa.
         self.assertIn("catalogos", self._get(solo="clientes").json())
+
+    def test_solo_contexto_no_consulta_productos(self):
+        """#1734: clientes, catálogos y direcciones sin el truco de ``producto_limit=1``."""
+        def tablas_y_datos(**params):
+            with CaptureQueriesContext(connection) as ctx:
+                resp = self._get(cliente_id=self.clientes[0].pk, **params)
+            self.assertEqual(resp.status_code, 200, resp.content)
+            sql = " ".join(q["sql"] for q in ctx.captured_queries)
+            return len(ctx.captured_queries), sql, resp.json()
+
+        n_normal, _, normal = tablas_y_datos(producto_limit=1)
+        for extra in ({}, {"producto_limit": "0"}, {"producto_q": "abrigo"}, {"producto_ids": str(self.bata.pk)}):
+            with self.subTest(**extra):
+                n_contexto, sql, contexto = tablas_y_datos(solo="contexto", **extra)
+                self.assertNotIn('"productos"', sql)
+                self.assertNotIn('"variantes_producto"', sql)
+                self.assertLessEqual(n_contexto, n_normal - 2)
+                self.assertEqual(contexto["busqueda"]["productos"], [])
+                self.assertIs(contexto["busqueda"]["productos_truncado"], False)
+                # El resto, igual que el modo normal.
+                normal["busqueda"]["productos"], normal["busqueda"]["productos_truncado"] = [], False
+                self.assertEqual(contexto, normal)
 
     def test_texto_con_nul_responde_400(self):
         for nombre in ("producto_q", "cliente_q"):

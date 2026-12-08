@@ -446,11 +446,17 @@ def _save_cotizacion_detalle(cotizacion_obj, rows, empresa, user, validar_matriz
             # Sólo hay SKU con producto de catálogo: una línea de muestra no
             # tiene (``None``) y el de producción vive en ``sku_muestra``. Con
             # variante manda ``variante.sku``; sin ella, el armado por códigos.
+            # El catálogo oficial no tiene ``codigo`` (#1674): se usa su
+            # ``cod_proscai``; sin ninguno no hay SKU (color + talla no
+            # identifican el producto, #1686).
             sku_snapshot = None
             if producto:
                 sku_snapshot = getattr(variante_obj, "sku", None)
-                if not sku_snapshot:
-                    codigo_producto = (getattr(producto, "codigo", None) or "").strip()
+                codigo_producto = (
+                    (getattr(producto, "codigo", None) or "").strip()
+                    or (getattr(producto, "cod_proscai", None) or "").strip()
+                )
+                if not sku_snapshot and codigo_producto:
                     codigo_color = (getattr(color_obj, "codigo", None) or "").strip()
                     codigo_talla = (getattr(talla, "nombre", None) or "").strip()
                     sku_snapshot = f"{codigo_producto}{codigo_color}{codigo_talla}".replace(

@@ -544,7 +544,9 @@ PARAMS_ONBOARDING_COTIZACION = [
         "Presente y vacío (`producto_ids=`): ningún producto."
     )),
     _param_onboarding("solo", (
-        "`productos`: sólo `busqueda.productos` y `busqueda.productos_truncado`. Otro valor se ignora."
+        "`productos`: sólo `busqueda.productos` y `busqueda.productos_truncado`. `contexto`: todo "
+        "lo demás, con `busqueda.productos` vacío y `productos_truncado` en `false`, sin consultar "
+        "productos ni variantes. Otro valor se ignora."
     )),
 ]
 
@@ -1448,14 +1450,19 @@ class CotizacionViewSet(viewsets.ModelViewSet):
         else:
             producto_ids = None
         # ``solo=productos``: sólo ``busqueda.productos`` y ``productos_truncado``,
-        # para la búsqueda en servidor. Otro valor se ignora.
-        solo_productos = (qp.get("solo") or "").strip() == "productos"
+        # para la búsqueda en servidor. ``solo=contexto`` (#1734): lo demás, con
+        # ``busqueda.productos`` vacío; ``none()`` no consulta productos ni
+        # variantes. Otro valor se ignora.
+        solo = (qp.get("solo") or "").strip()
+        solo_productos = solo == "productos"
 
         # El superusuario ya no elige otra empresa con ``?empresa_id=`` (EC-798).
         # Solo la empresa activa, superusuario incluido (EC-798): sin empresa,
         # catálogos vacíos (antes el superusuario sin empresa veía todos).
         productos_qs = (
-            Producto.objects.filter(empresa=empresa) if empresa else Producto.objects.none()
+            Producto.objects.filter(empresa=empresa)
+            if empresa and solo != "contexto"
+            else Producto.objects.none()
         )
         if producto_ids is not None:
             # Por id: también inactivos o sin variantes activas (con ``activo`` y
