@@ -2,7 +2,6 @@ from datetime import timedelta
 from django.utils.dateparse import parse_date
 from decimal import Decimal
 from django.db import OperationalError, transaction
-from django.db.models.deletion import ProtectedError, RestrictedError
 from django.core.exceptions import FieldDoesNotExist
 from django.db.models import (
     BooleanField, Case, Count, DecimalField, Exists, Max, Min, OuterRef, Prefetch, Q, Subquery, Sum, Value, When,
@@ -148,6 +147,7 @@ from finanzas.scope import (
     sucursales_de_cxps,
 )
 from finanzas.utils.folios import generate_factura_folio, generate_poliza_folio
+from nucleo.borrado import BorradoProtegidoComo409Mixin
 from nucleo.kpis import entero_estricto, error_de_parametro, vacio
 from nucleo.listados import ListadoPaginableMixin, respuesta_listado_paginable
 from nucleo.models import Moneda, Sucursal
@@ -441,31 +441,6 @@ class ConcurrencyConflictsAs409Mixin:
             and database_error_sqlstate(exc) in CONCURRENCY_SQLSTATES
         ):
             exc = ConcurrentOperationConflict([CONCURRENT_OPERATION_MESSAGE])
-        return super().handle_exception(exc)
-
-
-class BorradoConDependencias(APIException):
-    status_code = status.HTTP_409_CONFLICT
-    default_code = "con_dependencias"
-
-
-class BorradoProtegidoComo409Mixin:
-    """Borrar un registro con documentos ligados por FK ``PROTECT``/``RESTRICT`` daba 500
-    (#648). Sale como 409 ``{"detail": ...}`` con lo que lo bloquea, el formato que el
-    frontend ya muestra en un 409; mismo criterio que ``ventas`` (``PedidoConDependencias``)."""
-
-    def handle_exception(self, exc):
-        if isinstance(exc, (ProtectedError, RestrictedError)):
-            objetos = getattr(exc, "protected_objects", None) or getattr(exc, "restricted_objects", None) or ()
-            ligados = sorted({str(type(o)._meta.verbose_name_plural).lower() for o in objetos}) or ["registros"]
-            texto = ligados[0] if len(ligados) == 1 else f"{', '.join(ligados[:-1])} y {ligados[-1]}"
-            modelo = getattr(getattr(self, "queryset", None), "model", None)
-            sugerencia = (
-                " En su lugar, desactiva el registro."
-                if modelo is not None and any(f.name == "activo" for f in modelo._meta.concrete_fields)
-                else ""
-            )
-            exc = BorradoConDependencias(f"No se puede eliminar porque tiene {texto} ligados.{sugerencia}")
         return super().handle_exception(exc)
 
 

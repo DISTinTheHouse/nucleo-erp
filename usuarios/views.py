@@ -7,7 +7,7 @@ from django.contrib.auth.views import LoginView
 from django.contrib.auth import login as auth_login
 from django.contrib.messages.views import SuccessMessageMixin
 from django.contrib import messages
-from django.db.models import ProtectedError, Q, RestrictedError
+from django.db.models import Q
 from django.utils import timezone
 from django.conf import settings
 from django.core.mail import EmailMultiAlternatives
@@ -74,17 +74,9 @@ class UsuarioUpdateView(AuditLogMixin, SuccessMessageMixin, LoginRequiredMixin, 
         kwargs['editor'] = self.request.user
         return kwargs
 
-def mensaje_borrado_protegido(exc):
-    """El texto del 409 de ``BorradoProtegidoComo409Mixin`` (finanzas) para el Web Core:
-    qué documentos ligados bloquean el borrado (``Usuario`` no tiene ``activo``, así
-    que sin sugerencia de desactivar)."""
-    objetos = getattr(exc, "protected_objects", None) or getattr(exc, "restricted_objects", None) or ()
-    ligados = sorted({str(type(o)._meta.verbose_name_plural).lower() for o in objetos}) or ["registros"]
-    texto = ligados[0] if len(ligados) == 1 else f"{', '.join(ligados[:-1])} y {ligados[-1]}"
-    return f"No se puede eliminar porque tiene {texto} ligados."
-
-
 class UsuarioDeleteView(AuditLogMixin, SuccessMessageMixin, LoginRequiredMixin, SuperuserRequiredMixin, DeleteView):
+    """El borrado, su auditoría y el aviso si algo ligado lo bloquea (p. ej. la ENTRADA
+    de una inspección de calidad, EC-1040) los resuelve ``AuditLogMixin`` (#1712)."""
     model = Usuario
     template_name = 'usuarios/usuario_confirm_delete.html'
     success_url = reverse_lazy('usuarios:usuario_list')
@@ -93,21 +85,6 @@ class UsuarioDeleteView(AuditLogMixin, SuccessMessageMixin, LoginRequiredMixin, 
     def get_success_message(self, cleaned_data):
         # El form de ``DeleteView`` no trae campos: el nombre sale del objeto.
         return self.success_message % {"username": self.object.username}
-
-    def form_valid(self, form):
-        # ``DeleteView`` borra en ``post`` → ``form_valid``; ``AuditLogMixin.delete()``
-        # solo corre con un DELETE HTTP, así que el evento se registra aquí.
-        pk = self.object.pk
-        try:
-            response = super().form_valid(form)
-        except (ProtectedError, RestrictedError) as exc:
-            # Algo ligado está protegido (p. ej. la ENTRADA de una inspección de
-            # calidad, EC-1040): ``collect`` falla antes de borrar nada.
-            messages.error(self.request, mensaje_borrado_protegido(exc))
-            return redirect(self.success_url)
-        self.object.pk = pk  # ``delete()`` lo deja en None; la auditoría lo necesita
-        self.log_audit_action(self.object, 'DELETE')
-        return response
 
 class UsuarioPermisosView(LoginRequiredMixin, SuperuserRequiredMixin, View):
     template_name = 'usuarios/usuario_permisos.html'

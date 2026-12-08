@@ -705,6 +705,17 @@ class NominaDetallesApiTests(NominaBase):
             (Decimal("6000.00"), Decimal("500.00"), Decimal("5500.00")),
         )
 
+    def test_borrar_una_nomina_con_lineas_responde_409_con_el_texto_compartido(self):
+        """#1715: el 409 de hr sale del mismo texto que finanzas y usuarios (``nucleo.borrado``),
+        con el plural en español; antes: "tiene dependencias en: Nominas Detalle"."""
+        resp = self._client().delete(f"{NOMINAS_URL}{self.nomina.pk}/")
+
+        self.assertEqual(resp.status_code, 409, resp.content)
+        self.assertEqual(
+            resp.json(), {"detail": "No se puede eliminar porque tiene registros ligados: renglones de nómina."}
+        )
+        self._assert_lineas_intactas()
+
     def test_patch_con_una_linea_incompleta_devuelve_400_y_conserva_las_lineas(self):
         for campo in ("monto", "tipo", "concepto"):
             with self.subTest(falta=campo):

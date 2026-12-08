@@ -3032,3 +3032,136 @@ class CatalogosSatPaginacionTests(TestCase):
         clave = SatClaveProdServ.objects.get(codigo="53101600")
         data = self._get(f"{self.PROD_SERV}{clave.pk}/")
         self.assertEqual(data, {"id_sat_prodserv": clave.pk, "codigo": "53101600", "descripcion": "Camisas", "activo": True})
+
+
+class BorradosWebCoreAuditadosTests(TestCase):
+    """#1712: los borrados del Web Core (``AuditLogMixin`` + ``DeleteView``) dejan su
+    ``AuditoriaEvento`` DELETE. ``DeleteView`` borra en ``post`` → ``form_valid`` y antes
+    solo se auditaba un DELETE HTTP, que esos formularios nunca mandan. Si algo ligado
+    impide el borrado: aviso, nada borrado y sin 500 (#1714, #1715)."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="wc-1712", razon_social="Web Core 1712 SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="MTZ", nombre="Matriz")
+        cls.root = Usuario.objects.create(
+            username="wc-1712-root", email="wc-1712-root@example.com", empresa=cls.empresa,
+            sucursal_default=cls.sucursal, is_superuser=True, is_staff=True,
+        )
+
+    def setUp(self):
+        from django.test import Client
+        self.web = Client()
+        self.web.force_login(self.root)
+
+    def _borrar(self, nombre_url, obj, listado):
+        from django.contrib.messages import get_messages
+        resp = self.web.post(reverse(nombre_url, kwargs={"pk": obj.pk}))
+        self.assertRedirects(resp, reverse(listado), fetch_redirect_response=False)
+        return [str(m) for m in get_messages(resp.wsgi_request)]
+
+    def test_cada_borrado_del_web_core_queda_auditado(self):
+        from auditoria.models import AuditoriaEvento
+        from nucleo.models import Departamento
+
+        casos = [
+            ("nucleo:empresa_delete", "nucleo:empresa_list",
+             lambda: Empresa.objects.create(codigo="wc-1712-x", razon_social="Sin uso SA")),
+            ("nucleo:sucursal_delete", "nucleo:sucursal_list",
+             lambda: Sucursal.objects.create(empresa=self.empresa, codigo="NTE", nombre="Norte")),
+            ("nucleo:departamento_delete", "nucleo:departamento_list",
+             lambda: Departamento.objects.create(
+                 empresa=self.empresa, sucursal=self.sucursal, codigo="VTA", nombre="Ventas")),
+            # Moneda global (sin empresa): el evento va a la empresa activa del usuario.
+            ("nucleo:moneda_delete", "nucleo:moneda_list",
+             lambda: Moneda.objects.create(codigo_iso="XTS", nombre="Prueba")),
+            ("seguridad:rol_delete", "seguridad:rol_list",
+             lambda: Rol.objects.create(empresa=self.empresa, codigo="R-1712", nombre="Rol 1712")),
+        ]
+        for nombre_url, listado, crear in casos:
+            with self.subTest(vista=nombre_url):
+                obj = crear()
+                pk, modelo = obj.pk, type(obj)
+                self.assertEqual(self._borrar(nombre_url, obj, listado), [])
+                self.assertFalse(modelo.objects.filter(pk=pk).exists())
+                evento = AuditoriaEvento.objects.get(
+                    accion="DELETE", tabla=modelo._meta.db_table, id_registro=str(pk)
+                )
+                self.assertEqual(
+                    (evento.empresa_id, evento.usuario_id, evento.modulo),
+                    (self.empresa.pk, self.root.pk, modelo._meta.app_label),
+                )
+
+    def test_borrado_bloqueado_avisa_y_no_borra_ni_audita(self):
+        from auditoria.models import AuditoriaEvento
+        from nucleo.models import Departamento
+
+        norte = Sucursal.objects.create(empresa=self.empresa, codigo="NTE", nombre="Norte")
+        Departamento.objects.create(empresa=self.empresa, sucursal=norte, codigo="VTA", nombre="Ventas")
+
+        mensajes = self._borrar("nucleo:sucursal_delete", norte, "nucleo:sucursal_list")
+
+        # Antes: 500 (``ProtectedError`` sin atrapar).
+        self.assertEqual(mensajes, ["No se puede eliminar porque tiene registros ligados: departamentos."])
+        self.assertTrue(Sucursal.objects.filter(pk=norte.pk).exists())
+        self.assertFalse(AuditoriaEvento.objects.filter(accion="DELETE", tabla="sucursales").exists())
+
+
+class MensajeBorradoProtegidoTests(SimpleTestCase):
+    """#1715: un solo texto para el 409 de borrado protegido (finanzas, hr, usuarios y el
+    Web Core): sin concordancia de género, plurales con acentos, siglas intactas.
+    #1714: la traducción vive en ``nucleo`` y las apps de núcleo no la importan de finanzas."""
+
+    def _exc(self, *modelos):
+        from django.db.models import ProtectedError
+        # Instancias sin guardar: sin pk no son hashables, por eso lista y no set.
+        return ProtectedError("protegido", [modelo() for modelo in modelos])
+
+    def test_texto_con_los_plurales_ordenados(self):
+        from compras.models import CalidadInspeccion
+        from finanzas.models import Poliza, PolizaDetalle
+        from nucleo.borrado import mensaje_borrado_protegido
+
+        exc = self._exc(Poliza, PolizaDetalle, CalidadInspeccion)
+        self.assertEqual(
+            mensaje_borrado_protegido(exc),
+            "No se puede eliminar porque tiene registros ligados: "
+            "inspecciones de calidad, pólizas, renglones de póliza.",
+        )
+        self.assertEqual(
+            mensaje_borrado_protegido(self._exc(Poliza), sugerir_desactivar=True),
+            "No se puede eliminar porque tiene registros ligados: pólizas. En su lugar, desactiva el registro.",
+        )
+
+    def test_conserva_las_siglas(self):
+        from nucleo.borrado import mensaje_borrado_protegido
+        from nucleo.models import EmpresaSatConfig
+
+        self.assertEqual(
+            mensaje_borrado_protegido(self._exc(EmpresaSatConfig)),
+            "No se puede eliminar porque tiene registros ligados: configuraciones SAT empresa.",
+        )
+
+    def test_sin_objetos_queda_el_texto_general(self):
+        from django.db.models import RestrictedError
+        from nucleo.borrado import mensaje_borrado_protegido
+
+        self.assertEqual(
+            mensaje_borrado_protegido(RestrictedError("restringido", set())),
+            "No se puede eliminar porque tiene registros ligados.",
+        )
+
+    def test_una_sola_definicion_y_ninguna_app_de_nucleo_la_importa_de_finanzas(self):
+        import inspect
+
+        import finanzas.api.views
+        import hr.api.views
+        import usuarios.api.api_views
+        import usuarios.views
+        from nucleo import borrado
+
+        self.assertIs(finanzas.api.views.BorradoProtegidoComo409Mixin, borrado.BorradoProtegidoComo409Mixin)
+        self.assertIn(borrado.BorradoProtegidoComo409Mixin, usuarios.api.api_views.UsuarioViewSet.__mro__)
+        for modulo in (usuarios.api.api_views, usuarios.views, hr.api.views):
+            with self.subTest(modulo=modulo.__name__):
+                self.assertNotIn("from finanzas", inspect.getsource(modulo))

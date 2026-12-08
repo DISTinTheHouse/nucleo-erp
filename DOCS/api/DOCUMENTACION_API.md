@@ -4385,7 +4385,7 @@ No mandes `pago` dentro de `pago_detalles`: mismo caso.
   - Con `cuenta_padre`, `nivel` es el de la padre + 1: si no se manda, el servidor lo calcula; si se manda otro → `400 {"nivel": ["Debe ser N: la cuenta padre <código> es de nivel M."]}`. `nivel` mínimo 1.
   - Cambiar el `nivel` de una cuenta con subcuentas directas que quedarían fuera de su nivel → `400 {"nivel": [...]}`.
   - Solo se valida al crear o cuando cambian `cuenta_padre` o `nivel`: una cuenta vieja incoherente se sigue editando (nombre, `activo`…) sin tocar el árbol.
-- **`DELETE cuentas-contables/{id}/` de una cuenta usada en pólizas → `409`** (#1605) `{"detail": "No se puede eliminar porque tiene renglones de póliza ligados. En su lugar, desactiva el registro."}`. Antes se borraba y sus renglones de póliza quedaban sin cuenta (`SET_NULL`); ahora la FK es `PROTECT`. Desactívala (`activo=false`) en su lugar.
+- **`DELETE cuentas-contables/{id}/` de una cuenta usada en pólizas → `409`** (#1605) `{"detail": "No se puede eliminar porque tiene registros ligados: renglones de póliza. En su lugar, desactiva el registro."}`. Antes se borraba y sus renglones de póliza quedaban sin cuenta (`SET_NULL`); ahora la FK es `PROTECT`. Desactívala (`activo=false`) en su lugar.
 
 #### Filtros del listado de pólizas (#1614, #1631)
 

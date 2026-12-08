@@ -1091,10 +1091,10 @@ class BorrarUsuarioConHistorialTests(_DosEmpresasMixin, TestCase):
         self.assertTrue(CalidadInspeccion.objects.filter(
             pk=self.inspeccion.pk, movimiento_inventario=self.movimiento).exists())
 
-    MENSAJE_INSPECCION = "No se puede eliminar porque tiene calidad inspecciones ligados."
+    MENSAJE_INSPECCION = "No se puede eliminar porque tiene registros ligados: inspecciones de calidad."
 
     def test_api_rechaza_con_409_y_no_borra_nada(self):
-        """Mismo 409 ``{"detail": ...}`` que ``BorradoProtegidoComo409Mixin`` en finanzas."""
+        """Mismo 409 ``{"detail": ...}`` que finanzas (``nucleo.borrado``, #1714)."""
         for quien in (self.admin, self.root):
             with self.subTest(quien=quien.username):
                 client = APIClient()
@@ -1113,7 +1113,7 @@ class BorrarUsuarioConHistorialTests(_DosEmpresasMixin, TestCase):
         from finanzas.models import Poliza
 
         Poliza.objects.create(empresa=self.empresa, sucursal=self.sucursal, usuario_creacion=self.sin_historial)
-        esperado = f"No se puede eliminar porque tiene {Poliza._meta.verbose_name_plural.lower()} ligados."
+        esperado = "No se puede eliminar porque tiene registros ligados: pólizas."
         client = APIClient()
         client.force_authenticate(user=self.admin)
         resp = client.delete(f"{self.URL}{self.sin_historial.pk}/")

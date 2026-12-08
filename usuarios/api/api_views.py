@@ -6,7 +6,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.exceptions import PermissionDenied
 from django.contrib.auth import authenticate
 from rest_framework.decorators import action
-from finanzas.api.views import BorradoProtegidoComo409Mixin
+from nucleo.borrado import BorradoProtegidoComo409Mixin
 from nucleo.permisos import permisos_de_la_peticion, permisos_efectivos
 from nucleo.scope import empresa_ids_lectura
 from ..models import Usuario
