@@ -55,6 +55,8 @@ from . import valuacion as valuacion_mod
 from .listados_estrictos import PaginacionEstricta, validar_parametros_ignorados, vista_lista
 from .reportes_periodo import _almacenes_en_alcance as _almacenes_visibles
 from .serializers import (
+    sucursal_en_alcance,
+    ve_todas_las_sucursales,
     AlmacenSerializer,
     UbicacionSerializer,
     ExistenciaSerializer,
@@ -117,7 +119,9 @@ class AlmacenViewSet(viewsets.ModelViewSet):
         # Listado más reciente primero; el desempate usa la PK real (``id_almacen``).
         qs = self.queryset.order_by(models.F('created_at').desc(nulls_last=True), '-id_almacen')
         empresa_ids = empresa_ids_lectura(user)  # solo la empresa activa (EC-816)
-        if user.is_superuser:  # toda su empresa activa, sin sub-alcance (EC-798, #1131)
+        # Superusuario y admin de empresa: toda su empresa activa, sin sub-alcance
+        # (EC-798, #1131, #1706).
+        if ve_todas_las_sucursales(user):
             return qs.filter(empresa_id__in=empresa_ids)
         sucursal_ids = list(user.sucursales_permitidas())
         return qs.filter(
@@ -129,9 +133,8 @@ class AlmacenViewSet(viewsets.ModelViewSet):
         user = self.request.user
         instance = serializer.save()
         # Verificación final de alcance: empresa/sucursal dentro del scope del usuario
-        if not user.is_superuser:
-            if instance.sucursal_id and not user.sucursales.filter(pk=instance.sucursal_id).exists():
-                raise PermissionDenied("No tiene acceso a esta sucursal")
+        if instance.sucursal_id and not sucursal_en_alcance(user, instance.sucursal_id):
+            raise PermissionDenied("No tiene acceso a esta sucursal")
         if instance.empresa_id:
             if instance.empresa_id != user.empresa_id:  # sin empresa activa no se escribe (EC-816, #1131)
                 raise PermissionDenied("No tiene acceso a esta empresa")
@@ -174,7 +177,7 @@ class UbicacionViewSet(viewsets.ModelViewSet):
         qs = self.queryset.order_by(models.F('created_at').desc(nulls_last=True), '-id_ubicacion')
         empresa_ids = empresa_ids_lectura(user)  # solo la empresa activa (EC-816)
         qs = qs.filter(almacen__empresa_id__in=empresa_ids)
-        if not user.is_superuser:  # superusuario: toda su empresa activa (EC-798, #1131)
+        if not ve_todas_las_sucursales(user):  # superusuario y admin: toda su empresa activa (EC-798, #1131, #1706)
             # FK hacia almacén y sucursal: un JOIN por ubicación, sin ``distinct()``.
             qs = qs.filter(almacen__sucursal_id__in=list(user.sucursales_permitidas()))
         if self.action in ubicaciones_listado.ACCIONES_FILTRADAS:
@@ -210,7 +213,7 @@ class UbicacionViewSet(viewsets.ModelViewSet):
             sucursal = almacen.sucursal
             empresa = almacen.empresa
 
-            if not user.is_superuser and sucursal and not user.sucursales.filter(pk=sucursal.pk).exists():
+            if sucursal and not sucursal_en_alcance(user, sucursal.pk):
                 raise PermissionDenied("No tiene acceso a esta sucursal")
 
             if empresa:
@@ -400,7 +403,7 @@ class ExistenciaViewSet(ExportacionArchivoMixin, viewsets.ModelViewSet):
         if almacen is None:
             return
         if not self._almacenes_en_alcance().filter(pk=almacen.pk).exists():
-            if almacen.empresa_id == user.empresa_id and not user.sucursales.filter(pk=almacen.sucursal_id).exists():
+            if almacen.empresa_id == user.empresa_id and almacen.sucursal_id not in user.sucursales_permitidas():
                 raise PermissionDenied("No tiene acceso a la sucursal de este almacén")
             raise PermissionDenied("No tiene acceso a la empresa de este almacén")
 
@@ -1517,8 +1520,8 @@ class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModel
 
     Lectura con código (``LecturaPorCodigo``): listado, resumen y filtros,
     ``R-CONFIGURACION``; el detalle, además, los del pedido, la OC y la bitácora de
-    documentos. Los reportes declaran sus propios permisos; ``auxiliar/`` sigue sin
-    código, como antes."""
+    documentos. Los reportes y ``auxiliar/`` (el kardex, #1704) declaran sus propios
+    permisos: ``R-CORE-REPORTES``."""
 
     queryset = MovimientoInventario.objects.filter(activo=True)
     serializer_class = movimientos_listado.MovimientoSerializer
@@ -1531,7 +1534,6 @@ class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModel
         "detalles": CODIGOS_MOVIMIENTO_DETALLE,
         "detalles_formal": CODIGOS_MOVIMIENTO_DETALLE,
     }
-    acciones_sin_codigo = ("auxiliar",)
     filter_backends = [
         movimientos_listado.BusquedaMovimientosFilter, movimientos_listado.OrdenamientoMovimientosFilter,
     ]
@@ -1583,7 +1585,8 @@ class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModel
         summary="Catálogos de los filtros del listado de movimientos",
         description=(
             "Con los mismos filtros del listado y sin `search`: `{tipos: [...], usuarios: "
-            "[{id, nombre}], almacenes: [{id, nombre}]}` presentes en los movimientos visibles."
+            "[{id, nombre}], almacenes: [{id, nombre}], sucursales: [{id, nombre}]}` presentes "
+            "en los movimientos visibles."
         ),
         parameters=[*movimientos_listado.PARAMETROS_FILTRO_OPENAPI],
         responses=OpenApiTypes.OBJECT,
@@ -1744,7 +1747,7 @@ class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModel
         },
         filters=False,
     )
-    @action(detail=False, methods=["get"], url_path="auxiliar")
+    @action(detail=False, methods=["get"], url_path="auxiliar", permission_classes=PERMISOS_REPORTES)
     def auxiliar(self, request):
         """Auxiliar de movimientos (kardex) de una variante. Ver ``auxiliar.py``."""
         qp = request.query_params

@@ -2,6 +2,20 @@ from rest_framework import serializers
 from inventarios.models import Almacen, Ubicacion, Existencia, MovimientoInventario, MovimientoInventarioDetalle, AjusteInventario
 from nucleo.models import Sucursal
 
+
+def ve_todas_las_sucursales(user):
+    """Superusuario y admin de empresa ven y escriben almacenes y ubicaciones de
+    todas las sucursales de su empresa activa, como en Movimientos y WMS (#1706)."""
+    return getattr(user, "is_superuser", False) or getattr(user, "is_admin_empresa", False)
+
+
+def sucursal_en_alcance(user, sucursal_id):
+    """Escritura con la regla de la lectura: superusuario y admin de empresa, todas;
+    el resto, ``sucursales_permitidas()`` (M2M + ``sucursal_default``, #1702). La
+    empresa activa la revisa cada llamador."""
+    return ve_todas_las_sucursales(user) or sucursal_id in user.sucursales_permitidas()
+
+
 class AlmacenSerializer(serializers.ModelSerializer):
     class Meta:
         model = Almacen
@@ -27,7 +41,7 @@ class AlmacenSerializer(serializers.ModelSerializer):
         # Si no es superuser, validar alcance
         if user and not user.is_superuser and sucursal:
             # Usuario debe tener acceso a la sucursal
-            if not user.sucursales.filter(pk=sucursal.pk).exists():
+            if not sucursal_en_alcance(user, sucursal.pk):
                 raise serializers.ValidationError({'sucursal': 'No tiene acceso a esta sucursal'})
             # Usuario debe tener acceso a la empresa
             if sucursal.empresa_id != user.empresa_id:  # sin empresa activa no se escribe (EC-816)
@@ -75,7 +89,7 @@ class UbicacionSerializer(serializers.ModelSerializer):
         # Alcance del usuario si no es superuser
         if user and not user.is_superuser:
             # Usuario debe tener acceso a la sucursal del almacén
-            if almacen.sucursal and not user.sucursales.filter(pk=almacen.sucursal_id).exists():
+            if almacen.sucursal_id and not sucursal_en_alcance(user, almacen.sucursal_id):
                 raise serializers.ValidationError({'almacen': 'No tiene acceso al almacén (sucursal no permitida)'})
             # Usuario debe tener acceso a la empresa del almacén
             if almacen.empresa_id != user.empresa_id:  # sin empresa activa no se escribe (EC-816)
