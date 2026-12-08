@@ -10847,6 +10847,109 @@ class CatalogoResurtidoSkusTests(TestCase):
                 self.assertEqual(data["no_encontrados"], ["NO-EXISTE"])
 
 
+class CatalogoResurtidoTipoLineaTests(TestCase):
+    """``GET pre-ordenes/catalogo-resurtido/?tipo_linea=`` (#1727): solo los productos con
+    alguna línea de ese tipo, antes de contar y paginar, con la regla de ``tipo_linea``.
+    Antes ``count`` contaba también los productos sin variantes fabricables, que el
+    buscador del resurtido (EC-1035) descarta en el cliente."""
+
+    URL = CatalogoResurtidoSkusTests.URL
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="res1727", razon_social="Resurtido 1727 SA")
+        cls.usuario = Usuario.objects.create(
+            username="res1727@example.com", email="res1727@example.com", empresa=cls.empresa,
+            is_admin_empresa=True,
+        )
+        ajena = Empresa.objects.create(codigo="res1727b", razon_social="Otra 1727 SA")
+        unidad = UnidadMedida.objects.create(clave="PZA", nombre="Pieza")
+        pt = _tipo_producto()
+        mp = TipoProducto.objects.get_or_create(codigo="MP", defaults={"nombre": "Materia prima"})[0]
+        color = Color.objects.create(nombre="Marino 1727", codigo="471", codigo_hex="#000080")
+        talla = Talla.objects.create(nombre="CH")
+        # Materia prima sin variantes: se pide el producto (línea de compra).
+        cls.tela = Producto.objects.create(tipo=mp, empresa=cls.empresa, nombre="Tela 1727")
+
+        def producto(nombre, *skus, **extra):
+            p = Producto.objects.create(tipo=pt, empresa=cls.empresa, nombre=nombre, **extra)
+            return p, [
+                ProductoVariante.objects.create(
+                    producto=p, empresa=cls.empresa, color=color, talla=talla, sku=sku, precio_base=1)
+                for sku in skus
+            ]
+
+        def bom(variante, empresa=None, activo=True, material=True):
+            b = ListaMaterialBom.objects.create(
+                empresa=empresa or cls.empresa, producto_variante=variante, activo=activo)
+            if material:
+                BomDetalle.objects.create(bom=b, componente=cls.tela, cantidad=1, unidad=unidad)
+
+        cls.fabricable, (con_bom, _sin_bom) = producto("Camisola fabricable", "FAB-1", "FAB-2")
+        bom(con_bom)
+        # Ninguno hace fabricable al producto: BOM sin materiales, inactivo o de otra empresa.
+        cls.sin_bom_valido, (sin_material, inactivo, de_otra) = producto(
+            "Camisola sin BOM válido", "NOF-1", "NOF-2", "NOF-3")
+        bom(sin_material, material=False)
+        bom(inactivo, activo=False)
+        bom(de_otra, empresa=ajena)
+        cls.de_compra, _ = producto("Playera de compra", "COM-1", es_compras=True)
+
+    def _get(self, **params):
+        client = APIClient()
+        client.force_authenticate(self.usuario)
+        return client.get(self.URL, params)
+
+    def _productos(self, **params):
+        resp = self._get(**params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        data = resp.json()
+        return data["count"], [r["producto"] for r in data["results"]]
+
+    def test_fabricado_cuenta_y_pagina_solo_productos_con_variantes_con_bom(self):
+        self.assertEqual(self._productos(tipo_linea="fabricado"), (1, [self.fabricable.pk]))
+        self.assertEqual(self._productos(tipo_linea="fabricado", limit=1), (1, [self.fabricable.pk]))
+        # Con ``?skus=`` cuentan las variantes listadas: FAB-2 no tiene BOM.
+        self.assertEqual(self._productos(tipo_linea="fabricado", skus="FAB-2,NOF-1"), (0, []))
+        self.assertEqual(self._productos(tipo_linea="fabricado", skus="FAB-1"), (1, [self.fabricable.pk]))
+
+    def test_las_variantes_de_cada_producto_no_se_filtran(self):
+        fila = self._get(tipo_linea="fabricado").json()["results"][0]
+        self.assertEqual(
+            [(v["sku"], v["tipo_linea"]) for v in fila["variantes"]], [("FAB-1", "fabricado"), ("FAB-2", None)])
+
+    def test_compra_solo_productos_de_compra(self):
+        count, productos = self._productos(tipo_linea="compra")
+        self.assertEqual((count, set(productos)), (2, {self.tela.pk, self.de_compra.pk}))
+
+    def test_misma_regla_que_el_tipo_linea_de_la_respuesta(self):
+        todos = self._get().json()
+        self.assertEqual(todos["count"], 4)  # sin el parámetro, igual que antes
+        fabricados = {
+            r["producto"] for r in todos["results"] if any(v["tipo_linea"] == "fabricado" for v in r["variantes"])}
+        de_compra = {r["producto"] for r in todos["results"] if r["tipo_linea"] == "compra"}
+        self.assertEqual(set(self._productos(tipo_linea="fabricado")[1]), fabricados)
+        self.assertEqual(set(self._productos(tipo_linea="compra")[1]), de_compra)
+
+    def test_valor_inexistente_es_400(self):
+        for valor in ("fabricados", "FABRICADO", "fabricado,compra"):
+            with self.subTest(valor):
+                resp = self._get(tipo_linea=valor)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(
+                    resp.json(), {"tipo_linea": ["Tipo de línea inexistente. Válidos: fabricado, compra."]})
+
+    def test_no_agrega_consultas(self):
+        client = APIClient()
+        client.force_authenticate(self.usuario)
+        with CaptureQueriesContext(connection) as sin_filtro:
+            client.get(self.URL)
+        for valor in ("fabricado", "compra"):
+            with self.subTest(valor), CaptureQueriesContext(connection) as con_filtro:
+                client.get(self.URL, {"tipo_linea": valor})
+            self.assertEqual(len(con_filtro.captured_queries), len(sin_filtro.captured_queries))
+
+
 class SalidaMaquilaPermisoBordadoTests(SalidaMaquilaOrigenServicioTests):
     """Almacén de bordados (R/C-PRODUCCION-OB, sin O.P. ni departamento Producción):
     ve, genera y cancela SM de OB y OR, nunca de OP. Al crear desde OB, el

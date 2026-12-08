@@ -825,17 +825,25 @@ def rechazar(pre_id, user, motivo):
     return pre
 
 
+def boms_que_fabrican(empresa_id):
+    """BOM activos con materiales de la empresa: la variante que tiene uno se fabrica.
+    Una sola regla para ``clasificar_variantes`` y ``?tipo_linea=`` de
+    ``catalogo-resurtido`` (#1727)."""
+    from produccion.models import ListaMaterialBom
+    # Las dos condiciones del renglón en el mismo ``filter``: las cumple el mismo material.
+    return ListaMaterialBom.objects.filter(
+        empresa_id=empresa_id, activo=True, variante_produccion__isnull=True,
+        materia_prima_detalle__activo=True, materia_prima_detalle__componente__isnull=False,
+    )
+
+
 def clasificar_variantes(empresa_id, variantes):
     """``{variante_id: "fabricado" | "compra" | None}``: con BOM activo con
     materiales → fabricado; sin BOM y de compra (``es_compras`` o tipo MP /
     COMPRAS) → compra; si no, ``None`` (no se puede resurtir). 1 consulta."""
-    from produccion.models import ListaMaterialBom
     con_bom = set(
-        ListaMaterialBom.objects.filter(
-            empresa_id=empresa_id, activo=True, producto_variante_id__in=[v.pk for v in variantes],
-            variante_produccion__isnull=True, materia_prima_detalle__activo=True,
-            materia_prima_detalle__componente__isnull=False,
-        ).values_list("producto_variante_id", flat=True)
+        boms_que_fabrican(empresa_id).filter(producto_variante_id__in=[v.pk for v in variantes])
+        .values_list("producto_variante_id", flat=True)
     )
     out = {}
     for v in variantes:
@@ -905,10 +913,21 @@ def disponibilidad(empresa_id, sucursal_id, variante_ids):
     return out
 
 
+TIPOS_DE_COMPRA = ("MP", "COMPRAS")
+
+
 def es_comprable(producto):
     """De compra: marcado ``es_compras`` o tipo MP / COMPRAS. Un PT sin BOM no
     se compra salvo que esté marcado ``es_compras``."""
-    return bool(producto.es_compras or (producto.tipo_id and producto.tipo.codigo.upper() in ("MP", "COMPRAS")))
+    return bool(producto.es_compras or (producto.tipo_id and producto.tipo.codigo.upper() in TIPOS_DE_COMPRA))
+
+
+def q_producto_comprable():
+    """``es_comprable`` como filtro de ``Producto`` (``?tipo_linea=compra``, #1727)."""
+    q = Q(es_compras=True)
+    for tipo in TIPOS_DE_COMPRA:
+        q |= Q(tipo__codigo__iexact=tipo)
+    return q
 
 
 def disponibilidad_productos(empresa_id, sucursal_id, producto_ids):
