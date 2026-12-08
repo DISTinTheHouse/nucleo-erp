@@ -36,6 +36,15 @@ MENSAJE_FORMATO = "No se pudo registrar el {documento}. Recarga la página e int
 MENSAJE_OTRO_BODY = "Este {documento} ya se registró con otros datos. Revisa el listado antes de registrar otro."
 MENSAJE_YA_NO_EXISTE = "El {documento} registrado con este envío ya fue eliminado."
 
+# #1639: código estable de cada error del alta, legible por máquina, para que el front
+# no los distinga por el texto. Va en un encabezado y no en el cuerpo: el 409 de
+# concurrencia es una lista (``["Otra operación..."]``) y no admite otra llave.
+ENCABEZADO_CODIGO_ERROR = "X-Error-Code"
+CODIGO_CLAVE_INVALIDA = "idempotency_key_invalid"  # 400: la clave no es un UUID
+CODIGO_OTRO_BODY = "idempotency_mismatch"  # 400: la clave ya se usó con otro body
+# 409: ``ConcurrentOperationConflict`` (reintentable) y ``DocumentoIdempotenteYaNoExiste``.
+CODIGOS_409 = ("operacion_concurrente", "idempotency_conflict")
+
 PARAMETRO_IDEMPOTENCY_KEY = OpenApiParameter(
     ENCABEZADO, OpenApiTypes.UUID, OpenApiParameter.HEADER, required=False,
     description=(
@@ -48,7 +57,12 @@ PARAMETRO_IDEMPOTENCY_KEY = OpenApiParameter(
         "- La repetición responde 201 con el **estado actual** del documento, que puede haber "
         "cambiado desde el alta: editado, aplicado o incluso `estatus: Cancelado`.\n"
         "- Si el usuario ya no ve el documento (p. ej. perdió su sucursal), 404 como "
-        "`GET {id}/`. Si el documento se eliminó, 409."
+        "`GET {id}/`. Si el documento se eliminó, 409.\n"
+        "- #1639: cada error trae su código estable en el encabezado `X-Error-Code` (el "
+        "cuerpo no cambia): `operacion_concurrente` (409 reintentable: otra petición con la "
+        "misma clave sigue en curso), `idempotency_conflict` (409: el documento se eliminó), "
+        "`idempotency_key_invalid` (400: la clave no es un UUID) e `idempotency_mismatch` "
+        "(400: la clave ya se usó con otro body)."
     ),
 )
 
@@ -81,7 +95,32 @@ def clave_del_encabezado(request, documento="documento"):
     try:
         return uuid.UUID(valor.strip())
     except (ValueError, AttributeError):
-        raise ValidationError({CAMPO_ERROR: [MENSAJE_FORMATO.format(documento=documento)]}, code="invalid")
+        raise ValidationError({CAMPO_ERROR: [MENSAJE_FORMATO.format(documento=documento)]}, code=CODIGO_CLAVE_INVALIDA)
+
+
+def codigo_de_error(exc):
+    """El código de ``exc`` para ``X-Error-Code`` (#1639); ``None`` si no es uno de ellos."""
+    if isinstance(exc, ValidationError):
+        if not isinstance(exc.detail, dict) or CAMPO_ERROR not in exc.detail:
+            return None
+        codigos = exc.get_codes()[CAMPO_ERROR]
+        codigo = codigos[0] if isinstance(codigos, list) and codigos else None
+        return codigo if codigo in (CODIGO_CLAVE_INVALIDA, CODIGO_OTRO_BODY) else None
+    codigo = getattr(exc, "default_code", None) if isinstance(exc, APIException) else None
+    return codigo if codigo in CODIGOS_409 else None
+
+
+class CodigoDeErrorEnEncabezadoMixin:
+    """#1639: ``X-Error-Code`` en los errores que ``codigo_de_error`` reconoce; el cuerpo y
+    los mensajes no cambian. En las bases de finanzas va después de
+    ``ConcurrencyConflictsAs409Mixin``, para ver el 409 ya traducido."""
+
+    def handle_exception(self, exc):
+        response = super().handle_exception(exc)
+        codigo = codigo_de_error(exc)
+        if codigo:
+            response[ENCABEZADO_CODIGO_ERROR] = codigo
+        return response
 
 
 class AltaIdempotenteMixin:
@@ -156,7 +195,7 @@ class AltaIdempotenteMixin:
         if registro.huella != huella:
             raise ValidationError(
                 {CAMPO_ERROR: [MENSAJE_OTRO_BODY.format(documento=self.idempotencia_documento)]},
-                code="idempotency_mismatch",
+                code=CODIGO_OTRO_BODY,
             )
         # El mismo alcance que ``GET {id}/``: si el usuario ya no ve el documento
         # (p. ej. perdió la sucursal, #753), 404 como ese detalle, sin revelar que existe.

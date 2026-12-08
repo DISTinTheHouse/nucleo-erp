@@ -18,7 +18,7 @@ from rest_framework.fields import get_error_detail
 from rest_framework.parsers import MultiPartParser
 from rest_framework.response import Response
 from rest_framework.permissions import SAFE_METHODS, BasePermission, IsAuthenticated
-from finanzas.api.idempotencia import AltaIdempotenteMixin, PARAMETRO_IDEMPOTENCY_KEY
+from finanzas.api.idempotencia import AltaIdempotenteMixin, CodigoDeErrorEnEncabezadoMixin, PARAMETRO_IDEMPOTENCY_KEY
 from finanzas.api.permisos import permisos_de_la_peticion
 from finanzas.services import cancelacion_auditoria as canc
 from finanzas.services.facturama.acceso import empresa_usa_facturama, puede_consultar_cfdis, puede_usar_facturama
@@ -627,19 +627,19 @@ class OrdenSinRelacionesMultiplesMixin:
 
 
 class FinanzasBaseViewSet(
-    OrdenSinRelacionesMultiplesMixin, DetalleSinFiltrosDeListadoMixin, FiltrosIdComo400Mixin, BorradoProtegidoComo409Mixin, ConcurrencyConflictsAs409Mixin, ErroresDeNegocioComo400Mixin, viewsets.ModelViewSet
+    OrdenSinRelacionesMultiplesMixin, DetalleSinFiltrosDeListadoMixin, FiltrosIdComo400Mixin, BorradoProtegidoComo409Mixin, ConcurrencyConflictsAs409Mixin, CodigoDeErrorEnEncabezadoMixin, ErroresDeNegocioComo400Mixin, viewsets.ModelViewSet
 ):
     permission_classes = [IsAuthenticated, PermisoFinanzas]
 
 
 class FinanzasBaseReadOnlyViewSet(
-    OrdenSinRelacionesMultiplesMixin, DetalleSinFiltrosDeListadoMixin, FiltrosIdComo400Mixin, BorradoProtegidoComo409Mixin, ConcurrencyConflictsAs409Mixin, ErroresDeNegocioComo400Mixin, viewsets.ReadOnlyModelViewSet
+    OrdenSinRelacionesMultiplesMixin, DetalleSinFiltrosDeListadoMixin, FiltrosIdComo400Mixin, BorradoProtegidoComo409Mixin, ConcurrencyConflictsAs409Mixin, CodigoDeErrorEnEncabezadoMixin, ErroresDeNegocioComo400Mixin, viewsets.ReadOnlyModelViewSet
 ):
     permission_classes = [IsAuthenticated, PermisoFinanzas]
 
 
 class FinanzasBaseSimpleViewSet(
-    BorradoProtegidoComo409Mixin, ConcurrencyConflictsAs409Mixin, ErroresDeNegocioComo400Mixin, viewsets.ViewSet
+    BorradoProtegidoComo409Mixin, ConcurrencyConflictsAs409Mixin, CodigoDeErrorEnEncabezadoMixin, ErroresDeNegocioComo400Mixin, viewsets.ViewSet
 ):
     permission_classes = [IsAuthenticated, PermisoFinanzas]
 

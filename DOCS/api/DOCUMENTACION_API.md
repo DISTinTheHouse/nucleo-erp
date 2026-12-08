@@ -4151,6 +4151,12 @@ Cada CxC trae `factura_cfdi_cancelado`, `factura_cfdi_cancelacion_solicitada`, `
 **Errores de pagos y cobros (#1621, #1623, #1625).**
 - Un pago con una cuenta bancaria inactiva responde como una cuenta de otra empresa (`400 {"cuenta_bancaria": [...]}`, igual que cobros), y aplicar un Borrador cuya cuenta se desactivó después → `400 {"cuenta_bancaria": ["La cuenta bancaria está inactiva."]}` sin tocar saldos.
 - Los mensajes nombran la cuenta por el folio de su factura: «Importe 150.00 excede saldo 100.00 de la CxP de la factura F-123.», «La CxC de la factura F-9 está en otra moneda que la cuenta bancaria.». Sin folio, si la cuenta no existe o si la factura es de otra empresa, con el id: «la CxP 12».
+- **`X-Error-Code` (#1639).** El alta con `Idempotency-Key` (EC-1031) y el `409` de concurrencia de finanzas traen un código estable en el encabezado `X-Error-Code` (expuesto por CORS); el cuerpo y los textos no cambian. Para distinguirlos, el front lee el código, no el texto:
+  - `operacion_concurrente`: `409 ["Otra operación está modificando..."]`. Otra petición tiene el bloqueo (con la misma clave, la original puede seguir guardando): **reintentable**.
+  - `idempotency_conflict`: `409 {"detail": "El cobro registrado con este envío ya fue eliminado."}` (o pago). Se registró y luego se eliminó: definitivo.
+  - `idempotency_key_invalid`: `400 {"idempotency_key": [...]}`, la clave no es un UUID.
+  - `idempotency_mismatch`: `400 {"idempotency_key": [...]}`, la clave ya se usó con otro body.
+  - Los demás errores (validación, permisos, `404`) no lo traen.
 - Una CxP/CxC repetida en las líneas responde el mismo texto al validar el cuerpo y al aplicar un Borrador, en `pago_detalles`/`cobro_detalles` y en lista: `["La CxC de la factura F-1 aparece más de una vez en el cobro."]`; con varias, «La CxC de la factura F-1 y la CxC de la factura F-2 aparecen más de una vez en el cobro.».
 
 #### Cobros
