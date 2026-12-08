@@ -1137,6 +1137,79 @@ class PedidoMesaControlUpdateTests(TestCase):
             ],
         }
 
+    # --- #1738 / #1737 / #1686: catálogos dados de baja ------------------------
+
+    def test_conserva_producto_color_y_talla_dados_de_baja_que_la_linea_ya_tenia(self):
+        """#1738: mesa de control reenvía todas las líneas; lo que la línea ya tenía
+        se guarda aunque se haya dado de baja, y la cotización se sincroniza igual."""
+        color = Color.objects.create(nombre="Rojo legado 1738", codigo="R38", codigo_hex="#f00", activo=False)
+        PedidoDetalle.objects.filter(pedido=self.pedido).update(color=color)
+        Producto.objects.filter(pk=self.producto_a.pk).update(activo=False)
+        Talla.objects.filter(pk=self.talla_m.pk).update(activo=False)
+        payload = self._payload()
+        payload["detalle"][0]["color"] = color.pk
+
+        resp = self._client(self.admin_mesa).post(pedido_editar_mesa_control_url(self.pedido.pk), payload, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        linea = PedidoDetalle.objects.get(pedido=self.pedido)
+        self.assertEqual((linea.producto_id, linea.color_id, float(linea.precio_unitario)), (self.producto_a.pk, color.pk, 125.0))
+        self.assertEqual(list(linea.tallas.values_list("talla_id", "cantidad")), [(self.talla_m.pk, 3)])
+        cot = CotizacionDetalle.objects.get(cotizacion=self.cotizacion)
+        self.assertEqual((cot.producto_id, cot.color_id), (self.producto_a.pk, color.pk))
+
+    def test_elegir_un_producto_dado_de_baja_sigue_siendo_invalido(self):
+        Producto.objects.filter(pk__in=[self.producto_a.pk, self.producto_b.pk]).update(activo=False)
+        cliente = self._client(self.admin_mesa)
+        url = pedido_editar_mesa_control_url(self.pedido.pk)
+        cambiado = self._payload()
+        cambiado["detalle"][0]["producto"] = self.producto_b.pk  # otro producto en la misma línea
+        nueva_linea = self._payload()
+        nueva_linea["detalle"].append({**nueva_linea["detalle"][0], "id": None})  # línea nueva
+        for nombre, payload in (("cambiado", cambiado), ("línea nueva", nueva_linea)):
+            with self.subTest(nombre):
+                resp = cliente.post(url, payload, format="json")
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIn("Producto inválido", resp.json()["detalle"])
+        self.assertEqual(PedidoDetalle.objects.get(pedido=self.pedido).precio_unitario, Decimal("95.00"))
+
+    def test_recomprar_con_producto_dado_de_baja_responde_400_sin_crear_cotizacion(self):
+        """#1737: antes creaba una cotización que no se podía guardar ni borrar."""
+        Producto.objects.filter(pk=self.producto_a.pk).update(activo=False)
+        Talla.objects.filter(pk=self.talla_m.pk).update(activo=False)
+        antes = Cotizacion.objects.count()
+        resp = self._client(self.admin_mesa).post(f"{PEDIDOS_URL}{self.pedido.pk}/recomprar/")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        data = resp.json()
+        self.assertEqual(data["productos_inactivos"], [{"id": self.producto_a.pk, "nombre": "Playera Industrial"}])
+        self.assertEqual(data["tallas_inactivas"], [{"id": self.talla_m.pk, "nombre": "M"}])
+        self.assertEqual(data["colores_inactivos"], [])
+        self.assertIn("Playera Industrial", data["detalle"])
+        self.assertEqual(Cotizacion.objects.count(), antes)
+
+        Producto.objects.filter(pk=self.producto_a.pk).update(activo=True)
+        Talla.objects.filter(pk=self.talla_m.pk).update(activo=True)
+        resp = self._client(self.admin_mesa).post(f"{PEDIDOS_URL}{self.pedido.pk}/recomprar/")
+        self.assertEqual(resp.status_code, 201, resp.content)
+
+    def test_sku_sin_variante_usa_cod_proscai_y_sin_codigo_no_inventa_uno(self):
+        """#1686: el catálogo oficial no tiene ``codigo``; color + talla no es un SKU."""
+        color = Color.objects.create(nombre="Azul 1686", codigo="703", codigo_hex="#00f")
+        oficial = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=self.empresa, nombre="Oficial 1686", codigo=None, cod_proscai="B00066",
+        )
+        sin_codigo = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=self.empresa, nombre="Sin código 1686", codigo=None, cod_proscai="",
+        )
+        filas = [
+            {"producto": p.pk, "color": color.pk, "precio_lista": "1", "precio_unitario": "1",
+             "tallas": [{"talla": self.talla_m.pk, "cantidad": 1}]}
+            for p in (oficial, sin_codigo)
+        ]
+        _save_cotizacion_detalle(self.cotizacion, filas, self.empresa, self.admin_mesa)
+        skus = dict(CotizacionDetalleTalla.objects.filter(cotizacion_detalle__cotizacion=self.cotizacion)
+                    .values_list("cotizacion_detalle__producto_id", "sku"))
+        self.assertEqual(skus, {oficial.pk: "B00066703M", sin_codigo.pk: None})
+
     def test_usuario_sin_permiso_recibe_error(self):
         response = self._client(self.usuario_sin_permiso).post(
             pedido_editar_mesa_control_url(self.pedido.pk),

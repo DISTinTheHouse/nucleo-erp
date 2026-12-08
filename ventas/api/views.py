@@ -230,6 +230,43 @@ def _vaciar_foto_cliente(pedido):
         setattr(pedido, campo, None)
 
 
+def _catalogos_inactivos_para_recomprar(pedido):
+    """#1737: la cotización de una recompra solo admite producto, color y talla
+    activos (su guardado rechaza los dados de baja y una cotización no se puede
+    borrar). Se revisa antes de crear nada; regresa el cuerpo del ``400`` con lo
+    que está dado de baja, o ``None``. Dos consultas."""
+    productos, colores = {}, {}
+    for producto_id, producto_nombre, producto_activo, color_id, color_nombre, color_activo in (
+        PedidoDetalle.objects.filter(pedido=pedido)
+        .filter(Q(producto__activo=False) | Q(color__activo=False))
+        .values_list(
+            "producto_id", "producto__nombre", "producto__activo",
+            "color_id", "color__nombre", "color__activo",
+        )
+    ):
+        if producto_activo is False:
+            productos[producto_id] = producto_nombre
+        if color_activo is False:
+            colores[color_id] = color_nombre
+    tallas = dict(
+        PedidoDetalleTalla.objects.filter(pedido_detalle__pedido=pedido, talla__activo=False)
+        .values_list("talla_id", "talla__nombre")
+    )
+    if not (productos or colores or tallas):
+        return None
+    partes = [
+        f"{etiqueta}: {', '.join(sorted(str(n) for n in nombres.values()))}"
+        for etiqueta, nombres in (("productos", productos), ("colores", colores), ("tallas", tallas))
+        if nombres
+    ]
+    return {
+        "detalle": f"No se puede recomprar: el pedido tiene catálogos dados de baja ({'; '.join(partes)}).",
+        "productos_inactivos": [{"id": k, "nombre": v} for k, v in sorted(productos.items())],
+        "colores_inactivos": [{"id": k, "nombre": v} for k, v in sorted(colores.items())],
+        "tallas_inactivas": [{"id": k, "nombre": v} for k, v in sorted(tallas.items())],
+    }
+
+
 def _pedido_detalles_prefetch():
     """Prefetch de ``detalles`` (+``tallas``) con las FK que
     ``PedidoDetalleReadSerializer`` resuelve a nombre — un único set de
@@ -3181,7 +3218,7 @@ class PedidoViewSet(viewsets.ModelViewSet):
     _require_mesa_control = staticmethod(exigir_mesa_control)
 
     def _aplicar_pedido_a_cotizacion(
-        self, pedido, cotizacion, detalle_data, servicios_extras_data
+        self, pedido, cotizacion, detalle_data, servicios_extras_data, conservados=None
     ):
         for field in PEDIDO_COTIZACION_MIRROR_FIELDS:
             setattr(cotizacion, field, getattr(pedido, field))
@@ -3194,7 +3231,8 @@ class PedidoViewSet(viewsets.ModelViewSet):
         # Copia del pedido (ya validado en ``_save_pedido_detalle``) a la cotización:
         # copia del servidor, fuera del alcance de la matriz (EC-575).
         _save_cotizacion_detalle(
-            cotizacion, detalle_data, cotizacion.empresa, self.request.user, validar_matriz=False
+            cotizacion, detalle_data, cotizacion.empresa, self.request.user, validar_matriz=False,
+            conservados=conservados,
         )
         _save_servicios_extras(cotizacion, servicios_extras_data)
 
@@ -4082,7 +4120,7 @@ class PedidoViewSet(viewsets.ModelViewSet):
                 setattr(pedido, field, value)
             pedido.save(update_fields=list(pedido_data.keys()) + ["updated_at"])
             self._snapshot_facturacion(pedido)
-            _save_pedido_detalle(pedido, detalle_data, pedido.empresa, user)
+            conservados = _save_pedido_detalle(pedido, detalle_data, pedido.empresa, user)
             exigir_color_si_hay_variantes(PedidoDetalle.objects.filter(pedido=pedido))
             # Misma regla que ``programar`` con las tallas nuevas (#918): no
             # quedan menos piezas que las ya programadas. El 400 deshace todo.
@@ -4107,7 +4145,7 @@ class PedidoViewSet(viewsets.ModelViewSet):
                     )
             _save_pedido_servicios_extras(pedido, servicios_extras_data)
             self._aplicar_pedido_a_cotizacion(
-                pedido, cotizacion, detalle_data, servicios_extras_data
+                pedido, cotizacion, detalle_data, servicios_extras_data, conservados
             )
             cotizacion.aprobado_snapshot = CotizacionViewSet._snapshot_cotizacion(
                 self, cotizacion
@@ -4462,6 +4500,9 @@ class PedidoViewSet(viewsets.ModelViewSet):
         # de ventas; compras los ve pero no recompra (EC-784).
         if not puede_modificar_importes_pedido(request.user):
             raise PermissionDenied("No tienes permiso para recomprar pedidos.")
+        inactivos = _catalogos_inactivos_para_recomprar(pedido)
+        if inactivos:
+            return Response(inactivos, status=status.HTTP_400_BAD_REQUEST)
 
         with transaction.atomic():
             cotizacion = Cotizacion.objects.create(

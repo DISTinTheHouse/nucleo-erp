@@ -186,9 +186,13 @@ def _ids_validos(valores):
     return ids
 
 
-def _save_cotizacion_detalle(cotizacion_obj, rows, empresa, user, validar_matriz=True):
+def _save_cotizacion_detalle(cotizacion_obj, rows, empresa, user, validar_matriz=True, conservados=None):
     # ``validar_matriz``: al final se exige la matriz prenda/proceso (EC-575), dentro
     # de la transacción del llamador. Solo una copia del servidor la apaga.
+    # ``conservados``: ``{"producto"|"color"|"talla": ids}`` dados de baja que
+    # ``_save_pedido_detalle`` dejó porque la línea ya los tenía (#1738); la copia
+    # de mesa de control a la cotización los acepta igual.
+    conservados = conservados or {}
     # Las líneas se recrean: el ``sku_muestra`` (lo escribe sólo
     # ``vincular-sku-muestra``) se arrastra por (nombre externo, color, talla)
     # para que no se pierda en cada edición.
@@ -234,16 +238,17 @@ def _save_cotizacion_detalle(cotizacion_obj, rows, empresa, user, validar_matriz
     # el mismo orden por renglón.
     es_superuser = getattr(user, "is_superuser", False)
     productos_qs = Producto.objects.filter(
+        Q(activo=True) | Q(pk__in=conservados.get("producto", ())),
         pk__in=_ids_validos(
             r.get("producto") for r in rows if not r.get("producto_nombre_externo")
         ),
-        activo=True,
     )
     if not es_superuser and empresa:
         productos_qs = productos_qs.filter(empresa=empresa)
     productos = productos_qs.in_bulk()
     colores = ColorModel.objects.filter(
-        pk__in=_ids_validos(r.get("color") for r in rows), activo=True
+        Q(activo=True) | Q(pk__in=conservados.get("color", ())),
+        pk__in=_ids_validos(r.get("color") for r in rows),
     ).in_bulk()
     # Siempre de la empresa de la cotización (también para superusuario, #426). Una
     # categoría desactivada solo se admite si la cotización ya la tenía (#429).
@@ -269,10 +274,10 @@ def _save_cotizacion_detalle(cotizacion_obj, rows, empresa, user, validar_matriz
         cliente_id=getattr(cotizacion_obj, "cliente_id", None),
     ).in_bulk()
     tallas_catalogo = Talla.objects.filter(
+        Q(activo=True) | Q(pk__in=conservados.get("talla", ())),
         pk__in=_ids_validos(
             t.get("talla") for r in rows for t in (r.get("tallas") or [])
         ),
-        activo=True,
     ).in_bulk()
     variantes = {}
     if productos:
@@ -439,11 +444,17 @@ def _save_cotizacion_detalle(cotizacion_obj, rows, empresa, user, validar_matriz
             # Sólo hay SKU con producto de catálogo: una línea de muestra no
             # tiene (``None``) y el de producción vive en ``sku_muestra``. Con
             # variante manda ``variante.sku``; sin ella, el armado por códigos.
+            # El catálogo oficial no tiene ``codigo`` (#1674): se usa su
+            # ``cod_proscai``; sin ninguno no hay SKU (color + talla no
+            # identifican el producto, #1686).
             sku_snapshot = None
             if producto:
                 sku_snapshot = getattr(variante_obj, "sku", None)
-                if not sku_snapshot:
-                    codigo_producto = (getattr(producto, "codigo", None) or "").strip()
+                codigo_producto = (
+                    (getattr(producto, "codigo", None) or "").strip()
+                    or (getattr(producto, "cod_proscai", None) or "").strip()
+                )
+                if not sku_snapshot and codigo_producto:
                     codigo_color = (getattr(color_obj, "codigo", None) or "").strip()
                     codigo_talla = (getattr(talla, "nombre", None) or "").strip()
                     sku_snapshot = f"{codigo_producto}{codigo_color}{codigo_talla}".replace(
@@ -505,17 +516,39 @@ def _save_servicios_extras(cotizacion_obj, rows):
     )
 
 
+def _ya_ligado(detalle, campo, pk):
+    """El ``campo`` (``producto``/``color``) que la línea ``detalle`` ya tenía si es
+    ``pk``; si no, ``None`` (#1738)."""
+    if detalle is not None and pk is not None and getattr(detalle, f"{campo}_id") == pk:
+        return getattr(detalle, campo)
+    return None
+
+
 def _save_pedido_detalle(pedido_obj, rows, empresa, user):
+    """Guarda los renglones del pedido. Regresa los ids de producto, color y talla
+    dados de baja que se conservaron (ver abajo) para que la copia a la cotización
+    los acepte igual.
+
+    #1738: un producto, color o talla dado de baja se acepta solo si la línea ya lo
+    tenía (mesa de control reenvía todas las líneas y antes cualquier guardado de
+    un pedido con un producto legado respondía 400). Elegirlo de nuevo, o en una
+    línea nueva, sigue siendo inválido."""
     existing_detalles = {
         detalle.pk: detalle
-        for detalle in PedidoDetalle.objects.filter(pedido=pedido_obj).prefetch_related("tallas")
+        for detalle in PedidoDetalle.objects.filter(pedido=pedido_obj)
+        .select_related("producto", "color").prefetch_related("tallas")
     }
+    conservados = {"producto": set(), "color": set(), "talla": set()}
     touched_ids = set()
     for numero, item in enumerate(rows or [], start=1):
         producto = None
         producto_nombre_externo = item.get("producto_nombre_externo")
         producto_id = item.get("producto")
         detalle_id = item.get("id")
+        try:
+            detalle_previo = existing_detalles.get(int(detalle_id))
+        except (TypeError, ValueError):
+            detalle_previo = None
 
         if not producto_nombre_externo and producto_id not in (None, "", 0):
             try:
@@ -528,6 +561,10 @@ def _save_pedido_detalle(pedido_obj, rows, empresa, user):
                     producto = Producto.objects.filter(
                         pk=producto_id, empresa=empresa, activo=True
                     ).first()
+                if not producto:
+                    producto = _ya_ligado(detalle_previo, "producto", producto_id)
+                    if producto:
+                        conservados["producto"].add(producto.pk)
                 if not producto:
                     raise ValidationError({"detalle": f"Producto inválido: {producto_id}"})
 
@@ -546,11 +583,13 @@ def _save_pedido_detalle(pedido_obj, rows, empresa, user):
 
                 color_obj = ColorModel.objects.filter(
                     pk=int(color_id), activo=True
-                ).first()
+                ).first() or _ya_ligado(detalle_previo, "color", int(color_id))
             except Exception:
                 color_obj = None
             if not color_obj:
                 raise ValidationError({"detalle": f"Color inválido: {color_id}"})
+            if not color_obj.activo:
+                conservados["color"].add(color_obj.pk)
 
         direccion_obj = None
         direccion_id = item.get("direccion_envio_cliente")
@@ -618,6 +657,11 @@ def _save_pedido_detalle(pedido_obj, rows, empresa, user):
 
         for t in item.get("tallas") or []:
             talla = Talla.objects.filter(pk=t["talla"], activo=True).first()
+            if not talla:
+                # Una talla dada de baja que el renglón ya tenía se conserva (#1738).
+                talla = next((row.talla for row in tallas_actuales if str(row.talla_id) == str(t["talla"])), None)
+                if talla:
+                    conservados["talla"].add(talla.pk)
             if not talla:
                 raise ValidationError({"detalle": f"Talla inválida: {t['talla']}"})
             if t.get("lleva_bordado") and t.get("bordado_config") is None:
@@ -731,6 +775,7 @@ def _save_pedido_detalle(pedido_obj, rows, empresa, user):
         pedido_obj.empresa_id, PedidoDetalleTalla.objects.filter(pedido_detalle__pedido=pedido_obj)
     )
     subtotales.recalcular_pedido(pedido_obj)  # #1121
+    return conservados
 
 
 def _save_pedido_servicios_extras(pedido_obj, rows):
