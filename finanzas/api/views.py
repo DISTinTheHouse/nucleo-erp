@@ -1761,10 +1761,13 @@ class PolizaViewSet(ListadoLigeroMixin, ListadoPaginableMixin, LecturaConDatosPd
                 )),
             )
         else:
-            lineas = "poliza_detalles"
+            # Las líneas en el orden de ``PolizaService`` (``orden``, ``id``). Sin ``ORDER BY``
+            # salían en el orden físico de la tabla: el listado, su página y el detalle
+            # podían traer la misma póliza con las líneas en otro orden.
+            lineas = PolizaDetalle.objects.order_by("orden", "id")
             if self._es_lectura():
-                lineas = Prefetch(lineas, queryset=PolizaDetalle.objects.select_related("cuenta_contable"))
-            qs = qs.prefetch_related(lineas)
+                lineas = lineas.select_related("cuenta_contable")
+            qs = qs.prefetch_related(Prefetch("poliza_detalles", queryset=lineas))
         if self._es_lectura():
             # EC-971: ``cancelado_por_nombre``; EC-1014: ``usuario_creacion_nombre``.
             qs = qs.select_related("cancelado_por", "usuario_creacion", "sucursal")
