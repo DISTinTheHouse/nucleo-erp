@@ -5120,6 +5120,7 @@ class ConcurrencyConflictMappingTests(FinanzasBase):
 
                 self.assertEqual(resp.status_code, 409, resp.data)
                 self.assertEqual(resp.data, [CONCURRENT_OPERATION_MESSAGE])
+                self.assertEqual(resp["X-Error-Code"], "operacion_concurrente")  # #1639
 
     def test_other_database_errors_are_not_masked(self):
         cxp = self._account()
@@ -5141,6 +5142,7 @@ class ConcurrencyConflictMappingTests(FinanzasBase):
 
         self.assertEqual(resp.status_code, 409, resp.data)
         self.assertEqual(resp.data, ["mensaje del servicio"])
+        self.assertEqual(resp["X-Error-Code"], "operacion_concurrente")  # #1639
 
     # -- Guard de borrado con NOWAIT (A) ------------------------------------------
 
@@ -16785,6 +16787,7 @@ class IdempotencyKeyAltasEC1031Tests(FinanzasBase):
         self.assertEqual(resp.status_code, 400, resp.data)
         self.assertEqual(resp.json(), {"idempotency_key": [
             "Este cobro ya se registró con otros datos. Revisa el listado antes de registrar otro."]})
+        self.assertEqual(resp["X-Error-Code"], "idempotency_mismatch")  # #1639
         self.assertEqual(Cobro.objects.filter(empresa=self.a["empresa"]).count(), 1)
 
     def test_mensajes_del_pago_hablan_de_pago(self):
@@ -16807,6 +16810,11 @@ class IdempotencyKeyAltasEC1031Tests(FinanzasBase):
             "No se pudo registrar el pago. Recarga la página e inténtalo de nuevo."]}))
         self.assertEqual((borrado.status_code, borrado.json()), (409, {
             "detail": "El pago registrado con este envío ya fue eliminado."}))
+        # #1639: el código estable de cada uno, en el encabezado; el cuerpo no cambia.
+        self.assertEqual(
+            [r["X-Error-Code"] for r in (otro_body, mal_formada, borrado)],
+            ["idempotency_mismatch", "idempotency_key_invalid", "idempotency_conflict"],
+        )
 
     def test_clave_que_no_es_uuid_es_400_y_no_crea(self):
         cxc = self._cxc()
@@ -16817,7 +16825,20 @@ class IdempotencyKeyAltasEC1031Tests(FinanzasBase):
             [str(m) for m in resp.data["idempotency_key"]],
             ["No se pudo registrar el cobro. Recarga la página e inténtalo de nuevo."],
         )
+        self.assertEqual(resp["X-Error-Code"], "idempotency_key_invalid")  # #1639
         self.assertFalse(Cobro.objects.exists())
+
+    def test_los_demas_errores_no_traen_codigo_y_cors_lo_expone(self):
+        """#1639: ``X-Error-Code`` solo en los errores del alta idempotente y el 409 de
+        concurrencia; un 400 de validación del alta no lo trae. CORS lo expone: el front
+        vive en otro origen."""
+        from django.conf import settings
+
+        self.assertIn("X-Error-Code", settings.CORS_EXPOSE_HEADERS)
+        cxc = self._cxc(total="10.00")
+        rechazada = self._post(COBROS_URL, self._body_cobro(cxc, "40.00"), uuid.uuid4())  # excede el saldo
+        self.assertEqual(rechazada.status_code, 400, rechazada.data)
+        self.assertNotIn("X-Error-Code", rechazada)
 
     def test_alta_rechazada_no_consume_la_clave(self):
         from finanzas.models import ClaveIdempotencia
@@ -17057,6 +17078,7 @@ class IdempotencyKeyConcurrenciaEC1031Tests(TransactionTestCase):
         a, b = resultados["A"], resultados["B"]
         self.assertEqual((a.status_code, b.status_code), (201, 409), (a.content, b.content))
         self.assertEqual(b.json(), [CONCURRENT_OPERATION_MESSAGE])
+        self.assertEqual(b["X-Error-Code"], "operacion_concurrente")  # #1639: reintentable
         # B se rindió sin esperar a que A terminara.
         self.assertLess(resultados["B_fin"], momentos["liberado"])
         self.assertEqual(Cobro.objects.filter(empresa=self.empresa).count(), 1)
