@@ -137,7 +137,10 @@ Estos endpoints requieren que el usuario ya haya conectado Google con el flujo a
 
 ### Calendar (API)
 
-- **Listar eventos**: `GET /api/v1/ai/google/calendar/events/`
+- **Listar eventos**: `GET /api/v1/ai/google/calendar/events/?timeMin=&timeMax=&maxResults=&pageToken=`
+  - `timeMin` / `timeMax` (#1718): fecha y hora ISO 8601 **con zona**, como las pide Google: `2026-12-08T10:00:00-06:00` o `2026-12-08T16:00:00.000Z` (lo que da `toISOString()`). Sin `timeMin`, desde ahora. `timeMax` es exclusivo y debe ser posterior a `timeMin`. Un valor inválido, sin zona o un rango vacío o al revés → `400 {"timeMin": ["..."]}` (o `{"timeMax": [...]}` si falta `timeMin` y `timeMax` ya pasó), sin llamar a Google.
+  - `maxResults`: 1–250, 50 por omisión. `pageToken`: el `nextPageToken` de la página anterior.
+  - Errores de Google (#1717): su `400` → `400 {"ok": false, "error": ...}` (parámetros de la consulta, p. ej. un `pageToken` que no acepta); `401`/`403`, o un refresh token que Google ya no acepta (`invalid_grant`) → `400` con `"reconnect_required": true`, igual que sin cuenta conectada; `5xx`, `429` o sin red → `502`. Antes todo error de Google era un `502` que pedía reconectar.
 - **Crear evento**: `POST /api/v1/ai/google/calendar/events/`
 
 ---

@@ -232,3 +232,147 @@ class GmailMensajesEnParaleloTests(TestCase):
     def test_sin_mensajes(self):
         data = self._get(self._gmail([]))
         self.assertEqual(data["messages"], [])
+
+
+class GoogleCalendarEventosErroresTests(TestCase):
+    """#1718: ``calendar/events`` valida ``timeMin``/``timeMax`` sin llamar a Google.
+    #1717: un error de Google se responde según su código, no siempre 502 «reconectar»."""
+
+    URL = "/api/v1/ai/google/calendar/events/"
+
+    def setUp(self):
+        from rest_framework.test import APIClient
+
+        from ia.models import CloudIntegration
+        from usuarios.models import Usuario
+
+        user = Usuario.objects.create(username="calendar-1717", email="calendar-1717@test.local")
+        CloudIntegration.objects.create(
+            user=user, provider=CloudIntegration.PROVIDER_GOOGLE_DRIVE, access_token="tok",
+            metadata={"scope": "https://www.googleapis.com/auth/calendar"},
+        )
+        self.api = APIClient()
+        self.api.force_authenticate(user=user)
+
+    def _get(self, params=None, *, google=None, refresh=None):
+        """GET con Google simulado: ``google`` y ``refresh`` son la excepción que lanzan la
+        consulta de eventos y el refresh del token. Devuelve la respuesta y los dos mocks."""
+        from unittest.mock import MagicMock
+
+        http_json = MagicMock(side_effect=google, return_value={"items": [], "nextPageToken": None})
+        refrescar = MagicMock(side_effect=refresh, return_value="tok")
+        with patch("ia.api.views._http_json", http_json), \
+                patch("ia.api.views._google_drive_refresh_token", refrescar):
+            resp = self.api.get(self.URL, params or {})
+        return resp, http_json, refrescar
+
+    @staticmethod
+    def _http_error(codigo):
+        import urllib.error
+
+        return urllib.error.HTTPError("https://www.googleapis.com/", codigo, "error", None, None)
+
+    @staticmethod
+    def _consulta_a_google(http_json):
+        import urllib.parse
+
+        url = http_json.call_args.args[0]
+        return {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).items()}
+
+    def _assert_400_de_parametro(self, params, campo):
+        resp, http_json, refrescar = self._get(params)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(list(resp.json()), [campo])
+        self.assertIsInstance(resp.json()[campo], list)
+        http_json.assert_not_called()
+        refrescar.assert_not_called()
+
+    def test_fecha_invalida_o_sin_zona_responde_400_sin_llamar_a_google(self):
+        casos = [
+            ({"timeMin": "mañana"}, "timeMin"),
+            ({"timeMin": "2026-12-08"}, "timeMin"),  # sin hora ni zona
+            ({"timeMin": "2026-12-08T10:00:00"}, "timeMin"),  # sin zona
+            ({"timeMin": "2026-13-01T10:00:00Z"}, "timeMin"),  # mes 13
+            ({"timeMax": "2027-01-01T10:00:00"}, "timeMax"),
+            ({"timeMin": "2026-12-08T10:00:00Z", "timeMax": "pasado"}, "timeMax"),
+        ]
+        for params, campo in casos:
+            with self.subTest(params=params):
+                self._assert_400_de_parametro(params, campo)
+
+    def test_rango_vacio_o_al_reves_responde_400_sin_llamar_a_google(self):
+        casos = [
+            ({"timeMin": "2027-01-01T00:00:00Z", "timeMax": "2027-01-01T00:00:00Z"}, "timeMin"),
+            ({"timeMin": "2027-01-02T00:00:00Z", "timeMax": "2027-01-01T00:00:00Z"}, "timeMin"),
+            # El mismo instante en otra zona también es un rango vacío.
+            ({"timeMin": "2027-01-01T00:00:00-06:00", "timeMax": "2027-01-01T06:00:00Z"}, "timeMin"),
+            # Sin ``timeMin`` la consulta empieza ahora.
+            ({"timeMax": "2020-01-01T00:00:00Z"}, "timeMax"),
+        ]
+        for params, campo in casos:
+            with self.subTest(params=params):
+                self._assert_400_de_parametro(params, campo)
+
+    def test_formatos_del_front_van_a_google_con_su_zona(self):
+        # ``toISOString()`` (UTC con milisegundos) y la hora de México con offset.
+        resp, http_json, _ = self._get({
+            "timeMin": "2026-12-01T06:00:00.000Z", "timeMax": "2027-01-04T00:00:00-06:00", "maxResults": "250",
+        })
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json(), {"ok": True, "events": [], "nextPageToken": None})
+        consulta = self._consulta_a_google(http_json)
+        self.assertEqual(consulta["timeMin"], "2026-12-01T06:00:00+00:00")
+        self.assertEqual(consulta["timeMax"], "2027-01-04T00:00:00-06:00")
+        self.assertEqual(consulta["maxResults"], "250")
+
+    def test_sin_time_min_empieza_ahora(self):
+        from django.utils import timezone
+        from django.utils.dateparse import parse_datetime
+
+        antes = timezone.now()
+        resp, http_json, _ = self._get()
+        self.assertEqual(resp.status_code, 200, resp.content)
+        consulta = self._consulta_a_google(http_json)
+        self.assertNotIn("timeMax", consulta)
+        self.assertGreaterEqual(parse_datetime(consulta["timeMin"]), antes)
+
+    def test_400_de_google_es_error_de_la_consulta(self):
+        resp, _, _ = self._get({"pageToken": "vencido"}, google=self._http_error(400))
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIs(resp.json()["ok"], False)
+        self.assertNotIn("reconnect_required", resp.json())
+
+    def test_401_y_403_de_google_piden_reconectar(self):
+        for codigo in (401, 403):
+            with self.subTest(codigo=codigo):
+                resp, _, _ = self._get(google=self._http_error(codigo))
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIs(resp.json()["reconnect_required"], True)
+
+    def test_caida_de_google_o_sin_red_es_502_sin_pedir_reconectar(self):
+        import urllib.error
+
+        for error in (self._http_error(500), self._http_error(503), self._http_error(429),
+                      urllib.error.URLError("caído")):
+            with self.subTest(error=error):
+                resp, _, _ = self._get(google=error)
+                self.assertEqual(resp.status_code, 502, resp.content)
+                self.assertNotIn("reconnect_required", resp.json())
+                self.assertNotIn("reconect", resp.json()["error"].lower())
+
+    def test_refresh_token_revocado_pide_reconectar(self):
+        # ``invalid_grant`` (400) del endpoint de tokens: antes un 500 sin manejar.
+        resp, http_json, _ = self._get(refresh=self._http_error(400))
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIs(resp.json()["reconnect_required"], True)
+        http_json.assert_not_called()
+
+    def test_refresh_sin_respuesta_es_502(self):
+        import urllib.error
+
+        for error in (self._http_error(503), urllib.error.URLError("caído"), TimeoutError("lento")):
+            with self.subTest(error=error):
+                resp, http_json, _ = self._get(refresh=error)
+                self.assertEqual(resp.status_code, 502, resp.content)
+                self.assertNotIn("reconnect_required", resp.json())
+                http_json.assert_not_called()
