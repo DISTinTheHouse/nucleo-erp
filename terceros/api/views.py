@@ -47,6 +47,10 @@ logger = logging.getLogger(__name__)
 
 
 class ClienteViewSetMesaControl(viewsets.ModelViewSet):
+    # OBSOLETO (EC-1048): ``GET /terceros/clientes/`` sirve los mismos datos con el
+    # mismo alcance, permisos y serializer, y además pagina y busca. Mesa de Control
+    # se cambia a ése en EC-1049; este endpoint sigue funcionando hasta entonces, con
+    # la misma forma de respuesta (arreglo plano, sin paginar).
     # #1071: mismos códigos R-* que el listado y detalle de ``clientes`` (#1020).
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
     codigos_lectura = {"list": CODIGOS_CLIENTES, "retrieve": CODIGOS_CLIENTES}
@@ -79,8 +83,12 @@ class ClienteViewSetMesaControl(viewsets.ModelViewSet):
         # ``ventas`` -> ``terceros``.
         from ventas.scope import anotar_fecha_ultima_compra
 
+        # Orden por defecto ``nombre``, ``id`` como ``ClienteViewSet`` (EC-1048): antes
+        # no tenía y el orden de las filas no estaba garantizado.
         return anotar_fecha_ultima_compra(
-            clientes_visibles(super().get_queryset(), self.request.user).prefetch_related("vendedores")
+            clientes_visibles(super().get_queryset(), self.request.user)
+            .prefetch_related("vendedores")
+            .order_by("nombre", "id")
         )
 
 class ClienteViewSet(viewsets.ModelViewSet):
@@ -96,14 +104,15 @@ class ClienteViewSet(viewsets.ModelViewSet):
     queryset = clientes_base()
     serializer_class = ClienteSerializer
     # Modo servidor como ``ProveedorViewSet`` (EC-757): sin ``?limit=`` regresa la
-    # lista completa; ``?search=`` busca por nombre, razón social, RFC, clave, correo
-    # o teléfono (``telefono``, tal cual se guardó; EC-853).
+    # lista completa; ``?search=`` busca por nombre, razón social, RFC, clave, correo,
+    # teléfono o celular (tal cual se guardaron; EC-853, ``celular`` en EC-1048:
+    # Mesa de Control muestra ``telefono || celular``).
     pagination_class = PaginacionOpcionalLimitOffset
     filter_backends = [
         *[b for b in viewsets.ModelViewSet.filter_backends if b is not OrderingFilter],
         OrdenamientoNullsAlFinal,
     ]
-    search_fields = ["nombre", "razon_social", "rfc", "clave", "correo", "telefono"]
+    search_fields = ["nombre", "razon_social", "rfc", "clave", "correo", "telefono", "celular"]
     # Campos de ``Cliente`` más la anotación ``fecha_ultima_compra`` (EC-853). Los
     # que no existían (``fecha_alta``, ``updated_at``) respondían 500 (EC-826).
     # NULL al final en ambas direcciones (``created_at``, ``clave`` y la anotación
