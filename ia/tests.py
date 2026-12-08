@@ -1,7 +1,7 @@
 import json
 from unittest.mock import patch
 
-from django.test import TestCase, override_settings
+from django.test import TestCase, TransactionTestCase, override_settings
 
 from ia.api.views import AIAssistantAPIView
 from ventas.tests import ImportesPedidoFixture
@@ -160,6 +160,164 @@ class UltimaCompraVentaRealTests(ChatUltimaCompraMixin, ImportesPedidoFixture, T
 
         Pedido.objects.filter(empresa=self.empresa).update(estatus=Pedido.ESTATUS_BORRADOR)
         self.assertIsNone(self._ultima())
+
+
+def _integracion_google_vencida(username):
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from ia.models import CloudIntegration
+    from usuarios.models import Usuario
+
+    user = Usuario.objects.create(username=username, email=f"{username}@test.local")
+    return CloudIntegration.objects.create(
+        user=user, provider=CloudIntegration.PROVIDER_GOOGLE_DRIVE, access_token="viejo",
+        refresh_token="refresh", token_expires_at=timezone.now() - timedelta(minutes=1),
+    )
+
+
+class GoogleRefreshTokenCandadoTests(TestCase):
+    """#1719: el refresh del token de Google bloquea la fila de la integración y relee
+    el token ya con el candado: si otra petición lo refrescó, no llama a Google."""
+
+    def setUp(self):
+        self.integracion = _integracion_google_vencida("refresh-1719")
+
+    def test_relee_el_token_con_el_candado_y_no_llama_a_google_si_ya_se_refresco(self):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from ia.models import CloudIntegration
+        from ia.views import _google_drive_refresh_token
+
+        # Otra petición lo refrescó después de que esta leyó la integración.
+        vence = timezone.now() + timedelta(hours=1)
+        CloudIntegration.objects.filter(pk=self.integracion.pk).update(access_token="nuevo", token_expires_at=vence)
+        with patch("ia.views._http_json") as http_json:
+            token = _google_drive_refresh_token(self.integracion)
+        http_json.assert_not_called()
+        self.assertEqual(token, "nuevo")
+        self.assertEqual((self.integracion.access_token, self.integracion.token_expires_at), ("nuevo", vence))
+
+    def test_llama_a_google_con_la_fila_bloqueada(self):
+        from datetime import timedelta
+
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from django.utils import timezone
+
+        from ia.views import _google_drive_refresh_token
+
+        bloqueada = []
+
+        def google(url, **kwargs):
+            bloqueada.append(any("FOR UPDATE" in q["sql"] for q in ctx.captured_queries))
+            return {"access_token": "nuevo", "expires_in": 3600}
+
+        with CaptureQueriesContext(connection) as ctx, patch("ia.views._http_json", side_effect=google):
+            token = _google_drive_refresh_token(self.integracion)
+        self.assertEqual((token, bloqueada), ("nuevo", [True]))
+        self.integracion.refresh_from_db()
+        self.assertEqual(self.integracion.access_token, "nuevo")
+        self.assertGreater(self.integracion.token_expires_at, timezone.now() + timedelta(minutes=50))
+
+    def test_token_vigente_no_toca_la_bd_ni_google(self):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from ia.views import _google_drive_refresh_token
+
+        self.integracion.access_token = "vigente"
+        self.integracion.token_expires_at = timezone.now() + timedelta(hours=1)
+        self.integracion.save()
+        with self.assertNumQueries(0), patch("ia.views._http_json") as http_json:
+            token = _google_drive_refresh_token(self.integracion)
+        http_json.assert_not_called()
+        self.assertEqual(token, "vigente")
+
+
+class GoogleRefreshTokenConcurrenciaTests(TransactionTestCase):
+    """#1719 con dos conexiones a Postgres (un hilo cada una): dos peticiones leen la
+    integración con el token vencido. ``A`` refresca y se detiene dentro de la llamada
+    a Google con la fila bloqueada; ``B`` espera el candado, relee el token que dejó
+    ``A`` y no llama a Google. Sin el candado, ``B`` también llamaba.
+
+    Todas las esperas tienen tope (``ESPERA``) y ``A`` se suelta siempre en ``finally``."""
+
+    # Como las clases de concurrencia de ``compras`` y ``finanzas``: TransactionTestCase
+    # vacía las tablas al terminar; ``serialized_rollback`` repone el contenido inicial
+    # para que ``--keepdb`` y las clases siguientes no encuentren la base vacía.
+    serialized_rollback = True
+    ESPERA = 10
+    PAUSA = 0.6
+
+    def setUp(self):
+        super().setUp()
+        self.integracion_id = _integracion_google_vencida("refresh-1719-hilos").pk
+
+    def _fixture_teardown(self):
+        from django.db import connections
+
+        super()._fixture_teardown()
+        for alias in self._databases_names(include_mirrors=False):
+            contenido = getattr(connections[alias], "_test_serialized_contents", None)
+            if contenido:
+                connections[alias].creation.deserialize_db_from_string(contenido)
+
+    def _refrescar_en_hilo(self, nombre, resultados):
+        import threading
+
+        from django.db import connection
+
+        from ia.models import CloudIntegration
+        from ia.views import _google_drive_refresh_token
+
+        def correr():
+            try:
+                # Cada hilo con la integración que leyó su petición, antes del refresco.
+                integracion = CloudIntegration.objects.get(pk=self.integracion_id)
+                resultados[nombre] = _google_drive_refresh_token(integracion)
+            finally:
+                connection.close()
+
+        hilo = threading.Thread(target=correr, name=nombre, daemon=True)
+        hilo.start()
+        return hilo
+
+    def test_dos_refrescos_a_la_vez_llaman_una_sola_vez_a_google(self):
+        import threading
+        import time
+
+        from ia.models import CloudIntegration
+
+        dentro, soltar, llamadas, resultados = threading.Event(), threading.Event(), [], {}
+
+        def google(url, **kwargs):
+            llamadas.append(threading.current_thread().name)
+            dentro.set()
+            soltar.wait(self.ESPERA)
+            return {"access_token": "nuevo", "expires_in": 3600}
+
+        with patch("ia.views._http_json", side_effect=google):
+            a = self._refrescar_en_hilo("A", resultados)
+            b = None
+            try:
+                self.assertTrue(dentro.wait(self.ESPERA), "A no llegó a Google")
+                b = self._refrescar_en_hilo("B", resultados)
+                time.sleep(self.PAUSA)  # B llega al candado y espera.
+                self.assertNotIn("B", resultados)
+            finally:
+                soltar.set()
+                a.join(self.ESPERA)
+                if b:
+                    b.join(self.ESPERA)
+
+        self.assertEqual(llamadas, ["A"])
+        self.assertEqual(resultados, {"A": "nuevo", "B": "nuevo"})
+        self.assertEqual(CloudIntegration.objects.get(pk=self.integracion_id).access_token, "nuevo")
 
 
 class GmailMensajesEnParaleloTests(TestCase):
