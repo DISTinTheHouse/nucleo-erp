@@ -495,8 +495,10 @@ class ProductoViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         # Mismo codigo que /onboarding/: sale del servidor via categoria, nunca
-        # del cliente (issue #231 -- el alta legacy no lo generaba y quedaban
-        # productos con codigo=null que /producto-variante/onboarding/ rechaza).
+        # del cliente. Legado (#231): el alta vieja no lo generaba y quedaban
+        # productos sin ``codigo`` ni ``cod_proscai``, sin SKU posible. El catálogo
+        # oficial de Proscai no tiene ``codigo`` a propósito (#1674): se identifica
+        # por ``cod_proscai`` y su variante usa el SKU oficial (EC-1057).
         user = self.request.user
         empresa = getattr(user, "empresa", None)
         extra = {}

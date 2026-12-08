@@ -1940,6 +1940,8 @@ class FacturaProveedorDetalleLecturaSerializer(FacturaProveedorDetalleSerializer
     # Línea de maquila sin producto (SM de OB/OR): ``null`` y el texto en ``descripcion``.
     producto_nombre = serializers.CharField(source="producto.nombre", read_only=True, default=None)
     producto_codigo = serializers.CharField(source="producto.codigo", read_only=True, default=None)
+    # El catálogo oficial no tiene ``codigo`` (#1688), como ``producto_cod_proscai`` de compras.
+    producto_cod_proscai = serializers.CharField(source="producto.cod_proscai", read_only=True, default=None)
 
 
 class AjusteLineaMaquilaSerializer(serializers.Serializer):

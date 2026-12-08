@@ -709,6 +709,7 @@ class ExistenciaViewSet(ExportacionArchivoMixin, viewsets.ModelViewSet):
                 productos[producto.pk] = {
                     "producto_id": producto.pk,
                     "codigo": producto.codigo,
+                    "cod_proscai": producto.cod_proscai,  # el catálogo oficial no tiene ``codigo`` (#1688)
                     "descripcion": producto.nombre,
                     "disponible_por_talla": defaultdict(lambda: Decimal("0")),
                     "produccion_por_talla": defaultdict(lambda: Decimal("0")),
@@ -823,6 +824,7 @@ class ExistenciaViewSet(ExportacionArchivoMixin, viewsets.ModelViewSet):
             resultados.append({
                 "producto_id": bucket["producto_id"],
                 "codigo": bucket["codigo"],
+                "cod_proscai": bucket["cod_proscai"],
                 "descripcion": bucket["descripcion"],
                 "disponible_por_talla": {
                     t: str(self._quantize_qty(disponible.get(t, Decimal("0")))) for t in tallas

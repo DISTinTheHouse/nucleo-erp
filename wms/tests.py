@@ -6084,7 +6084,7 @@ class EtiquetasRFIDListadoDetalleEC989Tests(TestCase):
     URL = "/api/v1/wms/etiquetas-rfid/"
     CAMPOS_LISTA = [
         "id", "folio", "empresa", "sucursal", "usuario", "producto", "producto_variante",
-        "producto_nombre", "producto_variante_nombre", "sku", "codigo_producto", "cantidad",
+        "producto_nombre", "producto_variante_nombre", "sku", "codigo_producto", "producto_cod_proscai", "cantidad",
         "rfid_mode", "printer_name", "printer_address", "status", "observaciones",
         "created_at", "updated_at",
     ]

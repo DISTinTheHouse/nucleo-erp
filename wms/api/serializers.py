@@ -1116,6 +1116,10 @@ class EtiquetaRFIDSerializer(serializers.ModelSerializer):
     codigo_producto = serializers.CharField(
         source="producto.codigo", read_only=True, default=None
     )
+    # El catálogo oficial no tiene ``codigo`` (#1688), como en compras.
+    producto_cod_proscai = serializers.CharField(
+        source="producto.cod_proscai", read_only=True, default=None
+    )
 
     class Meta:
         model = EtiquetaRFIDImpresion

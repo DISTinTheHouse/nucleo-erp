@@ -897,6 +897,12 @@ class ReporteExistenciasProduccionComprasTests(TestCase):
 
     # --- disponible / producción --------------------------------------------
 
+    def test_publica_cod_proscai(self):
+        # #1688: el catálogo oficial no tiene ``codigo``; se identifica por ``cod_proscai``.
+        Producto.objects.filter(pk=self.a["producto"].pk).update(codigo=None, cod_proscai="A00007")
+        r = self._resultado(self.a["regular"], self.a["producto"])
+        self.assertEqual((r["codigo"], r["cod_proscai"]), (None, "A00007"))
+
     def test_disponible_agrega_solo_almacenes_de_producto_terminado_por_talla(self):
         r = self._resultado(self.a["regular"], self.a["producto"])
         self.assertIsNotNone(r)

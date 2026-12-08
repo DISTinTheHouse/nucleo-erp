@@ -1399,6 +1399,12 @@ class SelectorProductosTests(CatalogoSelectorBase):
         fila = self._ok(SELECTOR_PRODUCTOS_URL, ids=self.p_activo.pk)["results"][0]
         self.assertEqual(fila["cod_proscai"], "")
 
+    def test_cod_proscai_en_mayusculas(self):
+        # #1699: igual que lo usa el SKU oficial del onboarding de variante.
+        minusculas = Producto.objects.create(empresa=self.empresa_a, nombre="Minúsculas", cod_proscai=" b00067 ")
+        fila = self._ok(SELECTOR_PRODUCTOS_URL, ids=minusculas.pk)["results"][0]
+        self.assertEqual(fila["cod_proscai"], "B00067")
+
     def test_cod_proscai_recortado(self):
         # Una carga masiva no pasa por el recorte de DRF: sólo espacios es "sin código".
         blanco = Producto.objects.create(empresa=self.empresa_a, nombre="Blanco", cod_proscai="   ")
@@ -2039,6 +2045,14 @@ class ProductoCategoriaListadoTests(CatalogoSelectorBase):
         self.assertEqual(self._campos(resp.json()), ("Cat Ind", "INDUSTRIAL"))
         resp = client.post(PRODUCTOS_URL, {"nombre": "Sin cat", "codigo": "SC001", "precio_base": "1.00"}, format="json")
         self.assertEqual(resp.status_code, 201, resp.content)
+        # #1699: ``cod_proscai`` se guarda sin espacios y en mayúsculas.
+        resp = client.post(PRODUCTOS_URL, {
+            "nombre": "Oficial", "codigo": "SC002", "cod_proscai": " b00068 ", "precio_base": "1.00",
+        }, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(Producto.objects.get(pk=resp.json()["id"]).cod_proscai, "B00068")
+        resp = client.patch(f"{PRODUCTOS_URL}{resp.json()['id']}/", {"cod_proscai": "c1"}, format="json")
+        self.assertEqual((resp.status_code, resp.json()["cod_proscai"]), (200, "C1"))
         self.assertEqual(self._campos(resp.json()), (None, None))
         resp = client.post(f"{PRODUCTOS_URL}onboarding/", {
             "nombre": "Onb", "categoria_producto": self.cat_a.pk, "precio_base": "1.00",
@@ -2368,6 +2382,15 @@ class OnboardingVarianteCatalogoOficialTests(TestCase):
         self.assertEqual(resp.status_code, 201, resp.content)
         self.assertEqual(resp.json()["sku"], "60001-703-2XCH")
         self.assertEqual(ProductoVariante.objects.get(pk=resp.json()["id"]).cod_proscai, "")
+
+    def test_producto_dado_de_baja_es_400(self):
+        # #1690: la baja es lógica (#531); no se le crean variantes.
+        Producto.objects.filter(pk=self.oficial.pk).update(activo=False)
+        antes = self._sin_altas(self.oficial)
+        resp = self._post(self.oficial, self.marino, self.dos_xch)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(set(resp.json()), {"producto"})
+        self.assertEqual(self._sin_altas(self.oficial), antes)
 
     def test_producto_de_otra_empresa_sigue_rechazado(self):
         resp = self._post(self.oficial_b, self.marino, self.m)

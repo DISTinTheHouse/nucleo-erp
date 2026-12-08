@@ -249,6 +249,8 @@ class FacturaService:
                         'id': producto.pk,
                         'nombre': producto.nombre,
                         'codigo': producto.codigo,
+                        # El catálogo oficial no tiene ``codigo`` (#1688).
+                        'cod_proscai': producto.cod_proscai,
                         'descripcion': producto.descripcion,
                         'unidad_medida': getattr(producto.unidad_medida, 'clave', None),
                         'sat_clave_prodserv': _codigo_y_descripcion(producto.sat_prodserv),
