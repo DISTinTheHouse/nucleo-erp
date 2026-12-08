@@ -13,6 +13,7 @@ import secrets
 import urllib.error
 import urllib.request
 
+from nucleo.kpis import error_de_parametro
 from nucleo.models import Empresa
 from nucleo.api.serializers import EmpresaSerializer
 from seguridad.models import Rol
@@ -24,6 +25,7 @@ from ventas.models import Cotizacion, Pedido
 from terceros.models import Cliente
 from django.db.models import Q
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 from datetime import date
 from datetime import timedelta
 from email.message import EmailMessage
@@ -860,6 +862,53 @@ class AIAssistantAPIView(APIView):
         return {"ok": True, "summary": summary_data}
 
 
+# #1717: respuestas de ``calendar/events`` cuando Google responde con error. Antes
+# cualquier ``HTTPError`` era un 502 «reconectar», también el 400 de un parámetro mal
+# formado: el cliente no distinguía un error suyo, un acceso revocado y una caída.
+CALENDARIO_RECONECTAR = {
+    "ok": False,
+    "error": "Google rechazó el acceso a tu calendario. Desconecta y vuelve a conectar tu cuenta de Google.",
+    "reconnect_required": True,
+}
+CALENDARIO_SIN_RESPUESTA = {
+    "ok": False,
+    "error": "No se pudo consultar Google Calendar. Intenta de nuevo en unos minutos.",
+}
+
+
+def _instante_param(request, nombre):
+    """#1718: instante ISO 8601 **con zona** del query string, como lo pide Google
+    (``2026-12-08T10:00:00-06:00`` o ``2026-12-08T16:00:00.000Z`` de ``toISOString()``);
+    vacío → ``None``. Inválido o sin zona → 400 ``{nombre: [...]}`` sin llamar a Google:
+    antes iba tal cual, Google respondía 400 y salía como el 502 «reconectar»."""
+    valor = (request.query_params.get(nombre) or "").strip()
+    if not valor:
+        return None
+    try:
+        instante = parse_datetime(valor)
+    except ValueError:
+        instante = None
+    if instante is None or timezone.is_naive(instante):
+        raise error_de_parametro(
+            nombre, "Fecha y hora ISO 8601 con zona, p. ej. 2026-12-08T10:00:00-06:00 o 2026-12-08T16:00:00Z."
+        )
+    return instante
+
+
+def _error_de_google_calendar(exc):
+    """#1717: el código del ``HTTPError`` de Google decide la respuesta: su 400 es un
+    error de la consulta, 401/403 piden reconectar (como ``_get_integration``) y el
+    resto (5xx, 429…) es un 502."""
+    if exc.code == 400:
+        return Response(
+            {"ok": False, "error": "Google Calendar rechazó los parámetros de la consulta."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if exc.code in (401, 403):
+        return Response(CALENDARIO_RECONECTAR, status=status.HTTP_400_BAD_REQUEST)
+    return Response(CALENDARIO_SIN_RESPUESTA, status=status.HTTP_502_BAD_GATEWAY)
+
+
 class GoogleCalendarEventsAPIView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
@@ -887,15 +936,20 @@ class GoogleCalendarEventsAPIView(APIView):
         if error:
             return Response(error, status=status.HTTP_400_BAD_REQUEST)
 
-        access_token = _google_drive_refresh_token(integration)
-
-        time_min = (request.query_params.get("timeMin") or "").strip()
-        time_max = (request.query_params.get("timeMax") or "").strip()
+        time_min = _instante_param(request, "timeMin")
+        time_max = _instante_param(request, "timeMax")
         max_results_raw = (request.query_params.get("maxResults") or "").strip()
         page_token = (request.query_params.get("pageToken") or "").strip()
 
-        if not time_min:
-            time_min = timezone.now().isoformat()
+        # ``timeMax`` es exclusivo: Google rechaza un rango vacío o al revés. Sin
+        # ``timeMin`` la consulta empieza ahora, así que el error es un ``timeMax`` pasado.
+        time_min_enviado = time_min is not None
+        if time_min is None:
+            time_min = timezone.now()
+        if time_max is not None and time_min >= time_max:
+            if time_min_enviado:
+                raise error_de_parametro("timeMin", "Debe ser anterior a `timeMax`.")
+            raise error_de_parametro("timeMax", "Debe ser posterior a ahora: sin `timeMin`, la consulta empieza ahora.")
 
         max_results = 50
         if max_results_raw:
@@ -906,19 +960,31 @@ class GoogleCalendarEventsAPIView(APIView):
         max_results = max(1, min(max_results, 250))
 
         qp = {
-            "timeMin": time_min,
+            "timeMin": time_min.isoformat(),
             "maxResults": str(max_results),
             "singleEvents": "true",
             "orderBy": "startTime",
         }
-        if time_max:
-            qp["timeMax"] = time_max
+        if time_max is not None:
+            qp["timeMax"] = time_max.isoformat()
         if page_token:
             qp["pageToken"] = page_token
 
         url = "https://www.googleapis.com/calendar/v3/calendars/primary/events?" + urllib.parse.urlencode(
             qp, quote_via=urllib.parse.quote
         )
+
+        # Ya con los parámetros validados: uno inválido no refresca el token.
+        try:
+            access_token = _google_drive_refresh_token(integration)
+        except urllib.error.HTTPError as e:
+            # 400 del endpoint de tokens: Google ya no acepta el refresh token
+            # (``invalid_grant``: revocado o vencido). Antes era un 500 sin manejar.
+            if e.code == 400:
+                return Response(CALENDARIO_RECONECTAR, status=status.HTTP_400_BAD_REQUEST)
+            return Response(CALENDARIO_SIN_RESPUESTA, status=status.HTTP_502_BAD_GATEWAY)
+        except (urllib.error.URLError, TimeoutError):  # sin red o sin respuesta a tiempo
+            return Response(CALENDARIO_SIN_RESPUESTA, status=status.HTTP_502_BAD_GATEWAY)
 
         try:
             response = _http_json(
@@ -929,10 +995,7 @@ class GoogleCalendarEventsAPIView(APIView):
                 },
             )
         except urllib.error.HTTPError as e:
-            return Response(
-                {"ok": False, "error": "Error al consultar tu calendario. Intenta reconectar tu cuenta de Google."},
-                status=status.HTTP_502_BAD_GATEWAY,
-            )
+            return _error_de_google_calendar(e)
         except Exception:
             return Response(
                 {"ok": False, "error": "Error inesperado al cargar eventos."},
