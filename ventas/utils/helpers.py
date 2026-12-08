@@ -186,6 +186,29 @@ def _ids_validos(valores):
     return ids
 
 
+def _sku_sin_variante(producto, color, talla):
+    """SKU de una talla cotizada sin variante del catálogo.
+
+    Con ``codigo`` (catálogo de desarrollo), el armado de siempre: código +
+    ``Color.codigo`` + nombre de la talla. El catálogo oficial no tiene ``codigo``
+    (#1674): se usan las claves del alta oficial de variantes
+    (``ProductoVarianteViewSet._sku_onboarding``, EC-1057), ``cod_proscai`` + clave
+    Proscai del color + clave Proscai de la talla, sin separador. ``Color.codigo``
+    casi nunca es la clave Proscai, y mezclarlos daba un código que no corresponde
+    a ninguna variante real (#1756). Si falta alguna clave, ``None``: no se inventa
+    uno (#1686)."""
+    codigo = (getattr(producto, "codigo", None) or "").strip()
+    if codigo:
+        codigo_color = (getattr(color, "codigo", None) or "").strip()
+        codigo_talla = (getattr(talla, "nombre", None) or "").strip()
+        return f"{codigo}{codigo_color}{codigo_talla}".replace(" ", "").upper()
+    claves = [
+        (getattr(objeto, "cod_proscai", None) or "").strip().upper()
+        for objeto in (producto, color, talla)
+    ]
+    return "".join(claves) if all(claves) else None
+
+
 def _save_cotizacion_detalle(cotizacion_obj, rows, empresa, user, validar_matriz=True):
     # ``validar_matriz``: al final se exige la matriz prenda/proceso (EC-575), dentro
     # de la transacción del llamador. Solo una copia del servidor la apaga.
@@ -445,23 +468,12 @@ def _save_cotizacion_detalle(cotizacion_obj, rows, empresa, user, validar_matriz
 
             # Sólo hay SKU con producto de catálogo: una línea de muestra no
             # tiene (``None``) y el de producción vive en ``sku_muestra``. Con
-            # variante manda ``variante.sku``; sin ella, el armado por códigos.
-            # El catálogo oficial no tiene ``codigo`` (#1674): se usa su
-            # ``cod_proscai``; sin ninguno no hay SKU (color + talla no
-            # identifican el producto, #1686).
+            # variante manda ``variante.sku``; sin ella, ``_sku_sin_variante``.
             sku_snapshot = None
             if producto:
-                sku_snapshot = getattr(variante_obj, "sku", None)
-                codigo_producto = (
-                    (getattr(producto, "codigo", None) or "").strip()
-                    or (getattr(producto, "cod_proscai", None) or "").strip()
+                sku_snapshot = getattr(variante_obj, "sku", None) or _sku_sin_variante(
+                    producto, color_obj, talla
                 )
-                if not sku_snapshot and codigo_producto:
-                    codigo_color = (getattr(color_obj, "codigo", None) or "").strip()
-                    codigo_talla = (getattr(talla, "nombre", None) or "").strip()
-                    sku_snapshot = f"{codigo_producto}{codigo_color}{codigo_talla}".replace(
-                        " ", ""
-                    ).upper()
 
             tallas_nuevas.append(
                 CotizacionDetalleTalla(

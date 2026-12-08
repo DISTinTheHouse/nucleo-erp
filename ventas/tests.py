@@ -1137,24 +1137,48 @@ class PedidoMesaControlUpdateTests(TestCase):
             ],
         }
 
-    def test_sku_sin_variante_usa_cod_proscai_y_sin_codigo_no_inventa_uno(self):
-        """#1686: el catálogo oficial no tiene ``codigo``; color + talla no es un SKU."""
-        color = Color.objects.create(nombre="Azul 1686", codigo="703", codigo_hex="#00f")
-        oficial = Producto.objects.create(
-            tipo=_tipo_producto(), empresa=self.empresa, nombre="Oficial 1686", codigo=None, cod_proscai="B00066",
+    def test_sku_sin_variante_del_catalogo_oficial_usa_sus_claves_proscai(self):
+        """#1686, #1756: el catálogo oficial no tiene ``codigo``. Sin variante, el SKU se
+        arma como el alta oficial de variantes (``cod_proscai`` + clave Proscai del color
+        + clave Proscai de la talla), no con ``Color.codigo`` ni el nombre de la talla.
+        Si falta el ``cod_proscai`` o alguna clave, ``None``: no se inventa uno. El
+        catálogo de desarrollo (con ``codigo``) sigue igual."""
+        Talla.objects.filter(pk=self.talla_m.pk).update(cod_proscai="M")  # L, sin clave
+        con_clave = Color.objects.create(nombre="Arena 1756", codigo="703", cod_proscai="ARE", codigo_hex="#ccc")
+        sin_clave = Color.objects.create(nombre="Azul 1756", codigo="704", codigo_hex="#00f")
+        oficial, sin_codigo, desarrollo = (
+            Producto.objects.create(
+                tipo=_tipo_producto(), empresa=self.empresa, nombre=nombre, codigo=codigo, cod_proscai=cod_proscai,
+            )
+            for nombre, codigo, cod_proscai in (
+                ("Oficial 1756", None, "B00066"), ("Sin código 1686", None, ""), ("Desarrollo 1756", "DEV", ""),
+            )
         )
-        sin_codigo = Producto.objects.create(
-            tipo=_tipo_producto(), empresa=self.empresa, nombre="Sin código 1686", codigo=None, cod_proscai="",
-        )
+        renglones = ((oficial, con_clave), (oficial, sin_clave), (sin_codigo, con_clave), (desarrollo, con_clave))
         filas = [
-            {"producto": p.pk, "color": color.pk, "precio_lista": "1", "precio_unitario": "1",
-             "tallas": [{"talla": self.talla_m.pk, "cantidad": 1}]}
-            for p in (oficial, sin_codigo)
+            {"producto": producto.pk, "color": color.pk, "precio_lista": "1", "precio_unitario": "1",
+             "tallas": [{"talla": self.talla_m.pk, "cantidad": 1}, {"talla": self.talla_l.pk, "cantidad": 1}]}
+            for producto, color in renglones
         ]
         _save_cotizacion_detalle(self.cotizacion, filas, self.empresa, self.admin_mesa)
-        skus = dict(CotizacionDetalleTalla.objects.filter(cotizacion_detalle__cotizacion=self.cotizacion)
-                    .values_list("cotizacion_detalle__producto_id", "sku"))
-        self.assertEqual(skus, {oficial.pk: "B00066703M", sin_codigo.pk: None})
+        skus = {
+            (producto, color, talla): sku
+            for producto, color, talla, sku in CotizacionDetalleTalla.objects.filter(
+                cotizacion_detalle__cotizacion=self.cotizacion,
+            ).values_list("cotizacion_detalle__producto_id", "cotizacion_detalle__color_id", "talla_id", "sku")
+        }
+        m, l = self.talla_m.pk, self.talla_l.pk
+        self.assertEqual(skus, {
+            # El SKU que daría ``producto-variante/onboarding/`` para ese color y talla.
+            (oficial.pk, con_clave.pk, m): "B00066AREM",
+            (oficial.pk, con_clave.pk, l): None,
+            (oficial.pk, sin_clave.pk, m): None,
+            (oficial.pk, sin_clave.pk, l): None,
+            (sin_codigo.pk, con_clave.pk, m): None,
+            (sin_codigo.pk, con_clave.pk, l): None,
+            (desarrollo.pk, con_clave.pk, m): "DEV703M",
+            (desarrollo.pk, con_clave.pk, l): "DEV703L",
+        })
 
     def test_usuario_sin_permiso_recibe_error(self):
         response = self._client(self.usuario_sin_permiso).post(
@@ -2151,6 +2175,74 @@ class MesaControlListScopeTests(TestCase):
     def test_usuario_sin_rol_mesa_control_sigue_sin_ver_nada(self):
         self.assertEqual(self._ids(self.vendedor), set())
 
+    # --- acciones de detalle por /mesa-control/ (#1730) -----------------------
+
+    ACCIONES_MESA = ("autorizar", "rechazar", "aceptar-cambios", "rechazar-cambios")
+
+    def _accion(self, user, cotizacion, accion=None, data=None):
+        """Detalle (``accion=None``) o acción de detalle por ``/mesa-control/{pk}/``:
+        ``get_object()`` va por ``_alcance_mesa``, no por ``CotizacionViewSet``."""
+        client = APIClient()
+        client.force_authenticate(user=user)
+        url = f"{MESA_CONTROL_URL}{cotizacion.pk}/" + (f"{accion}/" if accion else "")
+        if accion in (None, "comentarios"):
+            return client.get(url)
+        return client.post(url, data or {}, format="json")
+
+    def test_operador_no_admin_usa_las_acciones_de_detalle_en_toda_su_empresa(self):
+        """Las dos cotizaciones son de otro vendedor: el operador de Mesa no admin las
+        alcanza por ``/mesa-control/`` (toda su empresa) y cada acción aplica su regla."""
+        detalle = self._accion(self.mesa_no_admin, self.cot_en_revision)
+        self.assertEqual(detalle.status_code, 200, detalle.content)
+        self.assertEqual(detalle.json()["id"], self.cot_en_revision.pk)
+        comentarios = self._accion(self.mesa_no_admin, self.cot_cambios, "comentarios")
+        self.assertEqual((comentarios.status_code, comentarios.json()), (200, []))
+        # Pasan el rol y el alcance y llegan a la regla de estatus de la acción.
+        for accion, cotizacion, mensaje in (
+            ("autorizar", self.cot_cambios, "La cotización debe estar EN REVISION para ser autorizada."),
+            ("aceptar-cambios", self.cot_en_revision, "La cotización no tiene cambios pendientes."),
+            ("rechazar-cambios", self.cot_en_revision, "La cotización no tiene cambios pendientes."),
+        ):
+            with self.subTest(accion=accion):
+                resp = self._accion(self.mesa_no_admin, cotizacion, accion)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(resp.json(), {"cotizacion": mensaje})
+        # ``enviar-revision`` es del vendedor o un admin: alcanza la cotización, pero no es suya.
+        resp = self._accion(self.mesa_no_admin, self.cot_en_revision, "enviar-revision")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(set(resp.json()), {"permiso"})
+        rechazo = self._accion(self.mesa_no_admin, self.cot_en_revision, "rechazar", {"comentario": "Falta el logo"})
+        self.assertEqual(rechazo.status_code, 200, rechazo.content)
+        self.cot_en_revision.refresh_from_db()
+        self.assertEqual((self.cot_en_revision.estatus, self.cot_en_revision.motivo_rechazo), (4, "Falta el logo"))
+
+    def test_sin_rol_de_mesa_se_niegan_las_acciones_de_detalle(self):
+        """Un vendedor sin el rol de Mesa (aunque sea el de la cotización) y un operador
+        de Mesa sin empresa activa: las acciones de Mesa son 400 ``permiso`` y lo demás
+        no encuentra la cotización. Nada cambia."""
+        for user in (self.vendedor, self.mesa_sin_empresa):
+            for accion in self.ACCIONES_MESA:
+                with self.subTest(user=user.username, accion=accion):
+                    resp = self._accion(user, self.cot_en_revision, accion, {"comentario": "x"})
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(set(resp.json()), {"permiso"})
+            for accion in ("comentarios", "enviar-revision"):
+                with self.subTest(user=user.username, accion=accion):
+                    self.assertEqual(self._accion(user, self.cot_en_revision, accion).status_code, 404)
+        self.assertEqual(self._accion(self.vendedor, self.cot_en_revision).status_code, 404)
+        # Sin empresa activa sus roles no le dan permisos de lectura (#1038).
+        self.assertEqual(self._accion(self.mesa_sin_empresa, self.cot_en_revision).status_code, 403)
+        self.cot_en_revision.refresh_from_db()
+        self.assertEqual(self.cot_en_revision.estatus, 2)
+
+    def test_cotizacion_de_otra_empresa_es_404_en_cada_accion(self):
+        for accion in (None, "comentarios", "enviar-revision", *self.ACCIONES_MESA):
+            with self.subTest(accion=accion):
+                resp = self._accion(self.mesa_no_admin, self.cot_otra_empresa, accion, {"comentario": "x"})
+                self.assertEqual(resp.status_code, 404, resp.content)
+        self.cot_otra_empresa.refresh_from_db()
+        self.assertEqual(self.cot_otra_empresa.estatus, 2)
+
 
 class CotizacionOnboardingCodProscaiTests(TestCase):
     """GET onboarding: cada producto trae su ``cod_proscai`` y ``producto_q`` también busca
@@ -2414,6 +2506,29 @@ class CotizacionOnboardingTopeProductosTests(TestCase):
                 # El resto, igual que el modo normal.
                 normal["busqueda"]["productos"], normal["busqueda"]["productos_truncado"] = [], False
                 self.assertEqual(contexto, normal)
+
+    def test_solo_contexto_ignora_parametros_de_productos_invalidos(self):
+        """#1757: con ``solo=contexto`` no se consultan productos, así que sus parámetros
+        no se leen y uno inválido ya no responde 400. Sin ``solo`` o con
+        ``solo=productos`` siguen respondiendo 400 con la clave del parámetro."""
+        esperado = self._get(solo="contexto").json()
+        invalidos = (
+            ("producto_ids", "abc"),
+            ("producto_ids", "1,,2"),
+            ("producto_ids", ",".join(str(i) for i in range(1, 502))),  # más de 500
+            ("producto_limit", "abc"),
+            ("limit", "abc"),
+            ("producto_q", "a\x00b"),
+        )
+        for nombre, valor in invalidos:
+            with self.subTest(nombre=nombre, valor=valor[:12]):
+                resp = self._get(solo="contexto", **{nombre: valor})
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertEqual(resp.json(), esperado)
+                for solo in ("", "productos"):
+                    resp = self._get(solo=solo, **{nombre: valor})
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(set(resp.json()), {nombre})
 
     def test_texto_con_nul_responde_400(self):
         for nombre in ("producto_q", "cliente_q"):
