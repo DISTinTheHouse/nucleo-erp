@@ -12776,7 +12776,7 @@ class PedidosEspecialesOrdenamientoYClientesEC1063Tests(ModoServidorPantallasPro
         filas = self._get(self.URL)
         todos = sorted({f["cliente_nombre"] for f in filas if f["cliente_nombre"]}, key=_clave_collation)
         cuerpo = self._get(url)
-        self.assertEqual(cuerpo, {"clientes": todos, "truncado": False})
+        self.assertEqual(cuerpo, {"clientes": todos, "truncado": False, "count": len(todos)})
         self.assertNotIn("Cliente Ajeno 63", cuerpo["clientes"])
         self.assertNotIn("", cuerpo["clientes"])
         self.assertEqual(cuerpo["clientes"].count("Álvarez"), 1)
@@ -12794,8 +12794,15 @@ class PedidosEspecialesOrdenamientoYClientesEC1063Tests(ModoServidorPantallasPro
         self.assertEqual(self._get(url, search="álva")["clientes"], ["Álvarez"])
         self.assertEqual(self._get(url, search="cliente")["clientes"],
                          [c for c in todos if "cliente" in c.lower()])
+        # #1785: ``count`` es el total que coincide, también cuando el tope recorta.
         dos = self._get(url, limit=2)
-        self.assertEqual(dos, {"clientes": todos[:2], "truncado": True})
+        self.assertEqual(dos, {"clientes": todos[:2], "truncado": True, "count": len(todos)})
+        con_cliente = [c for c in todos if "cliente" in c.lower()]
+        self.assertGreater(len(con_cliente), 1)
+        self.assertEqual(self._get(url, search="cliente", limit=1),
+                         {"clientes": con_cliente[:1], "truncado": True, "count": len(con_cliente)})
+        self.assertEqual(self._get(url, clasificacion="C", limit=1)["count"],
+                         len(self._get(url, clasificacion="C")["clientes"]))
         self.assertEqual(len(self._get(url, limit=500)["clientes"]), len(todos))
         for valor in ("0", "-1", "x"):
             self.assertIn("limit", self._get(url, esperado=400, limit=valor))
@@ -12805,6 +12812,8 @@ class PedidosEspecialesOrdenamientoYClientesEC1063Tests(ModoServidorPantallasPro
         self._get(url, user=self.sin_codigos, esperado=403)
         self.assertEqual(self._get(url, user=self.lector), self._get(url))
         self.assertEqual(self._una_consulta(url), 1)
+        # #1785: ``count`` solo cuesta una consulta cuando el tope recorta.
+        self.assertEqual(self._una_consulta(url, limit=2), 2)
 
 
 _sin_pruebas_heredadas(PedidosEspecialesOrdenamientoYClientesEC1063Tests, ModoServidorPantallasProduccionEC1046Tests)
