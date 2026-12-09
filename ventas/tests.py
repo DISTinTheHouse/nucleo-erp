@@ -12536,6 +12536,204 @@ class CotizacionOrdenImporteTests(_CotizacionesModoServidorBase, TestCase):
         return resp.json()
 
 
+class CotizacionOrdenPiezasVendedorMonedaTests(_MesaControlModoServidorBase, TestCase):
+    """EC-1081: ``?ordering=`` por ``piezas``, ``vendedor_nombre`` y ``moneda_codigo``
+    en ``/cotizaciones/`` y ``/mesa-control/`` (que hereda la lista blanca), y
+    ``codigo_postal`` en la fila. Sin valor (sin vendedor; sin moneda o código vacío)
+    va al final en los dos sentidos; desempate por ``id`` en la dirección del primer
+    campo. Etiquetas en minúsculas: el orden no depende de la collation de la base."""
+
+    URLS = (COTIZACIONES_URL, MESA_CONTROL_URL)
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.talla = Talla.objects.create(nombre="EC1081")
+        # Vendedor: "ana ruiz" (nombre completo); beto con nombre en blanco → su
+        # correo; admin sin nombre → su correo.
+        Usuario.objects.filter(pk=cls.ana.pk).update(first_name="ana", last_name="ruiz")
+        Usuario.objects.filter(pk=cls.beto.pk).update(first_name="  ", last_name="")
+        en_blanco = Moneda.objects.create(codigo_iso="   ", nombre="En blanco")
+        cls.c["sin_vendedor_usd_2"] = cls._cotizacion(
+            cls.empresa, None, cls.acme, cls.usd, 2, "1.00", cls.base - timedelta(hours=8),
+        )
+        cls.c["ana_blanco_5"] = cls._cotizacion(
+            cls.empresa, cls.ana, cls.zeta, en_blanco, 5, "2.00", cls.base - timedelta(hours=9),
+        )
+        # Piezas: 10 (dos renglones), 50 y 50 (empate: decide el id), 7; las demás 0.
+        cls._piezas(cls.c["ana_acme_mxn_1"], 4, 6)
+        cls._piezas(cls.c["ana_zeta_usd_2"], 50)
+        cls._piezas(cls.c["beto_zeta_mxn_4"], 50)
+        cls._piezas(cls.c["beto_zeta_usd_5"], 7)
+        cls._piezas(cls.c["b_secreto_mxn_3"], 999)
+        Cotizacion.objects.filter(pk=cls.c["ana_acme_mxn_1"].pk).update(codigo_postal="06600")
+
+    @classmethod
+    def _piezas(cls, cot, *cantidades):
+        for cantidad in cantidades:
+            det = CotizacionDetalle.objects.create(cotizacion=cot, producto_nombre_externo="Gorra")
+            CotizacionDetalleTalla.objects.create(cotizacion_detalle=det, talla=cls.talla, cantidad=cantidad)
+
+    def setUp(self):
+        # Mesa de Control lista los estatus 2 y 5: todas las de la empresa A entran.
+        Cotizacion.objects.filter(empresa=self.empresa).exclude(estatus=5).update(estatus=2)
+
+    def _filas(self, url, params=None, user=None):
+        resp = self._get(url, params, user or (self.mesa if url == MESA_CONTROL_URL else self.admin))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        data = resp.json()
+        return data["results"] if isinstance(data, dict) else data
+
+    @staticmethod
+    def _esperado(filas, clave, descendente):
+        """Orden esperado: los que tienen valor por ``clave`` (luego ``id``), en el
+        sentido pedido; los sin valor (``None``) al final, por ``id`` en el mismo sentido."""
+        con = sorted((f for f in filas if clave(f) is not None), key=lambda f: (clave(f), f["id"]), reverse=descendente)
+        sin = sorted((f for f in filas if clave(f) is None), key=lambda f: f["id"], reverse=descendente)
+        return [f["id"] for f in con + sin]
+
+    CLAVES = {
+        "piezas": lambda f: f["piezas"],
+        "vendedor_nombre": lambda f: f["vendedor_nombre"] or None,
+        "moneda_codigo": lambda f: (f["moneda_codigo"] or "").strip() or None,
+    }
+
+    def test_asc_y_desc_en_los_dos_listados(self):
+        for url in self.URLS:
+            filas = self._filas(url)
+            self.assertEqual(len(filas), 9)
+            for campo, clave in self.CLAVES.items():
+                for descendente in (False, True):
+                    termino = f"-{campo}" if descendente else campo
+                    with self.subTest(url=url, ordering=termino):
+                        ids = [f["id"] for f in self._filas(url, {"ordering": termino})]
+                        self.assertEqual(ids, self._esperado(filas, clave, descendente))
+
+    def test_piezas_sin_tallas_cero_y_desempate(self):
+        filas = self._filas(COTIZACIONES_URL, {"ordering": "piezas"})
+        self.assertEqual([f["piezas"] for f in filas], [0, 0, 0, 0, 0, 7, 10, 50, 50])
+        cincuenta = self._pks("ana_zeta_usd_2", "beto_zeta_mxn_4")
+        self.assertEqual([f["id"] for f in filas if f["piezas"] == 50], sorted(cincuenta))
+        desc = self._filas(COTIZACIONES_URL, {"ordering": "-piezas"})
+        self.assertEqual([f["id"] for f in desc[:2]], sorted(cincuenta, reverse=True))
+        self.assertEqual([f["piezas"] for f in desc[-5:]], [0] * 5)
+
+    def test_sin_vendedor_y_sin_moneda_al_final_en_los_dos_sentidos(self):
+        sin_vendedor = self.c["sin_vendedor_usd_2"].pk
+        sin_moneda = self._pks("beto_acme_none_3", "ana_blanco_5")
+        for termino in ("vendedor_nombre", "-vendedor_nombre"):
+            with self.subTest(ordering=termino):
+                filas = self._filas(COTIZACIONES_URL, {"ordering": termino})
+                self.assertEqual(filas[-1]["id"], sin_vendedor)
+                self.assertIsNone(filas[-1]["vendedor_nombre"])
+        etiquetas = [f["vendedor_nombre"] for f in self._filas(COTIZACIONES_URL, {"ordering": "vendedor_nombre"})]
+        self.assertEqual(etiquetas[0], "adm@811.test")
+        self.assertIn("ana ruiz", etiquetas)
+        self.assertIn("beto@811.test", etiquetas)
+        for termino, orden_ids in (("moneda_codigo", sorted), ("-moneda_codigo", lambda x: sorted(x, reverse=True))):
+            with self.subTest(ordering=termino):
+                filas = self._filas(COTIZACIONES_URL, {"ordering": termino})
+                self.assertEqual([f["id"] for f in filas[-2:]], orden_ids(sin_moneda))
+        # Código en blanco cuenta como sin moneda (``MONEDA_CODIGO``, como ``?moneda=``).
+        codigos = [(f["moneda_codigo"] or "").strip() for f in self._filas(COTIZACIONES_URL, {"ordering": "moneda_codigo"})]
+        self.assertEqual(codigos, ["MXN"] * 4 + ["USD"] * 3 + ["", ""])
+
+    def test_nombre_solo_con_espacios_ordena_por_su_correo(self):
+        """Un nombre de puro tabulador o salto de línea se pinta como el correo (``strip()``)
+        y ordena por el correo, no por el espacio en blanco."""
+        Usuario.objects.filter(pk=self.admin.pk).update(first_name="\t", last_name="\n")
+        for url in self.URLS:
+            with self.subTest(url=url):
+                filas = self._filas(url, {"ordering": "vendedor_nombre"})
+                self.assertIn("adm@811.test", {f["vendedor_nombre"] for f in filas})
+                self.assertEqual(
+                    [f["id"] for f in filas], self._esperado(filas, self.CLAVES["vendedor_nombre"], False),
+                )
+
+    def test_alcance_del_vendedor(self):
+        filas = self._filas(COTIZACIONES_URL, user=self.ana)
+        self.assertEqual({f["vendedor_nombre"] for f in filas}, {"ana ruiz"})
+        for campo, clave in self.CLAVES.items():
+            with self.subTest(ordering=campo):
+                ids = [f["id"] for f in self._filas(COTIZACIONES_URL, {"ordering": f"-{campo}"}, self.ana)]
+                self.assertEqual(ids, self._esperado(filas, clave, True))
+        # Nunca otra empresa: sus 999 piezas no aparecen.
+        self.assertNotIn(self.c["b_secreto_mxn_3"].pk, [f["id"] for f in self._filas(COTIZACIONES_URL, {"ordering": "-piezas"})])
+
+    def test_piezas_con_filtros_y_paginacion(self):
+        for url in self.URLS:
+            with self.subTest(url=url):
+                params = {"ordering": "-piezas", "piezas_min": 0, "piezas_max": 51, "estatus": "2"}
+                filas = self._filas(url, params)
+                self.assertEqual({f["estatus"] for f in filas}, {2})
+                self.assertEqual(
+                    [f["id"] for f in filas], self._esperado(filas, self.CLAVES["piezas"], True),
+                )
+                paginas = []
+                for offset in range(0, len(filas), 2):
+                    resp = self._get(url, {**params, "limit": 2, "offset": offset},
+                                     self.mesa if url == MESA_CONTROL_URL else self.admin)
+                    self.assertEqual(resp.json()["count"], len(filas))
+                    paginas += [f["id"] for f in resp.json()["results"]]
+                self.assertEqual(paginas, [f["id"] for f in filas])
+                filtradas = self._filas(url, {"ordering": "piezas", "piezas_min": 7})
+                self.assertEqual([f["piezas"] for f in filtradas], [7, 10, 50, 50])
+
+    def test_combinado_con_otro_campo(self):
+        filas = self._filas(COTIZACIONES_URL)
+        ids = [f["id"] for f in self._filas(COTIZACIONES_URL, {"ordering": "moneda_codigo,-piezas"})]
+        moneda = self.CLAVES["moneda_codigo"]
+        esperado = sorted(filas, key=lambda f: (moneda(f) is None, moneda(f) or "", -f["piezas"], f["id"]))
+        self.assertEqual(ids, [f["id"] for f in esperado])
+
+    def test_ordering_invalido_queda_el_orden_por_defecto(self):
+        for url in self.URLS:
+            por_defecto = [f["id"] for f in self._filas(url)]
+            for termino in ("piezas_x", "orden_vendedor_nombre", "orden_moneda_codigo", "vendedor", "moneda", "get_estatus_display"):
+                with self.subTest(url=url, ordering=termino):
+                    self.assertEqual([f["id"] for f in self._filas(url, {"ordering": termino})], por_defecto)
+
+    def test_ordering_en_el_detalle_no_falla(self):
+        """``get_object()`` también pasa por el filtro: ``piezas`` sólo existe en ``list``."""
+        pk = self.c["ana_acme_mxn_1"].pk
+        for termino in ("piezas", "-vendedor_nombre", "moneda_codigo"):
+            with self.subTest(ordering=termino):
+                resp = self._get(f"{COTIZACIONES_URL}{pk}/", {"ordering": termino})
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertEqual(resp.json()["id"], pk)
+
+    def test_codigo_postal_en_la_fila(self):
+        pk = self.c["ana_acme_mxn_1"].pk
+        for url in self.URLS:
+            with self.subTest(url=url):
+                filas = {f["id"]: f for f in self._filas(url)}
+                self.assertEqual(filas[pk]["codigo_postal"], "06600")
+                self.assertTrue(all("codigo_postal" in f for f in filas.values()))
+                self.assertIsNone(filas[self.c["beto_zeta_mxn_4"].pk]["codigo_postal"])
+        tablero = self._get(f"{COTIZACIONES_URL}tablero/").json()
+        filas = [f for col in tablero["columnas"] for f in col["results"]]
+        self.assertEqual({f["id"]: f["codigo_postal"] for f in filas}[pk], "06600")
+
+    def test_consultas_no_crecen_con_filas_ni_con_el_orden(self):
+        consultas = {}
+        for url in self.URLS:
+            self._filas(url)
+            with CaptureQueriesContext(connection) as base:
+                self._filas(url)
+            consultas[url] = len(base)
+            for termino in ("piezas", "-vendedor_nombre", "moneda_codigo"):
+                with self.subTest(url=url, ordering=termino), self.assertNumQueries(consultas[url]):
+                    self._filas(url, {"ordering": termino})
+        for i in range(5):
+            cot = self._cotizacion(
+                self.empresa, self.beto, self.acme, self.mxn, 2, "1.00", self.base - timedelta(days=i + 1),
+            )
+            Cotizacion.objects.filter(pk=cot.pk).update(codigo_postal=f"0{i}000")
+        for url in self.URLS:
+            with self.subTest(url=url, filas="+5"), self.assertNumQueries(consultas[url]):
+                self.assertEqual(len(self._filas(url, {"ordering": "-piezas"})), 14)
+
+
 class CotizacionFiltrosBordesTests(_CotizacionesModoServidorBase, TestCase):
     """EC-811 (revisión): entradas límite de los filtros no dan 500 en el listado,
     ``kpis/`` ni ``tablero/``."""

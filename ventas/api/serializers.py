@@ -423,6 +423,9 @@ class CotizacionDashboardItemSerializer(_ImportesIvaMixin, serializers.ModelSeri
             "cliente_razon_social",
             "oc",
             "uso_cfdi",
+            # EC-1081: C.P. de envío de la cotización (no el fiscal del cliente); columna de
+            # ``cotizaciones``, ya en el ``only()`` del listado: sin consulta extra.
+            "codigo_postal",
             "gran_total",
             "importe_sin_iva",
             "importe_iva",

@@ -27,7 +27,9 @@ from drf_spectacular.utils import OpenApiParameter
 from rest_framework.exceptions import ValidationError
 
 from nucleo.kpis import entero_estricto, entero_param, error_de_parametro, rango_fechas, vacio
-from nucleo.listados import OrdenamientoEstableFilter, decimal_param, estatus_param, filtrar_rango
+from nucleo.listados import (
+    OrdenamientoEstableFilter, decimal_param, estatus_param, filtrar_rango, nombre_para_mostrar_sql,
+)
 from nucleo.models import Moneda
 from nucleo.opciones_filtros import clave_orden
 from nucleo.selectores import q_param
@@ -213,13 +215,15 @@ def filtrar(request, qs):
 
     - ``estatus``: uno o varios del catálogo (``estatus_param``).
     - ``cliente``: id o ``sin_cliente``.
-    - ``vendedor``: id.
+    - ``vendedor``: id o ``sin_vendedor``.
     - ``fecha_desde``/``fecha_hasta``: día local de ``created_at``, ambos inclusivos.
       Como rango aware (``>=`` medianoche de ``desde``, ``<`` medianoche del día
       siguiente a ``hasta``) y no ``created_at__date``: el cast a fecha local
       descarta el índice de ``created_at``.
     - ``q``: OC, razón social, nombre o RFC del cliente; si es numérico, también el id.
-    - ``moneda``: id o ``sin_moneda`` (EC-1072).
+    - ``moneda``: código (``MONEDA_CODIGO``: recortado; agrupa la moneda global y la
+      de la empresa con ese código) o ``sin_moneda`` para las cotizaciones sin moneda
+      o con código vacío (EC-1072).
     - ``piezas_min``/``piezas_max`` e ``importe_sin_iva_min``/``importe_sin_iva_max``
       (EC-1072): mínimo inclusivo, máximo exclusivo (como ``filtrar_rango`` de los
       rangos de pedidos y ``matchesRangeFilter`` del front). Piezas con
@@ -413,6 +417,31 @@ IMPORTE_SIN_IVA = Case(
 MONEDA_ORDEN = Collate(NullIf(F("moneda__codigo_iso"), Value("")), "C")
 
 
+# EC-1081: las columnas Piezas, Vendedor y Moneda, con el nombre del campo de la fila.
+# ``piezas`` ordena por la MISMA subconsulta de ``anotar_piezas`` que pinta la columna
+# (no se calcula dos veces). Con ~50 000 cotizaciones (copia local, ``jit = off`` como
+# Supabase) la página tarda ~0.3-0.55 s; un ``Sum`` sobre el join tardaba ~4 s (y su
+# ``count`` ~5 s), y un LEFT JOIN a una pasada agrupada (~0.2 s) no se puede expresar
+# en el ORM sin una vista o internals de Django. Con JIT encendido la subconsulta sube a
+# ~1.3-1.6 s: si algún día se activa en la base, revisar esto.
+CAMPO_ORDEN_PIEZAS = "piezas"
+CAMPO_ORDEN_VENDEDOR = "vendedor_nombre"
+CAMPO_ORDEN_MONEDA = "moneda_codigo"
+# Término de ``?ordering=`` → (alias de orden, expresión). Sin valor (sin vendedor; sin
+# moneda o código vacío) va AL FINAL en los dos sentidos, como ``vendedor_nombre`` en
+# pedidos y el ``sortUndefined: "last"`` del front.
+# - Vendedor: la etiqueta de la fila y del catálogo de ``opciones/`` (nombre completo
+#   o, si queda vacío, el correo: ``nombre_para_mostrar_sql``), con la collation de la
+#   base, como ``vendedor_nombre`` en pedidos.
+# - Moneda: el código de ``MONEDA_CODIGO`` (recortado, vacío = sin moneda), el mismo
+#   que filtra y que lista ``opciones/``; collation ``C``, como el grupo de moneda de
+#   ``importe_sin_iva``.
+ORDEN_CON_ALIAS = {
+    CAMPO_ORDEN_VENDEDOR: ("orden_vendedor_nombre", nombre_para_mostrar_sql("vendedor")),
+    CAMPO_ORDEN_MONEDA: ("orden_moneda_codigo", Collate(MONEDA_CODIGO, "C")),
+}
+
+
 def _orden(campo):
     """Expresiones de ``order_by`` de un término de ``?ordering=``.
 
@@ -420,26 +449,63 @@ def _orden(campo):
     (``quoteAmountSorting.ts``): primero la moneda (código ascendente, sin moneda al
     final) y dentro de ella el importe. En descendente TanStack invierte la
     comparación completa: códigos al revés, sin moneda PRIMERO e importe de mayor a
-    menor. El desempate por ``id`` lo agrega ``OrdenamientoEstableFilter``."""
-    if campo.lstrip("-") != CAMPO_ORDEN_IMPORTE:
-        return [campo]
-    if campo.startswith("-"):
-        return [F("orden_moneda").desc(nulls_first=True), F("orden_importe_sin_iva").desc()]
-    return [F("orden_moneda").asc(nulls_last=True), F("orden_importe_sin_iva").asc()]
+    menor. ``vendedor_nombre`` y ``moneda_codigo``: los vacíos al final en los dos
+    sentidos (``ORDEN_CON_ALIAS``). ``piezas`` es la columna anotada del listado (nunca
+    nula: 0 sin tallas). El desempate por ``id`` lo agrega ``OrdenamientoEstableFilter``."""
+    nombre, descendente = campo.lstrip("-"), campo.startswith("-")
+    if nombre == CAMPO_ORDEN_IMPORTE:
+        if descendente:
+            return [F("orden_moneda").desc(nulls_first=True), F("orden_importe_sin_iva").desc()]
+        return [F("orden_moneda").asc(nulls_last=True), F("orden_importe_sin_iva").asc()]
+    if nombre in ORDEN_CON_ALIAS:
+        alias = F(ORDEN_CON_ALIAS[nombre][0])
+        return [alias.desc(nulls_last=True) if descendente else alias.asc(nulls_last=True)]
+    return [campo]
 
 
 class OrdenamientoCotizacionesFilter(OrdenamientoEstableFilter):
     """``?ordering=`` del listado de cotizaciones (y de mesa de control): la lista
     blanca de la vista, con ``id`` de desempate, y ``importe_sin_iva`` agrupado por
-    moneda. Las dos columnas de orden se anotan sólo cuando se piden."""
+    moneda. Las columnas de orden se anotan sólo cuando se piden; ``piezas`` sólo
+    existe donde el listado la anota (``list``): en otra acción se descarta, como
+    cualquier término inválido."""
+
+    def remove_invalid_fields(self, queryset, fields, view, request):
+        validos = super().remove_invalid_fields(queryset, fields, view, request)
+        if CAMPO_ORDEN_PIEZAS not in queryset.query.annotations:
+            validos = [f for f in validos if f.lstrip("-") != CAMPO_ORDEN_PIEZAS]
+        return validos
 
     def filter_queryset(self, request, queryset, view):
         ordering = self.get_ordering(request, queryset, view)
         if not ordering:
             return queryset
-        if any(campo.lstrip("-") == CAMPO_ORDEN_IMPORTE for campo in ordering):
+        nombres = {campo.lstrip("-") for campo in ordering}
+        if CAMPO_ORDEN_IMPORTE in nombres:
             queryset = queryset.annotate(orden_moneda=MONEDA_ORDEN, orden_importe_sin_iva=IMPORTE_SIN_IVA)
+        # ``alias``: sólo para el ORDER BY, no viaja en el SELECT.
+        queryset = queryset.alias(**{
+            alias: expresion for nombre, (alias, expresion) in ORDEN_CON_ALIAS.items() if nombre in nombres
+        })
         return queryset.order_by(*[expr for campo in ordering for expr in _orden(campo)])
+
+    def get_schema_operation_parameters(self, view):
+        parametros = super().get_schema_operation_parameters(view)
+        campos = getattr(view, "ordering_fields", None) or []
+        valores = f": {', '.join(f'`{c}`' for c in campos)}" if campos else ""
+        for parametro in parametros:
+            if parametro["name"] == self.ordering_param:
+                parametro["description"] = (
+                    f"Uno o varios campos separados por coma, `-` para descendente{valores}. "
+                    "Otro valor se ignora (queda el orden por defecto: más reciente primero). "
+                    "Siempre desempata por `id` en la dirección del primer campo. "
+                    "`importe_sin_iva` agrupa por código de moneda (sin moneda al final; en "
+                    "descendente todo se invierte y sin moneda va primero). `piezas`: la columna "
+                    "`piezas` (0 sin tallas). `vendedor_nombre`: nombre completo o correo, como la "
+                    "columna; sin vendedor al final en los dos sentidos. `moneda_codigo`: el código "
+                    "recortado, como `?moneda=`; sin moneda o código vacío al final en los dos sentidos."
+                )
+        return parametros
 
 
 # --- Opciones de filtros -----------------------------------------------------------

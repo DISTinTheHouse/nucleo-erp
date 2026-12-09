@@ -2,8 +2,8 @@
 ``?ordering=`` con desempate estable, los filtros comunes de Compras y los rangos
 ``*_min``/``*_max``."""
 from django.core.exceptions import FieldDoesNotExist
-from django.db.models import CharField, F, Value
-from django.db.models.functions import Coalesce, Concat, NullIf, Trim
+from django.db.models import CharField, F, Func, Value
+from django.db.models.functions import Coalesce, Concat, NullIf
 from django_filters.rest_framework import DjangoFilterBackend
 from drf_spectacular.utils import PolymorphicProxySerializer, inline_serializer
 from rest_framework import serializers
@@ -14,6 +14,12 @@ from rest_framework.pagination import LimitOffsetPagination
 from nucleo.kpis import entero_param, error_de_parametro, rango_fechas, validar_parametros
 
 
+# Lo que ``str.strip()`` quita en la práctica (espacio, tabulador, saltos de línea,
+# tabulador vertical, avance de página): ``TRIM`` de SQL sólo quita espacios, y un
+# nombre de puro tabulador ordenaba distinto de la etiqueta que pinta Python (EC-1081).
+ESPACIOS_STRIP = " \t\n\r\x0b\x0c"
+
+
 def nombre_para_mostrar_sql(relacion):
     """Gemela SQL de ``ventas.utils.helpers.nombre_para_mostrar`` (#1262): nombre
     completo del usuario en ``relacion`` (``"operador"``, ``"cotizacion__vendedor"``)
@@ -22,11 +28,16 @@ def nombre_para_mostrar_sql(relacion):
     prefijo = f"{relacion}__" if relacion else ""
     return Coalesce(
         NullIf(
-            Trim(Concat(
-                Coalesce(F(f"{prefijo}first_name"), Value("")),
-                Value(" "),
-                Coalesce(F(f"{prefijo}last_name"), Value("")),
-            )),
+            Func(
+                Concat(
+                    Coalesce(F(f"{prefijo}first_name"), Value("")),
+                    Value(" "),
+                    Coalesce(F(f"{prefijo}last_name"), Value("")),
+                ),
+                Value(ESPACIOS_STRIP),
+                function="BTRIM",
+                output_field=CharField(),
+            ),
             Value(""),
         ),
         F(f"{prefijo}email"),
