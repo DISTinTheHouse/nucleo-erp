@@ -1,0 +1,41 @@
+# DEV: reproduce lo creado a mano en la consola (vcn-erp-dev 10.0.0.0/16,
+# subredes .1 pública, .2 app, .3 db; bucket erp-dev-files). Tamaños mínimos.
+# Ver ../../docs/importar-dev.md para adoptar lo ya creado.
+
+module "erp" {
+  source = "../../modules/erp-environment"
+  providers = {
+    oci      = oci
+    oci.home = oci.home
+  }
+
+  env              = "dev"
+  tenancy_ocid     = var.tenancy_ocid
+  region           = var.region
+  compartment_ocid = var.compartment_ocid
+
+  vcn_cidr           = "10.0.0.0/16"
+  public_subnet_cidr = "10.0.1.0/24"
+  app_subnet_cidr    = "10.0.2.0/24"
+  db_subnet_cidr     = "10.0.3.0/24"
+
+  app_ocpus       = 1
+  app_memory_gbs  = 6
+  ssh_public_keys = var.ssh_public_keys
+
+  bastion_client_cidrs = var.bastion_client_cidrs
+
+  # PostgreSQL gestionado es lo más caro del ambiente (~USD 273/mes la
+  # configuración publicada más chica). Ponlo en false para posponerlo.
+  enable_database             = true
+  db_admin_password_secret_id = var.db_admin_password_secret_id
+  db_admin_password           = var.db_admin_password
+  db_backup_retention_days    = 3
+
+  lb_certificate_ids = var.lb_certificate_ids
+
+  bucket_name                       = "erp-dev-files"
+  storage_service_user_email        = var.storage_service_user_email
+  create_storage_service_user       = var.create_storage_service_user
+  noncurrent_version_retention_days = 30
+}

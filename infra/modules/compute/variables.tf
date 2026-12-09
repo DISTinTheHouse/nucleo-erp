@@ -1,0 +1,85 @@
+variable "compartment_id" {
+  type = string
+}
+
+variable "env" {
+  type = string
+}
+
+variable "subnet_id" {
+  type = string
+}
+
+variable "nsg_ids" {
+  type = list(string)
+}
+
+variable "availability_domain_index" {
+  description = "Índice del AD (0 = primero). Las regiones de México tienen un solo AD."
+  type        = number
+  default     = 0
+}
+
+variable "shape" {
+  type    = string
+  default = "VM.Standard.A1.Flex"
+}
+
+variable "ocpus" {
+  type    = number
+  default = 2
+}
+
+variable "memory_gbs" {
+  type    = number
+  default = 12
+}
+
+variable "boot_volume_gbs" {
+  type    = number
+  default = 50
+}
+
+variable "image_operating_system" {
+  type    = string
+  default = "Oracle Linux"
+}
+
+variable "image_operating_system_version" {
+  type    = string
+  default = "9"
+}
+
+variable "image_id" {
+  description = "OCID de imagen fijo. Si es null se usa la imagen más reciente del SO/versión para el shape. Fíjalo en PROD para que una imagen nueva no recree la VM."
+  type        = string
+  default     = null
+}
+
+variable "ssh_public_keys" {
+  description = "Llaves públicas SSH autorizadas para el usuario opc (una por línea)."
+  type        = string
+}
+
+variable "app_port" {
+  description = "Puerto de Nginx (destino del LB)."
+  type        = number
+  default     = 80
+}
+
+variable "enable_bastion" {
+  description = "Crea un OCI Bastion (gratuito) para SSH a la VM sin IP pública."
+  type        = bool
+  default     = true
+}
+
+variable "bastion_client_cidrs" {
+  description = "IPs públicas desde las que se permite abrir sesiones del Bastion."
+  type        = list(string)
+  default     = []
+}
+
+variable "freeform_tags" {
+  type    = map(string)
+  default = {}
+}

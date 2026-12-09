@@ -1,0 +1,56 @@
+# Adopta en Terraform lo que ya se creó a mano en la consola (Terraform 1.5+).
+# 1) Copia este archivo a imports.tf y reemplaza cada OCID.
+# 2) `terraform plan`: debe decir "N to import" y solo cambios menores
+#    (descripciones, etiquetas). Si propone destruir/recrear algo, detente.
+# 3) `terraform apply`, y luego borra imports.tf.
+
+import {
+  to = module.iam.oci_identity_compartment.parent
+  id = "ocid1.compartment.oc1..LAZZAR_ERP"
+}
+
+import {
+  to = module.iam.oci_identity_compartment.env["DEV"]
+  id = "ocid1.compartment.oc1..DEV"
+}
+
+import {
+  to = module.iam.oci_identity_compartment.env["PROD"]
+  id = "ocid1.compartment.oc1..PROD"
+}
+
+import {
+  to = module.iam.oci_identity_group.admins
+  id = "ocid1.group.oc1..ERP_ADMINS"
+}
+
+import {
+  to = module.iam.oci_identity_group.devs
+  id = "ocid1.group.oc1..ERP_DEVS"
+}
+
+import {
+  to = module.iam.oci_identity_policy.erp_access
+  id = "ocid1.policy.oc1..POLITICA"
+}
+
+import {
+  to = module.iam.oci_budget_budget.erp
+  id = "ocid1.budget.oc1..PRESUPUESTO"
+}
+
+# Reglas de alerta: id = "budgets/<budget OCID>/alertRules/<alert rule OCID>"
+import {
+  to = module.iam.oci_budget_alert_rule.actual["50"]
+  id = "budgets/ocid1.budget.oc1..PRESUPUESTO/alertRules/ocid1.alertrule.oc1..REGLA50"
+}
+
+import {
+  to = module.iam.oci_budget_alert_rule.actual["80"]
+  id = "budgets/ocid1.budget.oc1..PRESUPUESTO/alertRules/ocid1.alertrule.oc1..REGLA80"
+}
+
+import {
+  to = module.iam.oci_budget_alert_rule.forecast["100"]
+  id = "budgets/ocid1.budget.oc1..PRESUPUESTO/alertRules/ocid1.alertrule.oc1..REGLA100"
+}

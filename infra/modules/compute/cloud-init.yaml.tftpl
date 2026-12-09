@@ -1,0 +1,41 @@
+#cloud-config
+# Base de la VM del ERP. Solo prepara el sistema; el despliegue de la app
+# (código, venv, build de Next, archivos .env) lo hace el pipeline.
+package_update: true
+packages:
+  - nginx
+  - git
+  - python3.12
+  - python3.12-pip
+  - python3.12-devel
+  - gcc
+
+users:
+  - default
+  - name: erp
+    system: true
+    shell: /sbin/nologin
+    homedir: /srv/erp
+
+write_files:
+  - path: /etc/nginx/conf.d/00-healthz.conf
+    content: |
+      # Responde al health check del LB mientras la app no esté desplegada.
+      # El despliegue reemplaza este archivo por la config real.
+      server {
+        listen ${app_port} default_server;
+        location = /healthz/ { return 200 '{"ok": true}'; add_header Content-Type application/json; }
+        location / { return 503; }
+      }
+
+runcmd:
+  - mkdir -p /srv/erp/backend /srv/erp/frontend /srv/erp/shared
+  - chown -R erp:erp /srv/erp
+  # nginx hace proxy a gunicorn/Next en localhost: SELinux lo bloquea por defecto.
+  - setsebool -P httpd_can_network_connect 1
+  - firewall-cmd --permanent --add-port=${app_port}/tcp
+  - firewall-cmd --reload
+  # Next.js 16 pide Node >= 20; el flujo por defecto de OL9 es más viejo.
+  - dnf module enable -y nodejs:22
+  - dnf install -y nodejs
+  - systemctl enable --now nginx

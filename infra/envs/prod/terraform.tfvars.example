@@ -1,0 +1,18 @@
+# Copia a terraform.tfvars (ignorado por git). En Resource Manager estos
+# valores se capturan en el formulario del stack.
+tenancy_ocid     = "ocid1.tenancy.oc1..xxxxx"
+region           = "mx-queretaro-1"
+home_region      = null # pon la región home si es distinta
+compartment_ocid = "ocid1.compartment.oc1..xxxxx" # LAZZAR-ERP:PROD
+
+ssh_public_keys      = "ssh-ed25519 AAAA... tu@equipo"
+bastion_client_cidrs = ["203.0.113.10/32"]
+
+storage_service_user_email = "<correo del usuario de servicio>"
+
+# Recomendado: contraseña en OCI Vault.
+db_admin_password_secret_id = "<OCID del secreto de Vault>"
+# Sin Vault: define db_admin_password con la variable de entorno
+# TF_VAR_db_admin_password (nunca en este archivo; queda en el state).
+
+lb_certificate_ids = []
