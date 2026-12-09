@@ -618,6 +618,10 @@ class CotizacionViewSet(viewsets.ModelViewSet):
         "cliente__nombre", "cliente__razon_social",
         # EC-811: agrupado por moneda, como la columna "Importe sin IVA" del front.
         cotizaciones_listado.CAMPO_ORDEN_IMPORTE,
+        # EC-1081: columnas Piezas (sólo en ``list``, donde se anota), Vendedor y Moneda.
+        cotizaciones_listado.CAMPO_ORDEN_PIEZAS,
+        cotizaciones_listado.CAMPO_ORDEN_VENDEDOR,
+        cotizaciones_listado.CAMPO_ORDEN_MONEDA,
     ]
     filter_backends = FILTER_BACKENDS_LISTADO
 
@@ -779,6 +783,7 @@ class CotizacionViewSet(viewsets.ModelViewSet):
         qs = qs.select_related(None).select_related("cliente", "moneda", "vendedor").only(
             "id", "estatus", "tipo_pedido", "oc", "uso_cfdi", "gran_total", "iva",
             "autorizada_at", "cambios_solicitados_at", "motivo_rechazo", "created_at", "updated_at",
+            "codigo_postal",
             "cliente_id", "cliente__nombre", "cliente__razon_social",
             "moneda_id", "moneda__codigo_iso",
             "vendedor_id", "vendedor__first_name", "vendedor__last_name", "vendedor__email",
