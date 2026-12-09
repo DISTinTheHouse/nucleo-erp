@@ -133,16 +133,16 @@ chmod 600 /srv/erp/nucleo-erp/.env
 
 ```bash
 cd /srv/erp/nucleo-erp
-python3.12 -m venv /srv/erp/venv
-/srv/erp/venv/bin/pip install --upgrade pip wheel
-/srv/erp/venv/bin/pip install -r requirements.txt
+python3.12 -m venv /srv/erp/nucleo-erp/.venv
+/srv/erp/nucleo-erp/.venv/bin/pip install --upgrade pip wheel
+/srv/erp/nucleo-erp/.venv/bin/pip install -r requirements.txt
 
-/srv/erp/venv/bin/python manage.py check
-/srv/erp/venv/bin/python manage.py migrate
-/srv/erp/venv/bin/python manage.py collectstatic --noinput
+/srv/erp/nucleo-erp/.venv/bin/python manage.py check
+/srv/erp/nucleo-erp/.venv/bin/python manage.py migrate
+/srv/erp/nucleo-erp/.venv/bin/python manage.py collectstatic --noinput
 # solo con base vacía:
-/srv/erp/venv/bin/python manage.py populate_sat_catalogs
-/srv/erp/venv/bin/python manage.py createsuperuser
+/srv/erp/nucleo-erp/.venv/bin/python manage.py populate_sat_catalogs
+/srv/erp/nucleo-erp/.venv/bin/python manage.py createsuperuser
 ```
 
 ## 5. Probar gunicorn a mano
@@ -151,7 +151,7 @@ El módulo WSGI es `ERP.wsgi:application` (el mismo que usa `render.yaml`).
 
 ```bash
 cd /srv/erp/nucleo-erp
-/srv/erp/venv/bin/gunicorn ERP.wsgi:application --bind 127.0.0.1:8000 --workers 2
+/srv/erp/nucleo-erp/.venv/bin/gunicorn ERP.wsgi:application --bind 127.0.0.1:8000 --workers 2
 # en otra terminal:
 curl -s http://127.0.0.1:8000/healthz/     # {"ok": true}
 ```
@@ -171,7 +171,7 @@ Type=simple
 User=ubuntu
 Group=ubuntu
 WorkingDirectory=/srv/erp/nucleo-erp
-ExecStart=/srv/erp/venv/bin/gunicorn ERP.wsgi:application \
+ExecStart=/srv/erp/nucleo-erp/.venv/bin/gunicorn ERP.wsgi:application \
     --bind 127.0.0.1:8000 \
     --workers 3 \
     --timeout 120 \
