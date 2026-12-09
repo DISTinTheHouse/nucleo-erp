@@ -41,13 +41,14 @@ variable "boot_volume_gbs" {
 }
 
 variable "image_operating_system" {
-  type    = string
-  default = "Oracle Linux"
+  description = "Ubuntu, como la VM de DEV creada a mano. El cloud-init asume Ubuntu (apt, iptables de la imagen de OCI)."
+  type        = string
+  default     = "Canonical Ubuntu"
 }
 
 variable "image_operating_system_version" {
   type    = string
-  default = "9"
+  default = "24.04"
 }
 
 variable "image_id" {
@@ -57,7 +58,7 @@ variable "image_id" {
 }
 
 variable "ssh_public_keys" {
-  description = "Llaves públicas SSH autorizadas para el usuario opc (una por línea)."
+  description = "Llaves públicas SSH autorizadas para el usuario ubuntu (una por línea)."
   type        = string
 }
 

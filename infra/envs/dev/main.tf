@@ -19,15 +19,16 @@ module "erp" {
   app_subnet_cidr    = "10.0.2.0/24"
   db_subnet_cidr     = "10.0.3.0/24"
 
-  app_ocpus       = 1
-  app_memory_gbs  = 6
+  app_ocpus       = 2
+  app_memory_gbs  = 12
   ssh_public_keys = var.ssh_public_keys
 
   bastion_client_cidrs = var.bastion_client_cidrs
 
-  # PostgreSQL gestionado es lo más caro del ambiente (~USD 273/mes la
-  # configuración publicada más chica). Ponlo en false para posponerlo.
-  enable_database             = true
+  # DEV usa PostgreSQL 17 instalado en la propia VM (decisión 2026-12-09);
+  # la base gestionada (~USD 273/mes) es solo para PROD. La subred y la NSG
+  # db quedan creadas por si DEV la necesita después.
+  enable_database             = false
   db_admin_password_secret_id = var.db_admin_password_secret_id
   db_admin_password           = var.db_admin_password
   db_backup_retention_days    = 3

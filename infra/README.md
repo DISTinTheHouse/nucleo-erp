@@ -10,17 +10,18 @@ infra/
 │   ├── iam/              compartments LAZZAR-ERP > DEV/PROD, ERP-Admins/ERP-Devs, política raíz, presupuesto
 │   ├── network/          VCN, IGW, NAT, Service Gateway, 3 subredes, rutas; security lists VACÍAS
 │   ├── nsg/              NSG lb / app / db encadenadas (internet→LB 80/443 → app :80 → db :5432)
-│   ├── compute/          VM Ampere A1 privada (OL9, Nginx, cloud-init) + OCI Bastion
+│   ├── compute/          VM Ampere A1 privada (Ubuntu 24.04, Nginx, cloud-init) + OCI Bastion
 │   ├── lb/               LB flexible público; 443 con certificado, 80 → redirect (o solo 80 sin cert)
 │   ├── database/         OCI Database with PostgreSQL 17 gestionada + configuración (pg_stat_statements)
 │   ├── storage/          bucket privado versionado + usuario de servicio para la API S3
 │   └── erp-environment/  compone todo lo anterior = un ambiente
 ├── envs/
 │   ├── global/           una vez por tenancy (región home): usa modules/iam
-│   ├── dev/              10.0.0.0/16, tamaños mínimos
+│   ├── dev/              10.0.0.0/16, PostgreSQL local en la VM (sin base gestionada)
 │   └── prod/             10.1.0.0/16, misma topología, más capacidad y retención
 └── docs/
     ├── importar-dev.md            adoptar lo creado a mano + Resource Manager
+    ├── levantar-django-dev.md     venv, .env, migrate, gunicorn + systemd en la VM
     └── almacenamiento-archivos.md dónde viven hoy los archivos y cómo pasar a Object Storage
 ```
 
@@ -76,8 +77,9 @@ genéralo para todas las plataformas:
 ## Antes del primer apply
 
 - **Costo:** el PostgreSQL gestionado (2 OCPU / 32 GB, ~USD 273/mes de lista)
-  ya rebasa el presupuesto de 1,600 MXN/mes. En DEV se puede posponer con
-  `enable_database = false` en `envs/dev/main.tf`; súbelo antes de crear PROD.
+  ya rebasa el presupuesto de 1,600 MXN/mes. DEV no lo crea
+  (`enable_database = false`: usa PostgreSQL 17 en la VM); súbelo antes de
+  crear PROD.
 - **Shapes de PostgreSQL:** confirma que `VM.Standard.E5.Flex` y 2/32 existen
   en tu región (`oci psql shape-summary list-shapes --compartment-id …`).
 - **pg_stat_statements:** se habilita con `oci.admin_enabled_extensions` en

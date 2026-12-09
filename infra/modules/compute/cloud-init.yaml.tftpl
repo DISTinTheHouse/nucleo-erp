@@ -1,24 +1,18 @@
 #cloud-config
-# Base de la VM del ERP. Solo prepara el sistema; el despliegue de la app
-# (código, venv, build de Next, archivos .env) lo hace el pipeline.
+# Base de la VM del ERP (Ubuntu 24.04 aarch64, igual que la VM de DEV creada a
+# mano). Solo prepara el sistema; el despliegue de la app (código, venv, build
+# de Next, .env) sigue docs/levantar-django-dev.md o el pipeline.
 package_update: true
 packages:
   - nginx
   - git
-  - python3.12
-  - python3.12-pip
-  - python3.12-devel
-  - gcc
-
-users:
-  - default
-  - name: erp
-    system: true
-    shell: /sbin/nologin
-    homedir: /srv/erp
+  - python3.12-venv
+  - python3.12-dev
+  - build-essential
+  - libpq-dev
 
 write_files:
-  - path: /etc/nginx/conf.d/00-healthz.conf
+  - path: /etc/nginx/sites-available/00-healthz
     content: |
       # Responde al health check del LB mientras la app no esté desplegada.
       # El despliegue reemplaza este archivo por la config real.
@@ -29,13 +23,16 @@ write_files:
       }
 
 runcmd:
-  - mkdir -p /srv/erp/backend /srv/erp/frontend /srv/erp/shared
-  - chown -R erp:erp /srv/erp
-  # nginx hace proxy a gunicorn/Next en localhost: SELinux lo bloquea por defecto.
-  - setsebool -P httpd_can_network_connect 1
-  - firewall-cmd --permanent --add-port=${app_port}/tcp
-  - firewall-cmd --reload
-  # Next.js 16 pide Node >= 20; el flujo por defecto de OL9 es más viejo.
-  - dnf module enable -y nodejs:22
-  - dnf install -y nodejs
+  - mkdir -p /srv/erp
+  - chown ubuntu:ubuntu /srv/erp
+  - rm -f /etc/nginx/sites-enabled/default
+  - ln -sf /etc/nginx/sites-available/00-healthz /etc/nginx/sites-enabled/00-healthz
+  # Las imágenes de Ubuntu de OCI rechazan por iptables todo menos SSH,
+  # aunque la NSG lo permita: se abre el puerto de Nginx antes del REJECT.
+  - iptables -I INPUT 6 -m state --state NEW -p tcp --dport ${app_port} -j ACCEPT
+  - netfilter-persistent save
+  # Next.js 16 pide Node >= 20; Ubuntu 24.04 trae 18.
+  - curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+  - apt-get install -y nodejs
   - systemctl enable --now nginx
+  - systemctl reload nginx

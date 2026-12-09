@@ -22,7 +22,7 @@ variable "compartment_ocid" {
 }
 
 variable "ssh_public_keys" {
-  description = "Llaves públicas SSH (una por línea) para el usuario opc de la VM."
+  description = "Llaves públicas SSH (una por línea) para el usuario ubuntu de la VM."
   type        = string
 }
 

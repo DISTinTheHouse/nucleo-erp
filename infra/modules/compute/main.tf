@@ -1,5 +1,5 @@
 # Una VM Ampere A1 privada (sin IP pública) con Nginx + gunicorn + Next
-# standalone + worker bajo systemd. SSH solo a través de OCI Bastion.
+# standalone + worker bajo systemd. SSH (usuario ubuntu) solo a través de OCI Bastion.
 
 locals {
   name = "erp-${var.env}"
@@ -21,7 +21,7 @@ data "oci_core_images" "latest" {
 resource "oci_core_instance" "app" {
   compartment_id      = var.compartment_id
   availability_domain = data.oci_identity_availability_domains.ads.availability_domains[var.availability_domain_index].name
-  display_name        = "vm-${local.name}-app"
+  display_name        = "vm-erp-app-${var.env}"
   shape               = var.shape
   freeform_tags       = var.freeform_tags
 
@@ -40,7 +40,7 @@ resource "oci_core_instance" "app" {
     subnet_id        = var.subnet_id
     nsg_ids          = var.nsg_ids
     assign_public_ip = false
-    hostname_label   = "app"
+    hostname_label   = "erp-app-${var.env}"
   }
 
   agent_config {
