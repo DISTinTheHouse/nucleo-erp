@@ -3,6 +3,22 @@
 VM: Ubuntu 24.04 aarch64 (A1), código en `/srv/erp/nucleo-erp`, PostgreSQL 17
 local en la VM (DEV no usa la base gestionada; esa es solo para PROD).
 
+## 0. Clonar el repo (deploy key)
+
+Llave SSH de solo lectura del repo (*Settings → Deploy keys* en GitHub) en
+`~/.ssh/github_nucleo`, y un alias para usarla:
+
+```bash
+cat >> ~/.ssh/config <<'CFG'
+Host github-nucleo
+  HostName github.com
+  User git
+  IdentityFile ~/.ssh/github_nucleo
+CFG
+sudo mkdir -p /srv/erp && sudo chown ubuntu:ubuntu /srv/erp
+cd /srv/erp && git clone git@github-nucleo:DISTinTheHouse/nucleo-erp.git
+```
+
 ## 1. Paquetes del sistema
 
 `runtime.txt` pide `python-3.12`, que es el Python de Ubuntu 24.04. Todas las
