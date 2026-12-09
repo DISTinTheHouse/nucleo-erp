@@ -80,10 +80,10 @@ Lo que cambia por ambiente:
 
 `ENVIRONMENT=production` activa `SECURE_SSL_REDIRECT`; funciona detrás del
 LB porque el LB siempre manda `X-Forwarded-Proto` (no se puede desactivar)
-y Django lo lee con `SECURE_PROXY_SSL_HEADER`. El health check entra por
-HTTP con `Host: localhost`, que es la única excepción: si `/healthz/`
-responde 301, quita la redirección para ese host o apunta el health check a
-443.
+y Django lo lee con `SECURE_PROXY_SSL_HEADER`. El health check del LB entra
+por HTTP directo a la VM: el server por defecto de Nginx le pone
+`X-Forwarded-Proto: https` solo en `/healthz/` para que Django responda 200
+y no 301.
 
 ## 5. `.env.production.local` de Next (`/srv/erp/lazzar-erp/`, `chmod 600`)
 

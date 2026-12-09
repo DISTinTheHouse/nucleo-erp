@@ -36,6 +36,9 @@ write_files:
           location = /healthz/ {
               proxy_pass http://erp_api;
               proxy_set_header Host localhost;
+              # Con ENVIRONMENT=production Django redirige HTTP a HTTPS; el
+              # health check llega por HTTP y espera 200, no 301.
+              proxy_set_header X-Forwarded-Proto https;
           }
           location / { return 444; }
       }
