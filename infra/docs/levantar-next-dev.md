@@ -212,7 +212,8 @@ curl -s -H "Host: api-dev.<dominio>" http://127.0.0.1/healthz/
 
 1. **Dominio + certificado** en el LB (listener 443). Sin HTTPS el navegador
    descarta las cookies `SameSite=None` del backend.
-2. **`FRONTEND_ORIGINS` en `ERP/settings.py`** solo lista
-   `https://lazzar-erp.vercel.app` y `localhost`: hay que agregar
-   `https://dev.<dominio>` (CORS, CSRF y la validación de `Origin` de las
-   escrituras por cookie). Es un cambio de código en nucleo-erp.
+2. **Origen del front en Django:** en el `.env` de nucleo-erp agrega
+   `FRONTEND_ORIGINS_EXTRA=https://dev.<dominio>` y reinicia `erp-api`. Suma
+   ese origen a CORS, CSRF y la validación de `Origin` de las escrituras por
+   cookie. Solo acepta orígenes `https://` exactos (sin comodín, ruta ni
+   barra final); un valor inválido detiene el arranque.

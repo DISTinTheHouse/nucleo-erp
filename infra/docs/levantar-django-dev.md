@@ -86,6 +86,9 @@ CSRF_COOKIE_SECURE=True
 USE_X_FORWARDED_HOST=True
 SECURE_SSL_REDIRECT=False
 
+# --- origen del front de DEV (https exacto, separados por coma) ---
+FRONTEND_ORIGINS_EXTRA=https://dev.<dominio>
+
 # --- cifrado de tokens (#850). Opcional; sin ella deriva de SECRET_KEY.
 #     Si restauras un dump de producción, usa LA MISMA que producción o los
 #     tokens cifrados (Gmail/Drive) no se podrán leer.
@@ -123,11 +126,9 @@ chmod 600 /srv/erp/nucleo-erp/.env
    navegador rechaza `SameSite=None` sin `Secure`. Sin un listener 443 con
    certificado en el LB, la API responde pero el login del front no se
    sostiene. Para probar solo la API (Swagger, curl) basta HTTP.
-2. **Orígenes del front fijos en código.** `FRONTEND_ORIGINS` en
-   `ERP/settings.py` (CORS, CSRF y `OriginEnforcedJWTCookieAuthentication`)
-   solo lista `https://lazzar-erp.vercel.app` y `localhost`. El dominio del
-   front de DEV en OCI hay que agregarlo ahí (cambio de código, idealmente
-   leyéndolo de una variable `FRONTEND_ORIGINS_EXTRA`).
+2. **Origen del front.** `FRONTEND_ORIGINS` (CORS, CSRF y
+   `OriginEnforcedJWTCookieAuthentication`) trae fijos Vercel y `localhost`;
+   el dominio del front de DEV va en `FRONTEND_ORIGINS_EXTRA`.
 
 ## 4. venv, dependencias, migrate, collectstatic
 
