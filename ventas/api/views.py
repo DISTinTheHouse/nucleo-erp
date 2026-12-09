@@ -764,18 +764,12 @@ class CotizacionViewSet(viewsets.ModelViewSet):
         # Efecto colateral buscado: al no depender del join, la suma deja de
         # ser sensible a que un filtro futuro añada otra relación
         # multivaluada al queryset —eso habría inflado el ``Sum``—.
-        piezas_qs = (
-            CotizacionDetalleTalla.objects.filter(
-                cotizacion_detalle__cotizacion_id=OuterRef("pk")
-            )
-            .values("cotizacion_detalle__cotizacion_id")
-            .annotate(total=Sum("cantidad"))
-            .values("total")
-        )
-        qs = qs.annotate(
+        #
+        # La subquery vive en ``cotizaciones_listado.anotar_piezas`` (EC-1072); el
+        # filtro ``?piezas_min=``/``?piezas_max=`` no la usa (``filtrar_piezas``).
+        qs = cotizaciones_listado.anotar_piezas(qs).annotate(
             pedido_id=Subquery(pedido_qs.values("id")[:1]),
             pedido_folio=Subquery(pedido_qs.values("folio")[:1]),
-            piezas=Coalesce(Subquery(piezas_qs[:1]), 0),
         )
         # Solo las columnas que pinta ``CotizacionDashboardItemSerializer``:
         # sin esto el ``select_related`` traía ~70 columnas por fila (JSONB de
@@ -2835,14 +2829,20 @@ class CotizacionViewSet(viewsets.ModelViewSet):
     # listado (y el de la subclase, si la hubiera), nunca una copia de él.
 
     @extend_schema(
-        summary="Opciones del filtro de cliente del listado de cotizaciones",
+        summary="Opciones de los filtros de cliente, vendedor y moneda del listado de cotizaciones",
+        description=(
+            "`{\"cliente\": [{value, label, nombre}], \"vendedor\": [{value, label}], "
+            "\"moneda\": [{value, label}]}` sobre las cotizaciones que el usuario ve, sin "
+            "reaccionar a filtros. Cada `value` es el parámetro del listado; `sin_cliente` y "
+            "`sin_moneda` van al final sólo si existen. Cualquier parámetro → 400."
+        ),
         responses=OpenApiTypes.OBJECT,
     )
     @action(detail=False, methods=["get"], url_path="opciones")
     def opciones(self, request):
-        """Clientes presentes en las cotizaciones que el usuario ve, más "Sin
-        cliente" si alguna no tiene, en una consulta. No reaccionan a los filtros
-        (como ``pedidos/opciones/``)."""
+        """Clientes, vendedores y monedas presentes en las cotizaciones que el usuario
+        ve, más "Sin cliente"/"Sin moneda" si alguna no tiene, en una consulta. No
+        reaccionan a los filtros (como ``pedidos/opciones/``)."""
         validar_parametros(request, set())
         return Response(cotizaciones_listado.opciones(self.get_queryset()))
 
@@ -5017,13 +5017,20 @@ class MesaControlViewSet(CotizacionViewSet):
     # Estatus del listado: EN REVISION y CAMBIOS SOLICITADOS. ``kpis/`` no lo aplica.
     ESTATUS_LISTADO = (2, 5)
 
-    # De las acciones del modo servidor del listado de Ventas (EC-811) sólo
-    # ``kpis/`` se publica aquí (EC-1061), con su propio queryset: todos los
-    # estatus. ``opciones/`` y ``tablero/`` en Mesa de Control siguen sin
-    # decidirse: con ``None`` DRF no registra la ruta, y ``/mesa-control/tablero/``
-    # cae en el detalle con un pk no numérico → 404.
-    opciones = None
+    # De las acciones del modo servidor del listado de Ventas (EC-811) se publican
+    # ``kpis/`` (EC-1061), con su propio queryset: todos los estatus, y
+    # ``opciones/`` (EC-1072), sobre el queryset del listado: estatus [2, 5].
+    # ``tablero/`` en Mesa de Control sigue sin decidirse: con ``None`` DRF no
+    # registra la ruta, y ``/mesa-control/tablero/`` cae en el detalle con un pk no
+    # numérico → 404.
     tablero = None
+
+    # ``opciones/`` con el mismo código que el listado, como ``kpis/``. En
+    # ``CotizacionViewSet`` va sin código (``acciones_sin_codigo``), acotada al
+    # vendedor; aquí ve toda la empresa, y un operador del departamento MESACONTROL
+    # sin código de lectura recibiría los catálogos de la empresa mientras el
+    # listado le responde 403. ``codigos_lectura`` manda sobre ``acciones_sin_codigo``.
+    codigos_lectura = {**CotizacionViewSet.codigos_lectura, "opciones": CODIGOS_COTIZACIONES}
 
     def get_queryset(self):
         return self._alcance_mesa(cotizaciones_base().filter(estatus__in=self.ESTATUS_LISTADO))
@@ -5043,6 +5050,21 @@ class MesaControlViewSet(CotizacionViewSet):
         validar_parametros(request, cotizaciones_listado.PARAMETROS_FILTRO)
         qs = self._alcance_mesa(cotizaciones_base())
         return Response({"generado_en": timezone.now(), **cotizaciones_listado.kpis(qs)})
+
+    @extend_schema(
+        summary="Opciones de los filtros del listado de Mesa de Control (cliente, vendedor y moneda)",
+        description=(
+            "Mismo payload que `/cotizaciones/opciones/` sobre el alcance del listado de Mesa "
+            "de Control (estatus 2 y 5; toda la empresa para el operador), sin reaccionar a "
+            "filtros. Mismo permiso de lectura que el listado. Cualquier parámetro → 400."
+        ),
+        responses=OpenApiTypes.OBJECT,
+    )
+    @action(detail=False, methods=["get"], url_path="opciones")
+    def opciones(self, request):
+        """``cotizaciones_listado.opciones`` sobre ``self.get_queryset()``: el alcance
+        y los estatus [2, 5] del listado (EC-1072). Se redefine sólo por su schema."""
+        return super().opciones(request)
 
     def _alcance_mesa(self, base):
         """Alcance de Mesa de Control (empresa y rol) sobre ``base``, más los filtros

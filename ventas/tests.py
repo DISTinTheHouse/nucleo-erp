@@ -11927,12 +11927,12 @@ class CotizacionOpcionesTests(_CotizacionesModoServidorBase, TestCase):
         return resp.json()
 
     def test_admin_ve_los_clientes_de_su_empresa_y_sin_cliente(self):
-        self.assertEqual(self._opciones(), {"cliente": [
+        self.assertEqual(self._opciones()["cliente"], [
             {"value": self.acme.pk, "label": "ACME SA", "nombre": "acme"},
             # Razón social en blanco: cae al nombre.
             {"value": self.zeta.pk, "label": "Zeta comercial", "nombre": "Zeta comercial"},
             {"value": "sin_cliente", "label": "Sin cliente"},
-        ]})
+        ])
 
     def test_cada_cliente_lleva_su_contacto_recortado(self):
         """lazzar-erp#478: el buscador del filtro encuentra al cliente por su contacto,
@@ -11954,11 +11954,11 @@ class CotizacionOpcionesTests(_CotizacionesModoServidorBase, TestCase):
 
     def test_alcance_por_empresa_y_sin_empresa(self):
         self.assertEqual(
-            self._opciones(self.admin_b),
-            {"cliente": [{"value": self.secreto.pk, "label": "Secreto SA", "nombre": "secreto"}]},
+            self._opciones(self.admin_b)["cliente"],
+            [{"value": self.secreto.pk, "label": "Secreto SA", "nombre": "secreto"}],
         )
         self.assertNotIn("Secreto", str(self._opciones()))
-        self.assertEqual(self._opciones(self.sin_empresa), {"cliente": []})
+        self.assertEqual(self._opciones(self.sin_empresa), {"cliente": [], "vendedor": [], "moneda": []})
 
     def test_vendedor_solo_ve_clientes_de_sus_cotizaciones(self):
         solo_admin = Cliente.objects.create(empresa=self.empresa, nombre="Solo admin")
@@ -12211,12 +12211,13 @@ class CotizacionTableroTests(_CotizacionesModoServidorBase, TestCase):
 
 
 class MesaControlSinAccionesModoServidorTests(_CotizacionesModoServidorBase, TestCase):
-    """EC-811: ``opciones/`` y ``tablero/`` no se publican en ``/mesa-control/``
-    (heredaría de ``CotizacionViewSet``); su listado no cambia y las acciones que ya
-    heredaba siguen. ``kpis/`` sí, desde EC-1061 (``MesaControlKpisTests``)."""
+    """EC-811: ``tablero/`` no se publica en ``/mesa-control/`` (heredaría de
+    ``CotizacionViewSet``); su listado no cambia y las acciones que ya heredaba
+    siguen. ``kpis/`` sí, desde EC-1061 (``MesaControlKpisTests``), y ``opciones/``
+    desde EC-1072 (``MesaControlOpcionesTests``)."""
 
     def test_acciones_nuevas_responden_404(self):
-        for accion in ("opciones", "tablero"):
+        for accion in ("tablero",):
             for user in (self.admin, self.admin_b):
                 with self.subTest(accion=accion, user=user.username):
                     self.assertEqual(self._get(f"{MESA_CONTROL_URL}{accion}/", user=user).status_code, 404)
@@ -12226,9 +12227,11 @@ class MesaControlSinAccionesModoServidorTests(_CotizacionesModoServidorBase, Tes
         from ventas.api.views import MesaControlViewSet
 
         acciones = {a.__name__ for a in MesaControlViewSet.get_extra_actions()}
-        self.assertFalse({"opciones", "tablero"} & acciones)
-        # Las heredadas de antes siguen, y ``kpis`` propio (EC-1061).
-        self.assertLessEqual({"onboarding", "enviar_revision", "autorizar", "rechazar", "kpis"}, acciones)
+        self.assertNotIn("tablero", acciones)
+        # Las heredadas de antes siguen, ``kpis`` propio (EC-1061) y ``opciones`` (EC-1072).
+        self.assertLessEqual(
+            {"onboarding", "enviar_revision", "autorizar", "rechazar", "kpis", "opciones"}, acciones,
+        )
         self.assertLessEqual(
             {"opciones", "kpis", "tablero"}, {a.__name__ for a in CotizacionViewSet.get_extra_actions()},
         )
@@ -12239,11 +12242,9 @@ class MesaControlSinAccionesModoServidorTests(_CotizacionesModoServidorBase, Tes
         self.assertEqual(self._get(f"{MESA_CONTROL_URL}{pk}/").status_code, 200)
 
 
-class MesaControlKpisTests(_CotizacionesModoServidorBase, TestCase):
-    """EC-1061: ``GET /mesa-control/kpis/``: el payload de ``/cotizaciones/kpis/``
-    sobre el alcance del listado de Mesa de Control, sin su filtro de estatus [2, 5]."""
-
-    URL = f"{MESA_CONTROL_URL}kpis/"
+class _MesaControlModoServidorBase(_CotizacionesModoServidorBase):
+    """Datos de EC-811 más una cotización en CAMBIOS SOLICITADOS (5) y operadores de
+    mesa de control no admin en las dos empresas (EC-1061, EC-1072)."""
 
     @classmethod
     def setUpTestData(cls):
@@ -12265,6 +12266,13 @@ class MesaControlKpisTests(_CotizacionesModoServidorBase, TestCase):
             UsuarioRol.objects.create(usuario=usuario, rol=rol, empresa=empresa)
         # De la empresa A, sin ningún rol: sin el permiso de lectura de Mesa.
         cls.sin_permiso = Usuario.objects.create(username="np@1061.test", email="np@1061.test", empresa=cls.empresa)
+
+
+class MesaControlKpisTests(_MesaControlModoServidorBase, TestCase):
+    """EC-1061: ``GET /mesa-control/kpis/``: el payload de ``/cotizaciones/kpis/``
+    sobre el alcance del listado de Mesa de Control, sin su filtro de estatus [2, 5]."""
+
+    URL = f"{MESA_CONTROL_URL}kpis/"
 
     def _kpis(self, params=None, user=None):
         resp = self._get(params=params, user=user)
@@ -12686,6 +12694,8 @@ class CotizacionParametrosFiltroTests(_CotizacionesModoServidorBase, TestCase):
         valores = {
             "q": "acme", "estatus": "1,3", "cliente": str(self.acme.pk), "vendedor": str(self.ana.pk),
             "fecha_desde": "2026-03-01", "fecha_hasta": "2026-03-31",
+            "moneda": "MXN", "piezas_min": "1", "piezas_max": "100",
+            "importe_sin_iva_min": "1.50", "importe_sin_iva_max": "100",
         }
         leidos = self._leidos_por_filtrar()
         self.assertLessEqual(leidos, set(valores), "falta un valor de ejemplo para un filtro nuevo")
@@ -12742,7 +12752,7 @@ class CotizacionOpcionesDeduplicadasTests(_CotizacionesModoServidorBase, TestCas
             with self.subTest(user=user.username):
                 resp = self._get(user=user)
                 self.assertEqual(resp.status_code, 200)
-                self.assertEqual(resp.json(), self._referencia(user))
+                self.assertEqual(resp.json()["cliente"], self._referencia(user)["cliente"])
 
     def test_un_cliente_con_muchas_cotizaciones_es_una_opcion(self):
         for _ in range(5):
@@ -12754,7 +12764,7 @@ class CotizacionOpcionesDeduplicadasTests(_CotizacionesModoServidorBase, TestCas
         solo = Usuario.objects.create(username="solo@811.test", email="solo@811.test", empresa=self.empresa)
         self._cotizacion(self.empresa, solo, None, self.mxn, 1, "1.00", self.base)
         self._cotizacion(self.empresa, solo, None, self.mxn, 1, "1.00", self.base)
-        self.assertEqual(self._get(user=solo).json(), {"cliente": [{"value": "sin_cliente", "label": "Sin cliente"}]})
+        self.assertEqual(self._get(user=solo).json()["cliente"], [{"value": "sin_cliente", "label": "Sin cliente"}])
 
     def test_una_consulta_aunque_crezcan_cotizaciones_y_clientes(self):
         self._get()
@@ -12766,6 +12776,437 @@ class CotizacionOpcionesDeduplicadasTests(_CotizacionesModoServidorBase, TestCas
                 self._cotizacion(self.empresa, self.admin, otro, self.mxn, 1, "1.00", self.base)
         with self.assertNumQueries(1):
             self.assertEqual(len(self._get().json()["cliente"]), 13)
+
+
+class CotizacionOpcionesVendedorMonedaTests(_CotizacionesModoServidorBase, TestCase):
+    """EC-1072: ``opciones/`` agrega los catálogos ``vendedor`` y ``moneda`` junto a
+    ``cliente``, sobre el mismo conjunto visible y en la misma consulta."""
+
+    URL = f"{COTIZACIONES_URL}opciones/"
+
+    def _opciones(self, user=None):
+        resp = self._get(user=user)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    def _referencia(self, user):
+        """Vendedores y monedas de cada cotización visible, deduplicados en Python."""
+        from nucleo.opciones_filtros import clave_orden
+        from ventas.scope import cotizaciones_base, cotizaciones_visibles
+        from ventas.utils.helpers import nombre_para_mostrar
+
+        visibles = cotizaciones_visibles(cotizaciones_base(), user).select_related("vendedor", "moneda")
+        vendedores, monedas, sin_vendedor, sin_moneda = {}, {}, False, False
+        for cot in visibles:
+            if cot.vendedor is None:
+                sin_vendedor = True
+            else:
+                v = cot.vendedor
+                vendedores[v.pk] = nombre_para_mostrar(v.first_name, v.last_name, v.email)
+            codigo = (cot.moneda.codigo_iso or "").strip() if cot.moneda else ""
+            if codigo:
+                monedas[codigo] = codigo
+            else:
+                sin_moneda = True
+        def ordenar(d):
+            return sorted(
+                ({"value": pk, "label": label} for pk, label in d.items()),
+                key=lambda o: (clave_orden(o["label"]), o["value"]),
+            )
+        vendedor, moneda = ordenar(vendedores), ordenar(monedas)
+        if sin_vendedor:
+            vendedor.append({"value": "sin_vendedor", "label": "Sin vendedor"})
+        if sin_moneda:
+            moneda.append({"value": "sin_moneda", "label": "Sin moneda"})
+        return {"vendedor": vendedor, "moneda": moneda}
+
+    def test_forma_de_los_catalogos_del_admin(self):
+        Usuario.objects.filter(pk=self.beto.pk).update(first_name="Beto", last_name="Zúñiga")
+        data = self._opciones()
+        self.assertEqual(list(data), ["cliente", "vendedor", "moneda"])
+        # Sin nombre: el correo, como ``vendedor_nombre`` del listado.
+        self.assertEqual(data["vendedor"], [
+            {"value": self.admin.pk, "label": "adm@811.test"},
+            {"value": self.ana.pk, "label": "ana@811.test"},
+            {"value": self.beto.pk, "label": "Beto Zúñiga"},
+        ])
+        self.assertEqual(data["moneda"], [
+            {"value": "MXN", "label": "MXN"},
+            {"value": "USD", "label": "USD"},
+            {"value": "sin_moneda", "label": "Sin moneda"},
+        ])
+
+    def test_vendedor_ve_solo_lo_de_sus_cotizaciones(self):
+        self.assertEqual(self._opciones(self.ana)["vendedor"], [{"value": self.ana.pk, "label": "ana@811.test"}])
+        # Ana no tiene cotizaciones sin moneda: no aparece la opción.
+        self.assertEqual([o["value"] for o in self._opciones(self.ana)["moneda"]], ["MXN", "USD"])
+        self.assertEqual([o["value"] for o in self._opciones(self.beto)["moneda"]], ["MXN", "sin_moneda"])
+
+    def test_aislamiento_por_empresa_y_sin_empresa(self):
+        data = self._opciones(self.admin_b)
+        self.assertEqual(data["vendedor"], [{"value": self.admin_b.pk, "label": "adm-b@811.test"}])
+        self.assertEqual(data["moneda"], [{"value": "MXN", "label": "MXN"}])
+        self.assertNotIn("adm-b@811.test", str(self._opciones()))
+        self.assertEqual(self._opciones(self.sin_empresa), {"cliente": [], "vendedor": [], "moneda": []})
+
+    def test_sin_vendedor_solo_si_existe_en_el_alcance(self):
+        self.assertNotIn("sin_vendedor", str(self._opciones()))
+        self._cotizacion(self.empresa, None, self.acme, self.mxn, 1, "1.00", self.base)
+        self.assertEqual(
+            self._opciones()["vendedor"][-1], {"value": "sin_vendedor", "label": "Sin vendedor"},
+        )
+        # Un vendedor nunca ve la opción: su alcance son sus propias cotizaciones.
+        for user in (self.ana, self.beto):
+            with self.subTest(user=user.username):
+                self.assertNotIn("sin_vendedor", str(self._opciones(user)))
+
+    def test_monedas_con_el_mismo_codigo_son_una_opcion(self):
+        """La global y la propia de la empresa con el mismo código: una sola "MXN",
+        y ``?moneda=MXN`` trae las cotizaciones de las dos (como ``kpis/``)."""
+        mxn_propia = Moneda.objects.create(codigo_iso="MXN", nombre="Peso A", empresa=self.empresa)
+        propia = self._cotizacion(self.empresa, self.admin, self.acme, mxn_propia, 3, "1.00", self.base)
+        self.assertEqual([o["value"] for o in self._opciones()["moneda"]], ["MXN", "USD", "sin_moneda"])
+        ids = self._ids({"moneda": "MXN"}, url=COTIZACIONES_URL)
+        self.assertIn(propia.pk, ids)
+        self.assertIn(self.c["ana_acme_mxn_1"].pk, ids)
+
+    def test_codigo_vacio_cuenta_como_sin_moneda(self):
+        for codigo in ("", "  "):
+            with self.subTest(codigo=repr(codigo)):
+                # Una a la vez: borra la del caso anterior.
+                Cotizacion.objects.filter(moneda__nombre="Sin código").delete()
+                Moneda.objects.filter(nombre="Sin código").delete()
+                rara = Moneda.objects.create(codigo_iso=codigo, nombre="Sin código", empresa=self.empresa)
+                cot = self._cotizacion(self.empresa, self.ana, self.acme, rara, 1, "1.00", self.base)
+                monedas = self._opciones(self.ana)["moneda"]
+                self.assertEqual(monedas, [
+                    {"value": "MXN", "label": "MXN"}, {"value": "USD", "label": "USD"},
+                    {"value": "sin_moneda", "label": "Sin moneda"},
+                ])
+                self.assertEqual(self._ids({"moneda": "sin_moneda"}, self.ana, url=COTIZACIONES_URL), [cot.pk])
+
+    def test_igual_a_la_referencia_para_cada_alcance(self):
+        mxn_propia = Moneda.objects.create(codigo_iso="MXN", nombre="Peso A", empresa=self.empresa)
+        self._cotizacion(self.empresa, self.beto, self.acme, mxn_propia, 2, "1.00", self.base)
+        self._cotizacion(self.empresa, None, None, None, 1, "1.00", self.base)
+        for user in (self.admin, self.ana, self.beto, self.admin_b, self.sin_empresa):
+            with self.subTest(user=user.username):
+                data = self._opciones(user)
+                self.assertEqual({k: data[k] for k in ("vendedor", "moneda")}, self._referencia(user))
+
+    def test_cada_opcion_filtra_el_listado(self):
+        """El ``value`` de cada opción es el parámetro del listado y trae filas."""
+        data = self._opciones()
+        for catalogo in ("cliente", "vendedor", "moneda"):
+            for opcion in data[catalogo]:
+                with self.subTest(catalogo=catalogo, value=opcion["value"]):
+                    self.assertTrue(self._ids({catalogo: opcion["value"]}, url=COTIZACIONES_URL))
+
+    def test_sigue_en_una_consulta(self):
+        self._opciones()
+        for i in range(4):
+            vendedor = Usuario.objects.create(username=f"v{i}@1072.test", email=f"v{i}@1072.test", empresa=self.empresa)
+            moneda = Moneda.objects.create(codigo_iso=f"X{i}", nombre=f"Moneda {i}", empresa=self.empresa)
+            self._cotizacion(self.empresa, vendedor, self.acme, moneda, 1, "1.00", self.base)
+        with self.assertNumQueries(1):
+            data = self._opciones()
+        self.assertEqual((len(data["vendedor"]), len(data["moneda"])), (7, 7))
+
+
+class CotizacionFiltrosMonedaPiezasImporteTests(_CotizacionesModoServidorBase, TestCase):
+    """EC-1072: ``moneda``, ``piezas_min``/``piezas_max`` e
+    ``importe_sin_iva_min``/``importe_sin_iva_max`` en el listado, ``kpis/``,
+    ``tablero/`` y ``/mesa-control/``. Rangos como los de pedidos: mínimo inclusivo y
+    máximo exclusivo. Importe = la columna "Importe sin IVA" del listado (IVA 16)."""
+
+    TODAS_A = CotizacionListadoFiltrosTests.TODAS_A
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.talla = Talla.objects.create(nombre="EC1072")
+        # Piezas: ana_acme_mxn_1 = 10 (dos renglones), ana_zeta_usd_2 = 50,
+        # beto_zeta_mxn_4 = 51, b_secreto_mxn_3 = 10; las demás 0.
+        cls._piezas(cls.c["ana_acme_mxn_1"], 4, 6)
+        cls._piezas(cls.c["ana_zeta_usd_2"], 50)
+        cls._piezas(cls.c["beto_zeta_mxn_4"], 51)
+        cls._piezas(cls.c["b_secreto_mxn_3"], 10)
+
+    @classmethod
+    def _piezas(cls, cot, *cantidades):
+        for cantidad in cantidades:
+            det = CotizacionDetalle.objects.create(cotizacion=cot, producto_nombre_externo="Gorra")
+            CotizacionDetalleTalla.objects.create(cotizacion_detalle=det, talla=cls.talla, cantidad=cantidad)
+
+    def _filas(self, params, user=None, url=None):
+        resp = self._get(url, params, user)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return {f["id"]: f for f in resp.json()}
+
+    def test_moneda_por_codigo_y_sin_moneda(self):
+        self.assertEqual(
+            self._ids({"moneda": "MXN"}),
+            self._pks("ana_acme_mxn_1", "ana_sin_cliente_3", "beto_zeta_mxn_4", "admin_acme_mxn_3"),
+        )
+        self.assertEqual(self._ids({"moneda": " USD "}), self._pks("ana_zeta_usd_2"))
+        self.assertEqual(self._ids({"moneda": "sin_moneda"}), self._pks("beto_acme_none_3"))
+        # Encima del alcance del vendedor.
+        self.assertEqual(self._ids({"moneda": "USD"}, self.beto), [])
+        self.assertEqual(self._ids({"moneda": "sin_moneda"}, self.ana), [])
+
+    def test_moneda_ajena_o_inexistente_no_trae_filas(self):
+        """Un código bien formado fuera del alcance da ``[]``, nunca 400 (sin oráculo)."""
+        self.assertEqual(self._ids({"moneda": "USD"}, self.admin_b), [])
+        self.assertEqual(self._ids({"moneda": "MXN"}, self.admin_b), self._pks("b_secreto_mxn_3"))
+        for codigo in ("EUR", "mxn", "1"):
+            with self.subTest(moneda=codigo):
+                self.assertEqual(self._ids({"moneda": codigo}), [])
+
+    def test_moneda_invalida_400(self):
+        for valor in ("MXNN", "1.5", "-1", "Sin moneda", "M,X", "ÑÑ", "MX N"):
+            with self.subTest(moneda=valor):
+                resp = self._get(params={"moneda": valor})
+                self.assertEqual(resp.status_code, 400)
+                self.assertIn("moneda", resp.json())
+
+    def test_piezas_minimo_inclusivo_maximo_exclusivo(self):
+        self.assertEqual(
+            self._ids({"piezas_min": 10}), self._pks("ana_acme_mxn_1", "ana_zeta_usd_2", "beto_zeta_mxn_4"),
+        )
+        self.assertEqual(
+            self._ids({"piezas_max": 51}),
+            self._pks("ana_acme_mxn_1", "ana_zeta_usd_2", "ana_sin_cliente_3", "beto_acme_none_3", "admin_acme_mxn_3"),
+        )
+        self.assertEqual(self._ids({"piezas_min": 10, "piezas_max": 51}), self._pks("ana_acme_mxn_1", "ana_zeta_usd_2"))
+        # Un mínimo negativo es válido (como en pedidos) y no excluye nada.
+        self.assertEqual(self._ids({"piezas_min": -5}), self._pks(*self.TODAS_A))
+        # Sin tallas = 0 piezas: entran si 0 cae en el rango.
+        self.assertEqual(
+            self._ids({"piezas_min": 0, "piezas_max": 1}),
+            self._pks("ana_sin_cliente_3", "beto_acme_none_3", "admin_acme_mxn_3"),
+        )
+        self.assertEqual(self._ids({"piezas_max": 0}), [])
+        self.assertEqual(self._ids({"piezas_min": -5, "piezas_max": 11}), self._pks(
+            "ana_acme_mxn_1", "ana_sin_cliente_3", "beto_acme_none_3", "admin_acme_mxn_3",
+        ))
+
+    def test_piezas_filtradas_coinciden_con_la_columna(self):
+        filas = self._filas({"piezas_min": 1, "ordering": "-importe_sin_iva"})
+        self.assertEqual({pk: f["piezas"] for pk, f in filas.items()}, {
+            self.c["ana_acme_mxn_1"].pk: 10, self.c["ana_zeta_usd_2"].pk: 50, self.c["beto_zeta_mxn_4"].pk: 51,
+        })
+
+    def test_piezas_invalidas_400(self):
+        for nombre in ("piezas_min", "piezas_max"):
+            for valor in ("1.5", "abc", "+3"):
+                with self.subTest(parametro=nombre, valor=valor):
+                    resp = self._get(params={nombre: valor})
+                    self.assertEqual(resp.status_code, 400)
+                    self.assertIn(nombre, resp.json())
+
+    def test_importe_sin_iva_minimo_inclusivo_maximo_exclusivo(self):
+        # Sin IVA (16 %): 86.21, 43.10, 8.62, 6.03, 17.24, 25.86.
+        self.assertEqual(
+            self._ids({"importe_sin_iva_min": "17.24"}),
+            self._pks("ana_acme_mxn_1", "ana_zeta_usd_2", "beto_zeta_mxn_4", "admin_acme_mxn_3"),
+        )
+        self.assertEqual(
+            self._ids({"importe_sin_iva_max": "43.10"}),
+            self._pks("ana_sin_cliente_3", "beto_acme_none_3", "beto_zeta_mxn_4", "admin_acme_mxn_3"),
+        )
+        filas = self._filas({"importe_sin_iva_min": "17.24", "importe_sin_iva_max": "43.10"})
+        self.assertEqual(set(filas), set(self._pks("beto_zeta_mxn_4", "admin_acme_mxn_3")))
+        for fila in filas.values():
+            self.assertTrue(Decimal("17.24") <= Decimal(str(fila["importe_sin_iva"])) < Decimal("43.10"))
+
+    def test_importe_sin_iva_respeta_otro_iva(self):
+        cot = self._cotizacion(self.empresa, self.admin, self.acme, self.mxn, 1, "108.00", self.base)
+        Cotizacion.objects.filter(pk=cot.pk).update(iva=8)  # 108 / 1.08 = 100.00
+        self.assertIn(cot.pk, self._ids({"importe_sin_iva_min": "100", "importe_sin_iva_max": "100.01"}))
+        self.assertNotIn(cot.pk, self._ids({"importe_sin_iva_max": "100"}))
+
+    def test_importe_invalido_400(self):
+        for nombre in ("importe_sin_iva_min", "importe_sin_iva_max"):
+            for valor in ("abc", "1.234", "123456789012"):
+                with self.subTest(parametro=nombre, valor=valor):
+                    resp = self._get(params={nombre: valor})
+                    self.assertEqual(resp.status_code, 400)
+                    self.assertIn(nombre, resp.json())
+
+    def test_aislamiento_por_empresa(self):
+        for params in ({"piezas_min": 1}, {"importe_sin_iva_min": "0"}, {"moneda": "MXN"}):
+            with self.subTest(params=params):
+                self.assertEqual(self._ids(params, self.admin_b), self._pks("b_secreto_mxn_3"))
+                self.assertNotIn(self.c["b_secreto_mxn_3"].pk, self._ids(params))
+
+    def test_vendedor_sin_vendedor(self):
+        sin = self._cotizacion(self.empresa, None, self.acme, self.mxn, 1, "1.00", self.base)
+        self.assertEqual(self._ids({"vendedor": "sin_vendedor"}), [sin.pk])
+        # El vendedor no la ve (no es suya) aunque la pida; la B tampoco.
+        self.assertEqual(self._ids({"vendedor": "sin_vendedor"}, self.ana), [])
+        self.assertEqual(self._ids({"vendedor": "sin_vendedor"}, self.admin_b), [])
+        for valor in ("x", "Sin vendedor", "1.5", "+1"):
+            with self.subTest(vendedor=valor):
+                resp = self._get(params={"vendedor": valor})
+                self.assertEqual(resp.status_code, 400)
+                self.assertIn("vendedor", resp.json())
+
+    def test_kpis_y_tablero_coinciden_con_el_listado(self):
+        for params in (
+            {"moneda": "MXN"}, {"moneda": "sin_moneda"}, {"piezas_min": 10, "piezas_max": 51},
+            {"importe_sin_iva_min": "17.24"}, {"piezas_min": 1, "importe_sin_iva_max": "50", "moneda": "MXN"},
+            {"vendedor": "sin_vendedor"},
+        ):
+            with self.subTest(params=params):
+                ids = self._ids(params)
+                kpis = self._get(f"{COTIZACIONES_URL}kpis/", params).json()
+                self.assertEqual(kpis["total"], len(ids))
+                tablero = self._get(f"{COTIZACIONES_URL}tablero/", params)
+                self.assertEqual(tablero.status_code, 200, tablero.content)
+                columnas = tablero.json()["columnas"]
+                self.assertEqual(sum(c["total"] for c in columnas), len(ids))
+                self.assertEqual({f["id"] for c in columnas for f in c["results"]}, set(ids))
+                for fila in (f for c in columnas for f in c["results"]):
+                    self.assertEqual(fila["piezas"], self._filas(params)[fila["id"]]["piezas"])
+
+    def test_mesa_control_aplica_los_mismos_filtros(self):
+        self.assertEqual(self._ids({"moneda": "USD"}, url=MESA_CONTROL_URL), self._pks("ana_zeta_usd_2"))
+        self.assertEqual(self._ids({"moneda": "MXN"}, url=MESA_CONTROL_URL), [])
+        self.assertEqual(self._ids({"piezas_min": 50}, url=MESA_CONTROL_URL), self._pks("ana_zeta_usd_2"))
+        self.assertEqual(self._ids({"importe_sin_iva_min": "43.11"}, url=MESA_CONTROL_URL), [])
+        self.assertEqual(self._get(MESA_CONTROL_URL, {"piezas_max": "x"}).status_code, 400)
+        kpis = self._get(f"{MESA_CONTROL_URL}kpis/", {"piezas_min": 10}).json()
+        self.assertEqual(kpis["total"], 3)
+
+    def test_las_consultas_no_crecen_con_los_filtros(self):
+        params = {"moneda": "MXN", "piezas_min": 1, "importe_sin_iva_max": "100"}
+        self._ids()
+        with CaptureQueriesContext(connection) as sin_filtros:
+            self._ids()
+        with CaptureQueriesContext(connection) as con_filtros:
+            self._ids(params)
+        self.assertEqual(len(con_filtros), len(sin_filtros))
+        # La subconsulta de ``piezas`` del SELECT y la pasada agrupada del WHERE
+        # (``filtrar_piezas``): ninguna se repite.
+        sql = con_filtros.captured_queries[-1]["sql"]
+        self.assertEqual(sql.count("SUM("), 2)
+
+
+class MesaControlOpcionesTests(_MesaControlModoServidorBase, TestCase):
+    """EC-1072: ``GET /mesa-control/opciones/``: los catálogos de
+    ``/cotizaciones/opciones/`` sobre el alcance del listado de Mesa de Control
+    (estatus [2, 5], toda la empresa para el operador), con el permiso de lectura del
+    listado."""
+
+    URL = f"{MESA_CONTROL_URL}opciones/"
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        # Una en revisión en la B, para que su catálogo no quede vacío.
+        cls.c["b_secreto_mxn_2"] = cls._cotizacion(
+            cls.empresa_b, cls.admin_b, cls.secreto, cls.mxn, 2, "5.00", cls.base,
+        )
+
+    def _opciones(self, user=None, params=None):
+        resp = self._get(params=params, user=user)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    def _esperado_a(self):
+        return {
+            "cliente": [{"value": self.zeta.pk, "label": "Zeta comercial", "nombre": "Zeta comercial"}],
+            "vendedor": [
+                {"value": self.ana.pk, "label": "ana@811.test"},
+                {"value": self.beto.pk, "label": "beto@811.test"},
+            ],
+            "moneda": [{"value": "USD", "label": "USD"}],
+        }
+
+    def test_solo_estatus_2_y_5_aunque_haya_otros(self):
+        """ACME, el admin y MXN sólo están en cotizaciones 1, 3 y 4: no aparecen."""
+        for user in (self.admin, self.mesa):
+            with self.subTest(user=user.username):
+                self.assertEqual(self._opciones(user), self._esperado_a())
+
+    def test_mesa_no_admin_ve_toda_la_empresa(self):
+        self.assertFalse(Cotizacion.objects.filter(vendedor=self.mesa).exists())
+        self.assertEqual(len(self._opciones(self.mesa)["vendedor"]), 2)
+        # ``/cotizaciones/opciones/`` lo acota a sus cotizaciones como vendedor (ninguna).
+        resp = self._get(f"{COTIZACIONES_URL}opciones/", user=self.mesa)
+        self.assertEqual((resp.status_code, resp.json()), (200, {"cliente": [], "vendedor": [], "moneda": []}))
+
+    def test_sin_cliente_y_sin_moneda_solo_si_existen_en_el_alcance(self):
+        self.assertNotIn("sin_cliente", str(self._opciones(self.mesa)))
+        # Sin cliente y sin moneda, pero AUTORIZADA (3): sigue sin aparecer.
+        self._cotizacion(self.empresa, self.admin, None, None, 3, "1.00", self.base)
+        self.assertEqual(self._opciones(self.mesa), self._esperado_a())
+        self._cotizacion(self.empresa, self.admin, None, None, 2, "1.00", self.base)
+        data = self._opciones(self.mesa)
+        self.assertEqual(data["cliente"][-1], {"value": "sin_cliente", "label": "Sin cliente"})
+        self.assertEqual(data["moneda"][-1], {"value": "sin_moneda", "label": "Sin moneda"})
+        self.assertEqual([o["value"] for o in data["vendedor"]], [self.admin.pk, self.ana.pk, self.beto.pk])
+        # Mesa ve toda la empresa: una en revisión sin vendedor agrega "Sin vendedor".
+        self.assertNotIn("sin_vendedor", str(data))
+        sin = self._cotizacion(self.empresa, None, self.zeta, self.usd, 2, "1.00", self.base)
+        self.assertEqual(self._opciones(self.mesa)["vendedor"][-1], {"value": "sin_vendedor", "label": "Sin vendedor"})
+        self.assertEqual(self._ids({"vendedor": "sin_vendedor"}, self.mesa, url=MESA_CONTROL_URL), [sin.pk])
+
+    def test_nunca_ve_otra_empresa(self):
+        esperado_b = {
+            "cliente": [{"value": self.secreto.pk, "label": "Secreto SA", "nombre": "secreto"}],
+            "vendedor": [{"value": self.admin_b.pk, "label": "adm-b@811.test"}],
+            "moneda": [{"value": "MXN", "label": "MXN"}],
+        }
+        for user in (self.mesa_b, self.admin_b):
+            with self.subTest(user=user.username):
+                self.assertEqual(self._opciones(user), esperado_b)
+        for user in (self.mesa, self.admin):
+            with self.subTest(user=user.username):
+                texto = str(self._opciones(user))
+                self.assertNotIn("Secreto", texto)
+                self.assertNotIn("adm-b@811.test", texto)
+
+    def test_sin_permiso_de_lectura_misma_respuesta_que_el_listado(self):
+        listado = self._get(MESA_CONTROL_URL, user=self.sin_permiso)
+        opciones = self._get(user=self.sin_permiso)
+        self.assertEqual(listado.status_code, 403)
+        self.assertEqual((opciones.status_code, opciones.json()), (listado.status_code, listado.json()))
+
+    def test_rol_de_mesa_sin_codigo_de_lectura_es_403(self):
+        """El departamento MESACONTROL lo hace operador (``es_mesa_control``) pero sin
+        un código ``R-*`` no lee el listado: tampoco sus catálogos."""
+        operador = Usuario.objects.create(username="mesa-nr@1072.test", email="mesa-nr@1072.test", empresa=self.empresa)
+        rol = Rol.objects.create(
+            empresa=self.empresa, codigo="MESACONTROL-0009", nombre="Mesa-de-control", estatus=Rol.Estatus.ACTIVO,
+        )
+        UsuarioRol.objects.create(usuario=operador, rol=rol, empresa=self.empresa)
+        self.assertEqual(self._get(MESA_CONTROL_URL, user=operador).status_code, 403)
+        self.assertEqual(self._get(user=operador).status_code, 403)
+
+    def test_con_lectura_pero_sin_rol_de_mesa_vacio_como_el_listado(self):
+        self.assertEqual(self._ids(user=self.ana, url=MESA_CONTROL_URL), [])
+        vacio = {"cliente": [], "vendedor": [], "moneda": []}
+        self.assertEqual(self._opciones(self.ana), vacio)
+        self.assertEqual(self._opciones(self.sin_empresa), vacio)
+
+    def test_no_reacciona_a_filtros_y_rechaza_parametros(self):
+        for params in ({"estatus": "3"}, {"cliente": self.zeta.pk}, {"moneda": "USD"}, {"otro": "1"}):
+            with self.subTest(params=params):
+                resp = self._get(params=params, user=self.mesa)
+                self.assertEqual(resp.status_code, 400)
+                self.assertIn("parametros", resp.json())
+        self.assertEqual(self._opciones(self.mesa, {"format": "json"}), self._esperado_a())
+
+    def test_una_consulta(self):
+        self._opciones(self.admin)
+        with self.assertNumQueries(1):
+            self._opciones(self.admin)
+        for i in range(5):
+            otro = Cliente.objects.create(empresa=self.empresa, nombre=f"Otro {i}")
+            self._cotizacion(self.empresa, self.beto, otro, self.mxn, 2, "1.00", self.base)
+        with self.assertNumQueries(1):
+            self.assertEqual(len(self._opciones(self.admin)["cliente"]), 6)
 
 
 class PedidoPreOrdenOpEstatusTests(TestCase):
