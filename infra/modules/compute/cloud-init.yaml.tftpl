@@ -31,8 +31,8 @@ runcmd:
   # aunque la NSG lo permita: se abre el puerto de Nginx antes del REJECT.
   - iptables -I INPUT 6 -m state --state NEW -p tcp --dport ${app_port} -j ACCEPT
   - netfilter-persistent save
-  # Next.js 16 pide Node >= 20; Ubuntu 24.04 trae 18.
-  - curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+  # lazzar-erp exige Node 24.x (engines + engine-strict en .npmrc).
+  - curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
   - apt-get install -y nodejs
   - systemctl enable --now nginx
   - systemctl reload nginx
