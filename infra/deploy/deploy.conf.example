@@ -1,0 +1,17 @@
+# /etc/erp/deploy.conf — root:root 0644. Lo lee /usr/local/sbin/erp-deploy.
+# Rama que despliega cada app en ESTA VM.
+
+# VM de DEV:
+API_BRANCH=develop
+WEB_BRANCH=develop
+
+# VM de PROD (en su propio archivo, en la VM de PROD):
+# API_BRANCH=main
+# WEB_BRANCH=master
+
+# Opcionales (estos son los valores por omisión):
+# APP_USER=ubuntu
+# API_DIR=/srv/erp/nucleo-erp
+# WEB_DIR=/srv/erp/lazzar-erp
+# API_PORT=8000
+# WEB_PORT=3000
