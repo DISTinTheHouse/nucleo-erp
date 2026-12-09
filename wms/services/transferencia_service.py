@@ -10,7 +10,7 @@ from inventarios.models import Existencia
 from wms.utils.folios import generate_folio
 from wms.services.existencia_service import ExistenciaService, SaldoExistenciaAlmacen
 from wms.services.movimiento_inventario_service import MovimientoInventarioService
-from wms.utils.decimales import normalizar_decimal
+from wms.utils.decimales import normalizar_decimal, stock_espejo
 
 
 class TransferenciaService:
@@ -79,6 +79,11 @@ class TransferenciaService:
                 )
 
         transferencia_detalle_rows = data.pop("transferencia_detalle")
+        # Hotfix go-live (2B): una cantidad negativa "consumía" en negativo (subía el
+        # origen y bajaba el destino) y cero no movía nada. Se rechaza antes de bloquear
+        # o escribir. Las fracciones siguen valiendo (materia prima por metro o kilo).
+        if any(TransferenciaService._normalize(row.get("cantidad")) <= 0 for row in transferencia_detalle_rows):
+            raise ValidationError("La cantidad de cada renglón debe ser mayor a cero.")
 
         # 1. Validar inventario y repartir el movimiento (todavía sin escribir)
         #
@@ -215,17 +220,20 @@ class TransferenciaService:
         # ``save(update_fields=["cantidad"])``); el destino, ``cantidad`` y la
         # ``fecha_actualizacion`` que ponía ``auto_now`` (``bulk_update`` no la
         # pone sola). ``Existencia`` no tiene señales ni historial que se salten.
+        # Hotfix go-live: también el espejo ``stock`` (``stock_espejo``), en origen y destino.
         filas_origen = []
         for existencia_origen, saldo_final in saldos_origen.filas_consumidas():
             existencia_origen.cantidad = saldo_final
+            existencia_origen.stock = stock_espejo(saldo_final)
             filas_origen.append(existencia_origen)
         if filas_origen:
-            Existencia.objects.bulk_update(filas_origen, ["cantidad"])
+            Existencia.objects.bulk_update(filas_origen, ["cantidad", "stock"])
 
         ahora = timezone.now()
         destino_actualizar = {}
         destino_nuevas = []
         for existencia_destino in destinos_por_clave.values():
+            existencia_destino.stock = stock_espejo(existencia_destino.cantidad)
             if existencia_destino.pk is None:
                 destino_nuevas.append(existencia_destino)
             else:
@@ -233,7 +241,7 @@ class TransferenciaService:
                 destino_actualizar[existencia_destino.pk] = existencia_destino
         if destino_actualizar:
             Existencia.objects.bulk_update(
-                list(destino_actualizar.values()), ["cantidad", "fecha_actualizacion"]
+                list(destino_actualizar.values()), ["cantidad", "stock", "fecha_actualizacion"]
             )
         if destino_nuevas:
             Existencia.objects.bulk_create(destino_nuevas)

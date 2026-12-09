@@ -10,3 +10,25 @@ def normalizar_decimal(value):
     (``_normalize``/``_normalize_quantity``).
     """
     return Decimal(str(value or "0"))
+
+
+def stock_espejo(cantidad):
+    """``Existencia.stock`` que corresponde a ``cantidad``: ``max(int(cantidad), 0)``,
+    la regla de los demás escritores (compras, producción, ventas, facturas). Las TR,
+    los despachos y sus reintegros sólo escribían ``cantidad`` y el espejo se quedaba
+    atrás (hotfix go-live)."""
+    return max(int(normalizar_decimal(cantidad)), 0)
+
+
+MENSAJE_PIEZAS_ENTERAS = "Solo se aceptan piezas enteras."
+
+
+def es_pieza_entera(value):
+    """``True`` si ``value`` no tiene parte fraccionaria (``2``, ``"2.0000"``).
+
+    Surtido (picking) y embarque (packing) mueven prendas: las tallas del pedido son
+    enteras (``PedidoDetalleTalla.cantidad``) y 0.5 o 1.5 piezas no existen (hotfix
+    go-live). Las TR manuales y el resto del inventario siguen aceptando fracciones
+    (materia prima por metro o kilo)."""
+    valor = normalizar_decimal(value)
+    return valor == valor.to_integral_value()

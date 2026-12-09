@@ -425,7 +425,7 @@ class ExistenciaViewSet(ExportacionArchivoMixin, viewsets.ModelViewSet):
         almacen_id = por_almacen_mod.almacen_id_requerido(request)
         qs = Existencia.objects.filter(almacen_id=almacen_id)
         # Mismo alcance que ``get_queryset``: un almacén ajeno da vacío, no 403.
-        qs = qs.filter(almacen__in=self._almacenes_en_alcance())
+        qs = por_almacen_mod.con_piezas(qs.filter(almacen__in=self._almacenes_en_alcance()))
         maximo = por_almacen_mod.max_stock(qs)
         return almacen_id, maximo, por_almacen_mod.anotar(qs, maximo)
 

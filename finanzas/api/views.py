@@ -820,9 +820,18 @@ _PARAM_ACTIVO_FACTURAS = _param_bool_opcional("activo", (
     "eliminadas; `true`, solo las vigentes. El detalle no se acota."))
 
 
-@extend_schema_view(list=extend_schema(parameters=[_PARAM_ACTIVO_FACTURAS]))
-class FacturaViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
+@extend_schema_view(
+    list=extend_schema(parameters=[_PARAM_ACTIVO_FACTURAS]),
+    create=extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY]),
+)
+class FacturaViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, FinanzasBaseViewSet):
     filtros_id = ("cliente", "moneda", "pedido")
+    # Hotfix go-live (sección 3): ``Idempotency-Key`` opcional en el alta, como cobros y
+    # pagos (EC-1031). Una parcialidad repetida por doble clic o por reintento tras un
+    # timeout ya no crea otra factura con otro folio: la misma clave responde la original.
+    idempotencia_endpoint = "finanzas.facturas"
+    idempotencia_documento = "factura"
+    idempotencia_femenino = True
     # EC-746. Incluye ``desglose``, que trae la cobranza (CxC) y las notas de crédito
     # de la factura: son su seguimiento, no la sección de CxC.
     codigo_lectura_seccion = "R-CONTABILIDAD-FACTURACION"
@@ -844,6 +853,11 @@ class FacturaViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
             and request.method == 'GET'
             and 'pedido' not in request.query_params
         )
+
+    def visibles_para_repetir(self):
+        """El alcance de ``GET {id}/`` (empresa y sucursal), sin los filtros del listado."""
+        user = self.request.user
+        return por_sucursal(_aplicar_scope_empresa(Factura.objects.all(), user, lookup="empresa"), user, "sucursal")
 
     def get_serializer_class(self):
         if self._es_listado():
@@ -1148,6 +1162,7 @@ class FacturaViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
         validated_data['pedido'] = pedido
         return pedido
 
+    @extend_schema(methods=["POST"], parameters=[PARAMETRO_IDEMPOTENCY_KEY])
     @action(detail=False, methods=['get', 'post'], url_path='onboarding', url_name='onboarding')
     def onboarding(self, request):
         if request.method == 'GET':
@@ -1159,25 +1174,28 @@ class FacturaViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
             serializer = self.get_serializer(queryset, many=True)
             return Response(serializer.data)
         elif request.method == 'POST':
-            serializer = self.get_serializer(data=request.data)
-            serializer.is_valid(raise_exception=True)
+            return self.alta_idempotente(request, lambda: self._alta_por_piezas(request))
 
-            empresa = getattr(request.user, 'empresa', None)
-            if empresa is None:
-                raise ValidationError({'empresa': 'El usuario no tiene empresa asignada.'})
+    def _alta_por_piezas(self, request):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
 
-            sucursal = self._get_default_sucursal(request.user, empresa)
-            if sucursal is None:
-                raise ValidationError({'sucursal': 'No hay una sucursal disponible para registrar la factura.'})
+        empresa = getattr(request.user, 'empresa', None)
+        if empresa is None:
+            raise ValidationError({'empresa': 'El usuario no tiene empresa asignada.'})
 
-            with transaction.atomic():
-                self._acotar_onboarding_a_empresa(empresa, serializer.validated_data)
-                factura = FacturaService.store_factura(
-                    request.user, serializer.validated_data, sucursal
-                )
+        sucursal = self._get_default_sucursal(request.user, empresa)
+        if sucursal is None:
+            raise ValidationError({'sucursal': 'No hay una sucursal disponible para registrar la factura.'})
 
-            serializer = self.get_serializer(factura)
-            return Response(serializer.data)
+        with transaction.atomic():
+            self._acotar_onboarding_a_empresa(empresa, serializer.validated_data)
+            factura = FacturaService.store_factura(
+                request.user, serializer.validated_data, sucursal
+            )
+
+        serializer = self.get_serializer(factura)
+        return Response(serializer.data)
 
     @action(detail=False, methods=['post'], url_path='desde-pedido', url_name='desde-pedido')
     def desde_pedido(self, request):

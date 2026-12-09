@@ -64,14 +64,19 @@ ALMACEN_POR_DESTINO = {
 ALMACEN_ACTIVO = "ACTIVO"
 
 
-def surtido_por_destino_de_pedidos(pedido_ids):
+def surtido_por_destino_de_pedidos(pedido_ids, incluir_sin_destino=False):
     """{pedido_id: {programacion_destino: Σ cantidad_asignada}} de los pickings no
-    cancelados (renglones no cancelados) de esos pedidos. Una consulta."""
+    cancelados (renglones no cancelados) de esos pedidos. Una consulta.
+
+    Con ``incluir_sin_destino``, lo de los pickings sin ``programacion_destino``
+    (anteriores a la programación por destino) va en la llave ``None``."""
     from wms.models import Picking, PickingDetalle
 
+    filas = PickingDetalle.objects.filter(picking__pedido_id__in=pedido_ids)
+    if not incluir_sin_destino:
+        filas = filas.filter(picking__programacion_destino__isnull=False)
     filas = (
-        PickingDetalle.objects.filter(picking__pedido_id__in=pedido_ids, picking__programacion_destino__isnull=False)
-        .exclude(picking__estado=Picking.Estado.CANCELADO)
+        filas.exclude(picking__estado=Picking.Estado.CANCELADO)
         .exclude(estado=PickingDetalle.EstadoLinea.CANCELADA)
         .values("picking__pedido_id", "picking__programacion_destino")
         .annotate(total=Sum("cantidad_asignada"))
@@ -82,9 +87,9 @@ def surtido_por_destino_de_pedidos(pedido_ids):
     return out
 
 
-def surtido_por_destino(pedido):
+def surtido_por_destino(pedido, incluir_sin_destino=False):
     """``surtido_por_destino_de_pedidos`` de un solo pedido."""
-    return surtido_por_destino_de_pedidos([pedido.pk])[pedido.pk]
+    return surtido_por_destino_de_pedidos([pedido.pk], incluir_sin_destino)[pedido.pk]
 
 
 def programaciones_de(pedido, almacenes=None, surtido=None):

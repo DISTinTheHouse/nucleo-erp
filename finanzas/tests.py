@@ -17664,3 +17664,84 @@ class TotalDeLaCxCIgualAlDeSuFacturaTests(FinanzasBase):
         antigua = CuentaPorCobrar.objects.get(pk=cxc.pk)
         self.assertTrue(formulario(data={"total": "99.00", "observaciones": "nota"}, instance=antigua).is_valid())
         self.assertTrue(formulario(data={"total": "104.40", "observaciones": ""}, instance=antigua).is_valid())
+
+
+class HotfixGoLiveFacturasTests(FinanzasBase):
+    """Hotfix go-live: ``Idempotency-Key`` opcional en el alta por piezas
+    (``POST facturas/onboarding/``, sección 3) y la muestra sin producto de catálogo,
+    que sigue sin facturarse de forma explícita y sin efectos (1B, pendiente de decisión)."""
+
+    def _post(self, cantidad, clave=None, talla=None, extra=()):
+        lineas = [{"pedido_detalle_talla": (talla or self.a["talla_pedido"]).pk, "cantidad": cantidad}, *extra]
+        headers = {"Idempotency-Key": str(clave)} if clave else {}
+        return self._client(self.a["usuario"]).post(
+            ONBOARDING_URL, {"pedido": self.a["pedido"].pk, "factura_detalles": lineas},
+            format="json", headers=headers,
+        )
+
+    def _folio_actual(self):
+        return SerieFolio.objects.get(empresa=self.a["empresa"], tipo_documento="Factura").folio_actual
+
+    def test_parcialidad_repetida_con_la_misma_clave_no_crea_otra_factura(self):
+        clave = uuid.uuid4()
+        folio_antes = self._folio_actual()
+        primera, repetida = self._post(1, clave), self._post(1, clave)
+
+        self.assertEqual((primera.status_code, repetida.status_code), (200, 200), repetida.data)
+        self.assertEqual((repetida.data["id"], repetida.data["folio"]), (primera.data["id"], primera.data["folio"]))
+        self.assertEqual(Factura.objects.filter(pedido=self.a["pedido"]).count(), 1)
+        self.assertEqual(self._folio_actual(), folio_antes + 1)
+        # Sin clave (u otra clave) es otra parcialidad legítima.
+        otra = self._post(1)
+        self.assertEqual(otra.status_code, 200, otra.data)
+        self.assertNotEqual(otra.data["folio"], primera.data["folio"])
+        self.assertEqual(Factura.objects.filter(pedido=self.a["pedido"]).count(), 2)
+
+    def test_misma_clave_con_otras_piezas_es_400_y_no_crea_nada(self):
+        clave = uuid.uuid4()
+        self.assertEqual(self._post(1, clave).status_code, 200)
+        resp = self._post(2, clave)
+        self.assertEqual(resp.status_code, 400, resp.data)
+        # El front muestra el texto tal cual: en femenino.
+        self.assertEqual(
+            [str(m) for m in resp.data["idempotency_key"]],
+            ["Esta factura ya se registró con otros datos. Revisa el listado antes de registrar otra."],
+        )
+        self.assertEqual(resp["X-Error-Code"], "idempotency_mismatch")
+        self.assertEqual(Factura.objects.filter(pedido=self.a["pedido"]).count(), 1)
+
+    def test_clave_mal_formada_responde_en_femenino_y_no_crea_nada(self):
+        resp = self._post(1, "no-es-uuid")
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(
+            [str(m) for m in resp.data["idempotency_key"]],
+            ["No se pudo registrar la factura. Recarga la página e inténtalo de nuevo."],
+        )
+        self.assertFalse(Factura.objects.filter(pedido=self.a["pedido"]).exists())
+
+    def test_muestra_sin_producto_de_catalogo_es_400_explicito_sin_efectos(self):
+        """1B: el renglón de muestra (sin producto de catálogo) no tiene de dónde sacar sus
+        claves SAT. Ni el alta por piezas ni ``desde-pedido`` lo omiten en silencio ni le
+        inventan claves: 400 con el renglón, sin factura y sin consumir folio. Lo demás del
+        pedido se sigue facturando aparte."""
+        muestra = PedidoDetalleTalla.objects.create(
+            pedido_detalle=PedidoDetalle.objects.create(
+                pedido=self.a["pedido"], producto_nombre_externo="Muestra bordada", precio_unitario=Decimal("50.00"),
+            ),
+            talla=self.talla, cantidad=1,
+        )
+        mensaje = f"La talla {muestra.pk}: el renglón del pedido no tiene producto de catálogo y no puede facturarse."
+        folio_antes = self._folio_actual()
+
+        resp = self._post(1, extra=[{"pedido_detalle_talla": muestra.pk, "cantidad": 1}])
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual([str(m) for m in resp.data["factura_detalles"]], [mensaje])
+        resp = self._client(self.a["usuario"]).post(DESDE_PEDIDO_URL, {"pedido": self.a["pedido"].pk}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual([str(m) for m in resp.data["factura_detalles"]], [mensaje])
+        self.assertFalse(Factura.objects.filter(pedido=self.a["pedido"]).exists())
+        self.assertEqual(self._folio_actual(), folio_antes)
+
+        resp = self._post(3)
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(Factura.objects.filter(pedido=self.a["pedido"]).count(), 1)

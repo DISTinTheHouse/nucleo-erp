@@ -1,6 +1,6 @@
 from decimal import Decimal
 
-from wms.utils.decimales import normalizar_decimal
+from wms.utils.decimales import MENSAJE_PIEZAS_ENTERAS, es_pieza_entera, normalizar_decimal
 
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
@@ -45,6 +45,12 @@ class TransferenciaDetalleSerializer(serializers.ModelSerializer):
         model = TransferenciaDetalle
         fields = "__all__"
         read_only_fields = ["transferencia"]
+
+    def validate_cantidad(self, value):
+        """Hotfix go-live (2B): mayor a cero; las fracciones siguen valiendo."""
+        if value is None or value <= 0:
+            raise serializers.ValidationError("Debe ser mayor a cero.")
+        return value
 
     def validate(self, attrs):
         producto = attrs.get("producto")
@@ -572,6 +578,13 @@ class PickingTrasladoSerializer(serializers.Serializer):
             self.fields["almacen"].queryset = Almacen.objects.filter(empresa_id=empresa_id)
 
 
+def _validar_piezas_enteras(valor):
+    """Surtido y embarque: piezas enteras (hotfix go-live). 0 y negativos ya los
+    rechaza ``min_value``."""
+    if valor is not None and not es_pieza_entera(valor):
+        raise serializers.ValidationError(MENSAJE_PIEZAS_ENTERAS)
+
+
 class PickingCreateSerializer(serializers.ModelSerializer):
     """Alta de picking parcial.
 
@@ -586,6 +599,7 @@ class PickingCreateSerializer(serializers.ModelSerializer):
             max_digits=18,
             decimal_places=4,
             min_value=Decimal("0.0001"),
+            validators=[_validar_piezas_enteras],
         )
         observaciones = serializers.CharField(required=False, allow_blank=True)
         generar_orden_bordado = serializers.BooleanField(required=False, default=False)
@@ -824,6 +838,7 @@ class PackingCreateSerializer(serializers.ModelSerializer):
             max_digits=18,
             decimal_places=4,
             min_value=Decimal("0.0001"),
+            validators=[_validar_piezas_enteras],
         )
         observaciones = serializers.CharField(required=False, allow_blank=True)
 
@@ -831,7 +846,8 @@ class PackingCreateSerializer(serializers.ModelSerializer):
         class PackingCreateContenidoInputSerializer(serializers.Serializer):
             picking_detalle = serializers.IntegerField(min_value=1)
             cantidad = serializers.DecimalField(
-                max_digits=18, decimal_places=4, min_value=Decimal("0.0001")
+                max_digits=18, decimal_places=4, min_value=Decimal("0.0001"),
+                validators=[_validar_piezas_enteras],
             )
 
         numero = serializers.IntegerField(min_value=1)
@@ -1043,6 +1059,15 @@ class DespachoCreateSerializer(serializers.ModelSerializer):
         required=False,
         allow_null=True,
     )
+
+    def validate_despacho_detalle(self, value):
+        """Hotfix go-live (2A): cada ``packing_detalle`` una sola vez (el servicio lo
+        revisa también)."""
+        ids = [fila["packing_detalle"] for fila in value]
+        repetidos = sorted({i for i in ids if ids.count(i) > 1})
+        if repetidos:
+            raise serializers.ValidationError(f"Los siguientes packing_detalle vienen repetidos: {repetidos}")
+        return value
 
     def validate(self, attrs):
         tipo = attrs["tipo_envio"]

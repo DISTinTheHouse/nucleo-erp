@@ -18,6 +18,7 @@ from wms.services.existencia_service import SaldoExistenciaAlmacen
 from ventas.services.retencion_service import bloquear_pedido_vivo
 from wms.services.packing_service import _almacen_actual
 from wms.services.picking_pipeline.context import parse_pk_estricto
+from wms.utils.decimales import stock_espejo
 
 # Línea de packing cuya línea de pedido no es muestra (mismo criterio que
 # ``TALLAS_DE_LINEA_NO_MUESTRA_Q``).
@@ -369,6 +370,14 @@ class DespachoService:
                 )
             requested_ids.append(int(packing_detalle_id))
 
+        # Hotfix go-live (2A): un renglón repetido creaba dos ``DespachoDetalle`` y su
+        # SALIDA descontaba dos veces. Se rechaza antes de escribir nada.
+        repetidos = sorted({i for i in requested_ids if requested_ids.count(i) > 1})
+        if repetidos:
+            raise ValidationError(
+                {"despacho_detalle": f"Los siguientes packing_detalle vienen repetidos: {repetidos}"}
+            )
+
         invalid_ids = set(requested_ids) - set(packing_rows.keys())
         if invalid_ids:
             raise ValidationError(
@@ -524,9 +533,10 @@ class DespachoService:
         consumidas = []
         for existencia, saldo_final in saldo.filas_consumidas():
             existencia.cantidad = saldo_final
+            existencia.stock = stock_espejo(saldo_final)  # hotfix go-live: el espejo también
             consumidas.append(existencia)
         if consumidas:
-            Existencia.objects.bulk_update(consumidas, ["cantidad"])
+            Existencia.objects.bulk_update(consumidas, ["cantidad", "stock"])
         mov = MovimientoInventario.objects.create(
             empresa_id=packing.empresa_id, sucursal_id=packing.sucursal_id, pedido_id=packing.pedido_id,
             despacho=despacho,  # salida de WMS, no manual (#1250)

@@ -655,7 +655,9 @@ class CotizacionViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         user = self.request.user
-        serializer.save(empresa=user.empresa, vendedor=user)
+        with transaction.atomic():
+            # Hotfix go-live (2D): ``subtotal`` y ``gran_total`` del servidor, no del cliente.
+            subtotales.recalcular_totales_cotizacion(serializer.save(empresa=user.empresa, vendedor=user))
 
     def perform_update(self, serializer):
         user = self.request.user
@@ -694,7 +696,7 @@ class CotizacionViewSet(viewsets.ModelViewSet):
             entra_a_cambios = False
 
         with transaction.atomic():
-            serializer.save()
+            subtotales.recalcular_totales_cotizacion(serializer.save())  # hotfix go-live (2D)
             if cotizacion.estatus == 5:
                 cotizacion.save(update_fields=["estatus", "cambios_solicitados_at"])
             if entra_a_cambios:  # #1316: solo al entrar a 5 (desde Autorizada)
@@ -1870,6 +1872,9 @@ class CotizacionViewSet(viewsets.ModelViewSet):
 
             _save_cotizacion_detalle(cotizacion, detalle_data, empresa, user)
             _save_servicios_extras(cotizacion, servicios_extras_data)
+            # Hotfix go-live (2D): el encabezado sale de los renglones guardados. El anticipo
+            # contra el total real se sigue exigiendo al enviar a revisión y al autorizar.
+            subtotales.recalcular_totales_cotizacion(cotizacion)
 
             # ``select_related``/``prefetch`` cubren los ``*_nombre`` del
             # serializer: sin ellos eran 3-4 queries por renglón y 1 por talla.

@@ -8999,9 +8999,10 @@ class CotizacionOnboardingRendimientoTests(TestCase):
             f"\n[PERF onboarding] {self.N_PRODUCTOS}x{self.N_TALLAS} tallas: "
             f"alta={q_alta} queries {ms_alta:.0f}ms | edición={q_edit} queries {ms_edit:.0f}ms"
         )
-        # Techo holgado (hoy 19/22): antes eran ~177/181 y crecían con el tamaño.
-        self.assertLessEqual(q_alta, 25)
-        self.assertLessEqual(q_edit, 28)
+        # Techo holgado (hoy 25/29): antes eran ~177/181 y crecían con el tamaño. El hotfix
+        # go-live (2D) suma 2 fijas: la lectura y el UPDATE del encabezado desde los renglones.
+        self.assertLessEqual(q_alta, 27)
+        self.assertLessEqual(q_edit, 31)
         self.assertEqual(len(data2["detalles"]), self.N_PRODUCTOS)
         self.assertEqual(sum(len(d["tallas"]) for d in data2["detalles"]), self.N_PRODUCTOS * self.N_TALLAS)
 
@@ -9589,6 +9590,83 @@ class MontosCotizacionPedidoTests(TestCase):
                          {"anticipo": [MontosCotizacionPedidoTests.NEGATIVO]})
 
 
+class TotalesCotizacionDesdeRenglonesTests(TestCase):
+    """Hotfix go-live (2D): ``subtotal`` y ``gran_total`` de la cotización los calcula el
+    servidor en el alta y la edición (onboarding y PATCH); los del cliente se ignoran.
+    ``gran_total`` = (Σ renglones + Σ servicios extra + flete + seguros) × (1 + IVA)."""
+
+    N_PRODUCTOS = 2
+    N_TALLAS = 2
+
+    @classmethod
+    def setUpTestData(cls):
+        CotizacionOnboardingRendimientoTests.setUpTestData.__func__(cls)
+
+    def setUp(self):
+        self.api = APIClient()
+        self.api.force_authenticate(self.usuario)
+
+    def _onboarding(self, cantidad=3, cotizacion_id=None, **cotizacion):
+        """2 productos × 2 tallas × ``cantidad`` piezas a 10.00, más un servicio extra
+        de 5.00 × 2."""
+        payload = {
+            "cotizacion": {"cliente": self.cliente.pk, "subtotal": "999.00", "gran_total": "1.00", **cotizacion},
+            "detalle": [
+                {
+                    "producto": p.pk, "color": self.color.pk, "direccion_envio_cliente": self.direccion.pk,
+                    "precio_unitario": "10.00",
+                    "tallas": [{"talla": t.pk, "cantidad": cantidad} for t in self.tallas],
+                }
+                for p in self.productos
+            ],
+            "servicios_extras": [{"nombre": "Bordado", "monto": "5.00", "cantidad": 2}],
+        }
+        if cotizacion_id:
+            payload["cotizacion_id"] = cotizacion_id
+        resp = self.api.post(COTIZACION_ONBOARDING_URL, payload, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        return resp.json()["cotizacion"]
+
+    def _guardado(self, cotizacion_id):
+        return tuple(str(v) for v in Cotizacion.objects.filter(pk=cotizacion_id).values_list(
+            "subtotal", "gran_total").get())
+
+    def test_alta_y_edicion_por_onboarding_ignoran_los_importes_del_cliente(self):
+        # Renglones 2 × 2 × 3 × 10 = 120; + servicio 10 + flete 7 + seguros 3 = 140; × 1.16.
+        cotizacion = self._onboarding(flete="7.00", seguros="3.00")
+        self.assertEqual((cotizacion["subtotal"], cotizacion["gran_total"]), ("120.00", "162.40"))
+        self.assertEqual(self._guardado(cotizacion["id"]), ("120.00", "162.40"))
+        self.assertEqual(cotizacion["importe_iva"], "22.40")
+        # Edición con 5 piezas por talla: 200 + 10 + 7 + 3 = 220 × 1.16.
+        editada = self._onboarding(cantidad=5, cotizacion_id=cotizacion["id"], flete="7.00", seguros="3.00")
+        self.assertEqual((editada["subtotal"], editada["gran_total"]), ("200.00", "255.20"))
+        self.assertEqual(self._guardado(cotizacion["id"]), ("200.00", "255.20"))
+
+    def test_patch_recalcula_con_iva_cero_y_con_los_cargos(self):
+        cotizacion = self._onboarding()
+        url = f"{COTIZACIONES_URL}{cotizacion['id']}/"
+        resp = self.api.patch(url, {"subtotal": "5.00", "gran_total": "5.00", "flete": "17.00"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        # 120 + 10 + 17 = 147 × 1.16.
+        self.assertEqual((resp.json()["subtotal"], resp.json()["gran_total"]), ("120.00", "170.52"))
+        resp = self.api.patch(url, {"iva": 0, "gran_total": "1.00"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual((resp.json()["subtotal"], resp.json()["gran_total"]), ("120.00", "147.00"))
+        self.assertEqual(self._guardado(cotizacion["id"]), ("120.00", "147.00"))
+
+    def test_con_cargos_sin_regla_solo_se_recalcula_el_subtotal(self):
+        """Descuento global, IEPS y los cargos viejos valen 0 en todas las cotizaciones:
+        cómo entran al total es decisión pendiente. Con alguno, el total queda el del
+        cliente y sólo el subtotal sale de los renglones."""
+        cotizacion = self._onboarding()
+        resp = self.api.patch(
+            f"{COTIZACIONES_URL}{cotizacion['id']}/",
+            {"subtotal": "5.00", "descuento_global": "10.00", "gran_total": "500.00"}, format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual((resp.json()["subtotal"], resp.json()["gran_total"]), ("120.00", "500.00"))
+
+
 class MontosEnviarRevisionAutorizarTests(TestCase):
     """EC-571: enviar-revision y autorizar revisan los montos guardados antes de
     cambiar de estatus."""
@@ -9725,15 +9803,18 @@ class ImporteIvaTests(TestCase):
         resp = api.post(
             COTIZACION_ONBOARDING_URL,
             {
+                # Hotfix go-live (2D): el total lo calcula el servidor (flete 1000 + IVA 16 %),
+                # no el ``gran_total`` que manda el cliente.
                 "cotizacion": {
                     "sucursal": self.sucursal.pk, "cliente": self.cliente.pk, "moneda": self.moneda.pk,
-                    "gran_total": "1160.00",
+                    "flete": "1000.00", "gran_total": "1.00",
                 },
                 "detalle": [],
             },
             format="json",
         )
         self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual(str(resp.data["cotizacion"]["gran_total"]), "1160.00")
         self.assertEqual(str(resp.data["cotizacion"]["importe_iva"]), "160.00")
 
     def test_oculto_a_quien_no_ve_contabilidad(self):

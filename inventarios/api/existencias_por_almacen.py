@@ -23,15 +23,28 @@ que la pantalla hace hoy en memoria (``StockView.tsx``, ``StockColumns.tsx``,
   consulta aparte) y entra como constante: un piso entero por estado
   (``stock > max * pct // 100``, equivalente exacto de ``stock / max > pct %``
   para ``stock`` entero), sin flotantes ni subconsultas repetidas.
+
+Hotfix go-live: ``stock`` sale de ``cantidad`` (la existencia real, la que mueven
+todos los documentos) con la regla de siempre, ``max(int(cantidad), 0)``, en la
+anotación ``piezas``; filtros, estado, ``max_stock``, KPIs y orden también. La
+columna ``Existencia.stock`` es un espejo que las TR, despachos y reintegros de WMS
+no actualizaban, y en esas filas la pantalla mostraba un número viejo. Los datos no
+se tocan; el contrato (llaves y tipos) no cambia.
 """
 
 from django.contrib.postgres.aggregates import ArrayAgg
-from django.db.models import Case, CharField, Count, DateField, F, Max, Q, Sum, Value, When
-from django.db.models.functions import Coalesce, Concat, JSONObject, Trunc
+from django.db.models import BigIntegerField, Case, CharField, Count, DateField, F, Max, Q, Sum, Value, When
+from django.db.models.functions import Cast, Coalesce, Concat, Floor, Greatest, JSONObject, Trunc
 
 from nucleo.kpis import entero_param, error_de_parametro
 from nucleo.opciones_filtros import clave_orden, mes_param, opciones_meses
-from nucleo.listados import OrdenamientoNullsAlFinal
+from nucleo.listados import OrdenamientoPorColumnas
+
+# ``max(int(cantidad), 0)`` en SQL: ``floor`` y ``trunc`` coinciden en positivos y el
+# piso en 0 iguala los negativos. Es lo que la pantalla muestra como ``stock``.
+PIEZAS = Greatest(
+    Cast(Floor("cantidad"), output_field=BigIntegerField()), Value(0), output_field=BigIntegerField(),
+)
 
 # (estado, porcentaje mínimo EXCLUSIVO), de mayor a menor; el último
 # (``critical``) no tiene piso: es el resto. Única fuente de los cortes de la
@@ -41,10 +54,10 @@ ESTADOS = tuple(estado for estado, _ in _UMBRALES_ESTADO)
 
 # ``matchesRangeFilter`` del front: ``min`` inclusivo, ``max`` exclusivo.
 RANGOS_EXISTENCIAS = {
-    "cero": {"stock__lt": 1},
-    "1-10": {"stock__gte": 1, "stock__lt": 11},
-    "11-100": {"stock__gte": 11, "stock__lt": 101},
-    "mas-100": {"stock__gte": 101},
+    "cero": {"piezas__lt": 1},
+    "1-10": {"piezas__gte": 1, "piezas__lt": 11},
+    "11-100": {"piezas__gte": 11, "piezas__lt": 101},
+    "mas-100": {"piezas__gte": 101},
 }
 
 CAMPOS_ORDENAMIENTO = (
@@ -64,9 +77,16 @@ def almacen_id_requerido(request):
     return almacen_id
 
 
+def con_piezas(qs):
+    """``piezas`` (el ``stock`` de la pantalla) anotado; lo piden ``max_stock``,
+    ``anotar``, ``filtrar``, el orden, ``filas`` y ``resumen``."""
+    return qs.annotate(piezas=PIEZAS)
+
+
 def max_stock(base):
-    """Mayor ``stock`` del almacén (sin filtros del cliente), nunca menor a 0."""
-    return max(base.aggregate(m=Max("stock"))["m"] or 0, 0)
+    """Mayor ``stock`` del almacén (sin filtros del cliente), nunca menor a 0.
+    ``base`` ya trae ``piezas`` (``con_piezas``)."""
+    return max(base.aggregate(m=Max("piezas"))["m"] or 0, 0)
 
 
 def _umbrales(maximo):
@@ -78,7 +98,7 @@ def _umbrales(maximo):
 
 def _estado(maximo):
     return Case(
-        *[When(stock__gt=piso, then=Value(estado)) for estado, piso in _umbrales(maximo) if piso is not None],
+        *[When(piezas__gt=piso, then=Value(estado)) for estado, piso in _umbrales(maximo) if piso is not None],
         default=Value(ESTADOS[-1]),
         output_field=CharField(),
     )
@@ -182,17 +202,19 @@ def _condiciones_estado(estado, maximo):
     i = ESTADOS.index(estado)
     condiciones = {}
     if umbrales[i][1] is not None:
-        condiciones["stock__gt"] = umbrales[i][1]
+        condiciones["piezas__gt"] = umbrales[i][1]
     if i > 0:
-        condiciones["stock__lte"] = umbrales[i - 1][1]
+        condiciones["piezas__lte"] = umbrales[i - 1][1]
     return condiciones
 
 
-class OrdenamientoPorAlmacenFilter(OrdenamientoNullsAlFinal):
+class OrdenamientoPorAlmacenFilter(OrdenamientoPorColumnas):
     """``?ordering=`` con lista blanca propia (no la del viewset, que sigue
     siendo la del listado clásico), ``id`` como desempate y los NULL siempre al
     final (``OrdenamientoNullsAlFinal``, sólo en los campos NULL-able): ~60 % de las existencias no tienen ``fecha_actualizacion`` y en
-    PostgreSQL un DESC los pondría primero."""
+    PostgreSQL un DESC los pondría primero. ``stock`` ordena por ``piezas``."""
+
+    rutas = {"stock": "piezas"}
 
     def get_valid_fields(self, queryset, view, context={}):
         return [(campo, campo) for campo in CAMPOS_ORDENAMIENTO]
@@ -203,7 +225,7 @@ class OrdenamientoPorAlmacenFilter(OrdenamientoNullsAlFinal):
 
 def filas(qs):
     return qs.values(
-        "id", "stock", "cantidad", "fecha_actualizacion", "estado",
+        "id", "piezas", "cantidad", "fecha_actualizacion", "estado",
         "nombre", "sku", "tipo", "color", "ubicacion_id", "ubicacion_nombre",
     )
 
@@ -221,10 +243,10 @@ def resumen(qs, maximo):
     viene de ``max_stock()``."""
     datos = qs.aggregate(
         total_registros=Count("id"),
-        skus_en_existencia=Count("id", filter=Q(stock__gt=0)),
+        skus_en_existencia=Count("id", filter=Q(piezas__gt=0)),
         # low + critical = no supera el piso de ``ok``.
-        requiere_stock=Count("id", filter=Q(stock__lte=dict(_umbrales(maximo))["ok"])),
-        total_stock=Coalesce(Sum("stock"), 0),
+        requiere_stock=Count("id", filter=Q(piezas__lte=dict(_umbrales(maximo))["ok"])),
+        total_stock=Coalesce(Sum("piezas"), 0),
         nombres=ArrayAgg("nombre", distinct=True),
         tipos=ArrayAgg("tipo", distinct=True),
         colores=ArrayAgg("color", distinct=True),
