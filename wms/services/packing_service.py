@@ -10,7 +10,7 @@ from nucleo.kpis import error_de_parametro
 
 from ventas.services.retencion_service import bloquear_pedido_vivo
 from ventas.models import Pedido
-from wms.utils.decimales import normalizar_decimal
+from wms.utils.decimales import MENSAJE_PIEZAS_ENTERAS, es_pieza_entera, normalizar_decimal
 from wms.utils.folios import generate_folio
 from nucleo.scope import empresa_ids_lectura
 from wms.models import Packing, PackingCaja, PackingDetalle, Picking, PickingDetalle, Transferencia
@@ -356,6 +356,9 @@ class PackingService:
                         )
                     }
                 )
+            if not es_pieza_entera(cantidad_empacada):
+                # Hotfix go-live: también aquí, no sólo en el serializer (cajas incluidas).
+                raise ValidationError({"packing_detalle": f"{MENSAJE_PIEZAS_ENTERAS} (cantidad_empacada)"})
 
             picking_detalle_id = int(picking_detalle_id)
             requested_by_picking_detalle[picking_detalle_id] += cantidad_empacada

@@ -71,6 +71,8 @@ from nucleo.permisos import (
 from nucleo.scope import empresa_ids_lectura, sucursales_permitidas_q
 from nucleo.selectores import PaginacionSelector, q_param
 from wms.api.lectores_rfid import lectores_visibles
+from finanzas.api.idempotencia import AltaIdempotenteMixin, CodigoDeErrorEnEncabezadoMixin, PARAMETRO_IDEMPOTENCY_KEY
+from finanzas.api.views import ConcurrencyConflictsAs409Mixin
 from wms.api import (
     despachos_listado, etiquetas_rfid_listado, packings_listado, pickings_listado, selectores, transferencias_listado,
 )
@@ -105,6 +107,21 @@ class _ReleerAltaMixin:
         return self.get_queryset().get(pk=documento.pk)
 
 
+class _AltaWmsIdempotenteMixin(ConcurrencyConflictsAs409Mixin, CodigoDeErrorEnEncabezadoMixin, AltaIdempotenteMixin):
+    """Hotfix go-live: ``Idempotency-Key`` (opcional) en las altas de surtido, embarque
+    y traspaso manual. Un timeout del front con reintento creaba otro PICK y otra TR:
+    con la misma clave y el mismo body, el reintento responde el documento ya creado
+    (201, su estado actual) sin otro folio ni movimientos. Sin el encabezado, el alta de
+    siempre. Es el mecanismo de cobros y pagos (EC-1031, ``finanzas/api/idempotencia``):
+    misma tabla, mismos errores y códigos ``X-Error-Code``; 409 reintentable si otra
+    petición con la misma clave sigue en curso."""
+
+    def visibles_para_repetir(self):
+        # En ``create``/``onboarding`` el queryset es sólo el alcance (``wms/scope.py``):
+        # los filtros del listado aplican únicamente a ``list``.
+        return self.get_queryset()
+
+
 def _ids_etiqueta(request):
     """``(variante, producto)`` de ``etiquetas-rfid/onboarding|preview/`` (o sus alias
     ``*_id``). Un valor no numérico (``undefined``) respondía 500 (#1662): 400 con
@@ -132,9 +149,10 @@ def _parametro_vista_detalle(param, quita):
     list=extend_schema(parameters=[
         *transferencias_listado.PARAMETROS_LISTADO_OPENAPI, *transferencias_listado.PARAMETROS_FILTRO_OPENAPI,
     ]),
+    create=extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY]),
 )
 class TransferenciaViewSet(
-    mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet
+    _AltaWmsIdempotenteMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet
 ):
     """Traspasos. Listado en modo servidor (EC-1038, ``transferencias_listado``): sin
     ``limit``, el arreglo de siempre; con ``limit``/``offset``, la página
@@ -146,6 +164,8 @@ class TransferenciaViewSet(
 
     queryset = Transferencia.objects.all()
     serializer_class = TransferenciaSerializer
+    idempotencia_endpoint = "wms.transferencias"
+    idempotencia_documento = "traspaso"
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
     codigos_lectura = {
         "list": CODIGOS_CONFIGURACION,
@@ -233,11 +253,17 @@ class TransferenciaViewSet(
         validar_parametros_ignorados(request, self)
         return Response(transferencias_listado.catalogos_filtros(self.get_queryset()))
 
-    def create(self, request):
+    def respuesta_repetida(self, instancia):
+        return TransferenciaSerializer(instancia).data
+
+    def _alta(self, request):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         res = TransferenciaService.handle_store(serializer.validated_data, request.user, request=request)
         return Response(TransferenciaSerializer(res).data, status=status.HTTP_201_CREATED)
+
+    def create(self, request):
+        return self.alta_idempotente(request, lambda: self._alta(request))
 
     @action(detail=True, methods=["post"], url_path="revertir", url_name="revertir")
     def revertir(self, request, pk=None):
@@ -262,8 +288,11 @@ class TransferenciaViewSet(
         *pickings_listado.PARAMETROS_FILTRO_OPENAPI,
         pickings_listado.PARAMETRO_ORDERING_OPENAPI,
     ]),
+    create=extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY]),
 )
-class PickingViewSet(_ReleerAltaMixin, mixins.RetrieveModelMixin, mixins.ListModelMixin, GenericViewSet):
+class PickingViewSet(
+    _AltaWmsIdempotenteMixin, _ReleerAltaMixin, mixins.RetrieveModelMixin, mixins.ListModelMixin, GenericViewSet,
+):
     """#1149: ``?limit=&offset=`` pagina (sin ``limit``, la lista completa como
     antes) y ``?vista=lista`` regresa el listado sin renglones anidados.
 
@@ -280,6 +309,8 @@ class PickingViewSet(_ReleerAltaMixin, mixins.RetrieveModelMixin, mixins.ListMod
     queryset = Picking.objects.all()
     serializer_class = PickingSerializer
     pagination_class = PaginacionOpcionalLimitOffset
+    idempotencia_endpoint = "wms.pickings"
+    idempotencia_documento = "surtido"
     # Sin ``OrderingFilter`` de DRF: sin lista blanca aceptaba cualquier campo del
     # serializer, sin desempate, y ``prioridad`` salía alfabética (ALTA, BAJA, MEDIA).
     # ``SearchFilter`` sólo en el listado (``BusquedaPickingsFilter``).
@@ -464,6 +495,7 @@ class PickingViewSet(_ReleerAltaMixin, mixins.RetrieveModelMixin, mixins.ListMod
             "servicio. EMBARQUE, APARTADO o sin el parámetro: todas."
         )),
     ])
+    @extend_schema(methods=["POST"], parameters=[PARAMETRO_IDEMPOTENCY_KEY])
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
         _exigir_codigo(request, CODIGO_WMS_PICKING_ALTA)
@@ -482,12 +514,7 @@ class PickingViewSet(_ReleerAltaMixin, mixins.RetrieveModelMixin, mixins.ListMod
             )
             return Response(payload)
 
-        serializer = self.get_serializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        picking, ordenes_trabajo = PickingService.handle_store(serializer.validated_data, request.user)
-        response_data = PickingSerializer(self._releer(picking)).data
-        response_data["ordenes_trabajo_generadas"] = ordenes_trabajo
-        return Response(response_data, status=status.HTTP_201_CREATED)
+        return self.alta_idempotente(request, lambda: self._alta(request))
 
     @action(detail=True, methods=["post"], url_path="trasladar", url_name="trasladar")
     def trasladar(self, request, pk=None):
@@ -517,14 +544,21 @@ class PickingViewSet(_ReleerAltaMixin, mixins.RetrieveModelMixin, mixins.ListMod
         cancelacion_service.cancelar_picking(picking, request, motivo)
         return Response(PickingSerializer(self.get_queryset().get(pk=picking.pk)).data)
 
-    def create(self, request):
-        _exigir_codigo(request, CODIGO_WMS_PICKING_ALTA)
+    def respuesta_repetida(self, instancia):
+        # ``ordenes_trabajo_generadas`` siempre es ``[]`` (las OT van por Producción).
+        return {**PickingSerializer(instancia).data, "ordenes_trabajo_generadas": []}
+
+    def _alta(self, request):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         picking, ordenes_trabajo = PickingService.handle_store(serializer.validated_data, request.user)
         response_data = PickingSerializer(self._releer(picking)).data
         response_data["ordenes_trabajo_generadas"] = ordenes_trabajo
         return Response(response_data, status=status.HTTP_201_CREATED)
+
+    def create(self, request):
+        _exigir_codigo(request, CODIGO_WMS_PICKING_ALTA)
+        return self.alta_idempotente(request, lambda: self._alta(request))
 
 
 def _exigir_codigo(request, codigo):
@@ -542,9 +576,10 @@ def _vista_lista(view):
 @extend_schema_view(list=extend_schema(
     parameters=[*packings_listado.PARAMETROS_OPENAPI],
     responses=respuesta_listado_paginable("Packings", PackingSerializer, PackingListSerializer),
-))
+), create=extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY]))
 class PackingViewSet(
-    ExportacionArchivoMixin, _ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet,
+    _AltaWmsIdempotenteMixin, ExportacionArchivoMixin, _ReleerAltaMixin, mixins.ListModelMixin,
+    mixins.RetrieveModelMixin, GenericViewSet,
 ):
     """EC-986: ``?limit=&offset=`` pagina (sin ``limit``, la lista completa como antes) y
     ``?vista=lista`` regresa filas ligeras; no dependen uno del otro. ``?search=`` y
@@ -564,6 +599,8 @@ class PackingViewSet(
     # selector, el del despacho, que es quien elige packings (EC-987).
     acciones_sin_codigo = ("onboarding", "selector")
     queryset = Packing.objects.all()
+    idempotencia_endpoint = "wms.packings"
+    idempotencia_documento = "embarque"
     serializer_class = PackingSerializer
     pagination_class = PaginacionOpcionalLimitOffset
     # Sin el ``OrderingFilter`` de DRF: sin lista blanca aceptaba relaciones inversas
@@ -654,6 +691,7 @@ class PackingViewSet(
         return selectores.packings(self)
 
     @extend_schema(methods=["GET"], parameters=[_parametro_vista_detalle("picking", "`pickings`")])
+    @extend_schema(methods=["POST"], parameters=[PARAMETRO_IDEMPOTENCY_KEY])
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
         _exigir_codigo(request, CODIGO_WMS_PACKING_ALTA)
@@ -668,6 +706,12 @@ class PackingViewSet(
             )
             return Response(payload)
 
+        return self.alta_idempotente(request, lambda: self._alta(request))
+
+    def respuesta_repetida(self, instancia):
+        return PackingSerializer(instancia).data
+
+    def _alta(self, request):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         packing_instance = PackingService.handle_store(serializer.validated_data, request.user)
@@ -675,10 +719,7 @@ class PackingViewSet(
 
     def create(self, request):
         _exigir_codigo(request, CODIGO_WMS_PACKING_ALTA)
-        serializer = self.get_serializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        packing_instance = PackingService.handle_store(serializer.validated_data, request.user)
-        return Response(PackingSerializer(self._releer(packing_instance)).data, status=status.HTTP_201_CREATED)
+        return self.alta_idempotente(request, lambda: self._alta(request))
 
     @extend_schema(responses={(200, "application/pdf"): OpenApiTypes.BINARY})
     @action(detail=True, methods=["get"], url_path="pdf", url_name="pdf",

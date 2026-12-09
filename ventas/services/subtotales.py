@@ -3,14 +3,23 @@
 ``subtotal_talla = cantidad × (precio de la talla o, si es nulo, del renglón)`` y
 ``subtotal_linea = Σ subtotal_talla``. Se calculan al guardar con dos UPDATE por
 documento: la lectura del detalle no hace consultas extra.
+
+Hotfix go-live (2D): el encabezado de la cotización (``subtotal`` y ``gran_total``)
+también sale del servidor, no del cliente (``recalcular_totales_cotizacion``).
 """
+
+from decimal import ROUND_HALF_UP, Decimal
 
 from django.db.models import DecimalField, F, OuterRef, Subquery, Sum
 from django.db.models.functions import Coalesce
 
-from ventas.models import CotizacionDetalle, CotizacionDetalleTalla, PedidoDetalle, PedidoDetalleTalla
+from ventas.models import (
+    Cotizacion, CotizacionDetalle, CotizacionDetalleTalla, CotizacionServicioExtra, PedidoDetalle,
+    PedidoDetalleTalla,
+)
 
 _DEC = DecimalField(max_digits=12, decimal_places=2)
+_CENTAVO = Decimal("0.01")
 
 
 def _recalcular(Detalle, Talla, fk_detalle, filtro_detalles):
@@ -33,3 +42,52 @@ def recalcular_pedido(pedido):
 def recalcular_cotizacion(cotizacion):
     _recalcular(CotizacionDetalle, CotizacionDetalleTalla, "cotizacion_detalle",
                 CotizacionDetalle.objects.filter(cotizacion=cotizacion))
+
+
+# Montos del encabezado que hoy valen 0 en todas las cotizaciones: no hay regla
+# verificada de cómo entran al total (¿el descuento antes o después de IVA? ¿IEPS?).
+CARGOS_SIN_REGLA = (
+    "descuento_global", "ieps", "envio", "programa_bordados", "bordado_pantalones_extras", "serigrafia", "reflejante",
+)
+
+
+def recalcular_totales_cotizacion(cotizacion):
+    """Encabezado de la cotización desde sus renglones (hotfix go-live, 2D). Ya no se
+    confía en lo que manda el cliente:
+
+    - ``subtotal`` = Σ ``subtotal_linea`` (los renglones ya los recalculó ``recalcular_cotizacion``).
+    - ``gran_total`` = (``subtotal`` + Σ servicios extra ``monto × cantidad`` + ``flete`` +
+      ``seguros``) × (1 + ``iva``/100), a centavos. Es la cuenta del front que ya suponía
+      ``importes_iva``: cuadra en 300 de 302 cotizaciones reales (con flete, seguros,
+      servicios extra e IVA 0 y 16).
+
+    Con algún monto de ``CARGOS_SIN_REGLA`` distinto de 0 el ``gran_total`` queda el
+    que mandó el cliente (sólo se recalcula ``subtotal``): cómo entran esos montos al
+    total es decisión pendiente, no se inventa.
+
+    Una consulta para leer y, sólo si algo cambió, un UPDATE como el de los renglones
+    (sin historial ni señales); también actualiza ``cotizacion`` en memoria. Regresa
+    ``True`` si cambió algo."""
+    lineas = (
+        CotizacionDetalle.objects.filter(cotizacion=OuterRef("pk")).order_by()
+        .values("cotizacion").annotate(s=Sum("subtotal_linea")).values("s")[:1]
+    )
+    servicios = (
+        CotizacionServicioExtra.objects.filter(cotizacion=OuterRef("pk")).order_by()
+        .values("cotizacion").annotate(s=Sum(F("monto") * F("cantidad"), output_field=_DEC)).values("s")[:1]
+    )
+    subtotal, servicios = Cotizacion.objects.filter(pk=cotizacion.pk).values_list(
+        Coalesce(Subquery(lineas, output_field=_DEC), 0, output_field=_DEC),
+        Coalesce(Subquery(servicios, output_field=_DEC), 0, output_field=_DEC),
+    ).get()
+    nuevos = {"subtotal": subtotal.quantize(_CENTAVO, ROUND_HALF_UP)}
+    if not any(getattr(cotizacion, campo) for campo in CARGOS_SIN_REGLA):
+        base = nuevos["subtotal"] + servicios + (cotizacion.flete or 0) + (cotizacion.seguros or 0)
+        factor = Decimal("1") + Decimal(cotizacion.iva or 0) / Decimal("100")
+        nuevos["gran_total"] = (base * factor).quantize(_CENTAVO, ROUND_HALF_UP)
+    cambios = {campo: valor for campo, valor in nuevos.items() if getattr(cotizacion, campo) != valor}
+    if cambios:
+        Cotizacion.objects.filter(pk=cotizacion.pk).update(**cambios)
+        for campo, valor in cambios.items():
+            setattr(cotizacion, campo, valor)
+    return bool(cambios)

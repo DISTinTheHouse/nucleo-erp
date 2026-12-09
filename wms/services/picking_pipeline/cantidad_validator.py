@@ -7,7 +7,7 @@ from ventas.models import PedidoDetalleTalla
 from wms.services.existencia_service import ExistenciaService
 from ventas.services.sku_produccion_service import es_muestra
 from wms.services.picking_pipeline.pendientes import anotar_sku_muestra, build_snapshots
-from wms.utils.decimales import normalizar_decimal
+from wms.utils.decimales import MENSAJE_PIEZAS_ENTERAS, es_pieza_entera, normalizar_decimal
 
 
 def _agrupar_requested_rows(requested_rows):
@@ -39,6 +39,9 @@ def _agrupar_requested_rows(requested_rows):
                     )
                 }
             )
+        if not es_pieza_entera(cantidad):
+            # Hotfix go-live: también aquí, no sólo en el serializer.
+            raise ValidationError({"picking_detalle": f"{MENSAJE_PIEZAS_ENTERAS} (cantidad_asignada)"})
         key = int(talla_id)
         quantity_by_talla[key] += cantidad
         extras_by_talla.setdefault(

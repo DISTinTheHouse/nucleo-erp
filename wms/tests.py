@@ -1502,7 +1502,8 @@ class PickingGeneraTransferenciaTests(TestCase):
             folio="P-1",
             # AUTORIZADA: el listado del onboarding solo trae ``estatus`` 3/4.
             estatus=3,
-            programacion_conf={"programaciones": [{"destino": "APARTADO", "cantidad": 1}]},
+            # Hotfix go-live (2C): el alta no surte más de lo programado; se programan sus 4 piezas.
+            programacion_conf={"programaciones": [{"destino": "APARTADO", "cantidad": 4}]},
             persona_pagos="Pagos",
             correo_facturas="tr@example.com",
             telefono_pagos="8100000000",
@@ -2199,7 +2200,8 @@ class _SurtidoPorEmpacarTestCase(TestCase):
             moneda=Moneda.objects.create(codigo_iso="MXN", nombre="Peso"), folio="P-574", estatus=3,
             persona_pagos="Pagos", correo_facturas="ec574@example.com", telefono_pagos="8100000000",
             forma_pago="03", metodo_pago="PUE", uso_cfdi="G03",
-            programacion_conf={"programaciones": [{"destino": "APARTADO", "cantidad": 1}]},
+            # Hotfix go-live (2C): el alta no surte más de lo programado; se programan las 6 piezas con SKU que surte ``setUp``.
+            programacion_conf={"programaciones": [{"destino": "APARTADO", "cantidad": 6}]},
         )
         detalle = PedidoDetalle.objects.create(pedido=cls.pedido, producto=producto)
         cls.talla_m = PedidoDetalleTalla.objects.create(
@@ -4763,6 +4765,128 @@ class CancelacionesEC949Tests(TestCase):
                 self.assertEqual(self._api(self.intruso).get(f"{url}{doc_id}/").status_code, 404)
         self.assertEqual(self._revertir(tr, self.intruso).status_code, 404)
         self.assertEqual(self._api(self.intruso).get(f"{self.URL_TR}{tr.pk}/").status_code, 404)
+
+    # --- hotfix go-live (1E): el flujo cancelado del mismo pedido es propio -------------
+
+    def _dos_parcialidades(self):
+        """El pedido pide y programa 8 piezas: caben dos altas de 4 al mismo destino (la
+        segunda, p. ej., el picking duplicado de un reintento)."""
+        from ventas.models import Pedido, PedidoDetalleTalla
+
+        PedidoDetalleTalla.objects.filter(pk=self.talla_row.pk).update(cantidad=8)
+        Pedido.objects.filter(pk=self.pedido.pk).update(
+            programacion_conf={"programaciones": [{"destino": "APARTADO", "cantidad": 8}]}
+        )
+        return self._alta(), self._alta()
+
+    def test_hotfix_1e_parcialidad_cancelada_del_pedido_no_bloquea_en_cualquier_orden(self):
+        """Hotfix go-live (1E): dos pickings del mismo pedido al mismo destino, los dos
+        cancelados. Revertir primero el alta del más viejo respondía 400 por la TR del
+        otro ("movimientos ajenos"), aunque es del mismo flujo cancelado y no se lleva
+        sus piezas; sólo funcionaba de la más nueva a la más vieja."""
+        primero, segundo = self._dos_parcialidades()
+        for picking in (primero, segundo):
+            self.assertEqual(self._cancelar(self.URL_PICKINGS, picking.pk).status_code, 200)
+        self.assertEqual(self._existencias(), {
+            self.terminado.pk: Decimal("2"), self.bordados.pk: Decimal("18"), self.apartados.pk: Decimal("0"),
+        })
+
+        resp = self._revertir(primero.transferencia)
+        self.assertEqual(resp.status_code, 201, resp.content)
+        # La reversa del primero (sacó del destino lo que trajo) tampoco bloquea al segundo.
+        resp = self._revertir(segundo.transferencia)
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(self._existencias(), {
+            self.terminado.pk: Decimal("10"), self.bordados.pk: Decimal("10"), self.apartados.pk: Decimal("0"),
+        })
+
+    def test_hotfix_1e_picking_vivo_del_mismo_pedido_sigue_bloqueando(self):
+        """Sólo lo cancelado cuenta como propio: con el segundo picking vivo, su TR sigue
+        bloqueando la reversa del primero y nada se mueve."""
+        primero, segundo = self._dos_parcialidades()
+        self.assertEqual(self._cancelar(self.URL_PICKINGS, primero.pk).status_code, 200)
+        antes = self._existencias()
+
+        resp = self._revertir(primero.transferencia)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn(f"la TR {segundo.transferencia.folio}", resp.json()["transferencia"])
+        self.assertEqual(self._existencias(), antes)
+
+    def test_hotfix_1e_movimiento_externo_sigue_bloqueando(self):
+        """La protección contra lo ajeno se conserva: una TR manual posterior al mismo
+        destino bloquea aunque el resto del flujo del pedido esté cancelado."""
+        primero, segundo = self._dos_parcialidades()
+        for picking in (primero, segundo):
+            self.assertEqual(self._cancelar(self.URL_PICKINGS, picking.pk).status_code, 200)
+        manual = self._tr_manual(self.terminado, self.bordados)
+        antes = self._existencias()
+
+        resp = self._revertir(primero.transferencia)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn(f"la TR {manual.folio}", resp.json()["transferencia"])
+        self.assertEqual(self._existencias(), antes)
+
+    def test_hotfix_1e_despacho_cancelado_de_otra_parcialidad_no_bloquea(self):
+        """La salida y el reintegro del despacho cancelado de OTRO picking del mismo pedido
+        se compensan en el destino (#1362 sólo excluía los del propio picking)."""
+        from inventarios.models import TipoMovimiento
+        from wms.models import Despacho
+
+        primero, segundo = self._dos_parcialidades()
+        # El segundo llega primero a apartados: su traslado es anterior al del primero.
+        self._trasladar(segundo, self.apartados)
+        self._trasladar(primero, self.apartados)
+        primero.refresh_from_db()
+        packing = self._packing_orm("PACK-949-HF", segundo)
+        despacho = self._despacho_orm(packing)
+        self._movimiento_en_apartados(TipoMovimiento.SALIDA, "4", despacho)
+        self._movimiento_en_apartados(TipoMovimiento.ENTRADA, "4", despacho)
+        Despacho.objects.filter(pk=despacho.pk).update(estado=Despacho.Estado.CANCELADO)
+        self.assertEqual(self._cancelar(self.URL_PACKINGS, packing.pk).status_code, 200)
+        for picking in (primero, segundo):
+            self.assertEqual(self._cancelar(self.URL_PICKINGS, picking.pk).status_code, 200)
+
+        resp = self._revertir(primero.transferencia)  # su traslado, la última TR del primero
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(self._existencias(), {
+            self.terminado.pk: Decimal("2"), self.bordados.pk: Decimal("14"), self.apartados.pk: Decimal("4"),
+        })
+
+    def test_hotfix_1e_reversa_trazada_y_repetida_no_devuelve_dos_veces(self):
+        """La original conserva su folio y queda CANCELADA con motivo, quién y cuándo; la
+        reversa lleva folio propio ligado a ella (``reversa_de``) y el evento de auditoría
+        trae los movimientos de las dos. Repetir la reversa responde 400 y no devuelve
+        otra vez."""
+        from auditoria.models import AuditoriaEvento
+        from inventarios.models import MovimientoInventario
+        from wms.models import Transferencia
+
+        tr = self._tr_manual(self.terminado, self.bordados, "3")
+        resp = self._revertir(tr)
+        self.assertEqual(resp.status_code, 201, resp.content)
+        reversa = Transferencia.objects.get(pk=resp.json()["reversa"]["id"])
+        folio = tr.folio
+        tr.refresh_from_db()
+        self.assertEqual((tr.folio, tr.status, reversa.reversa_de_id), (folio, "CANCELADA", tr.pk))
+        self.assertNotEqual(reversa.folio, tr.folio)
+        self.assertEqual((tr.motivo_cancelacion, tr.cancelado_por_id), ("Prueba EC-949", self.admin.pk))
+        self.assertIsNotNone(tr.fecha_cancelacion)
+        evento = AuditoriaEvento.objects.get(tabla="transferencias", id_registro=str(tr.pk), accion="CANCELAR")
+        self.assertEqual(evento.usuario_id, self.admin.pk)
+        self.assertEqual(
+            (evento.despues_json["reversa_folio"], evento.despues_json["motivo"]), (reversa.folio, "Prueba EC-949")
+        )
+        self.assertEqual(evento.despues_json["movimientos"], {
+            "original": list(MovimientoInventario.objects.filter(transferencia=tr).values_list("pk", flat=True)),
+            "reversa": list(MovimientoInventario.objects.filter(transferencia=reversa).values_list("pk", flat=True)),
+        })
+        self.assertTrue(all(evento.despues_json["movimientos"].values()))
+        despues = self._existencias()
+
+        repetida = self._revertir(tr)
+        self.assertEqual(repetida.status_code, 400, repetida.content)
+        self.assertEqual(self._existencias(), despues)
+        self.assertEqual(Transferencia.objects.filter(reversa_de=tr).count(), 1)
 
 
 class CancelacionesWMS1358Tests(TestCase):
@@ -9089,6 +9213,12 @@ class OnboardingPickingPorServicioTests(TestCase):
         self.assertFalse(Picking.objects.filter(pedido=self.pedido).exists())
 
     def test_alta_acepta_talla_con_el_servicio_o_destino_sin_filtro(self):
+        from ventas.models import Pedido
+
+        # Hotfix go-live (2C): el alta topa con lo programado por destino; se programan los cuatro.
+        Pedido.objects.filter(pk=self.pedido.pk).update(programacion_conf={"programaciones": [
+            {"destino": destino, "cantidad": 1} for destino in ("BORDADO", "REFLEJANTE", "EMBARQUE", "APARTADO")
+        ]})
         for talla, destino in (
             (self.bordado, "BORDADO"),
             (self.bordado_reflejante, "REFLEJANTE"),
@@ -9603,3 +9733,553 @@ class TransferenciaUbicacionesTests(TestCase):
         )
         dos = consultas((1, {}), (1, {}))
         self.assertEqual(consultas((1, {}), (1, {"ubicacion_destino": self.d2.pk})), dos + 2)
+
+
+class HotfixGoLivePickingTests(_OnboardingsEC987Fixture):
+    """Hotfix go-live: alta de picking con ``Idempotency-Key`` (1A), sólo piezas enteras
+    (1D) y sin surtir más de lo programado por destino (2C)."""
+
+    def _por_surtir(self, folio, *programaciones, piezas=10):
+        """Pedido con ``piezas`` pendientes de una talla y las ``(destino, cantidad)`` dadas."""
+        from ventas.models import PedidoDetalle, PedidoDetalleTalla
+
+        pedido = self._pedido_copia(folio, programacion_conf={"programaciones": [
+            {"destino": destino, "cantidad": cantidad} for destino, cantidad in programaciones
+        ]})
+        talla = PedidoDetalleTalla.objects.create(
+            pedido_detalle=PedidoDetalle.objects.create(pedido=pedido, producto=self.linea_m.producto),
+            talla=self.talla_m.talla, cantidad=piezas,
+        )
+        return pedido, talla
+
+    def _body(self, pedido, talla, cantidad, destino=None):
+        body = {
+            "pedido": pedido.pk, "almacen": self.origen.pk, "almacen_destino": self.destino.pk,
+            "operador": self.usuario.pk,
+            "picking_detalle": [{"pedido_detalle_talla": talla.pk, "cantidad_asignada": str(cantidad)}],
+        }
+        if destino:
+            body["programacion_destino"] = destino
+        return body
+
+    def _post(self, body, clave=None, url=None, user=None):
+        headers = {"Idempotency-Key": str(clave)} if clave else {}
+        return _api_de(user or self.usuario).post(url or self.PICKINGS, body, format="json", headers=headers)
+
+    @staticmethod
+    def _escrito():
+        """``(pickings, TR, movimientos de inventario)``."""
+        from inventarios.models import MovimientoInventario
+        from wms.models import Picking, Transferencia
+
+        return Picking.objects.count(), Transferencia.objects.count(), MovimientoInventario.objects.count()
+
+    def _en_origen(self):
+        from inventarios.models import Existencia
+
+        return Existencia.objects.get(producto=self.linea_m.producto, almacen=self.origen).cantidad
+
+    # --- 1A: reintento tras un timeout ---------------------------------------------
+
+    def test_reintento_con_la_misma_clave_no_crea_otro_picking_ni_mueve_otra_vez(self):
+        import uuid
+
+        for n, url in enumerate((self.PICKINGS, f"{self.PICKINGS}onboarding/")):
+            with self.subTest(url=url):
+                pedido, talla = self._por_surtir(f"P-HF-1A-{n}", ("APARTADO", 10))
+                body, clave = self._body(pedido, talla, 3), uuid.uuid4()
+                antes, en_origen = self._escrito(), self._en_origen()
+
+                primero = self._post(body, clave, url)
+                repetido = self._post(body, clave, url)
+
+                self.assertEqual((primero.status_code, repetido.status_code), (201, 201), repetido.content)
+                self.assertEqual(
+                    (repetido.json()["id"], repetido.json()["folio"], repetido.json()["transferencia"]),
+                    (primero.json()["id"], primero.json()["folio"], primero.json()["transferencia"]),
+                )
+                # Un picking, una TR y un movimiento; el inventario salió una sola vez.
+                self.assertEqual(self._escrito(), tuple(x + 1 for x in antes))
+                self.assertEqual(self._en_origen(), en_origen - 3)
+
+    def test_misma_clave_con_otro_body_es_400_y_no_escribe(self):
+        import uuid
+
+        pedido, talla = self._por_surtir("P-HF-1A-B", ("APARTADO", 10))
+        clave = uuid.uuid4()
+        self.assertEqual(self._post(self._body(pedido, talla, 3), clave).status_code, 201)
+        antes = self._escrito()
+
+        resp = self._post(self._body(pedido, talla, 2), clave)
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("idempotency_key", resp.json())
+        self.assertEqual(self._escrito(), antes)
+
+    def test_la_clave_no_salta_el_permiso(self):
+        import uuid
+
+        from finanzas.models import ClaveIdempotencia
+
+        pedido, talla = self._por_surtir("P-HF-PERM", ("APARTADO", 10))
+        sin_codigo = _usuario_wms(self.empresa, self.sucursal, "hf-sin-codigo")
+        antes = self._escrito()
+        for url in (self.PICKINGS, f"{self.PICKINGS}onboarding/"):
+            with self.subTest(url=url):
+                resp = self._post(self._body(pedido, talla, 1), uuid.uuid4(), url, sin_codigo)
+                self.assertEqual(resp.status_code, 403, resp.content)
+        self.assertEqual(self._escrito(), antes)
+        self.assertFalse(ClaveIdempotencia.objects.filter(usuario=sin_codigo).exists())
+
+    # --- 2C: tope de lo programado -------------------------------------------------
+
+    def test_sin_clave_las_parcialidades_legitimas_llegan_hasta_lo_programado(self):
+        pedido, talla = self._por_surtir("P-HF-2C", ("APARTADO", 6))
+        r1 = self._post(self._body(pedido, talla, 3, "APARTADO"))
+        r2 = self._post(self._body(pedido, talla, 3, "APARTADO"))
+        self.assertEqual((r1.status_code, r2.status_code), (201, 201), r2.content)
+        self.assertNotEqual(r1.json()["folio"], r2.json()["folio"])
+        antes = self._escrito()
+
+        resp = self._post(self._body(pedido, talla, 1, "APARTADO"))
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(self._mensaje(resp, "picking_detalle"), (
+            "No se puede surtir más de lo programado: APARTADO tiene 6 piezas programadas, "
+            "ya se surtieron 6 y este picking trae 1 (quedan 0)."
+        ))
+        self.assertEqual(self._escrito(), antes)
+
+    def test_tope_por_destino_y_total_del_pedido(self):
+        pedido, talla = self._por_surtir("P-HF-2C-D", ("APARTADO", 4), ("EMBARQUE", 2))
+        self.assertEqual(self._post(self._body(pedido, talla, 3, "APARTADO")).status_code, 201)
+        resp = self._post(self._body(pedido, talla, 2, "APARTADO"))
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(self._mensaje(resp, "picking_detalle"), (
+            "No se puede surtir más de lo programado: APARTADO tiene 4 piezas programadas, "
+            "ya se surtieron 3 y este picking trae 2 (quedan 1)."
+        ))
+        self.assertEqual(self._post(self._body(pedido, talla, 1, "APARTADO")).status_code, 201)
+        self.assertEqual(self._post(self._body(pedido, talla, 2, "EMBARQUE")).status_code, 201)
+        # Sin destino también topa, con el total programado del pedido.
+        resp = self._post(self._body(pedido, talla, 1))
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn(
+            "el pedido tiene 6 piezas programadas, ya se surtieron 6", self._mensaje(resp, "picking_detalle")
+        )
+
+    def test_destino_sin_programar_tiene_tope_cero(self):
+        pedido, talla = self._por_surtir("P-HF-2C-0", ("APARTADO", 4))
+        resp = self._post(self._body(pedido, talla, 1, "EMBARQUE"))
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("EMBARQUE tiene 0 piezas programadas", self._mensaje(resp, "picking_detalle"))
+
+    def test_picking_cancelado_libera_lo_programado(self):
+        pedido, talla = self._por_surtir("P-HF-2C-C", ("APARTADO", 3))
+        primero = self._post(self._body(pedido, talla, 3, "APARTADO"))
+        self.assertEqual(primero.status_code, 201, primero.content)
+        self.assertEqual(self._post(self._body(pedido, talla, 1, "APARTADO")).status_code, 400)
+
+        cancelar = _api_de(self.usuario).post(
+            f"{self.PICKINGS}{primero.json()['id']}/cancelar/", {"motivo": "Duplicado"}, format="json"
+        )
+        self.assertEqual(cancelar.status_code, 200, cancelar.content)
+        self.assertEqual(self._post(self._body(pedido, talla, 3, "APARTADO")).status_code, 201)
+
+    # --- 1D: piezas enteras --------------------------------------------------------
+
+    def test_fracciones_no_se_aceptan(self):
+        pedido, talla = self._por_surtir("P-HF-1D", ("APARTADO", 10))
+        antes = self._escrito()
+        for cantidad in ("1.5", "0.25"):
+            with self.subTest(cantidad=cantidad):
+                resp = self._post(self._body(pedido, talla, cantidad))
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIn("Solo se aceptan piezas enteras.", json.dumps(resp.json(), ensure_ascii=False))
+        self.assertEqual(self._escrito(), antes)
+        # Un entero con decimales en cero sigue siendo entero.
+        self.assertEqual(self._post(self._body(pedido, talla, "2.0000")).status_code, 201)
+
+    def test_el_servicio_tambien_rechaza_fracciones(self):
+        """Sin pasar por el serializer, como otros llamadores del servicio."""
+        from wms.services.picking_service import PickingService
+
+        pedido, talla = self._por_surtir("P-HF-1D-S", ("APARTADO", 10))
+        antes = self._escrito()
+        with self.assertRaises(ValidationError) as ctx:
+            PickingService.handle_store({
+                "pedido": pedido, "almacen": self.origen, "almacen_destino": self.destino, "operador": self.usuario,
+                "picking_detalle": [{"pedido_detalle_talla": talla.pk, "cantidad_asignada": Decimal("1.5")}],
+            }, self.usuario)
+        self.assertIn("Solo se aceptan piezas enteras.", str(ctx.exception.detail))
+        self.assertEqual(self._escrito(), antes)
+
+
+class HotfixGoLiveEmpaqueTests(_SurtidoPorEmpacarTestCase):
+    """Hotfix go-live: packing con ``Idempotency-Key`` y sólo piezas enteras (1A/1D),
+    despacho sin ``packing_detalle`` repetidos (2A) y ``Existencia.stock`` al día tras
+    la salida (1C)."""
+
+    PACKINGS = "/api/v1/wms/packings/"
+
+    @staticmethod
+    def _escrito():
+        from inventarios.models import Existencia, MovimientoInventario
+        from wms.models import Despacho, Packing
+
+        return (
+            [Packing.objects.count(), Despacho.objects.count(), MovimientoInventario.objects.count()],
+            sorted(Existencia.objects.values_list("pk", "cantidad", "stock")),
+        )
+
+    def test_packing_rechaza_fracciones_por_renglon_y_por_caja(self):
+        antes = self._escrito()
+        resp = self._empacar((self.linea_m, "1.5"))
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("Solo se aceptan piezas enteras.", json.dumps(resp.json(), ensure_ascii=False))
+        resp = self.api.post(self.PACKINGS, {
+            "picking": self.picking.pk,
+            "cajas": [{"numero": 1, "peso": "1.000",
+                       "contenido": [{"picking_detalle": self.linea_m.pk, "cantidad": "0.5"}]}],
+        }, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("Solo se aceptan piezas enteras.", json.dumps(resp.json(), ensure_ascii=False))
+        self.assertEqual(self._escrito(), antes)
+
+    def test_packing_con_la_misma_clave_no_se_duplica(self):
+        import uuid
+
+        from wms.models import Packing
+
+        body = {"picking": self.picking.pk,
+                "packing_detalle": [{"picking_detalle": self.linea_m.pk, "cantidad_empacada": "2"}]}
+        clave = str(uuid.uuid4())
+        primero = self.api.post(self.PACKINGS, body, format="json", headers={"Idempotency-Key": clave})
+        repetido = self.api.post(self.PACKINGS, body, format="json", headers={"Idempotency-Key": clave})
+
+        self.assertEqual((primero.status_code, repetido.status_code), (201, 201), repetido.content)
+        self.assertEqual((repetido.json()["id"], repetido.json()["folio"]),
+                         (primero.json()["id"], primero.json()["folio"]))
+        self.assertEqual(Packing.objects.filter(picking=self.picking).count(), 1)
+
+    def test_despacho_rechaza_packing_detalle_repetido_sin_tocar_inventario(self):
+        packing = self._empacar_ok((self.linea_m, 4), (self.linea_g, 2))
+        repetido = packing["packing_detalle"][0]["id"]
+        antes = self._escrito()
+
+        resp = self.api.post("/api/v1/wms/despachos/", {
+            "packing": packing["id"], "despacho_detalle": [{"packing_detalle": repetido}] * 2,
+            "tipo_envio": "PAQUETERIA", "paqueteria": "ESTAFETA", "guia": "G-HF",
+        }, format="json")
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn(f"vienen repetidos: [{repetido}]", json.dumps(resp.json(), ensure_ascii=False))
+        self.assertEqual(self._escrito(), antes)
+
+    def test_el_servicio_de_despacho_tambien_rechaza_repetidos(self):
+        from wms.models import Packing
+        from wms.services.despacho_service import DespachoService
+
+        packing = self._empacar_ok((self.linea_m, 4), (self.linea_g, 2))
+        repetido = packing["packing_detalle"][0]["id"]
+        antes = self._escrito()
+        with self.assertRaises(ValidationError) as ctx:
+            DespachoService.handle_store({
+                "packing": Packing.objects.get(pk=packing["id"]),
+                "despacho_detalle": [{"packing_detalle": repetido}, {"packing_detalle": repetido}],
+                "tipo_envio": "PAQUETERIA", "paqueteria": "ESTAFETA", "guia": "G-HF",
+            }, self.usuario)
+        self.assertIn("vienen repetidos", str(ctx.exception.detail))
+        self.assertEqual(self._escrito(), antes)
+
+    def test_la_salida_del_despacho_y_su_reintegro_dejan_stock_igual_a_las_piezas(self):
+        """1C: antes la salida restaba ``cantidad`` y dejaba ``stock`` con el valor viejo; el
+        reintegro al cancelar el despacho, igual."""
+        from inventarios.models import Existencia
+
+        def espejo_al_dia():
+            filas = list(Existencia.objects.filter(almacen=self.destino).values_list("cantidad", "stock"))
+            self.assertTrue(filas)
+            for cantidad, stock in filas:
+                self.assertEqual(stock, max(int(cantidad), 0))
+            return sum((cantidad for cantidad, _ in filas), Decimal("0"))
+
+        packing = self._empacar_ok((self.linea_m, 4), (self.linea_g, 2))
+        antes = sum(Existencia.objects.filter(almacen=self.destino).values_list("cantidad", flat=True))
+        Existencia.objects.filter(almacen=self.destino).update(stock=999)  # espejo desfasado
+        resp = self._despachar(packing)
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(espejo_al_dia(), antes - 6)
+
+        Existencia.objects.filter(almacen=self.destino).update(stock=999)
+        cancelado = self.api.post(
+            f"/api/v1/wms/despachos/{resp.json()['id']}/cancelar/", {"motivo": "Prueba hotfix go-live"}, format="json",
+        )
+        self.assertEqual(cancelado.status_code, 200, cancelado.content)
+        self.assertEqual(espejo_al_dia(), antes)
+
+
+class HotfixGoLiveTransferenciaTests(TestCase):
+    """Hotfix go-live: la TR manual no acepta cantidades en cero ni negativas ni saca más
+    de lo que hay en el origen (2B), acepta ``Idempotency-Key`` (sección 3) y deja
+    ``Existencia.stock`` igual a las piezas de ``cantidad`` (1C)."""
+
+    URL = "/api/v1/wms/transferencias/"
+
+    @classmethod
+    def setUpTestData(cls):
+        from inventarios.models import Almacen, Existencia
+        from nucleo.models import SerieFolio
+
+        cls.empresa = Empresa.objects.create(codigo="hf-tr", razon_social="HF TR SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="MTZ", nombre="Matriz")
+        cls.admin = Usuario.objects.create(
+            username="hf-tr-admin", email="hf-tr-admin@example.com",
+            empresa=cls.empresa, sucursal_default=cls.sucursal, is_admin_empresa=True,
+        )
+        SerieFolio.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, tipo_documento="Transferencia", serie="A", prefijo="TR",
+        )
+        kw = dict(empresa=cls.empresa, sucursal=cls.sucursal, permite_salida=True, permite_entrada=True)
+        cls.origen = Almacen.objects.create(codigo="MP", nombre="Materia prima", **kw)
+        cls.destino = Almacen.objects.create(codigo="PT", nombre="Terminado", **kw)
+        cls.producto = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=cls.empresa, nombre="Playera", codigo="HFTR"
+        )
+        Existencia.objects.create(producto=cls.producto, almacen=cls.origen, stock=5, cantidad=Decimal("5"))
+
+    def _post(self, *cantidades, clave=None):
+        headers = {"Idempotency-Key": clave} if clave else {}
+        return _api_de(self.admin).post(self.URL, {
+            "almacen_origen": self.origen.pk, "almacen_destino": self.destino.pk,
+            "transferencia_detalle": [{"producto": self.producto.pk, "cantidad": str(c)} for c in cantidades],
+        }, format="json", headers=headers)
+
+    def _saldos(self):
+        """``{almacén: [(cantidad, stock), ...]}`` del producto."""
+        from inventarios.models import Existencia
+
+        return {
+            almacen.pk: list(Existencia.objects.filter(producto=self.producto, almacen=almacen)
+                             .order_by("pk").values_list("cantidad", "stock"))
+            for almacen in (self.origen, self.destino)
+        }
+
+    def test_rechaza_cantidades_en_cero_o_negativas(self):
+        from wms.models import Transferencia
+
+        antes = self._saldos()
+        for cantidades in (("-1",), ("0",), ("-0.5",), ("2", "-2")):
+            with self.subTest(cantidades=cantidades):
+                resp = self._post(*cantidades)
+                self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertFalse(Transferencia.objects.exists())
+        self.assertEqual(self._saldos(), antes)
+
+    def test_el_servicio_tambien_rechaza_cantidades_no_positivas(self):
+        from wms.models import Transferencia
+        from wms.services.transferencia_service import TransferenciaService
+
+        antes = self._saldos()
+        for cantidad in (Decimal("-3"), Decimal("0")):
+            with self.subTest(cantidad=cantidad), self.assertRaises(ValidationError):
+                TransferenciaService.handle_store({
+                    "almacen_origen": self.origen, "almacen_destino": self.destino,
+                    "transferencia_detalle": [{"producto": self.producto, "cantidad": cantidad}],
+                }, self.admin)
+        self.assertFalse(Transferencia.objects.exists())
+        self.assertEqual(self._saldos(), antes)
+
+    def test_no_saca_mas_de_lo_que_hay_en_el_origen(self):
+        from wms.models import Transferencia
+
+        antes = self._saldos()
+        resp = self._post("6")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertFalse(Transferencia.objects.exists())
+        self.assertEqual(self._saldos(), antes)
+
+    def test_misma_clave_no_duplica_el_traspaso(self):
+        import uuid
+
+        from wms.models import Transferencia
+
+        clave = str(uuid.uuid4())
+        primero, repetido = self._post("2", clave=clave), self._post("2", clave=clave)
+
+        self.assertEqual((primero.status_code, repetido.status_code), (201, 201), repetido.content)
+        self.assertEqual(repetido.json()["id"], primero.json()["id"])
+        self.assertEqual(Transferencia.objects.count(), 1)
+        self.assertEqual(self._saldos(), {self.origen.pk: [(Decimal("3"), 3)], self.destino.pk: [(Decimal("2"), 2)]})
+
+    def test_stock_queda_igual_a_las_piezas_en_origen_y_destino(self):
+        from inventarios.models import Existencia
+
+        Existencia.objects.filter(producto=self.producto, almacen=self.origen).update(stock=0)  # espejo desfasado
+        self.assertEqual(self._post("2").status_code, 201)
+        self.assertEqual(self._saldos(), {self.origen.pk: [(Decimal("3"), 3)], self.destino.pk: [(Decimal("2"), 2)]})
+
+
+class HotfixGoLivePickingConcurrenciaTests(TransactionTestCase):
+    """Hotfix go-live con dos conexiones a Postgres (un hilo cada una), como
+    ``IdempotencyKeyConcurrenciaEC1031Tests``: el hilo ``A`` se detiene dentro de su
+    alta de picking (pedido bloqueado, sin confirmar) y entonces llega ``B``.
+
+    - Misma ``Idempotency-Key``: ``B`` espera a ``A`` y repite su respuesta.
+    - Sin clave y entre los dos más de lo programado: ``B`` espera el lock del pedido,
+      ve lo que surtió ``A`` y responde 400 (sin sobre-surtido).
+    - Sin clave y dentro de lo programado: dos pickings con folios distintos.
+
+    Todas las esperas tienen tope (``ESPERA``) y ``A`` se suelta siempre en ``finally``."""
+
+    serialized_rollback = True
+    ESPERA = 10
+    PAUSA = 0.6
+    URL = "/api/v1/wms/pickings/"
+
+    def _fixture_teardown(self):
+        super()._fixture_teardown()
+        for alias in self._databases_names(include_mirrors=False):
+            contenido = getattr(connections[alias], "_test_serialized_contents", None)
+            if contenido:
+                connections[alias].creation.deserialize_db_from_string(contenido)
+
+    def setUp(self):
+        super().setUp()
+        from catalogo.models import Talla
+        from inventarios.models import Almacen, Existencia
+        from nucleo.models import Moneda, SerieFolio
+        from terceros.models import Cliente
+        from ventas.models import Pedido, PedidoDetalle, PedidoDetalleTalla
+
+        self.empresa = Empresa.objects.create(codigo="hf-conc", razon_social="HF Concurrencia SA")
+        sucursal = Sucursal.objects.create(empresa=self.empresa, codigo="MTZ", nombre="Matriz")
+        self.usuario = Usuario.objects.create(
+            username="hf-conc@example.com", email="hf-conc@example.com", empresa=self.empresa,
+            sucursal_default=sucursal, is_admin_empresa=True,
+        )
+        for tipo, prefijo in (("Picking", "PK"), ("Transferencia", "TR")):
+            SerieFolio.objects.create(
+                empresa=self.empresa, sucursal=sucursal, tipo_documento=tipo, serie="A", prefijo=prefijo,
+            )
+        kw = dict(empresa=self.empresa, sucursal=sucursal, permite_salida=True, permite_entrada=True)
+        self.origen = Almacen.objects.create(codigo="PT", nombre="Terminado", **kw)
+        self.destino = Almacen.objects.create(codigo="APA", nombre="Apartados", **kw)
+        producto = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=self.empresa, nombre="Playera", codigo="HFCON"
+        )
+        Existencia.objects.create(producto=producto, almacen=self.origen, stock=20, cantidad=Decimal("20"))
+        self.pedido = Pedido.objects.create(
+            empresa=self.empresa, sucursal=sucursal,
+            cliente=Cliente.objects.create(empresa=self.empresa, nombre="Cliente"),
+            moneda=Moneda.objects.create(codigo_iso="MXN", nombre="Peso"), folio="P-HF-CONC", estatus=3,
+            persona_pagos="Pagos", correo_facturas="hf-conc@example.com", telefono_pagos="8100000000",
+            forma_pago="03", metodo_pago="PUE", uso_cfdi="G03",
+            programacion_conf={"programaciones": [{"destino": "APARTADO", "cantidad": 4}]},
+        )
+        self.talla = PedidoDetalleTalla.objects.create(
+            pedido_detalle=PedidoDetalle.objects.create(pedido=self.pedido, producto=producto),
+            talla=Talla.objects.create(nombre="HF-M"), cantidad=8,
+        )
+
+    def _body(self):
+        return {
+            "pedido": self.pedido.pk, "almacen": self.origen.pk, "almacen_destino": self.destino.pk,
+            "operador": self.usuario.pk, "programacion_destino": "APARTADO",
+            "picking_detalle": [{"pedido_detalle_talla": self.talla.pk, "cantidad_asignada": "3"}],
+        }
+
+    def _en_hilo(self, nombre, resultados, clave):
+        import threading
+        import time
+
+        from django.db import connection
+
+        def correr():
+            try:
+                api = APIClient()
+                api.force_authenticate(self.usuario)
+                headers = {"Idempotency-Key": clave} if clave else {}
+                resultados[nombre] = api.post(self.URL, self._body(), format="json", headers=headers)
+                resultados[f"{nombre}_fin"] = time.perf_counter()
+            finally:
+                connection.close()
+
+        hilo = threading.Thread(target=correr, name=nombre, daemon=True)
+        hilo.start()
+        return hilo
+
+    def _carrera(self, clave_a=None, clave_b=None):
+        """``A`` se detiene tras validar el tope, con el pedido bloqueado y sin confirmar."""
+        import threading
+        import time
+
+        from wms.services import picking_service
+
+        original = picking_service.validar_tope_programado
+        dentro, soltar, momentos, resultados = threading.Event(), threading.Event(), {}, {}
+
+        def envuelto(*args, **kwargs):
+            original(*args, **kwargs)
+            if threading.current_thread().name == "A":
+                dentro.set()
+                soltar.wait(self.ESPERA)
+                momentos["liberado"] = time.perf_counter()
+
+        with patch.object(picking_service, "validar_tope_programado", envuelto):
+            a = self._en_hilo("A", resultados, clave_a)
+            b = None
+            try:
+                self.assertTrue(dentro.wait(self.ESPERA), "A no llegó a su alta.")
+                b = self._en_hilo("B", resultados, clave_b)
+                time.sleep(self.PAUSA)  # B ya espera la reserva de la clave o el lock del pedido
+            finally:
+                soltar.set()
+                a.join(self.ESPERA)
+                if b is not None:
+                    b.join(self.ESPERA)
+        self.assertFalse(a.is_alive() or (b is not None and b.is_alive()), "Un hilo no terminó.")
+        return resultados, momentos
+
+    def test_misma_clave_al_mismo_tiempo_un_solo_picking(self):
+        import uuid
+
+        from wms.models import Picking, Transferencia
+
+        clave = str(uuid.uuid4())
+        resultados, momentos = self._carrera(clave, clave)
+
+        a, b = resultados["A"], resultados["B"]
+        self.assertEqual((a.status_code, b.status_code), (201, 201), (a.content, b.content))
+        self.assertEqual((b.json()["id"], b.json()["folio"]), (a.json()["id"], a.json()["folio"]))
+        self.assertGreater(resultados["B_fin"], momentos["liberado"])  # B esperó a A
+        self.assertEqual(Picking.objects.filter(pedido=self.pedido).count(), 1)
+        self.assertEqual(Transferencia.objects.filter(empresa=self.empresa).count(), 1)
+
+    def test_sin_clave_al_mismo_tiempo_no_surten_mas_de_lo_programado(self):
+        from wms.models import Picking
+
+        resultados, momentos = self._carrera()
+
+        a, b = resultados["A"], resultados["B"]
+        self.assertEqual((a.status_code, b.status_code), (201, 400), (a.content, b.content))
+        self.assertIn("ya se surtieron 3 y este picking trae 3 (quedan 1)", b.json()["picking_detalle"])
+        self.assertGreater(resultados["B_fin"], momentos["liberado"])  # B esperó el lock del pedido
+        self.assertEqual(Picking.objects.filter(pedido=self.pedido).count(), 1)
+
+    def test_dos_parcialidades_al_mismo_tiempo_con_folios_distintos(self):
+        from ventas.models import Pedido
+        from wms.models import Picking, Transferencia
+
+        Pedido.objects.filter(pk=self.pedido.pk).update(
+            programacion_conf={"programaciones": [{"destino": "APARTADO", "cantidad": 8}]}
+        )
+        resultados, _momentos = self._carrera()
+
+        a, b = resultados["A"], resultados["B"]
+        self.assertEqual((a.status_code, b.status_code), (201, 201), (a.content, b.content))
+        folios = set(Picking.objects.filter(pedido=self.pedido).values_list("folio", flat=True))
+        self.assertEqual(folios, {a.json()["folio"], b.json()["folio"]})
+        self.assertEqual(len(folios), 2)
+        trs = list(Transferencia.objects.filter(empresa=self.empresa).values_list("folio", flat=True))
+        self.assertEqual(len(set(trs)), 2)

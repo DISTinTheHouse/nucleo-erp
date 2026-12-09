@@ -1,3 +1,4 @@
+from collections import defaultdict
 from decimal import Decimal
 
 from django.db import transaction
@@ -54,6 +55,37 @@ FLAG_POR_SERVICIO = {
 
 def servicios_de_talla(talla):
     return [servicio for servicio, flag in FLAG_POR_SERVICIO.items() if getattr(talla, flag, False)]
+
+
+def _piezas(valor):
+    return format(normalizar_decimal(valor).normalize(), "f")
+
+
+def validar_tope_programado(pedido, destino, requested_items):
+    """Hotfix go-live (2C): no se surte más de lo que Mesa de Control programó.
+
+    Con ``programacion_destino``, lo surtido a ese destino (pickings y renglones no
+    cancelados, como ``surtido_por_destino``) más este picking no pasa de la suma de sus
+    parcialidades programadas; un destino sin parcialidades tiene 0. Con o sin destino,
+    todo lo surtido del pedido (también los pickings viejos sin destino) más este
+    picking no pasa del total programado. Antes el excedente no se bloqueaba y sólo el
+    front avisaba (2d757025). Se llama bajo el lock del pedido: dos altas simultáneas
+    del mismo pedido se ven una a otra. Una consulta."""
+    programado = defaultdict(Decimal)
+    for parcialidad in (pedido.programacion_conf or {}).get("programaciones") or []:
+        programado[parcialidad.get("destino")] += normalizar_decimal(parcialidad.get("cantidad"))
+    surtido = surtido_por_destino(pedido, incluir_sin_destino=True)
+    solicitado = sum((normalizar_decimal(item["cantidad"]) for item in requested_items), Decimal("0"))
+    topes = [("el pedido", sum(programado.values(), Decimal("0")), sum(map(normalizar_decimal, surtido.values()), Decimal("0")))]
+    if destino:
+        topes.insert(0, (destino, programado[destino], normalizar_decimal(surtido.get(destino))))
+    for nombre, tope, ya_surtido in topes:
+        if ya_surtido + solicitado > tope:
+            raise ValidationError({"picking_detalle": (
+                f"No se puede surtir más de lo programado: {nombre} tiene {_piezas(tope)} piezas "
+                f"programadas, ya se surtieron {_piezas(ya_surtido)} y este picking trae "
+                f"{_piezas(solicitado)} (quedan {_piezas(max(tope - ya_surtido, Decimal('0')))})."
+            )})
 
 
 class PickingService:
@@ -389,6 +421,8 @@ class PickingService:
                     "no se pueden surtir a esa programación."
                 )
             })
+        # 2b. Tope de lo programado, sobre la fila bloqueada (programación vigente).
+        validar_tope_programado(pedido_bloqueado, data.get("programacion_destino"), requested_items)
 
         # 3. Folio picking
         folio = generate_folio(pedido.empresa, pedido.sucursal, "Picking", unico_en=Picking)

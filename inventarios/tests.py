@@ -1913,6 +1913,34 @@ class ExistenciasPorAlmacenTests(TestCase):
             Existencia.objects.create(almacen=self.alm, ubicacion=self.u1, producto=tela, stock=stock, cantidad="1")
         medir()
 
+    # --- hotfix go-live (1C): ``stock`` sale de ``cantidad`` ---------------------------
+
+    def test_hotfix_stock_sale_de_cantidad_y_no_del_espejo(self):
+        """Hotfix go-live (1C): ``stock`` (y con él el máximo, los estados, los KPI y el
+        orden) son las piezas enteras de ``cantidad``, nunca negativas, no el espejo
+        ``Existencia.stock`` que las TR, despachos y reintegros de WMS no actualizaban.
+        La lectura no reescribe nada."""
+        consultas = [
+            (POR_ALMACEN_URL, {"almacen_id": self.alm.pk}),
+            (POR_ALMACEN_URL, {"almacen_id": self.alm.pk, "ordering": "-stock"}),
+            (POR_ALMACEN_URL, {"almacen_id": self.alm.pk, "estado": "low"}),
+            (POR_ALMACEN_URL, {"almacen_id": self.alm.pk, "limit": 3, "ordering": "stock"}),
+            (POR_ALMACEN_RESUMEN_URL, {"almacen_id": self.alm.pk}),
+        ]
+        antes = [self._get(params, url=url).json() for url, params in consultas]
+        # El espejo se desfasa, como lo dejaban los movimientos de WMS: la respuesta no cambia.
+        Existencia.objects.filter(almacen=self.alm).update(stock=0)
+        self.assertEqual([self._get(params, url=url).json() for url, params in consultas], antes)
+        self.assertFalse(Existencia.objects.filter(almacen=self.alm).exclude(stock=0).exists())
+
+        # Sobregiro y fracción: 0 piezas y la parte entera.
+        Existencia.objects.filter(pk=self.e["crit0"].pk).update(cantidad="-2")
+        Existencia.objects.filter(pk=self.e["low16"].pk).update(cantidad="2.75")
+        filas = {f["id"]: f for f in self._get({"almacen_id": self.alm.pk}).json()}
+        self.assertEqual((filas[self.e["crit0"].pk]["stock"], filas[self.e["low16"].pk]["stock"]), (0, 2))
+        for fila in filas.values():
+            self.assertEqual(fila["stock"], max(int(Decimal(str(fila["cantidad"]))), 0))
+
 
 # --- Reportes por periodo: existencias y movimientos (EC-814) -----------------
 
