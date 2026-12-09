@@ -45,7 +45,11 @@ module "compute" {
   ssh_public_keys      = var.ssh_public_keys
   enable_bastion       = true
   bastion_client_cidrs = var.bastion_client_cidrs
-  freeform_tags        = local.tags
+  api_hostname         = var.api_hostname
+  web_hostname         = var.web_hostname
+  # Sin base gestionada, PostgreSQL 17 vive en la VM (DEV).
+  install_local_postgres = !var.enable_database
+  freeform_tags          = local.tags
 }
 
 module "lb" {

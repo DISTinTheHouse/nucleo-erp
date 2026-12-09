@@ -52,7 +52,13 @@ resource "oci_core_instance" "app" {
 
   metadata = {
     ssh_authorized_keys = var.ssh_public_keys
-    user_data           = base64encode(templatefile("${path.module}/cloud-init.yaml.tftpl", { app_port = var.app_port }))
+    user_data = base64encode(templatefile("${path.module}/cloud-init.yaml.tftpl", {
+      app_port               = var.app_port
+      api_hostname           = var.api_hostname
+      web_hostname           = var.web_hostname
+      install_local_postgres = var.install_local_postgres
+      gunicorn_workers       = coalesce(var.gunicorn_workers, max(1, 2 * var.ocpus - 1))
+    }))
   }
 
   instance_options {
@@ -60,7 +66,9 @@ resource "oci_core_instance" "app" {
   }
 
   lifecycle {
-    # Sin image_id fijo, una imagen nueva cambiaría source_id y recrearía la VM.
+    # Sin image_id fijo, una imagen nueva cambiaría source_id y recrearía la
+    # VM. cloud-init solo corre al crearla: cambiar el bootstrap no debe
+    # recrear una VM ya desplegada (para aplicarlo, `terraform apply -replace`).
     ignore_changes = [source_details[0].source_id, metadata["user_data"]]
   }
 }

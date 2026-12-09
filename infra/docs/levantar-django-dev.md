@@ -1,5 +1,7 @@
 # Levantar Django en la VM de DEV
 
+> Para una VM nueva creada por Terraform, cloud-init ya hace los pasos de sistema (paquetes, Node, iptables, systemd, Nginx); la secuencia corta está en [desplegar-app.md](desplegar-app.md). Esta guía queda como referencia de lo que se hizo a mano en DEV.
+
 VM: Ubuntu 24.04 aarch64 (A1), código en `/srv/erp/nucleo-erp`, PostgreSQL 17
 local en la VM (DEV no usa la base gestionada; esa es solo para PROD).
 

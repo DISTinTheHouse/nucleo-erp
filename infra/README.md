@@ -10,7 +10,7 @@ infra/
 │   ├── iam/              compartments LAZZAR-ERP > DEV/PROD, ERP-Admins/ERP-Devs, política raíz, presupuesto
 │   ├── network/          VCN, IGW, NAT, Service Gateway, 3 subredes, rutas; security lists VACÍAS
 │   ├── nsg/              NSG lb / app / db encadenadas (internet→LB 80/443 → app :80 → db :5432)
-│   ├── compute/          VM Ampere A1 privada (Ubuntu 24.04, Nginx, cloud-init) + OCI Bastion
+│   ├── compute/          VM A1 privada (Ubuntu 24.04) con bootstrap completo en cloud-init + OCI Bastion
 │   ├── lb/               LB flexible público; 443 con certificado, 80 → redirect (o solo 80 sin cert)
 │   ├── database/         OCI Database with PostgreSQL 17 gestionada + configuración (pg_stat_statements)
 │   ├── storage/          bucket privado versionado + usuario de servicio para la API S3
@@ -21,7 +21,9 @@ infra/
 │   └── prod/             10.1.0.0/16, misma topología, más capacidad y retención
 └── docs/
     ├── importar-dev.md            adoptar lo creado a mano + Resource Manager
-    ├── levantar-django-dev.md     venv, .env, migrate, gunicorn + systemd en la VM
+    ├── desplegar-app.md           después del apply: llaves, .env, build y arranque (DEV y PROD)
+    ├── levantar-django-dev.md     detalle de Django en DEV (plantilla .env completa)
+    ├── levantar-next-dev.md       detalle de Next y Nginx por host
     └── almacenamiento-archivos.md dónde viven hoy los archivos y cómo pasar a Object Storage
 ```
 
@@ -36,7 +38,8 @@ Internet ──443/80──▶ [nsg-lb] LB flexible (subred pública 10.x.1.0/24
                           │ :80
                           ▼
                      [nsg-app] VM A1 (subred app 10.x.2.0/24, sin IP pública)
-                      Nginx → gunicorn (Django) / Next standalone / worker
+                      Nginx ─ api_hostname → gunicorn :8000 (Django)
+                            └ web_hostname → next start :3000
                           │ :5432                 │ NAT: 80/443/587 salientes
                           ▼                       │ SGW: Object Storage
                      [nsg-db] PostgreSQL gestionado (subred db 10.x.3.0/24)
@@ -47,7 +50,10 @@ SSH: OCI Bastion (endpoint privado en la subred app) → VM :22
   con SSH 22 abierto a internet). Todo el tráfico lo deciden las NSG, y cada
   salto solo acepta a la NSG anterior, no a un CIDR.
 - La base no tiene ruta a internet (solo Service Gateway).
-- La región es variable (`region`); nada asume Querétaro o Monterrey.
+- La región es variable (`region`); DEV está en `mx-monterrey-1` (un solo AD).
+- Nginx separa por host: `api_hostname` → Django, `web_hostname` → Next
+  (Django y Next comparten `/` y `/api/auth/*`, no caben en un mismo host).
+- DEV: PostgreSQL 17 dentro de la VM. PROD: OCI Database with PostgreSQL.
 
 ## Uso
 
@@ -90,8 +96,11 @@ genéralo para todas las plataformas:
   (`db_admin_password_secret_id`). `db_admin_password` en texto queda en el
   state.
 - **Bucket:** tiene `prevent_destroy`; `terraform destroy` falla a propósito.
-- **X-Forwarded-Proto:** verifica que el LB lo envíe en el listener 443 antes
-  de poner `SECURE_PROXY_SSL_HEADER` en Django.
+
+## Después del apply
+
+[docs/desplegar-app.md](docs/desplegar-app.md): llaves, `.env`, build y
+arranque. Lo que lleva secretos queda fuera de Terraform a propósito.
 
 ## Validación
 

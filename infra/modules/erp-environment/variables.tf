@@ -85,9 +85,17 @@ variable "bastion_client_cidrs" {
   default = []
 }
 
+variable "api_hostname" {
+  type = string
+}
+
+variable "web_hostname" {
+  type = string
+}
+
 # ---------- base de datos ----------
 variable "enable_database" {
-  description = "false = no crea PostgreSQL gestionado (para posponer su costo en DEV)."
+  description = "true = OCI Database with PostgreSQL (PROD). false = PostgreSQL 17 instalado en la VM (DEV)."
   type        = bool
   default     = true
 }

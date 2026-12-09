@@ -5,7 +5,7 @@ variable "tenancy_ocid" {
 }
 
 variable "home_region" {
-  description = "Región home de la tenancy (Perfil → Tenancy → Home region), p. ej. mx-queretaro-1."
+  description = "Región home de la tenancy (Perfil → Tenancy → Home region), p. ej. mx-monterrey-1."
   type        = string
 }
 

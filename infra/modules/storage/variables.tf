@@ -11,7 +11,7 @@ variable "tenancy_ocid" {
 }
 
 variable "region" {
-  description = "Región del bucket (p. ej. mx-queretaro-1); arma el endpoint S3 y el nombre del servicio objectstorage-<región>."
+  description = "Región del bucket (p. ej. mx-monterrey-1); arma el endpoint S3 y el nombre del servicio objectstorage-<región>."
   type        = string
 }
 

@@ -68,6 +68,28 @@ variable "app_port" {
   default     = 80
 }
 
+variable "api_hostname" {
+  description = "Host público del API (Django), p. ej. api-dev.<dominio>. Nginx enruta por nombre de host."
+  type        = string
+}
+
+variable "web_hostname" {
+  description = "Host público del front (Next), p. ej. dev.<dominio>."
+  type        = string
+}
+
+variable "install_local_postgres" {
+  description = "Instala PostgreSQL 17 en la VM (DEV). En PROD la base es la gestionada y solo se instala el cliente."
+  type        = bool
+  default     = false
+}
+
+variable "gunicorn_workers" {
+  description = "Workers de gunicorn. null = 2 × OCPU − 1."
+  type        = number
+  default     = null
+}
+
 variable "enable_bastion" {
   description = "Crea un OCI Bastion (gratuito) para SSH a la VM sin IP pública."
   type        = bool

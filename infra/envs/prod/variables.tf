@@ -6,7 +6,7 @@ variable "tenancy_ocid" {
 }
 
 variable "region" {
-  description = "Región del ambiente, p. ej. mx-queretaro-1 o mx-monterrey-1."
+  description = "Región del ambiente, p. ej. mx-monterrey-1."
   type        = string
 }
 
@@ -48,6 +48,16 @@ variable "db_admin_password" {
   type        = string
   default     = null
   sensitive   = true
+}
+
+variable "api_hostname" {
+  description = "Host del API (Django). DEV: api-dev.<dominio>."
+  type        = string
+}
+
+variable "web_hostname" {
+  description = "Host del front (Next). DEV: dev.<dominio>."
+  type        = string
 }
 
 variable "lb_certificate_ids" {

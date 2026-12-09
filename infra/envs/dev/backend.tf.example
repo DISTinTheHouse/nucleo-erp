@@ -8,8 +8,8 @@ terraform {
   backend "s3" {
     bucket                      = "erp-tfstate"
     key                         = "dev/terraform.tfstate"
-    region                      = "mx-queretaro-1"
-    endpoints                   = { s3 = "https://<namespace>.compat.objectstorage.mx-queretaro-1.oraclecloud.com" }
+    region                      = "mx-monterrey-1"
+    endpoints                   = { s3 = "https://<namespace>.compat.objectstorage.mx-monterrey-1.oraclecloud.com" }
     skip_region_validation      = true
     skip_credentials_validation = true
     skip_requesting_account_id  = true

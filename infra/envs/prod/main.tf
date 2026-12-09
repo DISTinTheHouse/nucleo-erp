@@ -22,6 +22,8 @@ module "erp" {
   ssh_public_keys = var.ssh_public_keys
 
   bastion_client_cidrs = var.bastion_client_cidrs
+  api_hostname         = var.api_hostname
+  web_hostname         = var.web_hostname
 
   enable_database             = true
   db_admin_password_secret_id = var.db_admin_password_secret_id

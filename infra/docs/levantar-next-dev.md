@@ -1,5 +1,7 @@
 # Levantar el frontend (Next.js) y Nginx en la VM de DEV
 
+> Para una VM nueva creada por Terraform, cloud-init ya hace los pasos de sistema (paquetes, Node, iptables, systemd, Nginx); la secuencia corta está en [desplegar-app.md](desplegar-app.md). Esta guía queda como referencia de lo que se hizo a mano en DEV.
+
 Frontend `lazzar-erp` (Next 16.4, next-auth 4.24) en la misma VM que Django.
 
 ## Por qué dos dominios y no `/api` en el mismo origen

@@ -41,7 +41,7 @@ STORAGES = {
         "OPTIONS": {
             "bucket_name": config("OCI_BUCKET"),                  # erp-dev-files
             "endpoint_url": config("OCI_S3_ENDPOINT"),            # salida s3_endpoint_url
-            "region_name": config("OCI_REGION"),                  # mx-queretaro-1
+            "region_name": config("OCI_REGION"),                  # mx-monterrey-1
             "access_key": config("OCI_S3_ACCESS_KEY"),
             "secret_key": config("OCI_S3_SECRET_KEY"),
             "addressing_style": "path",

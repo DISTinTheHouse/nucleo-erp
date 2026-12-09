@@ -24,6 +24,8 @@ module "erp" {
   ssh_public_keys = var.ssh_public_keys
 
   bastion_client_cidrs = var.bastion_client_cidrs
+  api_hostname         = var.api_hostname
+  web_hostname         = var.web_hostname
 
   # DEV usa PostgreSQL 17 instalado en la propia VM (decisión 2026-12-09);
   # la base gestionada (~USD 273/mes) es solo para PROD. La subred y la NSG
