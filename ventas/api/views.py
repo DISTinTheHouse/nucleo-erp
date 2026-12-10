@@ -4595,6 +4595,10 @@ class PedidoViewSet(viewsets.ModelViewSet):
                     visible_en_factura=s.visible_en_factura,
                 )
             subtotales.recalcular_cotizacion(cotizacion)  # #1121
+            # EC-1084: el encabezado de la cotización nueva sale de sus renglones, no del
+            # pedido. Un ``descuento_global`` del pedido mayor al subtotal bruto es un 400
+            # y no se crea nada: el borrador no se podría guardar, como con #1737.
+            subtotales.recalcular_totales_cotizacion(cotizacion)
 
         cotizacion = Cotizacion.objects.filter(pk=cotizacion.pk).first()
         # Las tallas llegan sin la ``talla`` cargada: ordenarlas (EC-1080) lee el orden

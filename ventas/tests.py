@@ -9798,6 +9798,95 @@ class TotalesCotizacionDesdeRenglonesTests(TestCase):
         self.assertEqual(consultas_patch({"flete": "1.00"}), consultas_patch({"descuento_global": "20.00"}))
 
 
+class RecompraTotalesTests(TestCase):
+    """EC-1084: ``recomprar`` saca el encabezado de la cotización nueva de sus renglones
+    (``recalcular_totales_cotizacion``), no de los montos del pedido."""
+
+    N_PRODUCTOS = 2
+    N_TALLAS = 2
+
+    @classmethod
+    def setUpTestData(cls):
+        CotizacionOnboardingRendimientoTests.setUpTestData.__func__(cls)
+        cls.moneda = Moneda.objects.create(codigo_iso="MXN", nombre="Peso")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="REC", nombre="Recompra")
+
+    def setUp(self):
+        self.api = APIClient()
+        self.api.force_authenticate(self.usuario)
+
+    def _pedido(self, **montos):
+        """2 productos × 2 tallas × 3 piezas a 10.00 (120) y un servicio de 5.00 × 2; los
+        importes guardados del pedido no cuadran a propósito."""
+        pedido = Pedido.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, cliente=self.cliente, moneda=self.moneda,
+            folio=f"P-REC-{Pedido.objects.count()}", estatus=3,
+            persona_pagos="Pagos", correo_facturas="pagos@perf.test", telefono_pagos="8100000000",
+            forma_pago="03", metodo_pago="PUE", uso_cfdi="G03",
+            **{"subtotal": "999.00", "gran_total": "1.00", **montos},
+        )
+        for producto in self.productos:
+            detalle = PedidoDetalle.objects.create(
+                pedido=pedido, producto=producto, color=self.color, direccion_envio_cliente=self.direccion,
+                precio_unitario="10.00", subtotal_linea="0.00",
+            )
+            for talla in self.tallas:
+                PedidoDetalleTalla.objects.create(pedido_detalle=detalle, talla=talla, cantidad=3)
+        PedidoServicioExtra.objects.create(pedido=pedido, nombre="Bordado", monto="5.00", cantidad=2)
+        return pedido
+
+    def _recomprar(self, pedido):
+        return self.api.post(f"{PEDIDOS_URL}{pedido.pk}/recomprar/")
+
+    def test_totales_de_la_cotizacion_nueva_salen_de_sus_renglones(self):
+        casos = (
+            # 120 + servicio 10 + flete 7 = 137 × 1.16.
+            ({"flete": "7.00"}, "158.92", "21.92"),
+            # 120 − 20 + 10 + 7 = 117 × 1.16.
+            ({"flete": "7.00", "descuento_global": "20.00"}, "135.72", "18.72"),
+        )
+        for montos, gran_total, importe_iva in casos:
+            with self.subTest(**montos):
+                resp = self._recomprar(self._pedido(**montos))
+                self.assertEqual(resp.status_code, 201, resp.content)
+                cotizacion = resp.json()["cotizacion"]
+                self.assertEqual(
+                    (cotizacion["subtotal"], cotizacion["gran_total"], cotizacion["importe_iva"]),
+                    ("120.00", gran_total, importe_iva),
+                )
+                guardada = Cotizacion.objects.get(pk=cotizacion["id"])
+                self.assertEqual(
+                    (str(guardada.subtotal), str(guardada.gran_total), str(guardada.descuento_global)),
+                    ("120.00", gran_total, montos.get("descuento_global", "0.00")),
+                )
+
+    def test_descuento_mayor_al_subtotal_no_crea_nada(self):
+        pedido = self._pedido(descuento_global="120.01")
+        cotizaciones, detalles = Cotizacion.objects.count(), CotizacionDetalle.objects.count()
+        resp = self._recomprar(pedido)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(
+            [str(m) for m in resp.data["descuento_global"]], ["El descuento global no puede ser mayor al subtotal"],
+        )
+        self.assertEqual((Cotizacion.objects.count(), CotizacionDetalle.objects.count()), (cotizaciones, detalles))
+        self.assertFalse(CotizacionServicioExtra.objects.filter(cotizacion__recompra=True).exists())
+
+    def test_el_recalculo_solo_agrega_su_lectura_y_su_update(self):
+        def consultas(sin_recalculo):
+            pedido = self._pedido(descuento_global="20.00")
+            with CaptureQueriesContext(connection) as ctx:
+                if sin_recalculo:
+                    with patch("ventas.services.subtotales.recalcular_totales_cotizacion", lambda c: False):
+                        resp = self._recomprar(pedido)
+                else:
+                    resp = self._recomprar(pedido)
+            self.assertEqual(resp.status_code, 201, resp.content)
+            return len(ctx)
+
+        consultas(sin_recalculo=True)  # calienta la caché del orden de tallas (EC-1080)
+        self.assertEqual(consultas(sin_recalculo=False) - consultas(sin_recalculo=True), 2)
+
+
 class MontosEnviarRevisionAutorizarTests(TestCase):
     """EC-571: enviar-revision y autorizar revisan los montos guardados antes de
     cambiar de estatus."""
