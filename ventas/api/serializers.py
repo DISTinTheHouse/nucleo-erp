@@ -14,6 +14,7 @@ from ventas.models import (
     PedidoDetalleTalla,
     PedidoServicioExtra,
 )
+from ventas.services.subtotales import MSJ_DESCUENTO_MAYOR_AL_SUBTOTAL
 from ventas.services.sku_produccion_service import (
     cargar_variantes_produccion,
     skus_produccion_por_talla,
@@ -143,14 +144,22 @@ class _ImportesIvaMixin:
 
 # --- Anticipo, flete y seguros de cotización/pedido (EC-571, CO-03/CO-07) -------
 #
-# ``gran_total`` lo calcula el frontend; aquí sólo se exige coherencia. Una sola
-# definición de las reglas (``errores_montos``) sobre los valores efectivos: la usan
-# los serializers (payload sobre lo guardado, solo los campos que vienen) y
+# Aquí sólo se exige coherencia de los montos. Una sola definición de las reglas
+# (``errores_montos``) sobre los valores efectivos: la usan los serializers (payload
+# sobre lo guardado, solo los campos que vienen) y
 # ``enviar_revision``/``autorizar``/``aceptar_cambios`` (todo lo guardado).
+#
+# ``descuento_global`` (EC-1084) sólo entra en las reglas de la cotización
+# (``CAMPOS_MONTO_COTIZACION``): no negativo y no mayor al ``subtotal``. El tope se
+# revisa sólo si ``valores`` trae ``subtotal``: los serializers no lo pasan porque el
+# del cliente no cuenta (el bruto real lo calcula y lo revisa
+# ``recalcular_totales_cotizacion`` al guardar); lo guardado sí, porque es el del
+# servidor.
 MSJ_MONTO_NEGATIVO = "Debe ser mayor o igual a 0"
 MSJ_ANTICIPO_MAYOR_AL_TOTAL = "El anticipo no puede ser mayor al total"
 CAMPOS_MONTO_NO_NEGATIVO = ("anticipo", "flete", "seguros")
 CAMPOS_MONTO = (*CAMPOS_MONTO_NO_NEGATIVO, "gran_total")
+CAMPOS_MONTO_COTIZACION = (*CAMPOS_MONTO, "descuento_global")
 
 
 def errores_montos(valores, campos=CAMPOS_MONTO):
@@ -167,12 +176,20 @@ def errores_montos(valores, campos=CAMPOS_MONTO):
     revisa_total = "anticipo" in campos or "gran_total" in campos
     if revisa_total and "anticipo" not in errores and (valores.get("anticipo") or 0) > (valores.get("gran_total") or 0):
         errores["anticipo"] = [MSJ_ANTICIPO_MAYOR_AL_TOTAL]
+    if "descuento_global" in campos:
+        descuento = valores.get("descuento_global") or 0
+        if descuento < 0:
+            errores["descuento_global"] = [MSJ_MONTO_NEGATIVO]
+        elif "subtotal" in valores and descuento > (valores["subtotal"] or 0):
+            errores["descuento_global"] = [MSJ_DESCUENTO_MAYOR_AL_SUBTOTAL]
     return errores
 
 
-def errores_montos_guardados(documento):
-    """``errores_montos`` sobre todo lo guardado de ``documento``."""
-    return errores_montos({campo: getattr(documento, campo) for campo in CAMPOS_MONTO})
+def errores_montos_guardados(cotizacion):
+    """``errores_montos`` sobre todo lo guardado de la cotización, ``subtotal`` incluido
+    (el bruto que calculó el servidor) para el tope de ``descuento_global``."""
+    campos = (*CAMPOS_MONTO_COTIZACION, "subtotal")
+    return errores_montos({campo: getattr(cotizacion, campo) for campo in campos}, CAMPOS_MONTO_COTIZACION)
 
 
 def _documento_actual(serializer):
@@ -183,8 +200,8 @@ def _documento_actual(serializer):
     return serializer.context.get("documento_actual")
 
 
-def _exigir_montos(serializer, attrs):
-    campos = {campo for campo in CAMPOS_MONTO if campo in attrs}
+def _exigir_montos(serializer, attrs, campos_monto=CAMPOS_MONTO):
+    campos = {campo for campo in campos_monto if campo in attrs}
     if not campos:
         return
     documento = _documento_actual(serializer)
@@ -197,7 +214,7 @@ def _exigir_montos(serializer, attrs):
             return getattr(documento, campo)
         return modelo._meta.get_field(campo).get_default()
 
-    errores = errores_montos({campo: valor(campo) for campo in CAMPOS_MONTO}, campos)
+    errores = errores_montos({campo: valor(campo) for campo in campos_monto}, campos)
     if errores:
         raise serializers.ValidationError(errores)
 
@@ -327,7 +344,7 @@ class CotizacionSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         _exigir_codigos_postales(self, attrs, CAMPOS_CP_COTIZACION)
-        _exigir_montos(self, attrs)
+        _exigir_montos(self, attrs, CAMPOS_MONTO_COTIZACION)
         return attrs
 
     class Meta:
