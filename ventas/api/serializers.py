@@ -95,11 +95,18 @@ def _exigir_codigos_postales(serializer, attrs, campos):
 def importes_iva(documento):
     """``(importe_sin_iva, importe_iva)`` de una cotización o pedido (EC-571, CO-08).
 
-    ``gran_total`` ya trae el IVA (lo calcula el frontend sobre subtotal + cargos),
-    así que se desglosa: ``importe_sin_iva = gran_total / (1 + iva/100)`` redondeado
-    a centavos e ``importe_iva = gran_total - importe_sin_iva``. Los dos salen de la
+    ``gran_total`` ya trae el IVA, así que se desglosa:
+    ``importe_sin_iva = gran_total / (1 + iva/100)`` redondeado a centavos e
+    ``importe_iva = gran_total - importe_sin_iva``. Los dos salen de la
     misma cuenta y siempre suman ``gran_total``. ``importe_sin_iva`` es ``Decimal``
     (contrato previo); ``importe_iva`` es texto con dos decimales, como ``gran_total``.
+
+    En la cotización ``gran_total`` lo calcula el servidor al guardar (salvo con
+    ``CARGOS_SIN_REGLA``, ver ``ventas.services.subtotales.recalcular_totales_cotizacion``) como
+    ``round(base × (1 + iva/100))``; el error de ese redondeo es menor a medio
+    centavo, así que ``importe_sin_iva`` recupera la base exacta (subtotal −
+    descuento_global + cargos) e ``importe_iva`` el IVA de esa base. En el pedido
+    ``gran_total`` sigue siendo el que guardó el cliente o el copiado de la cotización.
     """
     gran_total = getattr(documento, "gran_total", None)
     iva = getattr(documento, "iva", None)
