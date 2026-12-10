@@ -2804,6 +2804,18 @@ class PedidoProgramarTests(TestCase):
         client.force_authenticate(user=user)
         return client.get(pedido_programar_url((pedido or self.pedido).pk))
 
+    def _con_existencia(self, cantidad=120, **clave):
+        """Existencia en el ALM-00 de la sucursal del pedido, que programar exige. Por
+        omisión, las 120 piezas del pedido base: ``self.producto`` no tiene variantes,
+        así que su clave de stock es el producto."""
+        alm00, _ = Almacen.objects.get_or_create(
+            empresa=self.empresa, sucursal=self.sucursal, codigo="ALM-00",
+            defaults={"nombre": "PRODUCTO TERMINADO", "tipo_almacen": TipoAlmacen.PRODUCTO_TERMINADO,
+                      "permite_entrada": True, "permite_salida": True},
+        )
+        Existencia.objects.create(almacen=alm00, cantidad=cantidad, **(clave or {"producto": self.producto}))
+        return alm00
+
     def test_sin_confirmar_o_cancelado_no_se_programa(self):
         """EC-750: ``GET`` y ``PATCH`` responden 400 si el pedido no está
         confirmado o está CANCELADO, y el ``PATCH`` no guarda nada. El caso
@@ -2835,6 +2847,7 @@ class PedidoProgramarTests(TestCase):
     def test_pedido_programado_no_pierde_la_confirmacion(self):
         """EC-750: ``PATCH /pedidos/{id}/`` no vacía ``fecha_confirmacion`` de un
         pedido con programación; uno sin programar sí se desconfirma."""
+        self._con_existencia()
         client = APIClient()
         client.force_authenticate(user=self.admin_mesa)
 
@@ -3027,7 +3040,8 @@ class PedidoProgramarTests(TestCase):
         client = APIClient()
         client.force_authenticate(user=self.mesa_no_admin)
         url = pedido_programar_url(self.pedido.pk)
-        with self.assertNumQueries(5):
+        # Permiso, pedido, tallas, lo surtido (agrupado), existencias y reservas.
+        with self.assertNumQueries(6):
             client.get(url)
         # Más renglones de cada tipo no agregan queries.
         det = PedidoDetalle.objects.create(pedido=self.pedido, producto=self.producto)
@@ -3035,7 +3049,7 @@ class PedidoProgramarTests(TestCase):
         PedidoDetalleTalla.objects.create(pedido_detalle=det, talla=self.talla_l, cantidad=2)
         det_sin = PedidoDetalle.objects.create(pedido=self.pedido, producto=sin_variantes)
         PedidoDetalleTalla.objects.create(pedido_detalle=det_sin, talla=self.talla_l, cantidad=2)
-        with self.assertNumQueries(5):
+        with self.assertNumQueries(6):
             client.get(url)
 
     def _pedido_reparto(self, *partidas):
@@ -3124,6 +3138,7 @@ class PedidoProgramarTests(TestCase):
         self.assertEqual(client.get(pedido_programar_url(pedido.pk)).status_code, 404)
 
     def test_patch_conserva_sello_de_parcialidades_sin_cambio(self):
+        self._con_existencia()
         previa = {"destino": "EMBARQUE", "cantidad": 10}
         self._patch(self.mesa_no_admin, {"programaciones": [previa]})
         sello = self._programacion_db()["programaciones"][0]
@@ -3144,6 +3159,7 @@ class PedidoProgramarTests(TestCase):
         return pedido.programacion_conf
 
     def test_reemplazo_total_con_sello_del_servidor(self):
+        self._con_existencia()
         Pedido.objects.filter(pk=self.pedido.pk).update(
             programacion_conf={"programaciones": [{"destino": "APARTADO", "cantidad": 5}]}
         )
@@ -3177,6 +3193,7 @@ class PedidoProgramarTests(TestCase):
             self.assertTrue(antes <= fecha <= despues)
 
     def test_usuario_nombre_usa_nombre_completo_si_existe(self):
+        self._con_existencia()
         response = self._patch(
             self.mesa_no_admin, {"programaciones": [{"destino": "REFLEJANTE", "cantidad": 10}]}
         )
@@ -3186,6 +3203,7 @@ class PedidoProgramarTests(TestCase):
         self.assertEqual(p["usuario_nombre"], "Laura Mesa")
 
     def test_respuesta_devuelve_programacion_persistida(self):
+        self._con_existencia()
         response = self._patch(
             self.admin_mesa, {"programaciones": [{"destino": "CORTE_MANGA", "cantidad": 3}]}
         )
@@ -3221,7 +3239,14 @@ class PedidoProgramarTests(TestCase):
         self.assertIn("pendientes de SKU", str(pendiente.json()["programaciones"]))
         PedidoDetalleTalla.objects.filter(pk=talla_muestra.pk).update(sku_muestra="GORRA-ESP-L")
 
-        # Con su SKU de producción, las 20 piezas de muestra cuentan: 50 + 20 = 70.
+        # Con su SKU de producción y existencia en ALM-00 (programar la exige), las 20
+        # piezas de muestra cuentan: 50 + 20 = 70.
+        sku = VarianteProductoProduccion.objects.create(
+            empresa=self.empresa, pedido_detalle=det_muestra, talla=self.talla_l,
+            nombre="Gorra edición especial sin SKU", sku="GORRA-ESP-L",
+        )
+        self._con_existencia(50)
+        self._con_existencia(20, variante_produccion=sku)
         ok = self._patch(
             self.admin_mesa, {"programaciones": [{"destino": "BORDADO", "cantidad": 70}]}, pedido=pedido
         )
@@ -3236,6 +3261,7 @@ class PedidoProgramarTests(TestCase):
         self.assertIn("70", str(excedido.json()["programaciones"]))
 
     def test_parcialidades_expone_el_mismo_arreglo_en_list_y_retrieve(self):
+        self._con_existencia()
         response = self._patch(
             self.admin_mesa,
             {
@@ -3270,6 +3296,7 @@ class PedidoProgramarTests(TestCase):
         self.assertEqual(detalle.json()["parcialidades"], [])
 
     def test_acepta_todos_los_destinos_de_la_lista_blanca(self):
+        self._con_existencia()
         destinos = ["BORDADO", "REFLEJANTE", "CORTE_MANGA", "EMBARQUE", "APARTADO"]
         response = self._patch(
             self.admin_mesa,
@@ -3319,6 +3346,7 @@ class PedidoProgramarTests(TestCase):
         self.assertEqual(self._programacion_db(), {})
 
     def test_acepta_suma_igual_al_total_de_piezas(self):
+        self._con_existencia()
         response = self._patch(
             self.admin_mesa,
             {
@@ -3355,6 +3383,7 @@ class PedidoProgramarTests(TestCase):
         self.assertEqual(self._programacion_db(), {})
 
     def test_ignora_sello_enviado_por_el_cliente(self):
+        self._con_existencia()
         response = self._patch(
             self.admin_mesa,
             {
@@ -3415,6 +3444,7 @@ class PedidoProgramarTests(TestCase):
         self.assertEqual(client.put(url, payload, format="json").status_code, 405)
 
     def test_no_aplica_bloqueos_de_edicion_estricta(self):
+        self._con_existencia()
         picking = Picking.objects.create(
             folio="PK-001",
             empresa=self.empresa,
@@ -3456,6 +3486,7 @@ class PedidoProgramarTests(TestCase):
         self.assertEqual(self._programacion_db()["programaciones"][0]["cantidad"], 50)
 
     def test_no_sincroniza_la_cotizacion(self):
+        self._con_existencia()
         response = self._patch(
             self.admin_mesa, {"programaciones": [{"destino": "BORDADO", "cantidad": 5}]}
         )
@@ -3464,6 +3495,7 @@ class PedidoProgramarTests(TestCase):
         self.assertEqual(self.cotizacion.programacion_conf, {})
 
     def test_no_toca_otros_campos_ni_renglones(self):
+        self._con_existencia()
         tallas_antes = list(
             PedidoDetalleTalla.objects.filter(pedido_detalle__pedido=self.pedido)
             .order_by("pk")
@@ -3484,6 +3516,184 @@ class PedidoProgramarTests(TestCase):
             ),
             tallas_antes,
         )
+
+    # --- Programar exige existencia en ALM-00 (regla de Mesa de Control) ---------
+
+    def _tallas(self):
+        """Tallas del pedido base en orden de captura: M 50 y L 30 (línea A), M 40 (línea B)."""
+        return list(
+            PedidoDetalleTalla.objects.filter(pedido_detalle__pedido=self.pedido).order_by("pedido_detalle_id", "id")
+        )
+
+    def _picking_surtido(self, talla, cantidad, destino):
+        """Picking vivo que ya surtió ``cantidad`` piezas de ``talla`` hacia ``destino``: con
+        su TR, esas piezas ya salieron de ALM-00."""
+        picking = Picking.objects.create(
+            folio=f"PK-{talla.pk}-{destino}", empresa=self.empresa, sucursal=self.sucursal, pedido=self.pedido,
+            operador=self.admin_mesa, almacen=self.almacen, prioridad=Picking.Prioridad.MEDIA,
+            tipo=Picking.TipoPicking.ORDER_PICKING, estado=Picking.Estado.EN_PROCESO, usuario=self.admin_mesa,
+            programacion_destino=destino,
+        )
+        PickingDetalle.objects.create(
+            picking=picking, pedido_detalle=talla.pedido_detalle, pedido_detalle_talla=talla, producto=self.producto,
+            cantidad_solicitada=cantidad, cantidad_asignada=cantidad, cantidad_surtida=cantidad,
+            estado=PickingDetalle.EstadoLinea.SURTIDA,
+        )
+
+    def test_sin_existencia_no_programa_e_informa_los_faltantes(self):
+        """Sin existencia en ALM-00, 400 con cada SKU (aquí, el producto sin variantes)
+        requerido, disponible y faltante, y no se guarda nada."""
+        resp = self._patch(self.admin_mesa, {"programaciones": [{"destino": "EMBARQUE", "cantidad": 10}]})
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        m, l, m2 = self._tallas()
+        self.assertEqual(resp.json(), {
+            "programaciones": (
+                "Sin existencia suficiente en ALM-00 para programar. EMBARQUE: programas 10 pzs por surtir y "
+                "solo hay existencia para 0. Faltan: Playera Industrial (M) 50 pzs, Playera Industrial (L) 30 pzs, "
+                "Playera Industrial (M) 40 pzs."
+            ),
+            "existencias": [
+                {"pedido_detalle_talla_id": t.pk, "pedido_detalle_id": t.pedido_detalle_id, "sku": None,
+                 "producto": "Playera Industrial", "talla": t.talla.nombre, "requerido": n, "disponible": 0,
+                 "faltante": n}
+                for t, n in ((m, 50), (l, 30), (m2, 40))
+            ],
+        })
+        self.assertEqual(self._programacion_db(), {})
+
+    def test_existencia_parcial_programa_hasta_lo_cubierto(self):
+        """60 piezas para 120: se programan 60, no 61. El stock se reparte en el orden de
+        captura, como en el GET: M 50 completa, L 10 de 30 y la otra M nada."""
+        self._con_existencia(60)
+        ok = self._patch(self.admin_mesa, {"programaciones": [{"destino": "EMBARQUE", "cantidad": 60}]})
+        self.assertEqual(ok.status_code, 200, ok.content)
+
+        resp = self._patch(self.admin_mesa, {"programaciones": [{"destino": "EMBARQUE", "cantidad": 61}]})
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(
+            [(e["talla"], e["requerido"], e["disponible"], e["faltante"]) for e in resp.json()["existencias"]],
+            [("L", 30, 10, 20), ("M", 40, 0, 40)],
+        )
+        self.assertEqual([p["cantidad"] for p in self._programacion_db()["programaciones"]], [60])
+        self.assertEqual(
+            [(r["talla"], r["stock_disponible"], r["faltante"]) for r in self._get(self.admin_mesa).json()["renglones"]],
+            [("M", 60, 0), ("L", 10, 20), ("M", 0, 40)],
+        )
+
+    def test_bajar_vaciar_o_comentar_no_exige_existencia(self):
+        """Una programación guardada sin existencia (anterior a la regla) se puede comentar,
+        bajar o quitar: solo subir pide existencia."""
+        Pedido.objects.filter(pk=self.pedido.pk).update(
+            programacion_conf={"programaciones": [{"destino": "EMBARQUE", "cantidad": 100}]}
+        )
+        for programaciones in (
+            [{"destino": "EMBARQUE", "cantidad": 100, "comentarios": "mismas piezas"}],
+            [{"destino": "EMBARQUE", "cantidad": 50}],
+            [],
+        ):
+            with self.subTest(programaciones=programaciones):
+                resp = self._patch(self.admin_mesa, {"programaciones": programaciones})
+                self.assertEqual(resp.status_code, 200, resp.content)
+
+        resp = self._patch(self.admin_mesa, {"programaciones": [{"destino": "EMBARQUE", "cantidad": 1}]})
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(self._programacion_db(), {"programaciones": []})
+
+    def test_cada_servicio_se_cubre_con_las_tallas_que_lo_llevan(self):
+        """Lo programado a un servicio se cubre con tallas que lo llevan, y dos servicios no
+        se apoyan en las mismas piezas. Con 80 piezas: M 50 (sin servicios) y L 30
+        (bordado y reflejante) quedan cubiertas; la otra M 40 (bordado y reflejante), no."""
+        m, l, m2 = self._tallas()
+        PedidoDetalleTalla.objects.filter(pk=m.pk).update(
+            lleva_bordado=False, lleva_reflejante=False, lleva_corte_manga=False
+        )
+        PedidoDetalleTalla.objects.filter(pk__in=[l.pk, m2.pk]).update(lleva_corte_manga=False)
+        self._con_existencia(80)
+        casos = (
+            ([("BORDADO", 31)], "BORDADO: programas 31 pzs por surtir y solo hay existencia para 30"),
+            ([("BORDADO", 20), ("REFLEJANTE", 20)],
+             "BORDADO + REFLEJANTE: programas 40 pzs por surtir y solo hay existencia para 30"),
+            ([("BORDADO", 15), ("REFLEJANTE", 15), ("EMBARQUE", 51)],
+             "En total: programas 81 pzs por surtir y solo hay existencia para 80"),
+        )
+        for programaciones, mensaje in casos:
+            with self.subTest(programaciones=programaciones):
+                resp = self._patch(self.admin_mesa, {
+                    "programaciones": [{"destino": d, "cantidad": c} for d, c in programaciones]})
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIn(mensaje, resp.json()["programaciones"])
+                self.assertEqual(
+                    [e["pedido_detalle_talla_id"] for e in resp.json()["existencias"]], [m2.pk]
+                )
+
+        ok = self._patch(self.admin_mesa, {"programaciones": [
+            {"destino": "BORDADO", "cantidad": 15}, {"destino": "REFLEJANTE", "cantidad": 15},
+            {"destino": "EMBARQUE", "cantidad": 50},
+        ]})
+        self.assertEqual(ok.status_code, 200, ok.content)
+
+    def test_lo_surtido_no_pide_existencia(self):
+        """Lo que almacén ya surtió salió de ALM-00 con su TR y no pide existencia otra vez.
+        M 50 ya va surtida a EMBARQUE; con 30 piezas en ALM-00 se sube a 80, no a 81."""
+        m, _, _ = self._tallas()
+        self._picking_surtido(m, 50, "EMBARQUE")
+        Pedido.objects.filter(pk=self.pedido.pk).update(
+            programacion_conf={"programaciones": [{"destino": "EMBARQUE", "cantidad": 50}]}
+        )
+        self._con_existencia(30)
+        self.assertEqual(
+            [(r["talla"], r["surtido"], r["stock_disponible"], r["faltante"])
+             for r in self._get(self.admin_mesa).json()["renglones"]],
+            [("M", 50, 30, 0), ("L", 0, 30, 0), ("M", 0, 0, 40)],
+        )
+
+        resp = self._patch(self.admin_mesa, {"programaciones": [{"destino": "EMBARQUE", "cantidad": 81}]})
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("EMBARQUE: programas 31 pzs por surtir y solo hay existencia para 30",
+                      resp.json()["programaciones"])
+        ok = self._patch(self.admin_mesa, {"programaciones": [{"destino": "EMBARQUE", "cantidad": 80}]})
+        self.assertEqual(ok.status_code, 200, ok.content)
+
+    def test_lo_surtido_sin_destino_cuenta_contra_el_total(self):
+        """Un picking viejo sin destino ya sacó piezas de ALM-00 y el WMS las cuenta contra
+        el total programado (``validar_tope_programado``): con 10 surtidas sin destino,
+        programar las 120 piezas pide existencia para 110, no para 120."""
+        m, _, m2 = self._tallas()
+        self._picking_surtido(m, 10, None)
+        alm00 = self._con_existencia(109)
+
+        resp = self._patch(self.admin_mesa, {"programaciones": [{"destino": "EMBARQUE", "cantidad": 120}]})
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("EMBARQUE: programas 110 pzs por surtir y solo hay existencia para 109",
+                      resp.json()["programaciones"])
+        self.assertEqual(
+            [(e["pedido_detalle_talla_id"], e["requerido"], e["disponible"], e["faltante"])
+             for e in resp.json()["existencias"]],
+            [(m2.pk, 40, 39, 1)],
+        )
+
+        Existencia.objects.filter(almacen=alm00, producto=self.producto).update(cantidad=110)
+        ok = self._patch(self.admin_mesa, {"programaciones": [{"destino": "EMBARQUE", "cantidad": 120}]})
+        self.assertEqual(ok.status_code, 200, ok.content)
+
+    def test_validar_existencia_no_agrega_consultas_por_talla(self):
+        self._con_existencia(240)
+
+        def consultas():
+            Pedido.objects.filter(pk=self.pedido.pk).update(programacion_conf={})
+            with CaptureQueriesContext(connection) as ctx:
+                resp = self._patch(self.mesa_no_admin, {"programaciones": [{"destino": "EMBARQUE", "cantidad": 10}]})
+            self.assertEqual(resp.status_code, 200, resp.content)
+            return len(ctx)
+
+        consultas()  # calienta lo que se resuelve una sola vez (permiso de mesa de control)
+        antes = consultas()
+        det = PedidoDetalle.objects.create(pedido=self.pedido, producto=self.producto)
+        for talla in (self.talla_m, self.talla_l):
+            PedidoDetalleTalla.objects.create(pedido_detalle=det, talla=talla, cantidad=5)
+        self.assertEqual(consultas(), antes)
 
 
 class PedidoVincularSkuMuestraTests(TestCase):
@@ -3893,6 +4103,12 @@ class PedidoDestinosAplicablesTests(TestCase):
         cls.pedido_generico = _pedido("P-GEN-001")
         det_gen = PedidoDetalle.objects.create(pedido=cls.pedido_generico, producto=cls.producto)
         PedidoDetalleTalla.objects.create(pedido_detalle=det_gen, talla=cls.talla, cantidad=10)
+
+        # Programar exige existencia en ALM-00. Programar no reserva, así que las 10
+        # piezas alcanzan para validar cualquiera de los dos pedidos.
+        alm00 = Almacen.objects.create(empresa=cls.empresa, sucursal=cls.sucursal, codigo="ALM-00",
+                                       nombre="PRODUCTO TERMINADO", tipo_almacen=TipoAlmacen.PRODUCTO_TERMINADO)
+        Existencia.objects.create(producto=cls.producto, almacen=alm00, cantidad=10)
 
     def _patch(self, pedido, payload):
         client = APIClient()
@@ -10875,7 +11091,10 @@ class CompatibilidadPrendaProcesoVentasTests(TestCase):
                 self.assertEqual(sin_proceso.estatus, estatus)
 
     def test_programar_con_la_regla_por_categoria(self):
-        # Solo se programa un pedido confirmado (EC-750).
+        # Solo se programa un pedido confirmado (EC-750) y con existencia en ALM-00.
+        alm00 = Almacen.objects.create(empresa=self.empresa, sucursal=self.sucursal, codigo="ALM-00",
+                                       nombre="PRODUCTO TERMINADO", tipo_almacen=TipoAlmacen.PRODUCTO_TERMINADO)
+        Existencia.objects.create(producto=self.p_libre, almacen=alm00, cantidad=2)
         payload = {"programaciones": [{"destino": "EMBARQUE", "cantidad": 1}]}
         _, libre = self._pedido_con_talla(self.p_libre, confirmado=True, lleva_bordado=True)
         resp = self.api.patch(f"{PEDIDOS_URL}{libre.pedido_detalle.pedido_id}/programar/", payload, format="json")
