@@ -10283,3 +10283,92 @@ class HotfixGoLivePickingConcurrenciaTests(TransactionTestCase):
         self.assertEqual(len(folios), 2)
         trs = list(Transferencia.objects.filter(empresa=self.empresa).values_list("folio", flat=True))
         self.assertEqual(len(set(trs)), 2)
+
+
+class ProgramarSinExistenciaTests(_OnboardingsEC987Fixture):
+    """Pruebas oficiales sin inventario inicial: el catálogo oficial aún no tiene existencias.
+
+    Mesa de Control programa un pedido cuyo SKU no tiene existencia en ALM-00: el
+    ``PATCH /programar/`` solo escribe ``programacion_conf``, sin existencias,
+    movimientos, reservas ni documentos de WMS. Lo físico sigue exigiendo existencia:
+    el alta de picking desde ALM-00 se rechaza y no escribe nada."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        from catalogo.models import Color, ProductoVariante, Talla
+        from inventarios.models import Almacen
+
+        cls.alm00 = Almacen.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, codigo="ALM-00", nombre="PRODUCTO TERMINADO",
+            permite_salida=True, permite_entrada=True,
+        )
+        producto = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=cls.empresa, nombre="Camisa oficial", codigo="CAOF",
+        )
+        cls.variante = ProductoVariante.objects.create(
+            producto=producto, empresa=cls.empresa, talla=Talla.objects.create(nombre="XCH"),
+            color=Color.objects.create(nombre="NEGRO OFICIAL", codigo="NEG", codigo_hex="#000000"),
+            sku="CAOF-NEG-XCH", precio_base=Decimal("1"),
+        )
+
+    def _pedido_sin_existencia(self, folio, programaciones=()):
+        """Pedido confirmado con 10 piezas de ``self.variante``, que no tiene existencia."""
+        from django.utils import timezone
+
+        from ventas.models import PedidoDetalle, PedidoDetalleTalla
+
+        pedido = self._pedido_copia(folio, fecha_confirmacion=timezone.now(), programacion_conf={
+            "programaciones": [{"destino": destino, "cantidad": cantidad} for destino, cantidad in programaciones],
+        })
+        talla = PedidoDetalleTalla.objects.create(
+            pedido_detalle=PedidoDetalle.objects.create(pedido=pedido, producto=self.variante.producto),
+            talla=self.variante.talla, variante=self.variante, cantidad=10,
+        )
+        return pedido, talla
+
+    @staticmethod
+    def _huella():
+        """Lo que programar no toca: existencias (filas y piezas), movimientos, reservas y WMS."""
+        from django.db.models import Sum
+
+        from inventarios.models import Existencia, MovimientoInventario, inventario_reservas
+        from wms.models import Packing, Picking, Transferencia
+
+        return (
+            Existencia.objects.count(), Existencia.objects.aggregate(s=Sum("cantidad"))["s"],
+            MovimientoInventario.objects.count(), inventario_reservas.objects.count(),
+            Picking.objects.count(), Transferencia.objects.count(), Packing.objects.count(),
+        )
+
+    def test_programar_sin_existencia_solo_escribe_la_programacion(self):
+        pedido, _talla = self._pedido_sin_existencia("P-PSE-1")
+        url = f"/api/v1/ventas/pedidos/{pedido.pk}/programar/"
+        antes = self._huella()
+
+        (renglon,) = self._get_ok(url)["renglones"]
+        self.assertEqual(
+            (renglon["variante_id"], renglon["stock_disponible"], renglon["faltante"]), (self.variante.pk, 0, 10)
+        )
+        resp = self.api.patch(url, {"programaciones": [{"destino": "APARTADO", "cantidad": 10}]}, format="json")
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        pedido.refresh_from_db()
+        self.assertEqual(
+            [(p["destino"], p["cantidad"]) for p in pedido.programacion_conf["programaciones"]], [("APARTADO", 10)]
+        )
+        self.assertEqual(self._huella(), antes)
+
+    def test_picking_sin_existencia_en_alm00_se_rechaza_sin_escribir(self):
+        pedido, talla = self._pedido_sin_existencia("P-PSE-2", programaciones=[("APARTADO", 10)])
+        antes = self._huella()
+
+        resp = self.api.post(self.PICKINGS, {
+            "pedido": pedido.pk, "almacen": self.alm00.pk, "almacen_destino": self.destino.pk,
+            "operador": self.usuario.pk, "programacion_destino": "APARTADO",
+            "picking_detalle": [{"pedido_detalle_talla": talla.pk, "cantidad_asignada": "1"}],
+        }, format="json")
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("excede la existencia disponible en el almacén origen", str(resp.json()))
+        self.assertEqual(self._huella(), antes)
