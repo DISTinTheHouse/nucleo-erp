@@ -130,6 +130,7 @@ from produccion.api.serializers import (
 )
 from catalogo.models import CategoriaProducto, Producto, ProductoVariante, TipoProducto, VarianteProductoProduccion
 from catalogo.codigos import siguiente_codigo_producto
+from catalogo.tallas import ordenar_tallas
 from catalogo.api.views import CODIGO_PRODUCTO_TERMINADO
 from inventarios.models import Existencia
 
@@ -388,6 +389,13 @@ def _payload_pedidos_onboarding(pedidos_qs, config_attr, cantidades_asignadas_fn
                 # lo mismo en los dos endpoints.
                 linea[config_attr] = cfg_crudo or None
             lineas.append(linea)
+        # Por línea del pedido y, dentro, tallas de chica a grande, como los ``detalles``
+        # de la orden (EC-1080). Solo la salida: ``pendientes_por_linea`` ya repartió
+        # sobre ``pares`` en su orden por ``id``.
+        lineas = ordenar_tallas(
+            sorted(lineas, key=lambda l: l["pedido_detalle_id"]),
+            talla=lambda l: l["talla_nombre"], grupo=lambda l: l["pedido_detalle_id"],
+        )
 
         pedidos_payload.append({
             "id": p.id,
@@ -425,7 +433,11 @@ def _con_detalles_prefetcheados(orden, detalle_model):
         [orden],
         Prefetch(
             "detalles",
-            queryset=detalle_model.objects.select_related("producto", "talla", "color", "pedido_detalle"),
+            # Mismo orden que el detalle (``get_queryset``): por línea; el serializer
+            # ordena las tallas dentro de cada una (EC-1080).
+            queryset=detalle_model.objects.select_related(
+                "producto", "talla", "color", "pedido_detalle"
+            ).order_by("pedido_detalle_id", "id"),
         ),
     )
     return orden
@@ -935,8 +947,10 @@ class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
                 )),
                 Prefetch(
                     "orden_produccion_detalle",
-                    # Sólo renglones activos (EC-880), como el listado.
-                    queryset=OrdenProduccionDetalle.objects.filter(activo=True).select_related(
+                    # Sólo renglones activos (EC-880), como el listado. Por ``pk``: las
+                    # líneas salen en el orden de captura y el serializer ordena las
+                    # tallas dentro de cada una (EC-1080).
+                    queryset=OrdenProduccionDetalle.objects.filter(activo=True).order_by("pk").select_related(
                         "producto_variante",
                         "producto_variante__producto",
                         "producto_variante__color",
@@ -944,8 +958,13 @@ class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
                         "bom",
                     ).prefetch_related(
                         # ``variante_produccion_sku`` por renglón: una consulta
-                        # para todos (prefetch, no join: no altera el orden).
-                        "variante_produccion",
+                        # para todos (prefetch, no join: no altera el orden). Con su
+                        # ``talla`` en la misma consulta, las muestras se ordenan en
+                        # memoria, sin leer el catálogo de tallas (EC-1080).
+                        Prefetch(
+                            "variante_produccion",
+                            queryset=VarianteProductoProduccion.objects.select_related("talla"),
+                        ),
                         Prefetch(
                             "bom__materia_prima_detalle",
                             queryset=BomDetalle.objects.select_related("componente", "unidad"),
@@ -1959,9 +1978,13 @@ class OrdenBordadoViewSet(_ListadoOrdenServicioMixin, ListadoPaginableMixin, _Es
                     # que ``detalles`` salía en distinto orden en list y en
                     # retrieve. Ponerlo en el ``Meta`` afectaría toda consulta
                     # al modelo (admin incluido); aquí sólo afecta a esta vista.
+                    # Por línea del pedido; las tallas de cada una las ordena el
+                    # serializer en memoria, de chica a grande (EC-1080), igual en
+                    # ``detalles`` y ``resumen_avance.por_detalle``. Nada reparte
+                    # cantidades por posición.
                     queryset=OrdenBordadoDetalle.objects.select_related(
                         "producto", "talla", "color", "pedido_detalle"
-                    ).order_by("id"),
+                    ).order_by("pedido_detalle_id", "id"),
                 )
             )
         # Listado más reciente primero; ``-id`` como desempate estable.
@@ -2462,7 +2485,7 @@ class OrdenReflejanteViewSet(
                     # ``OrdenBordadoViewSet``.
                     queryset=OrdenReflejanteDetalle.objects.select_related(
                         "producto", "talla", "color", "pedido_detalle"
-                    ).order_by("id"),
+                    ).order_by("pedido_detalle_id", "id"),
                 )
             )
         # Listado más reciente primero; ``-id`` como desempate estable.
@@ -2926,7 +2949,7 @@ class OrdenesCorteMangaViewSet(
                     # ``OrdenBordadoViewSet``.
                     queryset=OrdenCorteMangaDetalle.objects.select_related(
                         "producto", "talla", "color", "pedido_detalle"
-                    ).order_by("id"),
+                    ).order_by("pedido_detalle_id", "id"),
                 )
             )
         # Listado más reciente primero; ``-id`` como desempate estable.

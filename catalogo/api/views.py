@@ -11,7 +11,7 @@ from rest_framework.filters import OrderingFilter
 from rest_framework.permissions import SAFE_METHODS, BasePermission, IsAuthenticated
 from rest_framework.response import Response
 from catalogo.codigos import siguiente_codigo_producto
-from catalogo.tallas import talla_sort_key
+from catalogo.tallas import expresion_orden_talla, talla_sort_key
 from catalogo.validaciones import mensaje_variante_existente, talla_permitida_para_producto
 from catalogo.models import TipoProducto, CategoriaProducto, Color, Talla, Producto, ProductoVariante, CategoriaProductoProceso, VarianteProductoProduccion
 from catalogo.api.serializers import ANOTACIONES_PRODUCTO, ANOTACIONES_UNIDAD, REGLA_DUPLICADA, CategoriaProductoProcesoSerializer, TipoProductoSerializer, CategoriaProductoSerializer, ColorSerializer, TallaSerializer, ProductoSerializer, ProductoOnboardingSerializer, ProductoSelectorSerializer,ProductoVarianteSerializer, ProductoVarianteOnboardingSerializer, ProductoVarianteSelectorSerializer
@@ -48,22 +48,6 @@ FILTROS_CON_ORDEN_ESTABLE = [
 ]
 
 
-def _orden_tallas():
-    """``{talla_id: posición canónica}`` (``catalogo.tallas.talla_sort_key``). El catálogo es
-    global y chico: una consulta, guardada 5 min en caché."""
-    from django.core.cache import cache
-
-    from catalogo.models import Talla
-    from catalogo.tallas import talla_sort_key
-
-    orden = cache.get("catalogo:orden_tallas")
-    if orden is None:
-        tallas = sorted(Talla.objects.values_list("id", "nombre"), key=lambda t: talla_sort_key(t[1]))
-        orden = {pk: i for i, (pk, _) in enumerate(tallas)}
-        cache.set("catalogo:orden_tallas", orden, 300)
-    return orden
-
-
 class OrdenamientoTallaCanonica(OrdenamientoEstableFilter):
     """``ordering=talla__nombre`` en el orden canónico de tallas (CH, M, G… y no
     alfabético) y las variantes sin talla al final en ambas direcciones (#1164)."""
@@ -72,13 +56,7 @@ class OrdenamientoTallaCanonica(OrdenamientoEstableFilter):
         ordering = self.get_ordering(request, queryset, view)
         if not ordering or not any(c.lstrip("-") == "talla__nombre" for c in ordering):
             return super().filter_queryset(request, queryset, view)
-        from django.db.models import Case, IntegerField, Value, When
-
-        orden = _orden_tallas()
-        queryset = queryset.annotate(_talla_orden=Case(
-            *[When(talla_id=pk, then=Value(i)) for pk, i in orden.items()],
-            default=None, output_field=IntegerField(),
-        ))
+        queryset = queryset.annotate(_talla_orden=expresion_orden_talla())
         terminos = []
         for c in ordering:
             if c.lstrip("-") == "talla__nombre":

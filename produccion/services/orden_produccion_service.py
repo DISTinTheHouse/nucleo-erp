@@ -6,6 +6,7 @@ from rest_framework.exceptions import ValidationError
 
 from auditoria.models import AuditoriaEvento
 from catalogo.models import ProductoVariante
+from catalogo.tallas import ordenar_tallas
 from inventarios.services import costeo
 from inventarios.models import Existencia, MovimientoInventario, MovimientoInventarioDetalle, TipoMovimiento
 from produccion.models import (
@@ -346,10 +347,11 @@ class OrdenProduccionService:
         op = anotar_pre_orden((OrdenProduccion.objects if base is None else base).filter(pk=op_id)).select_related(
             'empresa', 'sucursal', 'pedido__cliente', 'usuario_asignado', 'cancelado_por',
         ).prefetch_related(
-            # Sólo renglones activos (EC-880), como el listado y los KPIs.
+            # Sólo renglones activos (EC-880), como el listado y los KPIs. Por ``pk``:
+            # productos y colores salen en el orden de captura (EC-1080).
             models.Prefetch(
                 'orden_produccion_detalle',
-                queryset=OrdenProduccionDetalle.objects.filter(activo=True).select_related(
+                queryset=OrdenProduccionDetalle.objects.filter(activo=True).order_by('pk').select_related(
                     'producto_variante__producto',
                     'producto_variante__talla',
                     'producto_variante__color',
@@ -467,6 +469,11 @@ class OrdenProduccionService:
                     "sku": p_info["skus"].get((t_name, c_name)),
                     "cantidad": t_qty_formatted
                 })
+            # Por color (en el orden en que aparece) y, dentro, tallas de chica a grande;
+            # "N/A" (sin talla) al final (EC-1080).
+            tallas_list = ordenar_tallas(
+                tallas_list, talla=lambda t: None if t["talla"] == "N/A" else t["talla"], grupo=lambda t: t["color"],
+            )
 
             habilitacion_list = []
             for (code, name, unit), raw_qty in p_info["habilitacion"].items():

@@ -19,6 +19,7 @@ from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from catalogo.compatibilidad import exigir_compatibilidad, matriz_onboarding
+from catalogo.tallas import ordenar_tallas
 from rest_framework.exceptions import APIException, NotFound, PermissionDenied, ValidationError
 from rest_framework.fields import ChoiceField
 from rest_framework.filters import OrderingFilter
@@ -4364,9 +4365,11 @@ class PedidoViewSet(viewsets.ModelViewSet):
             .exclude(pedido_detalle__pedido=pedido), "existencia__"
         ) if claves else {}
 
-        # El stock de una clave se reparte entre sus renglones en el orden de la
-        # respuesta: cada uno ve lo que dejaron los anteriores, para que la cobertura
-        # no cuente dos veces las mismas piezas (EC-644).
+        # El stock de una clave se reparte entre sus renglones en el orden de captura
+        # (línea y ``id``): cada uno ve lo que dejaron los anteriores, para que la
+        # cobertura no cuente dos veces las mismas piezas (EC-644). Solo después se
+        # reordenan para la respuesta (abajo): un producto sin variantes, cuyas tallas
+        # comparten la clave, conserva el reparto por captura.
         restante = {c: max(int((stock.get(c) or 0) - (reservado.get(c) or 0)), 0) for c in claves}
         renglones = []
         for t in tallas:
@@ -4404,6 +4407,10 @@ class PedidoViewSet(viewsets.ModelViewSet):
                 "stock_disponible": disponible,
                 "faltante": None if disponible is None else max(t.cantidad - disponible, 0),
             })
+        # Ya repartido el stock: dentro de cada línea, tallas de chica a grande (EC-1080).
+        # Las líneas siguen por ``id``.
+        por_talla = {r["pedido_detalle_talla_id"]: r for r in renglones}
+        renglones = [por_talla[t.pk] for t in ordenar_tallas(tallas, grupo=lambda t: t.pedido_detalle_id)]
         return {
             "pedido_id": pedido.pk,
             "folio": pedido.folio,
@@ -4585,6 +4592,8 @@ class PedidoViewSet(viewsets.ModelViewSet):
             subtotales.recalcular_cotizacion(cotizacion)  # #1121
 
         cotizacion = Cotizacion.objects.filter(pk=cotizacion.pk).first()
+        # Las tallas llegan sin la ``talla`` cargada: ordenarlas (EC-1080) lee el orden
+        # en caché, una consulta solo con la caché fría (una vez por proceso y TTL).
         detalles_qs = CotizacionDetalle.objects.filter(
             cotizacion=cotizacion
         ).prefetch_related("tallas")
@@ -4753,7 +4762,8 @@ class PedidoViewSet(viewsets.ModelViewSet):
                 "color": det.color.nombre if det.color else "N/A",
                 "tallas": [],
             }
-            for dt in det.tallas.all():
+            # De chica a grande (EC-1080), sobre el prefetch: 0 consultas.
+            for dt in ordenar_tallas(det.tallas.all()):
                 # Con variante se resuelve por variante (sin mirar el
                 # producto), y sin ella por producto entre las filas que no
                 # tienen variante.
