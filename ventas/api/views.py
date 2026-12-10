@@ -1874,7 +1874,12 @@ class CotizacionViewSet(viewsets.ModelViewSet):
             _save_servicios_extras(cotizacion, servicios_extras_data)
             # Hotfix go-live (2D): el encabezado sale de los renglones guardados. El anticipo
             # contra el total real se sigue exigiendo al enviar a revisión y al autorizar.
-            subtotales.recalcular_totales_cotizacion(cotizacion)
+            # El tope de ``descuento_global`` (EC-1084) se anida en ``cotizacion``, como
+            # los demás errores del encabezado en este payload.
+            try:
+                subtotales.recalcular_totales_cotizacion(cotizacion)
+            except ValidationError as exc:
+                raise ValidationError({"cotizacion": exc.detail}) from exc
 
             # ``select_related``/``prefetch`` cubren los ``*_nombre`` del
             # serializer: sin ellos eran 3-4 queries por renglón y 1 por talla.

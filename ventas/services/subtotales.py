@@ -5,13 +5,15 @@
 documento: la lectura del detalle no hace consultas extra.
 
 Hotfix go-live (2D): el encabezado de la cotización (``subtotal`` y ``gran_total``)
-también sale del servidor, no del cliente (``recalcular_totales_cotizacion``).
+también sale del servidor, no del cliente (``recalcular_totales_cotizacion``). EC-1084:
+``descuento_global`` se resta de la base antes del IVA.
 """
 
 from decimal import ROUND_HALF_UP, Decimal
 
 from django.db.models import DecimalField, F, OuterRef, Subquery, Sum
 from django.db.models.functions import Coalesce
+from rest_framework.exceptions import ValidationError
 
 from ventas.models import (
     Cotizacion, CotizacionDetalle, CotizacionDetalleTalla, CotizacionServicioExtra, PedidoDetalle,
@@ -44,22 +46,32 @@ def recalcular_cotizacion(cotizacion):
                 CotizacionDetalle.objects.filter(cotizacion=cotizacion))
 
 
-# Montos del encabezado que hoy valen 0 en todas las cotizaciones: no hay regla
-# verificada de cómo entran al total (¿el descuento antes o después de IVA? ¿IEPS?).
+# Montos del encabezado que hoy valen 0 en todas las cotizaciones y sin regla
+# verificada de cómo entran al total (¿IEPS antes o después de IVA? ¿los cargos viejos
+# junto con los servicios extra?). ``descuento_global`` salió de esta lista (EC-1084).
 CARGOS_SIN_REGLA = (
-    "descuento_global", "ieps", "envio", "programa_bordados", "bordado_pantalones_extras", "serigrafia", "reflejante",
+    "ieps", "envio", "programa_bordados", "bordado_pantalones_extras", "serigrafia", "reflejante",
 )
+
+MSJ_DESCUENTO_MAYOR_AL_SUBTOTAL = "El descuento global no puede ser mayor al subtotal"
 
 
 def recalcular_totales_cotizacion(cotizacion):
     """Encabezado de la cotización desde sus renglones (hotfix go-live, 2D). Ya no se
     confía en lo que manda el cliente:
 
-    - ``subtotal`` = Σ ``subtotal_linea`` (los renglones ya los recalculó ``recalcular_cotizacion``).
-    - ``gran_total`` = (``subtotal`` + Σ servicios extra ``monto × cantidad`` + ``flete`` +
-      ``seguros``) × (1 + ``iva``/100), a centavos. Es la cuenta del front que ya suponía
-      ``importes_iva``: cuadra en 300 de 302 cotizaciones reales (con flete, seguros,
-      servicios extra e IVA 0 y 16).
+    - ``subtotal`` = Σ ``subtotal_linea``, bruto (los renglones ya los recalculó
+      ``recalcular_cotizacion``).
+    - ``gran_total`` = (``subtotal`` − ``descuento_global`` + Σ servicios extra
+      ``monto × cantidad`` + ``flete`` + ``seguros``) × (1 + ``iva``/100), a centavos
+      con ``ROUND_HALF_UP``. El descuento es un importe que manda el cliente (como
+      ``flete``) y se resta antes del IVA (EC-1084). Es la misma cuenta que el front
+      ya hacía con un subtotal neto del descuento.
+
+    ``descuento_global`` mayor al ``subtotal`` bruto es un 400 en ese campo: se revisa
+    aquí porque sólo aquí se conoce el subtotal real (en el onboarding los renglones
+    llegan en el mismo payload). El llamador está en ``transaction.atomic``, así que
+    el error deshace lo guardado. Que no sea negativo lo revisa el serializer.
 
     Con algún monto de ``CARGOS_SIN_REGLA`` distinto de 0 el ``gran_total`` queda el
     que mandó el cliente (sólo se recalcula ``subtotal``): cómo entran esos montos al
@@ -81,8 +93,13 @@ def recalcular_totales_cotizacion(cotizacion):
         Coalesce(Subquery(servicios, output_field=_DEC), 0, output_field=_DEC),
     ).get()
     nuevos = {"subtotal": subtotal.quantize(_CENTAVO, ROUND_HALF_UP)}
+    descuento = Decimal(cotizacion.descuento_global or 0)
+    if descuento > nuevos["subtotal"]:
+        raise ValidationError({"descuento_global": [MSJ_DESCUENTO_MAYOR_AL_SUBTOTAL]})
     if not any(getattr(cotizacion, campo) for campo in CARGOS_SIN_REGLA):
-        base = nuevos["subtotal"] + servicios + (cotizacion.flete or 0) + (cotizacion.seguros or 0)
+        base = (
+            nuevos["subtotal"] - descuento + servicios + (cotizacion.flete or 0) + (cotizacion.seguros or 0)
+        )
         factor = Decimal("1") + Decimal(cotizacion.iva or 0) / Decimal("100")
         nuevos["gran_total"] = (base * factor).quantize(_CENTAVO, ROUND_HALF_UP)
     cambios = {campo: valor for campo, valor in nuevos.items() if getattr(cotizacion, campo) != valor}
