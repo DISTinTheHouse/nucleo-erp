@@ -14,6 +14,9 @@ from ventas.models import (
     PedidoDetalleTalla,
     PedidoServicioExtra,
 )
+from ventas.services.subtotales import (
+    MSJ_ANTICIPO_MAYOR_AL_TOTAL, MSJ_DESCUENTO_MAYOR_AL_SUBTOTAL, MSJ_MONTO_NEGATIVO,
+)
 from ventas.services.sku_produccion_service import (
     cargar_variantes_produccion,
     skus_produccion_por_talla,
@@ -94,11 +97,18 @@ def _exigir_codigos_postales(serializer, attrs, campos):
 def importes_iva(documento):
     """``(importe_sin_iva, importe_iva)`` de una cotización o pedido (EC-571, CO-08).
 
-    ``gran_total`` ya trae el IVA (lo calcula el frontend sobre subtotal + cargos),
-    así que se desglosa: ``importe_sin_iva = gran_total / (1 + iva/100)`` redondeado
-    a centavos e ``importe_iva = gran_total - importe_sin_iva``. Los dos salen de la
+    ``gran_total`` ya trae el IVA, así que se desglosa:
+    ``importe_sin_iva = gran_total / (1 + iva/100)`` redondeado a centavos e
+    ``importe_iva = gran_total - importe_sin_iva``. Los dos salen de la
     misma cuenta y siempre suman ``gran_total``. ``importe_sin_iva`` es ``Decimal``
     (contrato previo); ``importe_iva`` es texto con dos decimales, como ``gran_total``.
+
+    En la cotización ``gran_total`` lo calcula el servidor al guardar (salvo con
+    ``CARGOS_SIN_REGLA``, ver ``ventas.services.subtotales.recalcular_totales_cotizacion``) como
+    ``round(base × (1 + iva/100))``; el error de ese redondeo es menor a medio
+    centavo, así que ``importe_sin_iva`` recupera la base exacta (subtotal −
+    descuento_global + cargos) e ``importe_iva`` el IVA de esa base. En el pedido
+    ``gran_total`` sigue siendo el que guardó el cliente o el copiado de la cotización.
     """
     gran_total = getattr(documento, "gran_total", None)
     iva = getattr(documento, "iva", None)
@@ -143,17 +153,27 @@ class _ImportesIvaMixin:
 
 # --- Anticipo, flete y seguros de cotización/pedido (EC-571, CO-03/CO-07) -------
 #
-# ``gran_total`` lo calcula el frontend; aquí sólo se exige coherencia. Una sola
-# definición de las reglas (``errores_montos``) sobre los valores efectivos: la usan
-# los serializers (payload sobre lo guardado, solo los campos que vienen) y
+# Aquí sólo se exige coherencia de los montos. Una sola definición de las reglas
+# (``errores_montos``) sobre los valores efectivos: la usan los serializers (payload
+# sobre lo guardado, solo los campos que vienen) y
 # ``enviar_revision``/``autorizar``/``aceptar_cambios`` (todo lo guardado).
-MSJ_MONTO_NEGATIVO = "Debe ser mayor o igual a 0"
-MSJ_ANTICIPO_MAYOR_AL_TOTAL = "El anticipo no puede ser mayor al total"
+#
+# ``descuento_global`` (EC-1084) sólo entra en las reglas de la cotización
+# (``CAMPOS_MONTO_COTIZACION``): no negativo y no mayor al ``subtotal``. El tope se
+# revisa sólo si ``valores`` trae ``subtotal``: los serializers no lo pasan porque el
+# del cliente no cuenta (el bruto real lo calcula y lo revisa
+# ``recalcular_totales_cotizacion`` al guardar); lo guardado sí, porque es el del
+# servidor.
+#
+# En la cotización el serializer tampoco compara ``anticipo`` contra ``gran_total``
+# (``compara_total=False``): el ``gran_total`` del cliente se ignora y la regla la
+# revisa ``recalcular_totales_cotizacion`` contra el recalculado.
 CAMPOS_MONTO_NO_NEGATIVO = ("anticipo", "flete", "seguros")
 CAMPOS_MONTO = (*CAMPOS_MONTO_NO_NEGATIVO, "gran_total")
+CAMPOS_MONTO_COTIZACION = (*CAMPOS_MONTO, "descuento_global")
 
 
-def errores_montos(valores, campos=CAMPOS_MONTO):
+def errores_montos(valores, campos=CAMPOS_MONTO, compara_total=True):
     """``{campo: [mensaje]}`` de las reglas de montos sobre ``valores`` (efectivos).
 
     Solo se revisan ``campos``: cada monto no negativo si viene, y
@@ -164,15 +184,23 @@ def errores_montos(valores, campos=CAMPOS_MONTO):
     for campo in CAMPOS_MONTO_NO_NEGATIVO:
         if campo in campos and (valores.get(campo) or 0) < 0:
             errores[campo] = [MSJ_MONTO_NEGATIVO]
-    revisa_total = "anticipo" in campos or "gran_total" in campos
+    revisa_total = compara_total and ("anticipo" in campos or "gran_total" in campos)
     if revisa_total and "anticipo" not in errores and (valores.get("anticipo") or 0) > (valores.get("gran_total") or 0):
         errores["anticipo"] = [MSJ_ANTICIPO_MAYOR_AL_TOTAL]
+    if "descuento_global" in campos:
+        descuento = valores.get("descuento_global") or 0
+        if descuento < 0:
+            errores["descuento_global"] = [MSJ_MONTO_NEGATIVO]
+        elif "subtotal" in valores and descuento > (valores["subtotal"] or 0):
+            errores["descuento_global"] = [MSJ_DESCUENTO_MAYOR_AL_SUBTOTAL]
     return errores
 
 
-def errores_montos_guardados(documento):
-    """``errores_montos`` sobre todo lo guardado de ``documento``."""
-    return errores_montos({campo: getattr(documento, campo) for campo in CAMPOS_MONTO})
+def errores_montos_guardados(cotizacion):
+    """``errores_montos`` sobre todo lo guardado de la cotización, ``subtotal`` incluido
+    (el bruto que calculó el servidor) para el tope de ``descuento_global``."""
+    campos = (*CAMPOS_MONTO_COTIZACION, "subtotal")
+    return errores_montos({campo: getattr(cotizacion, campo) for campo in campos}, CAMPOS_MONTO_COTIZACION)
 
 
 def _documento_actual(serializer):
@@ -183,8 +211,8 @@ def _documento_actual(serializer):
     return serializer.context.get("documento_actual")
 
 
-def _exigir_montos(serializer, attrs):
-    campos = {campo for campo in CAMPOS_MONTO if campo in attrs}
+def _exigir_montos(serializer, attrs, campos_monto=CAMPOS_MONTO, compara_total=True):
+    campos = {campo for campo in campos_monto if campo in attrs}
     if not campos:
         return
     documento = _documento_actual(serializer)
@@ -197,7 +225,7 @@ def _exigir_montos(serializer, attrs):
             return getattr(documento, campo)
         return modelo._meta.get_field(campo).get_default()
 
-    errores = errores_montos({campo: valor(campo) for campo in CAMPOS_MONTO}, campos)
+    errores = errores_montos({campo: valor(campo) for campo in campos_monto}, campos, compara_total)
     if errores:
         raise serializers.ValidationError(errores)
 
@@ -327,7 +355,7 @@ class CotizacionSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         _exigir_codigos_postales(self, attrs, CAMPOS_CP_COTIZACION)
-        _exigir_montos(self, attrs)
+        _exigir_montos(self, attrs, CAMPOS_MONTO_COTIZACION, compara_total=False)
         return attrs
 
     class Meta:

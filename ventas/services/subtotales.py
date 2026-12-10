@@ -5,13 +5,15 @@
 documento: la lectura del detalle no hace consultas extra.
 
 Hotfix go-live (2D): el encabezado de la cotización (``subtotal`` y ``gran_total``)
-también sale del servidor, no del cliente (``recalcular_totales_cotizacion``).
+también sale del servidor, no del cliente (``recalcular_totales_cotizacion``). EC-1084:
+``descuento_global`` se resta de la base antes del IVA.
 """
 
 from decimal import ROUND_HALF_UP, Decimal
 
 from django.db.models import DecimalField, F, OuterRef, Subquery, Sum
 from django.db.models.functions import Coalesce
+from rest_framework.exceptions import ValidationError
 
 from ventas.models import (
     Cotizacion, CotizacionDetalle, CotizacionDetalleTalla, CotizacionServicioExtra, PedidoDetalle,
@@ -44,22 +46,50 @@ def recalcular_cotizacion(cotizacion):
                 CotizacionDetalle.objects.filter(cotizacion=cotizacion))
 
 
-# Montos del encabezado que hoy valen 0 en todas las cotizaciones: no hay regla
-# verificada de cómo entran al total (¿el descuento antes o después de IVA? ¿IEPS?).
+# Montos del encabezado que hoy valen 0 en todas las cotizaciones y sin regla
+# verificada de cómo entran al total (¿IEPS antes o después de IVA? ¿los cargos viejos
+# junto con los servicios extra?). ``descuento_global`` salió de esta lista (EC-1084).
 CARGOS_SIN_REGLA = (
-    "descuento_global", "ieps", "envio", "programa_bordados", "bordado_pantalones_extras", "serigrafia", "reflejante",
+    "ieps", "envio", "programa_bordados", "bordado_pantalones_extras", "serigrafia", "reflejante",
 )
 
+# Campos del encabezado con los que se calcula ``gran_total`` (los que lee
+# ``recalcular_totales_cotizacion``), más ``anticipo``: un PATCH que trae alguno
+# revisa ``anticipo <= gran_total``; uno sin ninguno no (EC-571: un PATCH parcial sin
+# montos no se rechaza por lo guardado). Si el recálculo lee un campo nuevo, va aquí.
+CAMPOS_QUE_REVISAN_ANTICIPO = frozenset(
+    ("descuento_global", "flete", "seguros", "iva", *CARGOS_SIN_REGLA, "anticipo")
+)
 
-def recalcular_totales_cotizacion(cotizacion):
+# Mensajes de las reglas de montos; ``ventas.api.serializers`` los reusa.
+MSJ_MONTO_NEGATIVO = "Debe ser mayor o igual a 0"
+MSJ_ANTICIPO_MAYOR_AL_TOTAL = "El anticipo no puede ser mayor al total"
+MSJ_DESCUENTO_MAYOR_AL_SUBTOTAL = "El descuento global no puede ser mayor al subtotal"
+
+
+def recalcular_totales_cotizacion(cotizacion, revisar_anticipo=True):
     """Encabezado de la cotización desde sus renglones (hotfix go-live, 2D). Ya no se
     confía en lo que manda el cliente:
 
-    - ``subtotal`` = Σ ``subtotal_linea`` (los renglones ya los recalculó ``recalcular_cotizacion``).
-    - ``gran_total`` = (``subtotal`` + Σ servicios extra ``monto × cantidad`` + ``flete`` +
-      ``seguros``) × (1 + ``iva``/100), a centavos. Es la cuenta del front que ya suponía
-      ``importes_iva``: cuadra en 300 de 302 cotizaciones reales (con flete, seguros,
-      servicios extra e IVA 0 y 16).
+    - ``subtotal`` = Σ ``subtotal_linea``, bruto (los renglones ya los recalculó
+      ``recalcular_cotizacion``).
+    - ``gran_total`` = (``subtotal`` − ``descuento_global`` + Σ servicios extra
+      ``monto × cantidad`` + ``flete`` + ``seguros``) × (1 + ``iva``/100), a centavos
+      con ``ROUND_HALF_UP``. El descuento es un importe que manda el cliente (como
+      ``flete``) y se resta antes del IVA (EC-1084). Es la misma cuenta que el front
+      ya hacía con un subtotal neto del descuento.
+
+    ``descuento_global`` negativo o mayor al ``subtotal`` bruto es un 400 en ese campo:
+    se revisa aquí porque sólo aquí se conoce el subtotal real (en el onboarding los
+    renglones llegan en el mismo payload) y porque no todos los caminos pasan por el
+    serializer (``recomprar`` copia el descuento del pedido). El llamador está en
+    ``transaction.atomic``, así que el error deshace lo guardado.
+
+    ``anticipo`` mayor al ``gran_total`` que queda (el recalculado, o el del cliente con
+    ``CARGOS_SIN_REGLA``) también es un 400, en ``anticipo``: el serializer ya no lo
+    compara contra el ``gran_total`` del cliente, que se ignora. Sólo con
+    ``revisar_anticipo`` (el default: alta, onboarding y recompra); el PATCH lo pasa
+    sólo si su payload trae alguno de ``CAMPOS_QUE_REVISAN_ANTICIPO``.
 
     Con algún monto de ``CARGOS_SIN_REGLA`` distinto de 0 el ``gran_total`` queda el
     que mandó el cliente (sólo se recalcula ``subtotal``): cómo entran esos montos al
@@ -81,10 +111,19 @@ def recalcular_totales_cotizacion(cotizacion):
         Coalesce(Subquery(servicios, output_field=_DEC), 0, output_field=_DEC),
     ).get()
     nuevos = {"subtotal": subtotal.quantize(_CENTAVO, ROUND_HALF_UP)}
+    descuento = Decimal(cotizacion.descuento_global or 0)
+    if descuento < 0:
+        raise ValidationError({"descuento_global": [MSJ_MONTO_NEGATIVO]})
+    if descuento > nuevos["subtotal"]:
+        raise ValidationError({"descuento_global": [MSJ_DESCUENTO_MAYOR_AL_SUBTOTAL]})
     if not any(getattr(cotizacion, campo) for campo in CARGOS_SIN_REGLA):
-        base = nuevos["subtotal"] + servicios + (cotizacion.flete or 0) + (cotizacion.seguros or 0)
+        base = (
+            nuevos["subtotal"] - descuento + servicios + (cotizacion.flete or 0) + (cotizacion.seguros or 0)
+        )
         factor = Decimal("1") + Decimal(cotizacion.iva or 0) / Decimal("100")
         nuevos["gran_total"] = (base * factor).quantize(_CENTAVO, ROUND_HALF_UP)
+    if revisar_anticipo and (cotizacion.anticipo or 0) > nuevos.get("gran_total", cotizacion.gran_total or 0):
+        raise ValidationError({"anticipo": [MSJ_ANTICIPO_MAYOR_AL_TOTAL]})
     cambios = {campo: valor for campo, valor in nuevos.items() if getattr(cotizacion, campo) != valor}
     if cambios:
         Cotizacion.objects.filter(pk=cotizacion.pk).update(**cambios)

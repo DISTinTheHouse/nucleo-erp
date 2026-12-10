@@ -9462,7 +9462,9 @@ class MontosCotizacionPedidoTests(TestCase):
         self.assertEqual(self._patch(self._url_cot(), anticipo="0", flete="0", seguros="0").status_code, 200)
 
     def test_anticipo_contra_gran_total_del_payload_y_guardado(self):
-        for url in (self._url_cot(), self._url_ped()):
+        # Sólo el pedido: en la cotización el ``gran_total`` del cliente se ignora y el
+        # anticipo se compara contra el recalculado (``TotalesCotizacionDesdeRenglonesTests``).
+        for url in (self._url_ped(),):
             with self.subTest(url=url):
                 resp = self._patch(url, anticipo="200.00", gran_total="100.00")
                 self.assertEqual(resp.status_code, 400)
@@ -9501,11 +9503,12 @@ class MontosCotizacionPedidoTests(TestCase):
         resp = onboarding({"cliente": self.cliente.pk, "moneda": self.moneda.pk, "anticipo": "10.00"})
         self.assertEqual(resp.status_code, 400)
         self.assertIn("anticipo", resp.data["cotizacion"])
-        # Edición sin gran_total: contra el guardado de esa cotización (116).
-        resp = onboarding({"anticipo": "200.00"}, cotizacion_id=self.borrador.pk)
+        # Edición: contra el total que recalcula el servidor (sin renglones, 0), no
+        # contra el guardado (116) ni contra el que mande el cliente (EC-1084).
+        resp = onboarding({"anticipo": "100.00", "gran_total": "500.00"}, cotizacion_id=self.borrador.pk)
         self.assertEqual(resp.status_code, 400)
         self.assertIn("anticipo", resp.data["cotizacion"])
-        resp = onboarding({"anticipo": "100.00"}, cotizacion_id=self.borrador.pk)
+        resp = onboarding({"anticipo": "0.00"}, cotizacion_id=self.borrador.pk)
         self.assertEqual(resp.status_code, 201, resp.data)
 
     def test_patch_parcial_con_anticipo_heredado_invalido(self):
@@ -9513,10 +9516,42 @@ class MontosCotizacionPedidoTests(TestCase):
         Pedido.objects.filter(pk=self.pedido.pk).update(anticipo="999999.00", flete="-1.00")
         self.assertEqual(self._patch(self._url_cot(), observaciones="Sin montos").status_code, 200)
         self.assertEqual(self._patch(self._url_ped(), observaciones="Sin montos").status_code, 200)
+        self.assertEqual(Cotizacion.objects.get(pk=self.borrador.pk).anticipo, Decimal("999999.00"))
         # Si el payload trae el anticipo, error de campo normal.
         resp = self._patch(self._url_ped(), anticipo="999999.00")
         self.assertEqual(resp.status_code, 400)
         self.assertIn("anticipo", resp.data)
+
+    def test_cotizacion_con_anticipo_heredado_y_montos_en_el_payload(self):
+        """EC-1084: si el PATCH o el onboarding traen algún monto del total (o el
+        anticipo), el anticipo guardado se compara contra el total recalculado (aquí 0,
+        sin renglones) y no se guarda nada."""
+        Cotizacion.objects.filter(pk=self.borrador.pk).update(anticipo="999999.00")
+        antes = Cotizacion.objects.filter(pk=self.borrador.pk).values().get()
+        for datos in ({"flete": "1.00"}, {"iva": 0}, {"descuento_global": "0.00"}, {"ieps": "0.00"}):
+            with self.subTest(**datos):
+                resp = self._patch(self._url_cot(), observaciones="Con montos", **datos)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual([str(m) for m in resp.data["anticipo"]], [self.MAYOR])
+                self.assertEqual(Cotizacion.objects.filter(pk=self.borrador.pk).values().get(), antes)
+        # El onboarding siempre trae renglones (``detalle`` es obligatorio): siempre revisa.
+        resp = self.api.post(
+            COTIZACION_ONBOARDING_URL,
+            {"cotizacion_id": self.borrador.pk, "cotizacion": {"sucursal": self.sucursal.pk}, "detalle": []},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual([str(m) for m in resp.data["cotizacion"]["anticipo"]], [self.MAYOR])
+        self.assertEqual(Cotizacion.objects.filter(pk=self.borrador.pk).values().get(), antes)
+
+    def test_alta_de_cotizacion_revisa_el_anticipo_contra_el_total_recalculado(self):
+        datos = {"sucursal": self.sucursal.pk, "cliente": self.cliente.pk, "moneda": self.moneda.pk,
+                 "anticipo": "10.00", "gran_total": "500.00"}
+        antes = Cotizacion.objects.count()
+        resp = self.api.post(COTIZACIONES_URL, datos, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual([str(m) for m in resp.data["anticipo"]], [self.MAYOR])
+        self.assertEqual(Cotizacion.objects.count(), antes)
 
     def test_usuarios_sin_contabilidad_siguen_igual(self):
         """#537: quien no ve contabilidad no recibe errores por montos que no manda,
@@ -9588,6 +9623,16 @@ class MontosCotizacionPedidoTests(TestCase):
         # Un anticipo negativo no se reporta además como mayor al total.
         self.assertEqual(errores_montos({**valores, "anticipo": Decimal("-5")}, {"anticipo"}),
                          {"anticipo": [MontosCotizacionPedidoTests.NEGATIVO]})
+        # EC-1084: el descuento sólo se revisa si viene; el tope, sólo con ``subtotal``.
+        descuento = {"descuento_global": Decimal("150"), "gran_total": Decimal("100")}
+        self.assertEqual(errores_montos(descuento, {"descuento_global"}), {})
+        self.assertEqual(errores_montos({**descuento, "subtotal": Decimal("149.99")}, {"descuento_global"}),
+                         {"descuento_global": ["El descuento global no puede ser mayor al subtotal"]})
+        self.assertEqual(errores_montos({**descuento, "subtotal": Decimal("150")}, {"descuento_global"}), {})
+        self.assertEqual(errores_montos({"descuento_global": Decimal("-1"), "subtotal": Decimal("0")},
+                                        {"descuento_global"}),
+                         {"descuento_global": [MontosCotizacionPedidoTests.NEGATIVO]})
+        self.assertEqual(errores_montos({**descuento, "subtotal": Decimal("1")}), {})  # no viene: no se revisa
 
 
 class TotalesCotizacionDesdeRenglonesTests(TestCase):
@@ -9654,17 +9699,286 @@ class TotalesCotizacionDesdeRenglonesTests(TestCase):
         self.assertEqual((resp.json()["subtotal"], resp.json()["gran_total"]), ("120.00", "147.00"))
         self.assertEqual(self._guardado(cotizacion["id"]), ("120.00", "147.00"))
 
+    DESCUENTO_MAYOR = "El descuento global no puede ser mayor al subtotal"
+
     def test_con_cargos_sin_regla_solo_se_recalcula_el_subtotal(self):
-        """Descuento global, IEPS y los cargos viejos valen 0 en todas las cotizaciones:
-        cómo entran al total es decisión pendiente. Con alguno, el total queda el del
-        cliente y sólo el subtotal sale de los renglones."""
+        """IEPS y los cargos viejos valen 0 en todas las cotizaciones: cómo entran al
+        total es decisión pendiente. Con alguno, el total queda el del cliente y sólo el
+        subtotal sale de los renglones, aunque también venga descuento."""
         cotizacion = self._onboarding()
         resp = self.api.patch(
             f"{COTIZACIONES_URL}{cotizacion['id']}/",
-            {"subtotal": "5.00", "descuento_global": "10.00", "gran_total": "500.00"}, format="json",
+            {"subtotal": "5.00", "ieps": "5.00", "descuento_global": "10.00", "gran_total": "500.00"}, format="json",
         )
         self.assertEqual(resp.status_code, 200, resp.content)
         self.assertEqual((resp.json()["subtotal"], resp.json()["gran_total"]), ("120.00", "500.00"))
+
+    def test_anticipo_contra_el_total_recalculado(self):
+        """El anticipo se compara contra el ``gran_total`` del servidor, no contra el del
+        cliente: 120 − 60 + servicio 10 = 70 × 1.16 = 81.20."""
+        cotizacion = self._onboarding()
+        url = f"{COTIZACIONES_URL}{cotizacion['id']}/"
+        antes = Cotizacion.objects.filter(pk=cotizacion["id"]).values(
+            "anticipo", "descuento_global", "subtotal", "gran_total").get()
+        resp = self.api.patch(
+            url, {"descuento_global": "60.00", "anticipo": "150.00", "gran_total": "200.00"}, format="json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual([str(m) for m in resp.data["anticipo"]], [MontosCotizacionPedidoTests.MAYOR])
+        self.assertEqual(Cotizacion.objects.filter(pk=cotizacion["id"]).values(
+            "anticipo", "descuento_global", "subtotal", "gran_total").get(), antes)
+        resp = self.api.patch(
+            url, {"descuento_global": "60.00", "anticipo": "81.20", "gran_total": "1.00"}, format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual((resp.json()["anticipo"], resp.json()["gran_total"]), ("81.20", "81.20"))
+
+    def _desglose(self, cotizacion_id):
+        cuerpo = self.api.get(f"{COTIZACIONES_URL}{cotizacion_id}/").json()
+        return Decimal(str(cuerpo["importe_sin_iva"])), Decimal(cuerpo["importe_iva"]), Decimal(cuerpo["gran_total"])
+
+    def test_descuento_global_se_resta_antes_del_iva(self):
+        """EC-1084: base = subtotal bruto − descuento + servicios + flete + seguros; el
+        subtotal sigue bruto y el ``gran_total`` del cliente se ignora."""
+        # 120 − 20 + servicio 10 + flete 7 + seguros 3 = 120 × 1.16.
+        cotizacion = self._onboarding(flete="7.00", seguros="3.00", descuento_global="20.00")
+        self.assertEqual(
+            (cotizacion["subtotal"], cotizacion["descuento_global"], cotizacion["gran_total"]),
+            ("120.00", "20.00", "139.20"),
+        )
+        self.assertEqual(self._guardado(cotizacion["id"]), ("120.00", "139.20"))
+        self.assertEqual(cotizacion["importe_iva"], "19.20")
+        sin_iva, iva, total = self._desglose(cotizacion["id"])
+        self.assertEqual((sin_iva, iva), (Decimal("120.00"), Decimal("19.20")))
+        self.assertEqual(sin_iva + iva, total)
+        # PATCH: otro descuento y IVA 0. 120 − 35.50 + 10 + 7 + 3 = 104.50.
+        resp = self.api.patch(
+            f"{COTIZACIONES_URL}{cotizacion['id']}/",
+            {"descuento_global": "35.50", "iva": 0, "gran_total": "1.00"}, format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual((resp.json()["subtotal"], resp.json()["gran_total"]), ("120.00", "104.50"))
+        self.assertEqual(resp.json()["importe_iva"], "0.00")
+        self.assertEqual(self._desglose(cotizacion["id"]), (Decimal("104.50"), Decimal("0.00"), Decimal("104.50")))
+
+    def test_descuento_redondea_medio_centavo_hacia_arriba(self):
+        # 120 − 29.85 + 10 = 100.15; × 1.10 = 110.165 → 110.17 (al par sería 110.16).
+        cotizacion = self._onboarding(descuento_global="29.85", iva=10)
+        self.assertEqual(cotizacion["gran_total"], "110.17")
+        sin_iva, iva, total = self._desglose(cotizacion["id"])
+        self.assertEqual((sin_iva, iva, total), (Decimal("100.15"), Decimal("10.02"), Decimal("110.17")))
+
+    def test_descuento_igual_al_subtotal_se_acepta(self):
+        cotizacion = self._onboarding(descuento_global="120.00")
+        # Sólo queda el servicio extra: 10 × 1.16.
+        self.assertEqual((cotizacion["subtotal"], cotizacion["gran_total"]), ("120.00", "11.60"))
+
+    def test_patch_rechaza_descuento_negativo_o_mayor_al_subtotal(self):
+        cotizacion = self._onboarding(descuento_global="10.00")
+        url = f"{COTIZACIONES_URL}{cotizacion['id']}/"
+        antes = self._guardado(cotizacion["id"])
+        for descuento, mensaje in (("-1.00", MontosCotizacionPedidoTests.NEGATIVO), ("120.01", self.DESCUENTO_MAYOR)):
+            with self.subTest(descuento=descuento):
+                # El subtotal del cliente no cuenta: el tope es el bruto de los renglones.
+                resp = self.api.patch(url, {"descuento_global": descuento, "subtotal": "9999.00"}, format="json")
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual([str(m) for m in resp.data["descuento_global"]], [mensaje])
+                self.assertEqual(self._guardado(cotizacion["id"]), antes)
+                self.assertEqual(Cotizacion.objects.get(pk=cotizacion["id"]).descuento_global, Decimal("10.00"))
+
+    def test_onboarding_rechaza_descuento_negativo_o_mayor_al_subtotal(self):
+        cotizacion = self._onboarding(descuento_global="10.00")
+        total_cotizaciones = Cotizacion.objects.count()
+        for descuento, mensaje in (("-1.00", MontosCotizacionPedidoTests.NEGATIVO), ("120.01", self.DESCUENTO_MAYOR)):
+            for cotizacion_id in (None, cotizacion["id"]):
+                with self.subTest(descuento=descuento, edicion=bool(cotizacion_id)):
+                    payload = {
+                        "cotizacion": {"cliente": self.cliente.pk, "descuento_global": descuento, "subtotal": "9999.00"},
+                        "detalle": [
+                            {
+                                "producto": p.pk, "color": self.color.pk, "direccion_envio_cliente": self.direccion.pk,
+                                "precio_unitario": "10.00",
+                                "tallas": [{"talla": t.pk, "cantidad": 3} for t in self.tallas],
+                            }
+                            for p in self.productos
+                        ],
+                    }
+                    if cotizacion_id:
+                        payload["cotizacion_id"] = cotizacion_id
+                    resp = self.api.post(COTIZACION_ONBOARDING_URL, payload, format="json")
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(
+                        [str(m) for m in resp.data["cotizacion"]["descuento_global"]], [mensaje], resp.content,
+                    )
+                    self.assertEqual(Cotizacion.objects.count(), total_cotizaciones)
+                    self.assertEqual(self._guardado(cotizacion["id"]), ("120.00", "139.20"))
+
+    def test_bajar_renglones_por_debajo_del_descuento_se_rechaza(self):
+        """El tope se revisa contra el subtotal recalculado, también cuando lo que cambia
+        son los renglones y no el descuento."""
+        cotizacion = self._onboarding(descuento_global="100.00")
+        payload = {
+            "cotizacion_id": cotizacion["id"],
+            "cotizacion": {"cliente": self.cliente.pk},
+            "detalle": [
+                {
+                    "producto": p.pk, "color": self.color.pk, "direccion_envio_cliente": self.direccion.pk,
+                    "precio_unitario": "10.00", "tallas": [{"talla": t.pk, "cantidad": 1} for t in self.tallas],
+                }
+                for p in self.productos
+            ],
+        }
+        resp = self.api.post(COTIZACION_ONBOARDING_URL, payload, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual([str(m) for m in resp.data["cotizacion"]["descuento_global"]], [self.DESCUENTO_MAYOR])
+        self.assertEqual(CotizacionDetalleTalla.objects.filter(
+            cotizacion_detalle__cotizacion_id=cotizacion["id"], cantidad=3).count(), 4)
+
+    def test_el_recalculo_solo_agrega_su_lectura_y_su_update(self):
+        """Contra una base con el recálculo desactivado: el recálculo agrega a lo sumo su
+        lectura y su UPDATE, con o sin descuento, en el onboarding y en el PATCH."""
+        desactivado = patch("ventas.services.subtotales.recalcular_totales_cotizacion", lambda c, **kw: False)
+
+        def medir(accion, sin_recalculo):
+            with CaptureQueriesContext(connection) as ctx:
+                if sin_recalculo:
+                    with desactivado:
+                        accion()
+                else:
+                    accion()
+            return len(ctx)
+
+        def onboarding(**cotizacion):
+            return lambda: self._onboarding(**cotizacion)
+
+        def patch_cotizacion(datos):
+            url = f"{COTIZACIONES_URL}{self._onboarding()['id']}/"
+
+            def accion():
+                resp = self.api.patch(url, datos, format="json")
+                self.assertEqual(resp.status_code, 200, resp.content)
+            return accion
+
+        medir(onboarding(), sin_recalculo=True)  # calienta cachés
+        casos = (
+            ("onboarding", lambda: onboarding()),
+            ("onboarding con descuento", lambda: onboarding(descuento_global="20.00")),
+            ("patch", lambda: patch_cotizacion({"flete": "1.00"})),
+            ("patch con descuento", lambda: patch_cotizacion({"descuento_global": "20.00"})),
+        )
+        for nombre, crear in casos:
+            with self.subTest(nombre):
+                extra = medir(crear(), sin_recalculo=False) - medir(crear(), sin_recalculo=True)
+                self.assertGreaterEqual(extra, 1)  # el recálculo sí corre (y el parche sí lo quita)
+                self.assertLessEqual(extra, 2)
+
+
+class RecompraTotalesTests(TestCase):
+    """EC-1084: ``recomprar`` saca el encabezado de la cotización nueva de sus renglones
+    (``recalcular_totales_cotizacion``), no de los montos del pedido."""
+
+    N_PRODUCTOS = 2
+    N_TALLAS = 2
+
+    @classmethod
+    def setUpTestData(cls):
+        CotizacionOnboardingRendimientoTests.setUpTestData.__func__(cls)
+        cls.moneda = Moneda.objects.create(codigo_iso="MXN", nombre="Peso")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="REC", nombre="Recompra")
+
+    def setUp(self):
+        self.api = APIClient()
+        self.api.force_authenticate(self.usuario)
+
+    def _pedido(self, **montos):
+        """2 productos × 2 tallas × 3 piezas a 10.00 (120) y un servicio de 5.00 × 2; los
+        importes guardados del pedido no cuadran a propósito."""
+        pedido = Pedido.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, cliente=self.cliente, moneda=self.moneda,
+            folio=f"P-REC-{Pedido.objects.count()}", estatus=3,
+            persona_pagos="Pagos", correo_facturas="pagos@perf.test", telefono_pagos="8100000000",
+            forma_pago="03", metodo_pago="PUE", uso_cfdi="G03",
+            **{"subtotal": "999.00", "gran_total": "1.00", **montos},
+        )
+        for producto in self.productos:
+            detalle = PedidoDetalle.objects.create(
+                pedido=pedido, producto=producto, color=self.color, direccion_envio_cliente=self.direccion,
+                precio_unitario="10.00", subtotal_linea="0.00",
+            )
+            for talla in self.tallas:
+                PedidoDetalleTalla.objects.create(pedido_detalle=detalle, talla=talla, cantidad=3)
+        PedidoServicioExtra.objects.create(pedido=pedido, nombre="Bordado", monto="5.00", cantidad=2)
+        return pedido
+
+    def _recomprar(self, pedido):
+        return self.api.post(f"{PEDIDOS_URL}{pedido.pk}/recomprar/")
+
+    def test_totales_de_la_cotizacion_nueva_salen_de_sus_renglones(self):
+        casos = (
+            # 120 + servicio 10 + flete 7 = 137 × 1.16.
+            ({"flete": "7.00"}, "158.92", "21.92"),
+            # 120 − 20 + 10 + 7 = 117 × 1.16.
+            ({"flete": "7.00", "descuento_global": "20.00"}, "135.72", "18.72"),
+        )
+        for montos, gran_total, importe_iva in casos:
+            with self.subTest(**montos):
+                resp = self._recomprar(self._pedido(**montos))
+                self.assertEqual(resp.status_code, 201, resp.content)
+                cotizacion = resp.json()["cotizacion"]
+                self.assertEqual(
+                    (cotizacion["subtotal"], cotizacion["gran_total"], cotizacion["importe_iva"]),
+                    ("120.00", gran_total, importe_iva),
+                )
+                guardada = Cotizacion.objects.get(pk=cotizacion["id"])
+                self.assertEqual(
+                    (str(guardada.subtotal), str(guardada.gran_total), str(guardada.descuento_global)),
+                    ("120.00", gran_total, montos.get("descuento_global", "0.00")),
+                )
+
+    def test_descuento_mayor_al_subtotal_no_crea_nada(self):
+        pedido = self._pedido(descuento_global="120.01")
+        cotizaciones, detalles = Cotizacion.objects.count(), CotizacionDetalle.objects.count()
+        resp = self._recomprar(pedido)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(
+            [str(m) for m in resp.data["descuento_global"]], ["El descuento global no puede ser mayor al subtotal"],
+        )
+        self.assertEqual((Cotizacion.objects.count(), CotizacionDetalle.objects.count()), (cotizaciones, detalles))
+        self.assertFalse(CotizacionServicioExtra.objects.filter(cotizacion__recompra=True).exists())
+
+    def test_anticipo_mayor_al_total_recalculado_no_crea_nada(self):
+        # 120 + servicio 10 = 130 × 1.16 = 150.80.
+        pedido = self._pedido(anticipo="150.81")
+        cotizaciones = Cotizacion.objects.count()
+        resp = self._recomprar(pedido)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual([str(m) for m in resp.data["anticipo"]], [MontosCotizacionPedidoTests.MAYOR])
+        self.assertEqual(Cotizacion.objects.count(), cotizaciones)
+        Pedido.objects.filter(pk=pedido.pk).update(anticipo="150.80")
+        self.assertEqual(self._recomprar(pedido).status_code, 201)
+
+    def test_descuento_negativo_del_pedido_no_crea_nada(self):
+        pedido = self._pedido(descuento_global="-50.00")
+        cotizaciones, detalles = Cotizacion.objects.count(), CotizacionDetalle.objects.count()
+        resp = self._recomprar(pedido)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual([str(m) for m in resp.data["descuento_global"]], [MontosCotizacionPedidoTests.NEGATIVO])
+        self.assertEqual((Cotizacion.objects.count(), CotizacionDetalle.objects.count()), (cotizaciones, detalles))
+
+    def test_el_recalculo_solo_agrega_su_lectura_y_su_update(self):
+        def consultas(sin_recalculo):
+            pedido = self._pedido(descuento_global="20.00")
+            with CaptureQueriesContext(connection) as ctx:
+                if sin_recalculo:
+                    with patch("ventas.services.subtotales.recalcular_totales_cotizacion", lambda c, **kw: False):
+                        resp = self._recomprar(pedido)
+                else:
+                    resp = self._recomprar(pedido)
+            self.assertEqual(resp.status_code, 201, resp.content)
+            return len(ctx)
+
+        consultas(sin_recalculo=True)  # calienta la caché del orden de tallas (EC-1080)
+        self.assertEqual(consultas(sin_recalculo=False) - consultas(sin_recalculo=True), 2)
 
 
 class MontosEnviarRevisionAutorizarTests(TestCase):
@@ -9735,6 +10049,52 @@ class MontosEnviarRevisionAutorizarTests(TestCase):
         self.assertEqual(resp.status_code, 200, resp.content)
         pedido.refresh_from_db()
         self.assertEqual(pedido.anticipo, Decimal("200.00"))
+
+    DESCUENTO_MAYOR = "El descuento global no puede ser mayor al subtotal"
+
+    def test_descuento_global_en_enviar_revision_autorizar_y_aceptar_cambios(self):
+        """EC-1084: las acciones revisan el descuento guardado contra el subtotal guardado
+        (el bruto que calculó el servidor)."""
+        casos = (
+            ("enviar-revision", 1, 1),
+            ("autorizar", 2, 2),
+        )
+        for accion, estatus, estatus_final in casos:
+            for descuento, mensaje in (("-1.00", MontosCotizacionPedidoTests.NEGATIVO),
+                                       ("1000.01", self.DESCUENTO_MAYOR)):
+                with self.subTest(accion=accion, descuento=descuento):
+                    cot = self._cot(estatus, subtotal="1000.00", descuento_global=descuento)
+                    resp = self.api.post(f"{COTIZACIONES_URL}{cot.pk}/{accion}/")
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual([str(m) for m in resp.data["descuento_global"]], [mensaje])
+                    cot.refresh_from_db()
+                    self.assertEqual(cot.estatus, estatus_final)
+                    self.assertFalse(Pedido.objects.filter(cotizacion=cot).exists())
+        cot = self._cot(2, subtotal="1000.00", descuento_global="122.00")
+        self.assertEqual(self.api.post(f"{COTIZACIONES_URL}{cot.pk}/autorizar/").status_code, 201)
+        Cotizacion.objects.filter(pk=cot.pk).update(estatus=5, descuento_global="1000.01")
+        resp = self.api.post(f"{COTIZACIONES_URL}{cot.pk}/aceptar-cambios/")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual([str(m) for m in resp.data["descuento_global"]], [self.DESCUENTO_MAYOR])
+        self.assertEqual(Pedido.objects.get(cotizacion=cot).descuento_global, Decimal("122.00"))
+
+    def test_pedido_conserva_descuento_subtotal_y_total(self):
+        # (1000 − 122) × 1.16 = 1018.48, el ``gran_total`` de ``_cot``.
+        cot = self._cot(2, subtotal="1000.00", descuento_global="122.00")
+        self.assertEqual(self.api.post(f"{COTIZACIONES_URL}{cot.pk}/autorizar/").status_code, 201)
+        pedido = Pedido.objects.get(cotizacion=cot)
+        self.assertEqual(
+            (pedido.subtotal, pedido.descuento_global, pedido.gran_total),
+            (Decimal("1000.00"), Decimal("122.00"), Decimal("1018.48")),
+        )
+        # aceptar-cambios vuelve a copiar el encabezado.
+        Cotizacion.objects.filter(pk=cot.pk).update(estatus=5, descuento_global="100.00", gran_total="1044.00")
+        self.assertEqual(self.api.post(f"{COTIZACIONES_URL}{cot.pk}/aceptar-cambios/").status_code, 200)
+        pedido.refresh_from_db()
+        self.assertEqual(
+            (pedido.subtotal, pedido.descuento_global, pedido.gran_total),
+            (Decimal("1000.00"), Decimal("100.00"), Decimal("1044.00")),
+        )
 
     def test_alta_de_pedido_filtra_contabilidad_en_la_respuesta(self):
         vendedor = Usuario.objects.create(username="v@acme-mt.test", email="v@acme-mt.test", empresa=self.empresa)

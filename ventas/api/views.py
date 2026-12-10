@@ -701,7 +701,12 @@ class CotizacionViewSet(viewsets.ModelViewSet):
             entra_a_cambios = False
 
         with transaction.atomic():
-            subtotales.recalcular_totales_cotizacion(serializer.save())  # hotfix go-live (2D)
+            # Hotfix go-live (2D). El anticipo contra el total sólo si el PATCH trae montos
+            # (EC-571/EC-1084); lo guardado lo revisan enviar-revision y autorizar.
+            subtotales.recalcular_totales_cotizacion(
+                serializer.save(),
+                revisar_anticipo=not subtotales.CAMPOS_QUE_REVISAN_ANTICIPO.isdisjoint(serializer.validated_data),
+            )
             if cotizacion.estatus == 5:
                 cotizacion.save(update_fields=["estatus", "cambios_solicitados_at"])
             if entra_a_cambios:  # #1316: solo al entrar a 5 (desde Autorizada)
@@ -1874,7 +1879,12 @@ class CotizacionViewSet(viewsets.ModelViewSet):
             _save_servicios_extras(cotizacion, servicios_extras_data)
             # Hotfix go-live (2D): el encabezado sale de los renglones guardados. El anticipo
             # contra el total real se sigue exigiendo al enviar a revisión y al autorizar.
-            subtotales.recalcular_totales_cotizacion(cotizacion)
+            # El tope de ``descuento_global`` (EC-1084) se anida en ``cotizacion``, como
+            # los demás errores del encabezado en este payload.
+            try:
+                subtotales.recalcular_totales_cotizacion(cotizacion)
+            except ValidationError as exc:
+                raise ValidationError({"cotizacion": exc.detail}) from exc
 
             # ``select_related``/``prefetch`` cubren los ``*_nombre`` del
             # serializer: sin ellos eran 3-4 queries por renglón y 1 por talla.
@@ -4590,6 +4600,10 @@ class PedidoViewSet(viewsets.ModelViewSet):
                     visible_en_factura=s.visible_en_factura,
                 )
             subtotales.recalcular_cotizacion(cotizacion)  # #1121
+            # EC-1084: el encabezado de la cotización nueva sale de sus renglones, no del
+            # pedido. Un ``descuento_global`` del pedido mayor al subtotal bruto es un 400
+            # y no se crea nada: el borrador no se podría guardar, como con #1737.
+            subtotales.recalcular_totales_cotizacion(cotizacion)
 
         cotizacion = Cotizacion.objects.filter(pk=cotizacion.pk).first()
         # Las tallas llegan sin la ``talla`` cargada: ordenarlas (EC-1080) lee el orden
