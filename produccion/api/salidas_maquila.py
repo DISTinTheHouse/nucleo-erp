@@ -39,7 +39,7 @@ producción, superusuario o admin de empresa.
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import OuterRef, Prefetch, Q, Subquery, Sum
+from django.db.models import F, IntegerField, Min, OuterRef, Prefetch, Q, Subquery, Sum, Window
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
 from django.utils import timezone
@@ -60,6 +60,7 @@ from nucleo.listados import (
     BusquedaSoloListadoFilter, ListadoEstrictoMixin, ListadoPaginableMixin, OrdenamientoDeVista,
     nombre_para_mostrar_usuario,
 )
+from catalogo.tallas import en_orden_de_talla
 from nucleo.models import SerieFolio
 from nucleo.permisos import CODIGOS_PRODUCCION_OB, CODIGOS_PRODUCCION_OP, LecturaPorCodigo, permisos_de_la_peticion
 from produccion.models import (
@@ -281,6 +282,34 @@ class SalidaMaquilaListSerializer(SalidaMaquilaSerializer):
 TIPOS_SERIE_SM = ["Salida a Maquila", "SALIDA_MAQUILA", "SM"]
 # ``cancelado_por``: ``cancelado_por_nombre`` (EC-966) sin consulta por fila.
 _RELACIONES = ("op", "ob", "orden_r", "centro_confeccion", "sucursal", "usuario", "cancelado_por")
+
+
+def _detalles_en_orden():
+    """``detalles`` de la SM por línea de origen (en el orden en que se capturaron) y,
+    dentro, por la talla de su renglón de OB/OR/OP de chica a grande (EC-1080). La talla
+    y la línea salen en el mismo SELECT del prefetch (JOINs, ``MIN(id) OVER``): sin
+    consultas por renglón. Lo recibido por renglón se empata por ``id``, no por posición.
+    Con la caché del orden fría, una consulta más al catálogo de tallas (una vez por
+    proceso y por TTL, ``catalogo.tallas.orden_tallas``)."""
+    entero = IntegerField()
+    linea = (
+        Coalesce("ob_detalle__pedido_detalle_id", "or_detalle__pedido_detalle_id",
+                 "op_detalle__pedido_detalle_id", output_field=entero),
+        Coalesce("op_detalle__producto_variante__producto_id",
+                 "op_detalle__variante_produccion__producto_base_id", output_field=entero),
+        Coalesce("op_detalle__producto_variante__color_id",
+                 "op_detalle__variante_produccion__color_id", output_field=entero),
+    )
+    qs = SalidaMaquilaDetalle.objects.alias(
+        _talla_sm=Coalesce(
+            "ob_detalle__talla_id", "or_detalle__talla_id", "op_detalle__producto_variante__talla_id",
+            "op_detalle__variante_produccion__talla_id", output_field=entero,
+        ),
+        _linea_sm=Window(Min("pk"), partition_by=[F("salida_id"), *linea]),
+    )
+    return Prefetch("detalles", queryset=en_orden_de_talla(qs, "_linea_sm", campo="_talla_sm"))
+
+
 # Recepción y factura de maquila del detalle (#1239), sin el PDF binario de la factura.
 _PREFETCH_DOCUMENTOS = (
     Prefetch("recepciones", queryset=Recepcion.objects.only(
@@ -467,7 +496,7 @@ class SalidaMaquilaViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mixins.L
         if not any(c in permisos for c in CODIGOS_PRODUCCION_OB):
             qs = qs.filter(op__isnull=False)
         if self.action == "retrieve":
-            qs = qs.prefetch_related("detalles", *_PREFETCH_DOCUMENTOS)
+            qs = qs.prefetch_related(_detalles_en_orden(), *_PREFETCH_DOCUMENTOS)
         p = self.request.query_params
         # ``entero_param`` (#1780): ``isdigit()`` aceptaba dígitos no ASCII; ``²`` daba
         # 500 en ``int()`` y ``٣`` filtraba como ``3``.
@@ -629,7 +658,7 @@ class SalidaMaquilaViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mixins.L
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         self.perform_create(serializer)
-        sm = SalidaMaquila.objects.prefetch_related("detalles").select_related(*_RELACIONES).get(
+        sm = SalidaMaquila.objects.prefetch_related(_detalles_en_orden()).select_related(*_RELACIONES).get(
             pk=serializer.instance.pk
         )
         return Response(SalidaMaquilaSerializer(sm, context=self.get_serializer_context()).data,

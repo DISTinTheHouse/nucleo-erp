@@ -35,6 +35,7 @@ from produccion.models import (
 
 from catalogo.api.serializers import ProductoVarianteSerializer
 from catalogo.models import Color, ProductoVariante, VarianteProductoProduccion
+from catalogo.tallas import ListaEnOrdenDeTalla, ordenar_tallas, talla_de_la_fila
 from inventarios.models import Ubicacion
 from produccion.services.common import config_como_dict, revisar_empresa
 from nucleo.listados import nombre_para_mostrar_usuario
@@ -426,6 +427,37 @@ class ListaMaterialBomSerializer(serializers.ModelSerializer):
         except Exception:
             raise serializers.ValidationError("Error updating bom")
 
+def _linea_ot(d):
+    """Renglones de OB/OR/OCM: agrupados por línea del pedido; ``ListaEnOrdenDeTalla``
+    ordena las tallas dentro de cada una (EC-1080)."""
+    return d.pedido_detalle_id
+
+
+def _variante_renglon_op(d):
+    """La variante del renglón de OP: la de catálogo o, en una muestra, la de producción.
+    El serializer del renglón las lee de todos modos: acceder aquí no suma consultas."""
+    if d.producto_variante_id:
+        return d.producto_variante
+    if d.variante_produccion_id:
+        return d.variante_produccion
+    return None
+
+
+def _talla_renglon_op(d):
+    variante = _variante_renglon_op(d)
+    return talla_de_la_fila(variante) if variante is not None else None
+
+
+def _linea_renglon_op(d):
+    variante = _variante_renglon_op(d)
+    return (
+        d.pedido_detalle_id,
+        # ``producto_base`` en la variante de producción (muestra).
+        getattr(variante, "producto_id", None) or getattr(variante, "producto_base_id", None),
+        getattr(variante, "color_id", None),
+    )
+
+
 class OrdenProduccionDetalleSerializer(serializers.ModelSerializer):
     producto_variante = ProductoVarianteSerializer(read_only=True)
     producto_variante_id = serializers.PrimaryKeyRelatedField(
@@ -701,7 +733,11 @@ PERMISO_COSTOS_PRODUCCION = "R-PRODUCCION-COSTOS"
 
 
 class OrdenProduccionSerializer(_FechasPedidoListadoMixin, CanceladoPorNombreMixin, serializers.ModelSerializer):
-    orden_produccion_detalle = OrdenProduccionDetalleSerializer(many=True)
+    # Por línea (pedido, producto y color, en el orden en que llegan) y, dentro, tallas
+    # de chica a grande (EC-1080). Solo cambia la salida; los renglones no se editan aquí.
+    orden_produccion_detalle = ListaEnOrdenDeTalla(
+        child=OrdenProduccionDetalleSerializer(), talla=_talla_renglon_op, grupo=_linea_renglon_op,
+    )
     estatus_op_display = serializers.CharField(source="get_estatus_op_display", read_only=True)
     pedido_vinculado = serializers.SerializerMethodField()
     # Etiquetas legibles junto a las FKs (mismo patrón ``source=`` que
@@ -1198,7 +1234,7 @@ class OrdenBordadoDetalleSerializer(serializers.ModelSerializer):
 
 class OrdenBordadoSerializer(CanceladoPorNombreMixin, serializers.ModelSerializer):
     pedido_folio = serializers.CharField(source='pedido.folio', read_only=True)
-    detalles = OrdenBordadoDetalleSerializer(many=True, read_only=True)
+    detalles = ListaEnOrdenDeTalla(child=OrdenBordadoDetalleSerializer(), read_only=True, grupo=_linea_ot)  # EC-1080
     # ``empresa``/``sucursal`` siguen viajando como id (read_only en Meta); estos
     # dos son etiquetas legibles adicionales, mismo patrón ``source=`` que
     # ``pedido_folio`` (ver ``OrdenReflejanteSerializer``). ``Empresa`` no tiene
@@ -1535,7 +1571,7 @@ class OrdenBordadoListSerializer(_ResumenAvanceBordadoListadoMixin, OrdenBordado
     # fila la calculara sola volveríamos al N+1 que este listado acaba de
     # quitarse de encima.
 
-    detalles = OrdenBordadoDetalleListSerializer(many=True, read_only=True)
+    detalles = ListaEnOrdenDeTalla(child=OrdenBordadoDetalleListSerializer(), read_only=True, grupo=_linea_ot)  # EC-1080
 
     cantidad_cubierta = serializers.SerializerMethodField()
     cantidad_contratada = serializers.SerializerMethodField()
@@ -1749,7 +1785,7 @@ class OrdenBordadoRetrieveSerializer(OrdenBordadoListSerializer):
     # deja en el ligero (sin ``ubicaciones``/``foto``/``notas``/
     # ``bordado_config``), que es correcto para el listado pero no para el
     # detalle.
-    detalles = OrdenBordadoDetalleRetrieveSerializer(many=True, read_only=True)
+    detalles = ListaEnOrdenDeTalla(child=OrdenBordadoDetalleRetrieveSerializer(), read_only=True, grupo=_linea_ot)  # EC-1080
 
     otras_ordenes_del_pedido = serializers.SerializerMethodField()
     reparto_por_talla_aproximado = serializers.SerializerMethodField()
@@ -1801,12 +1837,15 @@ class OrdenBordadoRetrieveSerializer(OrdenBordadoListSerializer):
                 .only("id", "cantidad", "puntadas", "producto_id", "talla_id", "color_id",
                       "pedido_detalle_id", "posicion_bordado")
                 .select_related("producto", "talla", "color")
+                .order_by("pedido_detalle_id", "id")
             )
         else:
             try:
                 detalles_qs = list(detalles.all())
             except Exception:
                 detalles_qs = list(detalles)
+        # Mismo orden que ``detalles``: por línea y talla de chica a grande (EC-1080).
+        detalles_qs = ordenar_tallas(detalles_qs, grupo=_linea_ot)
 
         cantidad_programada = sum(
             float(getattr(d, "cantidad", 0) or 0) for d in detalles_qs
@@ -2388,7 +2427,7 @@ class OrdenReflejanteDetalleSerializer(serializers.ModelSerializer):
         return None
 
 class OrdenReflejanteSerializer(CanceladoPorNombreMixin, serializers.ModelSerializer):
-    detalles = OrdenReflejanteDetalleSerializer(many=True, read_only=True)
+    detalles = ListaEnOrdenDeTalla(child=OrdenReflejanteDetalleSerializer(), read_only=True, grupo=_linea_ot)  # EC-1080
     pedido_folio = serializers.CharField(source='pedido.folio', read_only=True)
     # ``empresa``/``sucursal`` siguen viajando como id (read_only en Meta); estos
     # dos son etiquetas legibles adicionales, mismo patrón ``source=`` que
@@ -2546,7 +2585,7 @@ class OrdenReflejanteListSerializer(_ResumenAvancePiezasListadoMixin, OrdenRefle
     # cada fila la calculara sola volveríamos al N+1 que este listado ya se
     # quitó de encima. Mismo patrón que ``OrdenBordadoListSerializer``.
 
-    detalles = OrdenReflejanteDetalleListSerializer(many=True, read_only=True)
+    detalles = ListaEnOrdenDeTalla(child=OrdenReflejanteDetalleListSerializer(), read_only=True, grupo=_linea_ot)  # EC-1080
 
     cantidad_cubierta = serializers.SerializerMethodField()
     cantidad_contratada = serializers.SerializerMethodField()
@@ -2699,7 +2738,7 @@ class OrdenReflejanteRetrieveSerializer(OrdenReflejanteListSerializer):
     # deja en el ligero (sin ``ubicaciones``/``foto``/``notas``/
     # ``reflejante_config``), que es correcto para el listado pero no para el
     # detalle.
-    detalles = OrdenReflejanteDetalleRetrieveSerializer(many=True, read_only=True)
+    detalles = ListaEnOrdenDeTalla(child=OrdenReflejanteDetalleRetrieveSerializer(), read_only=True, grupo=_linea_ot)  # EC-1080
 
     otras_ordenes_del_pedido = serializers.SerializerMethodField()
     reparto_por_talla_aproximado = serializers.SerializerMethodField()
@@ -2893,7 +2932,7 @@ class OrdenesCorteMangaSerializer(CanceladoPorNombreMixin, serializers.ModelSeri
     empresa_nombre = serializers.CharField(source='empresa.razon_social', read_only=True)
     sucursal_nombre = serializers.CharField(source='sucursal.nombre', read_only=True)
     usuario_nombre = serializers.SerializerMethodField()
-    detalles = OrdenCorteMangaDetalleSerializer(many=True, read_only=True)
+    detalles = ListaEnOrdenDeTalla(child=OrdenCorteMangaDetalleSerializer(), read_only=True, grupo=_linea_ot)  # EC-1080
     estatus_corte_display = serializers.CharField(source="get_estatus_corte_display", read_only=True)
 
     detalles_override = serializers.ListField(
@@ -3035,7 +3074,7 @@ class OrdenesCorteMangaListSerializer(_ResumenAvancePiezasListadoMixin, OrdenesC
     # Sólo cambia el anidado de ``detalles``; ver
     # ``OrdenBordadoListSerializer``.
 
-    detalles = OrdenCorteMangaDetalleListSerializer(many=True, read_only=True)
+    detalles = ListaEnOrdenDeTalla(child=OrdenCorteMangaDetalleListSerializer(), read_only=True, grupo=_linea_ot)  # EC-1080
 
 
 class OrdenesCorteMangaListaLigeraSerializer(OrdenesCorteMangaListSerializer):
@@ -3109,7 +3148,7 @@ class OrdenesCorteMangaRetrieveSerializer(_FechasPedidoListadoMixin, OrdenesCort
     ``resumen_avance``.
     """
 
-    detalles = OrdenCorteMangaDetalleRetrieveSerializer(many=True, read_only=True)
+    detalles = ListaEnOrdenDeTalla(child=OrdenCorteMangaDetalleRetrieveSerializer(), read_only=True, grupo=_linea_ot)  # EC-1080
     pedido_vinculado = serializers.SerializerMethodField()
     cantidad_cubierta = serializers.SerializerMethodField()
     cantidad_contratada = serializers.SerializerMethodField()

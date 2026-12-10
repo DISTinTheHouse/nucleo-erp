@@ -19,6 +19,7 @@ from ventas.services.sku_produccion_service import (
     skus_produccion_por_talla,
 )
 from catalogo.codigos import sku_base_proscai
+from catalogo.tallas import ListaEnOrdenDeTalla, ordenar_tallas
 from catalogo.compatibilidad import exigir_compatibilidad
 from nucleo.models import SatClaveProdServ, SatClaveUnidad
 from nucleo.utils import exigir_codigos_postales, validate_telefono
@@ -506,7 +507,8 @@ class CotizacionDetalleTallaSerializer(serializers.ModelSerializer):
         fields = "__all__"
 
 class CotizacionDetalleWithTallasSerializer(serializers.ModelSerializer):
-    tallas = CotizacionDetalleTallaSerializer(many=True, read_only=True)
+    # Tallas de chica a grande, no por captura (EC-1080).
+    tallas = ListaEnOrdenDeTalla(child=CotizacionDetalleTallaSerializer(), read_only=True)
     producto_nombre = serializers.CharField(source="producto.nombre", read_only=True)
     color_nombre = serializers.CharField(source="color.nombre", read_only=True, default=None)
     color_codigo_hex = serializers.CharField(source="color.codigo_hex", read_only=True, default=None)
@@ -695,17 +697,17 @@ class PedidoDetalleReadSerializer(serializers.ModelSerializer):
         # el contexto compartido de tracking (mapas de asignado/surtido) para
         # evitar N queries y reutilizar el snapshot de una sola pasada.
         #
-        # ``obj.tallas.all()`` SIN ``.order_by()``: el orden por ``id`` ya lo
-        # impone el ``Prefetch`` anidado de ``_pedido_detalles_prefetch()``.
-        # Encadenar aquí un ``.order_by("id")`` clonaba el queryset, descartaba
-        # ``_result_cache`` y re-ejecutaba la consulta UNA VEZ POR RENGLÓN
-        # (N+1), tirando a la basura el prefetch del viewset.
+        # ``obj.tallas.all()`` SIN ``.order_by()``: encadenar un ``.order_by()``
+        # clonaba el queryset, descartaba ``_result_cache`` y re-ejecutaba la
+        # consulta UNA VEZ POR RENGLÓN (N+1), tirando a la basura el prefetch del
+        # viewset. Las tallas salen de chica a grande (EC-1080): se ordenan en
+        # memoria sobre ese mismo prefetch, que trae la ``talla``; 0 consultas.
         ctx_safe = dict(self.context or {})
         # ``{talla_id: sku}`` de ESTE renglón, sobre las variantes de producción
         # que ``_pedido_detalles_prefetch()`` ya trajo: 0 queries por talla.
         ctx_safe["_skus_produccion_por_talla"] = skus_produccion_por_talla(obj)
         child = PedidoDetalleTallaReadSerializer(
-            instance=obj.tallas.all(),
+            instance=ordenar_tallas(obj.tallas.all()),
             many=True,
             context=ctx_safe,
         )

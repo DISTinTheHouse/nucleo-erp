@@ -960,6 +960,38 @@ class ReporteExistenciasProduccionComprasTests(TestCase):
         r = self._resultado(self.a["regular"], self.a["producto"], {"sku": "acme-rs-M"})
         self.assertEqual(r["compras_por_talla"], {"M-RS": "7.0000"})
 
+    def test_tallas_de_chica_a_grande(self):
+        """EC-1080: las llaves ``*_por_talla`` salen en orden canónico, no alfabético:
+        letras de chica a grande, desconocidas (``CES``, ``CH-RS``, ``M-RS``) después y
+        ``N/A`` (variante sin talla) al final."""
+        a = self.a
+
+        def variante(nombre):
+            talla = Talla.objects.get_or_create(nombre=nombre)[0] if nombre else None
+            return ProductoVariante.objects.create(
+                producto=a["producto"], empresa=a["empresa"], color=self.color, talla=talla,
+                sku=f"acme-rs-{nombre or 'SIN'}", precio_base="100",
+            )
+
+        nuevas = {n: variante(n) for n in ("G", None, "XCH", "CES")}
+        for v in nuevas.values():
+            Existencia.objects.create(almacen=a["almacen_pt"], producto_variante=v, cantidad="1")
+        oc = OrdenCompra.objects.create(
+            empresa=a["empresa"], sucursal=a["sucursal"], proveedor=self.proveedor, moneda=self.moneda,
+            usuario=a["regular"], folio="O-acme-rs-ORD", fecha_oc="2026-09-01",
+            estatus=OrdenCompra.EstatusOrdenCompra.AUTORIZADA,
+        )
+        for n in ("G", "XCH"):
+            OrdenCompraDetalle.objects.create(
+                orden_compra=oc, producto=a["producto"], producto_variante=nuevas[n],
+                sucursal=a["sucursal"], cantidad=1, piezas=1,
+            )
+        r = self._resultado(a["regular"], a["producto"])
+        esperado = ["XCH", "G", "CES", "CH-RS", "M-RS", "N/A"]
+        for campo in ("disponible_por_talla", "produccion_por_talla", "total_por_talla"):
+            self.assertEqual(list(r[campo]), esperado, campo)
+        self.assertEqual(list(r["compras_por_talla"]), ["XCH", "G"])
+
     # --- alcance / filtros ------------------------------------------------
 
     def test_sin_almacenes_en_alcance_devuelve_vacio(self):

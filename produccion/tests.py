@@ -13306,3 +13306,197 @@ class FiltrosFechasOpEC1068Tests(ListaOpModoServidorEC1063Tests):
 
 
 _sin_pruebas_heredadas(FiltrosFechasOpEC1068Tests, ListaOpModoServidorEC1063Tests)
+
+
+class TallasEnOrdenCanonicoProduccionTests(TestCase):
+    """EC-1080: los renglones por talla de OP, OB, OR, OCM y SM (y los onboarding de OP
+    y OB) salen por línea, en el orden de captura, y dentro de cada una con las tallas
+    de chica a grande, no por ``id``. ``CES`` (desconocida) va tras las conocidas y un
+    renglón sin talla al final. Solo cambia el orden: mismas filas, mismos ``id``."""
+
+    CAPTURA = ["G", "CES", "CH", "2XCH", "M"]
+    CANONICO = ["2XCH", "CH", "M", "G", "CES"]
+
+    @classmethod
+    def setUpTestData(cls):
+        from terceros.models import Proveedor
+
+        cls.empresa = Empresa.objects.create(codigo="ord-prod", razon_social="Orden Prod SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="OPR", nombre="Matriz")
+        SerieFolio.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, tipo_documento="Salida a Maquila", serie="SM",
+            relleno_ceros=5, separador="-",
+        )
+        cls.usuario = Usuario.objects.create(
+            username="ord-prod", email="ord-prod@acme.test", empresa=cls.empresa,
+            sucursal_default=cls.sucursal, is_admin_empresa=True,
+        )
+        moneda = Moneda.objects.create(codigo_iso="MXN", nombre="Peso")
+        cls.maquilero = Proveedor.objects.create(
+            empresa=cls.empresa, nombre="Maquila SA", es_maquilero=True, moneda=moneda,
+            sat_regimen_fiscal=SatRegimenFiscal.objects.get_or_create(
+                codigo="601", defaults={"descripcion": "General de Ley"})[0],
+            sat_forma_pago=SatFormaPago.objects.get_or_create(codigo="03", defaults={"descripcion": "Transf."})[0],
+            sat_metodo_pago=SatMetodoPago.objects.get_or_create(codigo="PUE", defaults={"descripcion": "PUE"})[0],
+        )
+        cliente = Cliente.objects.create(empresa=cls.empresa, nombre="Cliente")
+        cls.tallas = {n: Talla.objects.get_or_create(nombre=n)[0] for n in cls.CAPTURA}
+        azul = Color.objects.create(nombre="Azul", codigo="AZL", codigo_hex="#00F")
+        rojo = Color.objects.create(nombre="Rojo", codigo="ROJ", codigo_hex="#F00")
+        # B se captura primero en la OP y la SM aunque su producto y su línea son posteriores.
+        prod_b = Producto.objects.create(tipo=_tipo_producto(), empresa=cls.empresa, nombre="Pantalón")
+        prod_a = Producto.objects.create(tipo=_tipo_producto(), empresa=cls.empresa, nombre="Camisola")
+        cls.pedido = Pedido.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, cliente=cliente, moneda=moneda,
+            persona_pagos="Pagos", correo_facturas="p@acme.test", telefono_pagos="8100000000",
+            forma_pago="03", metodo_pago="PUE", uso_cfdi="G03", fecha_confirmacion=timezone.now(),
+            programacion_conf={"programaciones": [{"destino": "BORDADO", "cantidad": 100}]},
+        )
+        # Línea 2 capturada antes que la 1 en las órdenes (ids de renglón intercalados).
+        cls.linea_a = PedidoDetalle.objects.create(pedido=cls.pedido, producto=prod_a, color=azul)
+        cls.linea_b = PedidoDetalle.objects.create(pedido=cls.pedido, producto=prod_b, color=rojo)
+        for linea in (cls.linea_b, cls.linea_a):
+            for n in cls.CAPTURA:
+                PedidoDetalleTalla.objects.create(
+                    pedido_detalle=linea, talla=cls.tallas[n], cantidad=1, lleva_bordado=True,
+                )
+
+        comun = dict(empresa=cls.empresa, sucursal=cls.sucursal, pedido=cls.pedido)
+        cls.ob = OrdenesBordado.objects.create(folio_bordado="OB-ORD", proveedor=cls.maquilero, **comun)
+        cls.orr = OrdenesReflejante.objects.create(folio_reflejante="OR-ORD", **comun)
+        cls.ocm = OrdenesCorteManga.objects.create(folio_ocm="OCM-ORD", **comun)
+        # Renglones intercalados entre líneas y en desorden de talla; uno sin talla.
+        captura = [(cls.linea_b, n) for n in cls.CAPTURA] + [(cls.linea_a, n) for n in cls.CAPTURA]
+        captura = captura[::2] + [(cls.linea_a, None)] + captura[1::2]
+        for linea, n in captura:
+            t = cls.tallas[n] if n else None
+            OrdenBordadoDetalle.objects.create(ob=cls.ob, pedido_detalle=linea, talla=t, cantidad=1)
+            OrdenReflejanteDetalle.objects.create(orden_r=cls.orr, pedido_detalle=linea, talla=t, cantidad=1)
+            OrdenCorteMangaDetalle.objects.create(ocm=cls.ocm, pedido_detalle=linea, talla=t, cantidad=1)
+        # Por ``pedido_detalle_id`` (A se creó antes que B) y talla.
+        cls.esperado_ot = [(cls.linea_a.pk, n) for n in cls.CANONICO + [None]] + [
+            (cls.linea_b.pk, n) for n in cls.CANONICO
+        ]
+
+        # OP: renglones de variantes de B (rojo) y A (azul), capturados intercalados.
+        unidad = UnidadMedida.objects.create(clave="PZA-ORD", nombre="Pieza")
+        cls.op = OrdenProduccion.objects.create(
+            folio_op="OP-ORD", centro_confeccion=cls.maquilero, costo_maquila_unitario=Decimal("10"),
+            empresa=cls.empresa, sucursal=cls.sucursal,
+        )
+        variantes = {}
+        for prod, color in ((prod_b, rojo), (prod_a, azul)):
+            for n in cls.CAPTURA:
+                variantes[(prod.pk, n)] = ProductoVariante.objects.create(
+                    producto=prod, empresa=cls.empresa, color=color, talla=cls.tallas[n],
+                    sku=f"{prod.nombre[:3]}{color.codigo}{n}", precio_base="1",
+                )
+        for i, n in enumerate(cls.CAPTURA):
+            for prod in (prod_b, prod_a):
+                OrdenProduccionDetalle.objects.create(
+                    op=cls.op, bom=ListaMaterialBom.objects.create(empresa=cls.empresa),
+                    cantidad=Decimal("1"), unidad=unidad, producto_variante=variantes[(prod.pk, n)],
+                )
+        # Primera aparición: B (rojo) y luego A (azul).
+        cls.esperado_op = [("Pantalón", n) for n in cls.CANONICO] + [("Camisola", n) for n in cls.CANONICO]
+
+    def _get(self, url):
+        client = APIClient()
+        client.force_authenticate(self.usuario)
+        resp = client.get(url)
+        self.assertEqual(resp.status_code, 200, getattr(resp, "data", resp))
+        return resp.json()
+
+    def _nombre(self, talla_id):
+        return next((n for n, t in self.tallas.items() if t.pk == talla_id), None)
+
+    def test_ob_or_ocm_detalle(self):
+        for url, orden in (("orden-bordado", self.ob), ("orden-reflejante", self.orr),
+                           ("orden-corte-manga", self.ocm)):
+            with self.subTest(url=url):
+                datos = self._get(f"/api/v1/produccion/{url}/{orden.pk}/")
+                self.assertEqual(
+                    [(d["pedido_detalle"], self._nombre(d["talla"])) for d in datos["detalles"]], self.esperado_ot,
+                )
+        # ``resumen_avance.por_detalle`` de la OB, en el mismo orden que ``detalles``.
+        datos = self._get(f"/api/v1/produccion/orden-bordado/{self.ob.pk}/")
+        self.assertEqual(
+            [r["orden_bordado_detalle_id"] for r in datos["resumen_avance"]["por_detalle"]],
+            [d["id"] for d in datos["detalles"]],
+        )
+
+    def test_onboarding_de_ob(self):
+        # Sin la OB del fixture, que ya cubre todas las piezas: el pedido vuelve a ofrecerse.
+        OrdenBordadoDetalle.objects.filter(ob=self.ob).delete()
+        datos = self._get("/api/v1/produccion/orden-bordado/onboarding/")
+        (pedido,) = [p for p in datos["pedidos"] if p["id"] == self.pedido.pk]
+        self.assertEqual(
+            [(l["pedido_detalle_id"], l["talla_nombre"]) for l in pedido["detalles"]],
+            [(self.linea_a.pk, n) for n in self.CANONICO] + [(self.linea_b.pk, n) for n in self.CANONICO],
+        )
+
+    def test_op_detalle_y_onboarding(self):
+        datos = self._get(f"/api/v1/produccion/orden-produccion/{self.op.pk}/")
+        self.assertEqual(
+            [(d["producto_variante"]["producto_nombre"], d["producto_variante"]["talla_nombre"])
+             for d in datos["orden_produccion_detalle"]],
+            self.esperado_op,
+        )
+        datos = self._get(f"/api/v1/produccion/orden-produccion/onboarding/?op_id={self.op.pk}")
+        self.assertEqual(
+            [(p["nombre"], t["talla"]) for p in datos["productos"] for t in p["cantidades"]["tallas"]],
+            self.esperado_op,
+        )
+
+    def test_salida_a_maquila(self):
+        """La SM sigue la línea (orden de captura) y la talla de su renglón de OB."""
+        client = APIClient()
+        client.force_authenticate(self.usuario)
+        renglones = list(OrdenBordadoDetalle.objects.filter(ob=self.ob).order_by("pk"))
+        resp = client.post("/api/v1/produccion/salidas-maquila/", {
+            "ob": self.ob.pk, "centro_confeccion": self.maquilero.pk,
+            "detalles": [{"ob_detalle": d.pk, "cantidad": "1", "precio_unitario": "2"} for d in renglones],
+        }, format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        por_ob = {d.pk: (d.pedido_detalle_id, self._nombre(d.talla_id)) for d in renglones}
+        # Primera línea capturada en la SM: la de B.
+        esperado = [(self.linea_b.pk, n) for n in self.CANONICO] + [
+            (self.linea_a.pk, n) for n in self.CANONICO + [None]
+        ]
+        self.assertEqual([por_ob[d["ob_detalle"]] for d in resp.data["detalles"]], esperado)
+        datos = self._get(f"/api/v1/produccion/salidas-maquila/{resp.data['id']}/")
+        self.assertEqual([por_ob[d["ob_detalle"]] for d in datos["detalles"]], esperado)
+        # Lo recibido se empata por ``id``: cada renglón conserva su cantidad.
+        self.assertTrue(all(d["cantidad_pendiente"] == "1" for d in datos["detalles"]), datos["detalles"])
+
+    def test_op_con_muestras_ordena_sin_leer_el_catalogo(self):
+        """Renglones de muestra (``variante_produccion``): su talla viene en el prefetch, así
+        que con la caché del orden fría no se suma la consulta al catálogo de tallas."""
+        from django.core.cache import cache
+
+        unidad = UnidadMedida.objects.get(clave="PZA-ORD")
+        op = OrdenProduccion.objects.create(
+            folio_op="OP-MUE", empresa=self.empresa, sucursal=self.sucursal,
+        )
+        for n in self.CAPTURA:
+            vp = VarianteProductoProduccion.objects.create(
+                empresa=self.empresa, pedido_detalle=self.linea_a, talla=self.tallas[n], sku=f"MP-ORD-{n}",
+            )
+            OrdenProduccionDetalle.objects.create(
+                op=op, bom=ListaMaterialBom.objects.create(empresa=self.empresa),
+                cantidad=Decimal("1"), unidad=unidad, variante_produccion=vp,
+            )
+        url = f"/api/v1/produccion/orden-produccion/{op.pk}/"
+
+        def consultas():
+            with CaptureQueriesContext(connection) as ctx:
+                datos = self._get(url)
+            return len(ctx), datos
+
+        consultas()
+        caliente, _ = consultas()
+        cache.delete("catalogo:orden_tallas")
+        fria, datos = consultas()
+        self.assertEqual(fria, caliente)
+        self.assertEqual([d["variante_produccion_sku"] for d in datos["orden_produccion_detalle"]],
+                         [f"MP-ORD-{n}" for n in self.CANONICO])

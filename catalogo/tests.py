@@ -13,7 +13,7 @@ from catalogo.models import (
     TipoProducto,
     VarianteProductoProduccion,
 )
-from catalogo.tallas import talla_sort_key
+from catalogo.tallas import ListaEnOrdenDeTalla, orden_tallas, ordenar_tallas, talla_sort_key
 from nucleo.models import Empresa
 from produccion.models import ListaMaterialBom
 from usuarios.models import Usuario
@@ -87,6 +87,77 @@ class TallaSortKeyTests(SimpleTestCase):
         self.assertEqual(
             salida[3:], ["", None, "0XG", "2XC", "ABC", "S", "XXG", "²"]
         )
+
+
+class OrdenarTallasTests(TestCase):
+    """EC-1080: ``ordenar_tallas`` y ``ListaEnOrdenDeTalla`` aplican ``talla_sort_key`` a
+    filas cargadas: sin talla al final, desconocidas tras las conocidas, ``pk`` desempata;
+    0 consultas con la ``talla`` cargada y la caché de orden se limpia al guardar una talla."""
+
+    @classmethod
+    def setUpTestData(cls):
+        empresa = Empresa.objects.create(codigo="ord-tallas", razon_social="Orden Tallas SA")
+        producto = Producto.objects.create(
+            empresa=empresa, nombre="Playera", tipo=TipoProducto.objects.create(codigo="PT"),
+        )
+        color = Color.objects.create(nombre="Negro", codigo="NEG", codigo_hex="#000000")
+        cls.filas = {}
+        # Capturadas en desorden: el orden no sale del ``id``.
+        for nombre in ("XG", "CES", None, "CH", "2XCH", "10", "M", "UNI"):
+            talla = Talla.objects.create(nombre=nombre) if nombre else None
+            cls.filas[nombre] = ProductoVariante.objects.create(
+                producto=producto, empresa=empresa, color=color, talla=talla,
+                sku=f"PLA-{nombre or 'SIN'}", precio_base="1",
+            )
+        cls.esperado = [cls.filas[n].pk for n in ("2XCH", "CH", "M", "XG", "10", "UNI", "CES", None)]
+
+    def _qs(self):
+        return ProductoVariante.objects.filter(pk__in=[f.pk for f in self.filas.values()]).order_by("pk")
+
+    def test_con_la_talla_cargada_no_consulta(self):
+        filas = list(self._qs().select_related("talla"))
+        with self.assertNumQueries(0):
+            self.assertEqual([f.pk for f in ordenar_tallas(filas)], self.esperado)
+
+    def test_sin_la_talla_cargada_usa_la_cache(self):
+        from django.core.cache import cache
+
+        cache.delete("catalogo:orden_tallas")
+        filas = list(self._qs())
+        with self.assertNumQueries(1):  # el catálogo, una vez
+            self.assertEqual([f.pk for f in ordenar_tallas(filas)], self.esperado)
+        with self.assertNumQueries(0):
+            self.assertEqual([f.pk for f in ordenar_tallas(filas)], self.esperado)
+
+    def test_misma_talla_desempata_por_pk(self):
+        filas = list(self._qs().select_related("talla"))
+        otra_m = ProductoVariante(pk=10**9, talla=self.filas["M"].talla)
+        primera_m = ProductoVariante(pk=1, talla=self.filas["M"].talla)
+        orden = ordenar_tallas([otra_m, *filas, primera_m])
+        self.assertEqual([f.pk for f in orden if f.talla_id == self.filas["M"].talla_id], [1, self.filas["M"].pk, 10**9])
+
+    def test_guardar_una_talla_limpia_la_cache(self):
+        from django.core.cache import cache
+
+        orden_tallas()
+        self.assertIsNotNone(cache.get("catalogo:orden_tallas"))
+        nueva = Talla.objects.create(nombre="3XCH")
+        self.assertIsNone(cache.get("catalogo:orden_tallas"))
+        self.assertEqual(min(orden_tallas(), key=orden_tallas().get), nueva.pk)  # la más chica
+        nueva.delete()
+        self.assertIsNone(cache.get("catalogo:orden_tallas"))
+
+    def test_lista_en_orden_de_talla(self):
+        from rest_framework import serializers
+
+        class Fila(serializers.Serializer):
+            id = serializers.IntegerField()
+
+        campo = ListaEnOrdenDeTalla(child=Fila(), read_only=True)
+        # Un manager (relación inversa) o una lista: la misma salida.
+        producto = self.filas["M"].producto
+        self.assertEqual([f["id"] for f in campo.to_representation(producto.variantes.all())], self.esperado)
+        self.assertEqual([f["id"] for f in campo.to_representation(list(self._qs()))], self.esperado)
 
 
 class TallaViewSetOrdenTests(TestCase):
@@ -1940,7 +2011,7 @@ class FiltrosServidorVariantesTests(FiltrosServidorCatalogoBase):
             "limit": 50, "producto": f"{self.p_activo.pk},{self.p_otro.pk}", "color": self.azul.pk,
             "activo": "true", "precio_base_min": "0", "ordering": "talla__nombre", "q": "0",
         }
-        # En frío 3 (el orden de tallas, ``_orden_tallas``, va a caché 5 min), luego 2.
+        # En frío 3 (el orden de tallas, ``catalogo.tallas.orden_tallas``, va a caché 5 min), luego 2.
         from django.core.cache import cache
         cache.delete("catalogo:orden_tallas")
         with self.assertNumQueries(3):

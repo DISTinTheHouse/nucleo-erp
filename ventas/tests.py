@@ -13752,7 +13752,8 @@ class StockDigitalTests(TestCase):
 
     def test_totales_por_sku(self):
         filas = self._filas(STOCK_DIGITAL_URL)
-        self.assertEqual(list(filas), [self.var_l.pk, self.var_m.pk, self.var_xl.pk])  # por SKU; sin la otra empresa
+        # Por talla (EC-1080): ``M`` y luego las desconocidas ``L``, ``XL``; sin la otra empresa.
+        self.assertEqual(list(filas), [self.var_m.pk, self.var_l.pk, self.var_xl.pk])
         m = filas[self.var_m.pk]
         self.assertEqual(
             {k: m[k] for k in ("existencia_real", "comprometido", "en_produccion", "en_compra",
@@ -13878,12 +13879,13 @@ class StockDigitalTests(TestCase):
 
     def test_solo_pagina_en_la_bd(self):
         """Con ``solo`` la página sale de la BD con los SKUs que cumplen (``COUNT`` +
-        ``LIMIT``), en orden de SKU: ya no se traen todos los ids del filtro."""
+        ``LIMIT``), en el orden del listado: ya no se traen todos los ids del filtro."""
         url = f"{STOCK_DIGITAL_URL}?solo=comprometidos&page_size=1"
         primera = self._get(url).data
-        self.assertEqual((primera["count"], [f["variante_id"] for f in primera["results"]]), (2, [self.var_l.pk]))
-        (m,) = self._get(f"{url}&page=2").data["results"]
+        self.assertEqual((primera["count"], [f["variante_id"] for f in primera["results"]]), (2, [self.var_m.pk]))
+        (m,) = primera["results"]
         self.assertEqual((m["variante_id"], m["comprometido"], m["disponible_digital"]), (self.var_m.pk, 3, 16))
+        self.assertEqual([f["variante_id"] for f in self._get(f"{url}&page=2").data["results"]], [self.var_l.pk])
         self.assertEqual(self._get(f"{url}&page=3").status_code, 404)
         with CaptureQueriesContext(connection) as ctx:
             self.assertEqual(self._get(url).status_code, 200)
@@ -13913,14 +13915,14 @@ class StockDigitalTests(TestCase):
             return list(self._filas(f"{STOCK_DIGITAL_URL}?{params}"))
 
         self.assertEqual(ids("solo=faltantes"), [self.var_l.pk])
-        self.assertEqual(ids("solo=comprometidos"), [self.var_l.pk, self.var_m.pk])
+        self.assertEqual(ids("solo=comprometidos"), [self.var_m.pk, self.var_l.pk])
         self.assertEqual(ids("solo=entradas"), [self.var_m.pk])
         self.assertEqual(ids("q=sd-xl"), [self.var_xl.pk])
         # ``?q=`` también por nombre de la variante o del producto, nunca de otra empresa, y
         # junto con ``solo`` (sobre los SKUs que cumplen).
         ProductoVariante.objects.filter(pk=self.var_l.pk).update(nombre="Edición especial")
         self.assertEqual(ids("q=ESPECIAL"), [self.var_l.pk])
-        self.assertEqual(ids("q=playera%20sd"), [self.var_l.pk, self.var_m.pk, self.var_xl.pk])
+        self.assertEqual(ids("q=playera%20sd"), [self.var_m.pk, self.var_l.pk, self.var_xl.pk])
         self.assertEqual(ids("q=ajena"), [])
         self.assertEqual(ids("q=especial&solo=comprometidos"), [self.var_l.pk])
         self.assertEqual(ids("q=sd-xl&solo=comprometidos"), [])
@@ -13960,6 +13962,67 @@ class StockDigitalTests(TestCase):
 
         for extra in ("", "&q=pla-sd", "&solo=comprometidos", "&q=playera&solo=comprometidos"):
             self.assertEqual(consultas(f"page_size=1{extra}"), consultas(f"page_size=3{extra}"), extra)
+
+    def test_orden_por_producto_color_y_talla_canonica(self):
+        """EC-1080: producto y color por su código Proscai (el prefijo del SKU) y, dentro,
+        tallas de chica a grande, no por el sufijo del SKU. Una talla desconocida (``CES``)
+        va tras las conocidas y una variante sin talla al final; ``sku``/``pk`` desempatan.
+        Igual entre páginas y con ``?variantes=``, sin consultas de más."""
+        prod_a = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=self.empresa, nombre="Zeta (va primero por código)", cod_proscai="A00001",
+        )
+        prod_b = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=self.empresa, nombre="Alfa", cod_proscai="B00001",
+        )
+        gris = Color.objects.create(nombre="Gris", codigo="111", codigo_hex="#888888", cod_proscai="GRO")
+        caqui = Color.objects.create(nombre="Caqui", codigo="999", codigo_hex="#C3B091", cod_proscai="CAQ")
+
+        def v(prod, color, talla):
+            t = Talla.objects.get_or_create(nombre=talla)[0] if talla else None
+            sufijo = {"2XCH": "2XC"}.get(talla, talla or "SIN")
+            return ProductoVariante.objects.create(
+                producto=prod, empresa=self.empresa, color=color, talla=t,
+                sku=f"{prod.cod_proscai}{color.cod_proscai}{sufijo}", precio_base="100",
+            )
+
+        # Creadas en desorden: el orden no sale de la captura.
+        b_gro_m = v(prod_b, gris, "M")
+        a_gro_xg, a_gro_ch, a_gro_2xch = v(prod_a, gris, "XG"), v(prod_a, gris, "CH"), v(prod_a, gris, "2XCH")
+        a_caq_sin, a_caq_ces, a_caq_g, a_caq_xch = (
+            v(prod_a, caqui, None), v(prod_a, caqui, "CES"), v(prod_a, caqui, "G"), v(prod_a, caqui, "XCH"),
+        )
+        a_gro_2xg, a_gro_m = v(prod_a, gris, "2XG"), v(prod_a, gris, "M")
+        esperado = [
+            a_caq_xch, a_caq_g, a_caq_ces, a_caq_sin,  # CAQ antes que GRO
+            a_gro_2xch, a_gro_ch, a_gro_m, a_gro_xg, a_gro_2xg,
+            b_gro_m,
+        ]
+        esperado = [x.pk for x in esperado]
+        nuevos = set(esperado)
+
+        def ids(url):
+            resp = self._get(url)
+            self.assertEqual(resp.status_code, 200, resp.content)
+            return [f["variante_id"] for f in resp.data["results"]]
+
+        # El catálogo: los de la fixture (``cod_proscai`` vacío) van antes; aquí los nuevos.
+        self.assertEqual([i for i in ids(f"{STOCK_DIGITAL_URL}?page_size=200") if i in nuevos], esperado)
+        # Entre páginas, sin huecos ni repetidos.
+        paginado = []
+        for pagina in range(1, 5):
+            paginado += ids(f"{STOCK_DIGITAL_URL}?page_size=4&page={pagina}")
+        self.assertEqual([i for i in paginado if i in nuevos], esperado)
+        self.assertEqual(len(paginado), len(set(paginado)))
+        # Con ``?variantes=`` (en desorden), el mismo orden.
+        lista = ",".join(str(i) for i in reversed(esperado))
+        self.assertEqual(ids(f"{STOCK_DIGITAL_URL}?variantes={lista}"), esperado)
+        self.assertEqual(ids(f"{STOCK_DIGITAL_URL}?variantes={lista}&page_size=3&page=2"), esperado[3:6])
+        # Mismas consultas con 1 o 10 SKUs en la página.
+        with CaptureQueriesContext(connection) as uno:
+            ids(f"{STOCK_DIGITAL_URL}?variantes={esperado[0]}")
+        with CaptureQueriesContext(connection) as diez:
+            ids(f"{STOCK_DIGITAL_URL}?variantes={lista}")
+        self.assertEqual(len(uno), len(diez))
 
     # --- Rechazos de Calidad (#1424) y ``estatus_display`` (#1426), pruebas de #1467 ---
 
@@ -14589,3 +14652,117 @@ class RangoFechaEntregaSqlTests(TestCase):
                 self.assertEqual((pedido.sql_min, pedido.sql_max), esperado)
                 con_fecha += esperado[0] is not None
         self.assertEqual(con_fecha, 6 * 3)  # A–F con base; X, sin clasificación y sin base: NULL
+
+
+class TallasAnidadasEnOrdenCanonicoTests(TestCase):
+    """EC-1080: las tallas anidadas de pedido y cotización salen de chica a grande, no por
+    ``id`` (captura). Una talla desconocida (``CES``) va tras las conocidas. Lo que se
+    reordena es la respuesta: las filas, sus ``id`` y su contenido no cambian."""
+
+    CAPTURA = ["G", "CES", "CH", "2XCH", "M"]
+    CANONICO = ["2XCH", "CH", "M", "G", "CES"]
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="ord-anid", razon_social="Orden Anidadas SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="OAN", nombre="Matriz")
+        moneda = Moneda.objects.create(codigo_iso="MXN", nombre="Peso")
+        cliente = Cliente.objects.create(empresa=cls.empresa, nombre="Cliente", razon_social="Cliente SA")
+        color = Color.objects.create(nombre="Azul", codigo="AZL", codigo_hex="#00F")
+        producto = Producto.objects.create(tipo=_tipo_producto(), empresa=cls.empresa, nombre="Camisola", codigo="CAM")
+        tallas = {n: Talla.objects.get_or_create(nombre=n)[0] for n in cls.CAPTURA}
+        variantes = {
+            n: ProductoVariante.objects.create(
+                producto=producto, empresa=cls.empresa, color=color, talla=t, sku=f"CAMAZL{n}", precio_base="100",
+            )
+            for n, t in tallas.items()
+        }
+        cls.admin = Usuario.objects.create(
+            username="admin_oan", email="admin_oan@acme.test", empresa=cls.empresa,
+            sucursal_default=cls.sucursal, is_admin_empresa=True,
+        )
+        cls.cotizacion = Cotizacion.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, cliente=cliente, moneda=moneda, vendedor=cls.admin,
+        )
+        cot_det = CotizacionDetalle.objects.create(cotizacion=cls.cotizacion, producto=producto, color=color)
+        cls.pedido = Pedido.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, cliente=cliente, cotizacion=cls.cotizacion,
+            moneda=moneda, folio="P-OAN-1", estatus=Pedido.ESTATUS_AUTORIZADA, fecha_confirmacion=timezone.now(),
+        )
+        ped_det = PedidoDetalle.objects.create(pedido=cls.pedido, producto=producto, color=color)
+        for i, n in enumerate(cls.CAPTURA, start=1):
+            CotizacionDetalleTalla.objects.create(
+                cotizacion_detalle=cot_det, talla=tallas[n], variante=variantes[n], cantidad=i,
+            )
+            PedidoDetalleTalla.objects.create(
+                pedido_detalle=ped_det, talla=tallas[n], variante=variantes[n], cantidad=i,
+            )
+        # La cantidad identifica la talla capturada: ``i`` es su posición de captura.
+        cls.cantidades = [cls.CAPTURA.index(n) + 1 for n in cls.CANONICO]
+
+    def _get(self, url):
+        client = APIClient()
+        client.force_authenticate(self.admin)
+        resp = client.get(url)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    def test_detalle_de_pedido(self):
+        (renglon,) = self._get(f"{PEDIDOS_URL}{self.pedido.pk}/")["detalles"]
+        self.assertEqual([t["talla_nombre"] for t in renglon["tallas"]], self.CANONICO)
+        self.assertEqual([t["cantidad"] for t in renglon["tallas"]], self.cantidades)
+
+    def test_detalle_de_cotizacion(self):
+        (renglon,) = self._get(f"{COTIZACIONES_URL}{self.cotizacion.pk}/")["detalles"]
+        self.assertEqual([t["talla_nombre"] for t in renglon["tallas"]], self.CANONICO)
+        self.assertEqual([t["cantidad"] for t in renglon["tallas"]], self.cantidades)
+
+    def test_programar_pedido(self):
+        datos = self._get(f"{PEDIDOS_URL}{self.pedido.pk}/programar/")
+        self.assertEqual([r["talla"] for r in datos["renglones"]], self.CANONICO)
+        self.assertEqual([r["cantidad"] for r in datos["renglones"]], self.cantidades)
+
+    def test_stock_detalle_del_pedido(self):
+        (renglon,) = self._get(f"{PEDIDOS_URL}{self.pedido.pk}/stock-detalle/")
+        self.assertEqual([t["talla"] for t in renglon["tallas"]], self.CANONICO)
+
+    def test_consultas_no_crecen_con_las_tallas(self):
+        """Mismas consultas con 1 talla que con 5 en el detalle de pedido y cotización y en
+        ``programar``, con la caché del orden fría (ordenar no lee el catálogo)."""
+        from django.core.cache import cache
+
+        urls = (f"{PEDIDOS_URL}{self.pedido.pk}/", f"{COTIZACIONES_URL}{self.cotizacion.pk}/",
+                f"{PEDIDOS_URL}{self.pedido.pk}/programar/")
+
+        def consultas():
+            conteo = []
+            for url in urls:
+                cache.delete("catalogo:orden_tallas")
+                with CaptureQueriesContext(connection) as ctx:
+                    self._get(url)
+                conteo.append(len(ctx))
+            return conteo
+
+        con_cinco = consultas()
+        PedidoDetalleTalla.objects.filter(pedido_detalle__pedido=self.pedido).exclude(talla__nombre="M").delete()
+        CotizacionDetalleTalla.objects.filter(
+            cotizacion_detalle__cotizacion=self.cotizacion).exclude(talla__nombre="M").delete()
+        self.assertEqual(consultas(), con_cinco)
+
+    def test_programar_reparte_el_stock_en_orden_de_captura(self):
+        """El stock de un producto sin variantes (todas sus tallas comparten la clave) se
+        reparte en el orden de captura; solo la respuesta va de chica a grande."""
+        producto = Producto.objects.create(tipo=_tipo_producto(), empresa=self.empresa, nombre="Gorra", codigo="GOR")
+        linea = PedidoDetalle.objects.create(pedido=self.pedido, producto=producto)
+        g = PedidoDetalleTalla.objects.create(pedido_detalle=linea, talla=Talla.objects.get(nombre="G"), cantidad=5)
+        ch = PedidoDetalleTalla.objects.create(pedido_detalle=linea, talla=Talla.objects.get(nombre="CH"), cantidad=5)
+        alm_00 = Almacen.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, codigo="ALM-00", nombre="Producto terminado",
+            tipo_almacen=TipoAlmacen.PRODUCTO_TERMINADO, permite_salida=True,
+        )
+        Existencia.objects.create(almacen=alm_00, producto=producto, cantidad="5")
+        renglones = [r for r in self._get(f"{PEDIDOS_URL}{self.pedido.pk}/programar/")["renglones"]
+                     if r["pedido_detalle_id"] == linea.pk]
+        self.assertEqual([r["pedido_detalle_talla_id"] for r in renglones], [ch.pk, g.pk])
+        self.assertEqual([(r["talla"], r["stock_disponible"], r["faltante"]) for r in renglones],
+                         [("CH", 0, 5), ("G", 5, 0)])
