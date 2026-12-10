@@ -1,0 +1,32 @@
+name: deploy-oci-prod
+
+# Flujo por rama (OCI): develop → PR a main → este workflow despliega en la VM de PROD.
+# Independiente de vercel.yml: el `ci` de los PRs a main y el despliegue a Vercel +
+# migración de Supabase siguen corriendo ahí, sin cambios.
+#
+# Apagado hasta que exista la VM de PROD con su runner: variable de repo
+# OCI_PROD_DEPLOY=true. Mientras Vercel siga siendo producción, este job
+# migra y despliega solo la base y la VM de OCI, nunca Supabase.
+# Guía: infra/docs/runner-github-actions.md
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main' && vars.OCI_PROD_DEPLOY == 'true'
+    runs-on: [self-hosted, linux, ARM64, oci-prod]
+    # Puedes exigir aprobación manual en Settings → Environments → oci-prod → Required reviewers.
+    environment: oci-prod
+    concurrency:
+      group: oci-prod-api
+      cancel-in-progress: false
+    timeout-minutes: 20
+    steps:
+      - name: Desplegar API (migrate + collectstatic + restart)
+        run: sudo -n /usr/local/sbin/erp-deploy api

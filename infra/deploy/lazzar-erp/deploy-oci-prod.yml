@@ -1,0 +1,33 @@
+name: deploy-oci-prod
+
+# Flujo por rama (OCI): develop → PR a master → este workflow despliega en la VM de PROD.
+# Independiente de Vercel (sigue con su integración de Git) y de ci.yml.
+#
+# Seguridad: el repo es público y este job corre en un runner self-hosted dentro
+# de la VCN. Solo se dispara con push a master o a mano (nunca con pull_request)
+# y el runner solo puede ejecutar `sudo -n /usr/local/sbin/erp-deploy web`.
+# Guía: infra/docs/runner-github-actions.md en DISTinTheHouse/nucleo-erp.
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    # Apagado hasta que exista la VM de PROD con su runner: variable de repo OCI_PROD_DEPLOY=true.
+    if: github.ref == 'refs/heads/master' && vars.OCI_PROD_DEPLOY == 'true'
+    runs-on: [self-hosted, linux, ARM64, oci-prod]
+    environment: oci-prod
+    concurrency:
+      group: oci-prod-web
+      cancel-in-progress: false
+    timeout-minutes: 30
+    steps:
+      # Sin checkout: el script despliega la cabeza de master en /srv/erp/lazzar-erp
+      # (npm ci + npm run build + restart de erp-web).
+      - name: Desplegar web (npm ci + build + restart)
+        run: sudo -n /usr/local/sbin/erp-deploy web
