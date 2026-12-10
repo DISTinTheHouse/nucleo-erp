@@ -9806,23 +9806,43 @@ class TotalesCotizacionDesdeRenglonesTests(TestCase):
         self.assertEqual(CotizacionDetalleTalla.objects.filter(
             cotizacion_detalle__cotizacion_id=cotizacion["id"], cantidad=3).count(), 4)
 
-    def test_el_descuento_no_agrega_consultas(self):
-        def consultas_onboarding(**cotizacion):
+    def test_el_recalculo_solo_agrega_su_lectura_y_su_update(self):
+        """Contra una base con el recálculo desactivado: el recálculo agrega a lo sumo su
+        lectura y su UPDATE, con o sin descuento, en el onboarding y en el PATCH."""
+        desactivado = patch("ventas.services.subtotales.recalcular_totales_cotizacion", lambda c: False)
+
+        def medir(accion, sin_recalculo):
             with CaptureQueriesContext(connection) as ctx:
-                self._onboarding(**cotizacion)
+                if sin_recalculo:
+                    with desactivado:
+                        accion()
+                else:
+                    accion()
             return len(ctx)
 
-        self.assertEqual(consultas_onboarding(), consultas_onboarding(descuento_global="20.00"))
-        cotizacion = self._onboarding()
-        url = f"{COTIZACIONES_URL}{cotizacion['id']}/"
+        def onboarding(**cotizacion):
+            return lambda: self._onboarding(**cotizacion)
 
-        def consultas_patch(datos):
-            with CaptureQueriesContext(connection) as ctx:
+        def patch_cotizacion(datos):
+            url = f"{COTIZACIONES_URL}{self._onboarding()['id']}/"
+
+            def accion():
                 resp = self.api.patch(url, datos, format="json")
-            self.assertEqual(resp.status_code, 200, resp.content)
-            return len(ctx)
+                self.assertEqual(resp.status_code, 200, resp.content)
+            return accion
 
-        self.assertEqual(consultas_patch({"flete": "1.00"}), consultas_patch({"descuento_global": "20.00"}))
+        medir(onboarding(), sin_recalculo=True)  # calienta cachés
+        casos = (
+            ("onboarding", lambda: onboarding()),
+            ("onboarding con descuento", lambda: onboarding(descuento_global="20.00")),
+            ("patch", lambda: patch_cotizacion({"flete": "1.00"})),
+            ("patch con descuento", lambda: patch_cotizacion({"descuento_global": "20.00"})),
+        )
+        for nombre, crear in casos:
+            with self.subTest(nombre):
+                extra = medir(crear(), sin_recalculo=False) - medir(crear(), sin_recalculo=True)
+                self.assertGreaterEqual(extra, 1)  # el recálculo sí corre (y el parche sí lo quita)
+                self.assertLessEqual(extra, 2)
 
 
 class RecompraTotalesTests(TestCase):
