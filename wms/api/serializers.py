@@ -550,6 +550,23 @@ class PickingSerializer(_CanceladoPorNombreMixin, serializers.ModelSerializer):
         return str(obj.lote) if obj.lote_id else None
 
 
+class MotivoCancelacionSerializer(serializers.Serializer):
+    """Body de las cancelaciones de WMS (sólo documenta el esquema)."""
+
+    motivo = serializers.CharField()
+
+
+class TransferenciaRetornoSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    folio = serializers.CharField()
+
+
+class PickingCanceladoSerializer(PickingSerializer):
+    """Respuesta de ``POST /pickings/{id}/cancelar/``: el picking y la TR que regresó sus
+    prendas al almacén del que salieron (``null`` si no había qué regresar)."""
+
+    transferencia_retorno = TransferenciaRetornoSerializer(read_only=True, allow_null=True, default=None)
+
 
 class PickingListSerializer(PickingSerializer):
     """Listado ligero (``?resumen=1``, #1149): el encabezado sin ``picking_detalle``

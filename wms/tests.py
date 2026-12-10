@@ -4369,6 +4369,20 @@ class CancelacionesEC949Tests(TestCase):
     def _revertir(self, tr, user=None):
         return self._api(user).post(f"{self.URL_TR}{tr.pk}/revertir/", {"motivo": "Prueba EC-949"}, format="json")
 
+    def _cancelado_sin_retorno(self, picking):
+        """Picking cancelado como antes del retorno automático: líneas y picking
+        cancelados, sus TR vivas y las prendas donde quedaron. Son los pickings ya
+        cancelados que todavía se resuelven con ``revertir/``."""
+        from django.utils import timezone
+
+        from wms.models import Picking, PickingDetalle
+
+        PickingDetalle.objects.filter(picking=picking).update(estado=PickingDetalle.EstadoLinea.CANCELADA)
+        Picking.objects.filter(pk=picking.pk).update(
+            estado=Picking.Estado.CANCELADO, motivo_cancelacion="Antes del retorno",
+            fecha_cancelacion=timezone.now(), cancelado_por=self.admin,
+        )
+
     def _almacen_actual(self, picking):
         """``(almacen_actual del detalle, almacenes cuyo ?almacen_actual= lo lista)``."""
         detalle = self._api().get(f"{self.URL_PICKINGS}{picking.pk}/").json()
@@ -4540,7 +4554,7 @@ class CancelacionesEC949Tests(TestCase):
         traslado = picking.transferencia
         self.assertEqual((alta.picking_id, traslado.picking_id), (picking.pk, picking.pk))
         self.assertEqual(self._almacen_actual(picking), (self.apartados.pk, {self.apartados.pk}))
-        self.assertEqual(self._cancelar(self.URL_PICKINGS, picking.pk).status_code, 200)
+        self._cancelado_sin_retorno(picking)
 
         # La TR vieja no se revierte: hay un traslado posterior vivo. Bordados tiene
         # piezas ajenas del mismo SKU, así que el 400 es de la regla, no de inventario.
@@ -4574,7 +4588,7 @@ class CancelacionesEC949Tests(TestCase):
 
     def test_alta_sin_traslado_revierte_y_vuelve_al_origen(self):
         picking = self._alta()
-        self.assertEqual(self._cancelar(self.URL_PICKINGS, picking.pk).status_code, 200)
+        self._cancelado_sin_retorno(picking)
         self.assertEqual(self._revertir(picking.transferencia).status_code, 201)
         self.assertEqual(self._almacen_actual(picking), (self.terminado.pk, {self.terminado.pk}))
         picking.refresh_from_db()
@@ -4591,17 +4605,17 @@ class CancelacionesEC949Tests(TestCase):
         resp = self._revertir(alta)
         self.assertEqual(resp.status_code, 400, resp.content)
         self.assertIn("picking vivo", resp.json()["transferencia"])
-        self.assertEqual(self._cancelar(self.URL_PICKINGS, picking.pk).status_code, 200)
+        self._cancelado_sin_retorno(picking)
         self.assertEqual(self._revertir(alta).status_code, 201)
         self.assertEqual(self._almacen_actual(picking), (self.terminado.pk, {self.terminado.pk}))
 
     def _cancelado_con_traslado(self):
-        """``(picking cancelado, TR del alta, TR del traslado)``."""
+        """``(picking cancelado sin retorno, TR del alta, TR del traslado)``."""
         picking = self._alta()
         alta = picking.transferencia
         self._trasladar(picking, self.apartados)
         picking.refresh_from_db()
-        self.assertEqual(self._cancelar(self.URL_PICKINGS, picking.pk).status_code, 200)
+        self._cancelado_sin_retorno(picking)
         return picking, alta, picking.transferencia
 
     def test_cadena_cuenta_el_traslado_sin_fk_al_picking(self):
@@ -4646,7 +4660,7 @@ class CancelacionesEC949Tests(TestCase):
         self._movimiento_en_apartados(TipoMovimiento.ENTRADA, "4", despacho)
         Despacho.objects.filter(pk=despacho.pk).update(estado=Despacho.Estado.CANCELADO)
         self.assertEqual(self._cancelar(self.URL_PACKINGS, packing.pk).status_code, 200)
-        self.assertEqual(self._cancelar(self.URL_PICKINGS, picking.pk).status_code, 200)
+        self._cancelado_sin_retorno(picking)
 
         resp = self._revertir(traslado)
         self.assertEqual(resp.status_code, 201, resp.content)
@@ -4705,7 +4719,7 @@ class CancelacionesEC949Tests(TestCase):
         picking.refresh_from_db()
         traslado = picking.transferencia
         Transferencia.objects.filter(pk__in=[alta.pk, traslado.pk]).update(picking=None)
-        self.assertEqual(self._cancelar(self.URL_PICKINGS, picking.pk).status_code, 200)
+        self._cancelado_sin_retorno(picking)
         antes = self._existencias()
         resp = self._revertir(alta)
         self.assertEqual(resp.status_code, 400, resp.content)
@@ -4766,6 +4780,109 @@ class CancelacionesEC949Tests(TestCase):
         self.assertEqual(self._revertir(tr, self.intruso).status_code, 404)
         self.assertEqual(self._api(self.intruso).get(f"{self.URL_TR}{tr.pk}/").status_code, 404)
 
+    # --- cancelar el picking regresa sus prendas al origen --------------------------------
+
+    def test_cancelar_regresa_las_prendas_al_origen_con_una_tr_ligada(self):
+        from auditoria.models import AuditoriaEvento
+        from wms.models import Picking, PickingDetalle, Transferencia
+
+        picking = self._alta()
+        alta = picking.transferencia
+        self.assertEqual(self._existencias(), {
+            self.terminado.pk: Decimal("6"), self.bordados.pk: Decimal("14"), self.apartados.pk: Decimal("0"),
+        })
+
+        resp = self._cancelar(self.URL_PICKINGS, picking.pk)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        datos = resp.json()
+        retorno = Transferencia.objects.get(pk=datos["transferencia_retorno"]["id"])
+        self.assertEqual(datos["transferencia_retorno"], {"id": retorno.pk, "folio": retorno.folio})
+        self.assertEqual(
+            (retorno.almacen_origen_id, retorno.almacen_destino_id, retorno.picking_id, retorno.status,
+             retorno.reversa_de_id),
+            (self.bordados.pk, self.terminado.pk, picking.pk, Transferencia.TransferenciaStatus.COMPLETADA, None),
+        )
+        self.assertEqual(retorno.observaciones, f"Retorno del picking {picking.folio} por cancelación: Prueba EC-949")
+        self.assertEqual(
+            list(retorno.transferencia_detalle.values_list("producto_id", "cantidad")), [(self.producto.pk, Decimal("4"))]
+        )
+        self.assertEqual(self._existencias(), {
+            self.terminado.pk: Decimal("10"), self.bordados.pk: Decimal("10"), self.apartados.pk: Decimal("0"),
+        })
+
+        # El picking queda cancelado donde quedaron sus prendas, como tras un traslado.
+        picking.refresh_from_db()
+        self.assertEqual(
+            (picking.estado, picking.almacen_id, picking.almacen_destino_id, picking.transferencia_id),
+            (Picking.Estado.CANCELADO, self.terminado.pk, None, retorno.pk),
+        )
+        self.assertEqual((datos["estado"], datos["almacen_actual"], datos["transferencia_folio"]),
+                         (Picking.Estado.CANCELADO, self.terminado.pk, retorno.folio))
+        self.assertIn(retorno.folio, picking.observaciones)
+        self.assertFalse(picking.picking_detalle.exclude(estado=PickingDetalle.EstadoLinea.CANCELADA).exists())
+        self.assertEqual(self._almacen_actual(picking), (self.terminado.pk, {self.terminado.pk}))
+        evento = AuditoriaEvento.objects.get(tabla="picking", id_registro=str(picking.pk), accion="CANCELAR")
+        self.assertEqual(
+            (evento.antes_json["almacen_destino_id"], evento.despues_json["transferencia_retorno"]["folio"]),
+            (self.bordados.pk, retorno.folio),
+        )
+
+        # La TR del alta sigue viva pero no se puede revertir: devolvería dos veces.
+        resp = self._revertir(alta)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"transferencia": (
+            f"Sólo se revierte la última TR del picking {picking.folio}. Revierte primero {retorno.folio}."
+        )})
+        self.assertEqual(self._existencias()[self.terminado.pk], Decimal("10"))
+
+    def test_cancelar_trasladado_regresa_desde_donde_estan_hoy_en_una_tr(self):
+        from wms.models import Transferencia
+
+        picking = self._alta()
+        self._trasladar(picking, self.apartados)
+        resp = self._cancelar(self.URL_PICKINGS, picking.pk)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        retorno = Transferencia.objects.get(pk=resp.json()["transferencia_retorno"]["id"])
+        # Directo de apartados al origen del alta: bordados no se toca.
+        self.assertEqual((retorno.almacen_origen_id, retorno.almacen_destino_id), (self.apartados.pk, self.terminado.pk))
+        self.assertEqual(Transferencia.objects.filter(picking=picking).count(), 3)
+        self.assertEqual(self._existencias(), {
+            self.terminado.pk: Decimal("10"), self.bordados.pk: Decimal("10"), self.apartados.pk: Decimal("0"),
+        })
+        self.assertEqual(self._almacen_actual(picking), (self.terminado.pk, {self.terminado.pk}))
+
+    def test_cancelar_sin_las_prendas_completas_responde_400_y_no_cancela_nada(self):
+        from auditoria.models import AuditoriaEvento
+        from wms.models import Picking, PickingDetalle, Transferencia
+
+        picking = self._alta()
+        # Alguien se llevó 12 de las 14 piezas de bordados: quedan 2 de las 4 del picking.
+        self._tr_manual(self.bordados, self.apartados, "12")
+        antes, trs = self._existencias(), Transferencia.objects.count()
+
+        resp = self._cancelar(self.URL_PICKINGS, picking.pk)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"picking": (
+            "No se puede cancelar: en Bordados no están completas las prendas del picking para regresarlas "
+            "a Terminado (Playera: hay 2 de 4). Cuadra la existencia de Bordados y vuelve a cancelar."
+        )})
+        picking.refresh_from_db()
+        self.assertEqual((picking.estado, picking.almacen_id, picking.almacen_destino_id),
+                         (Picking.Estado.COMPLETADO, self.terminado.pk, self.bordados.pk))
+        self.assertFalse(picking.picking_detalle.filter(estado=PickingDetalle.EstadoLinea.CANCELADA).exists())
+        self.assertEqual((self._existencias(), Transferencia.objects.count()), (antes, trs))
+        self.assertFalse(AuditoriaEvento.objects.filter(tabla="picking", accion="CANCELAR").exists())
+
+    def test_picking_sin_tr_se_cancela_sin_retorno(self):
+        from wms.models import Transferencia
+
+        picking = self._picking_orm("PK-949-SIN-TR")
+        trs = Transferencia.objects.count()
+        resp = self._cancelar(self.URL_PICKINGS, picking.pk)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertIsNone(resp.json()["transferencia_retorno"])
+        self.assertEqual((resp.json()["almacen"], Transferencia.objects.count()), (self.terminado.pk, trs))
+
     # --- hotfix go-live (1E): el flujo cancelado del mismo pedido es propio -------------
 
     def _dos_parcialidades(self):
@@ -4786,7 +4903,7 @@ class CancelacionesEC949Tests(TestCase):
         sus piezas; sólo funcionaba de la más nueva a la más vieja."""
         primero, segundo = self._dos_parcialidades()
         for picking in (primero, segundo):
-            self.assertEqual(self._cancelar(self.URL_PICKINGS, picking.pk).status_code, 200)
+            self._cancelado_sin_retorno(picking)
         self.assertEqual(self._existencias(), {
             self.terminado.pk: Decimal("2"), self.bordados.pk: Decimal("18"), self.apartados.pk: Decimal("0"),
         })
@@ -4804,7 +4921,7 @@ class CancelacionesEC949Tests(TestCase):
         """Sólo lo cancelado cuenta como propio: con el segundo picking vivo, su TR sigue
         bloqueando la reversa del primero y nada se mueve."""
         primero, segundo = self._dos_parcialidades()
-        self.assertEqual(self._cancelar(self.URL_PICKINGS, primero.pk).status_code, 200)
+        self._cancelado_sin_retorno(primero)
         antes = self._existencias()
 
         resp = self._revertir(primero.transferencia)
@@ -4817,7 +4934,7 @@ class CancelacionesEC949Tests(TestCase):
         destino bloquea aunque el resto del flujo del pedido esté cancelado."""
         primero, segundo = self._dos_parcialidades()
         for picking in (primero, segundo):
-            self.assertEqual(self._cancelar(self.URL_PICKINGS, picking.pk).status_code, 200)
+            self._cancelado_sin_retorno(picking)
         manual = self._tr_manual(self.terminado, self.bordados)
         antes = self._existencias()
 
@@ -4844,7 +4961,7 @@ class CancelacionesEC949Tests(TestCase):
         Despacho.objects.filter(pk=despacho.pk).update(estado=Despacho.Estado.CANCELADO)
         self.assertEqual(self._cancelar(self.URL_PACKINGS, packing.pk).status_code, 200)
         for picking in (primero, segundo):
-            self.assertEqual(self._cancelar(self.URL_PICKINGS, picking.pk).status_code, 200)
+            self._cancelado_sin_retorno(picking)
 
         resp = self._revertir(primero.transferencia)  # su traslado, la última TR del primero
         self.assertEqual(resp.status_code, 201, resp.content)
