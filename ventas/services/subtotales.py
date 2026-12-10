@@ -53,13 +53,21 @@ CARGOS_SIN_REGLA = (
     "ieps", "envio", "programa_bordados", "bordado_pantalones_extras", "serigrafia", "reflejante",
 )
 
+# Campos del encabezado con los que se calcula ``gran_total`` (los que lee
+# ``recalcular_totales_cotizacion``), más ``anticipo``: un PATCH que trae alguno
+# revisa ``anticipo <= gran_total``; uno sin ninguno no (EC-571: un PATCH parcial sin
+# montos no se rechaza por lo guardado). Si el recálculo lee un campo nuevo, va aquí.
+CAMPOS_QUE_REVISAN_ANTICIPO = frozenset(
+    ("descuento_global", "flete", "seguros", "iva", *CARGOS_SIN_REGLA, "anticipo")
+)
+
 # Mensajes de las reglas de montos; ``ventas.api.serializers`` los reusa.
 MSJ_MONTO_NEGATIVO = "Debe ser mayor o igual a 0"
 MSJ_ANTICIPO_MAYOR_AL_TOTAL = "El anticipo no puede ser mayor al total"
 MSJ_DESCUENTO_MAYOR_AL_SUBTOTAL = "El descuento global no puede ser mayor al subtotal"
 
 
-def recalcular_totales_cotizacion(cotizacion):
+def recalcular_totales_cotizacion(cotizacion, revisar_anticipo=True):
     """Encabezado de la cotización desde sus renglones (hotfix go-live, 2D). Ya no se
     confía en lo que manda el cliente:
 
@@ -79,7 +87,9 @@ def recalcular_totales_cotizacion(cotizacion):
 
     ``anticipo`` mayor al ``gran_total`` que queda (el recalculado, o el del cliente con
     ``CARGOS_SIN_REGLA``) también es un 400, en ``anticipo``: el serializer ya no lo
-    compara contra el ``gran_total`` del cliente, que se ignora.
+    compara contra el ``gran_total`` del cliente, que se ignora. Sólo con
+    ``revisar_anticipo`` (el default: alta, onboarding y recompra); el PATCH lo pasa
+    sólo si su payload trae alguno de ``CAMPOS_QUE_REVISAN_ANTICIPO``.
 
     Con algún monto de ``CARGOS_SIN_REGLA`` distinto de 0 el ``gran_total`` queda el
     que mandó el cliente (sólo se recalcula ``subtotal``): cómo entran esos montos al
@@ -112,7 +122,7 @@ def recalcular_totales_cotizacion(cotizacion):
         )
         factor = Decimal("1") + Decimal(cotizacion.iva or 0) / Decimal("100")
         nuevos["gran_total"] = (base * factor).quantize(_CENTAVO, ROUND_HALF_UP)
-    if (cotizacion.anticipo or 0) > nuevos.get("gran_total", cotizacion.gran_total or 0):
+    if revisar_anticipo and (cotizacion.anticipo or 0) > nuevos.get("gran_total", cotizacion.gran_total or 0):
         raise ValidationError({"anticipo": [MSJ_ANTICIPO_MAYOR_AL_TOTAL]})
     cambios = {campo: valor for campo, valor in nuevos.items() if getattr(cotizacion, campo) != valor}
     if cambios:

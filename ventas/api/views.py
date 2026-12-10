@@ -701,7 +701,12 @@ class CotizacionViewSet(viewsets.ModelViewSet):
             entra_a_cambios = False
 
         with transaction.atomic():
-            subtotales.recalcular_totales_cotizacion(serializer.save())  # hotfix go-live (2D)
+            # Hotfix go-live (2D). El anticipo contra el total sólo si el PATCH trae montos
+            # (EC-571/EC-1084); lo guardado lo revisan enviar-revision y autorizar.
+            subtotales.recalcular_totales_cotizacion(
+                serializer.save(),
+                revisar_anticipo=not subtotales.CAMPOS_QUE_REVISAN_ANTICIPO.isdisjoint(serializer.validated_data),
+            )
             if cotizacion.estatus == 5:
                 cotizacion.save(update_fields=["estatus", "cambios_solicitados_at"])
             if entra_a_cambios:  # #1316: solo al entrar a 5 (desde Autorizada)

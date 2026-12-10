@@ -9514,16 +9514,44 @@ class MontosCotizacionPedidoTests(TestCase):
     def test_patch_parcial_con_anticipo_heredado_invalido(self):
         Cotizacion.objects.filter(pk=self.borrador.pk).update(anticipo="999999.00")
         Pedido.objects.filter(pk=self.pedido.pk).update(anticipo="999999.00", flete="-1.00")
-        # EC-1084: la cotización recalcula su total en cada guardado y no puede quedar con
-        # un anticipo mayor; el pedido sigue sin revisar lo heredado.
-        resp = self._patch(self._url_cot(), observaciones="Sin montos")
-        self.assertEqual(resp.status_code, 400)
-        self.assertEqual([str(m) for m in resp.data["anticipo"]], [self.MAYOR])
+        self.assertEqual(self._patch(self._url_cot(), observaciones="Sin montos").status_code, 200)
         self.assertEqual(self._patch(self._url_ped(), observaciones="Sin montos").status_code, 200)
+        self.assertEqual(Cotizacion.objects.get(pk=self.borrador.pk).anticipo, Decimal("999999.00"))
         # Si el payload trae el anticipo, error de campo normal.
         resp = self._patch(self._url_ped(), anticipo="999999.00")
         self.assertEqual(resp.status_code, 400)
         self.assertIn("anticipo", resp.data)
+
+    def test_cotizacion_con_anticipo_heredado_y_montos_en_el_payload(self):
+        """EC-1084: si el PATCH o el onboarding traen algún monto del total (o el
+        anticipo), el anticipo guardado se compara contra el total recalculado (aquí 0,
+        sin renglones) y no se guarda nada."""
+        Cotizacion.objects.filter(pk=self.borrador.pk).update(anticipo="999999.00")
+        antes = Cotizacion.objects.filter(pk=self.borrador.pk).values().get()
+        for datos in ({"flete": "1.00"}, {"iva": 0}, {"descuento_global": "0.00"}, {"ieps": "0.00"}):
+            with self.subTest(**datos):
+                resp = self._patch(self._url_cot(), observaciones="Con montos", **datos)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual([str(m) for m in resp.data["anticipo"]], [self.MAYOR])
+                self.assertEqual(Cotizacion.objects.filter(pk=self.borrador.pk).values().get(), antes)
+        # El onboarding siempre trae renglones (``detalle`` es obligatorio): siempre revisa.
+        resp = self.api.post(
+            COTIZACION_ONBOARDING_URL,
+            {"cotizacion_id": self.borrador.pk, "cotizacion": {"sucursal": self.sucursal.pk}, "detalle": []},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual([str(m) for m in resp.data["cotizacion"]["anticipo"]], [self.MAYOR])
+        self.assertEqual(Cotizacion.objects.filter(pk=self.borrador.pk).values().get(), antes)
+
+    def test_alta_de_cotizacion_revisa_el_anticipo_contra_el_total_recalculado(self):
+        datos = {"sucursal": self.sucursal.pk, "cliente": self.cliente.pk, "moneda": self.moneda.pk,
+                 "anticipo": "10.00", "gran_total": "500.00"}
+        antes = Cotizacion.objects.count()
+        resp = self.api.post(COTIZACIONES_URL, datos, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual([str(m) for m in resp.data["anticipo"]], [self.MAYOR])
+        self.assertEqual(Cotizacion.objects.count(), antes)
 
     def test_usuarios_sin_contabilidad_siguen_igual(self):
         """#537: quien no ve contabilidad no recibe errores por montos que no manda,
@@ -9809,7 +9837,7 @@ class TotalesCotizacionDesdeRenglonesTests(TestCase):
     def test_el_recalculo_solo_agrega_su_lectura_y_su_update(self):
         """Contra una base con el recálculo desactivado: el recálculo agrega a lo sumo su
         lectura y su UPDATE, con o sin descuento, en el onboarding y en el PATCH."""
-        desactivado = patch("ventas.services.subtotales.recalcular_totales_cotizacion", lambda c: False)
+        desactivado = patch("ventas.services.subtotales.recalcular_totales_cotizacion", lambda c, **kw: False)
 
         def medir(accion, sin_recalculo):
             with CaptureQueriesContext(connection) as ctx:
@@ -9918,6 +9946,17 @@ class RecompraTotalesTests(TestCase):
         self.assertEqual((Cotizacion.objects.count(), CotizacionDetalle.objects.count()), (cotizaciones, detalles))
         self.assertFalse(CotizacionServicioExtra.objects.filter(cotizacion__recompra=True).exists())
 
+    def test_anticipo_mayor_al_total_recalculado_no_crea_nada(self):
+        # 120 + servicio 10 = 130 × 1.16 = 150.80.
+        pedido = self._pedido(anticipo="150.81")
+        cotizaciones = Cotizacion.objects.count()
+        resp = self._recomprar(pedido)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual([str(m) for m in resp.data["anticipo"]], [MontosCotizacionPedidoTests.MAYOR])
+        self.assertEqual(Cotizacion.objects.count(), cotizaciones)
+        Pedido.objects.filter(pk=pedido.pk).update(anticipo="150.80")
+        self.assertEqual(self._recomprar(pedido).status_code, 201)
+
     def test_descuento_negativo_del_pedido_no_crea_nada(self):
         pedido = self._pedido(descuento_global="-50.00")
         cotizaciones, detalles = Cotizacion.objects.count(), CotizacionDetalle.objects.count()
@@ -9931,7 +9970,7 @@ class RecompraTotalesTests(TestCase):
             pedido = self._pedido(descuento_global="20.00")
             with CaptureQueriesContext(connection) as ctx:
                 if sin_recalculo:
-                    with patch("ventas.services.subtotales.recalcular_totales_cotizacion", lambda c: False):
+                    with patch("ventas.services.subtotales.recalcular_totales_cotizacion", lambda c, **kw: False):
                         resp = self._recomprar(pedido)
                 else:
                     resp = self._recomprar(pedido)
