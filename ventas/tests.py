@@ -9871,6 +9871,14 @@ class RecompraTotalesTests(TestCase):
         self.assertEqual((Cotizacion.objects.count(), CotizacionDetalle.objects.count()), (cotizaciones, detalles))
         self.assertFalse(CotizacionServicioExtra.objects.filter(cotizacion__recompra=True).exists())
 
+    def test_descuento_negativo_del_pedido_no_crea_nada(self):
+        pedido = self._pedido(descuento_global="-50.00")
+        cotizaciones, detalles = Cotizacion.objects.count(), CotizacionDetalle.objects.count()
+        resp = self._recomprar(pedido)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual([str(m) for m in resp.data["descuento_global"]], [MontosCotizacionPedidoTests.NEGATIVO])
+        self.assertEqual((Cotizacion.objects.count(), CotizacionDetalle.objects.count()), (cotizaciones, detalles))
+
     def test_el_recalculo_solo_agrega_su_lectura_y_su_update(self):
         def consultas(sin_recalculo):
             pedido = self._pedido(descuento_global="20.00")

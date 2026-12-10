@@ -53,6 +53,8 @@ CARGOS_SIN_REGLA = (
     "ieps", "envio", "programa_bordados", "bordado_pantalones_extras", "serigrafia", "reflejante",
 )
 
+# Mensajes de las reglas de montos; ``ventas.api.serializers`` los reusa.
+MSJ_MONTO_NEGATIVO = "Debe ser mayor o igual a 0"
 MSJ_DESCUENTO_MAYOR_AL_SUBTOTAL = "El descuento global no puede ser mayor al subtotal"
 
 
@@ -68,10 +70,11 @@ def recalcular_totales_cotizacion(cotizacion):
       ``flete``) y se resta antes del IVA (EC-1084). Es la misma cuenta que el front
       ya hacía con un subtotal neto del descuento.
 
-    ``descuento_global`` mayor al ``subtotal`` bruto es un 400 en ese campo: se revisa
-    aquí porque sólo aquí se conoce el subtotal real (en el onboarding los renglones
-    llegan en el mismo payload). El llamador está en ``transaction.atomic``, así que
-    el error deshace lo guardado. Que no sea negativo lo revisa el serializer.
+    ``descuento_global`` negativo o mayor al ``subtotal`` bruto es un 400 en ese campo:
+    se revisa aquí porque sólo aquí se conoce el subtotal real (en el onboarding los
+    renglones llegan en el mismo payload) y porque no todos los caminos pasan por el
+    serializer (``recomprar`` copia el descuento del pedido). El llamador está en
+    ``transaction.atomic``, así que el error deshace lo guardado.
 
     Con algún monto de ``CARGOS_SIN_REGLA`` distinto de 0 el ``gran_total`` queda el
     que mandó el cliente (sólo se recalcula ``subtotal``): cómo entran esos montos al
@@ -94,6 +97,8 @@ def recalcular_totales_cotizacion(cotizacion):
     ).get()
     nuevos = {"subtotal": subtotal.quantize(_CENTAVO, ROUND_HALF_UP)}
     descuento = Decimal(cotizacion.descuento_global or 0)
+    if descuento < 0:
+        raise ValidationError({"descuento_global": [MSJ_MONTO_NEGATIVO]})
     if descuento > nuevos["subtotal"]:
         raise ValidationError({"descuento_global": [MSJ_DESCUENTO_MAYOR_AL_SUBTOTAL]})
     if not any(getattr(cotizacion, campo) for campo in CARGOS_SIN_REGLA):

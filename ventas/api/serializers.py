@@ -14,7 +14,7 @@ from ventas.models import (
     PedidoDetalleTalla,
     PedidoServicioExtra,
 )
-from ventas.services.subtotales import MSJ_DESCUENTO_MAYOR_AL_SUBTOTAL
+from ventas.services.subtotales import MSJ_DESCUENTO_MAYOR_AL_SUBTOTAL, MSJ_MONTO_NEGATIVO
 from ventas.services.sku_produccion_service import (
     cargar_variantes_produccion,
     skus_produccion_por_talla,
@@ -162,7 +162,6 @@ class _ImportesIvaMixin:
 # del cliente no cuenta (el bruto real lo calcula y lo revisa
 # ``recalcular_totales_cotizacion`` al guardar); lo guardado sí, porque es el del
 # servidor.
-MSJ_MONTO_NEGATIVO = "Debe ser mayor o igual a 0"
 MSJ_ANTICIPO_MAYOR_AL_TOTAL = "El anticipo no puede ser mayor al total"
 CAMPOS_MONTO_NO_NEGATIVO = ("anticipo", "flete", "seguros")
 CAMPOS_MONTO = (*CAMPOS_MONTO_NO_NEGATIVO, "gran_total")
