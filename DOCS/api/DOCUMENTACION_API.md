@@ -2591,7 +2591,7 @@ Una vez que el pedido ya fue aceptado/autorizado, mesa de control reparte sus pi
 
 #### `GET /api/v1/ventas/pedidos/{id}/programar/` — pantalla única
 
-Una sola llamada con lo que hoy se ve en 3 pestañas (detalle con servicios, stock, programar). Mismo permiso que el `PATCH` (mesa de control → si no, `400`); otra empresa → `404`. Queries que no dependen del número de renglones: 4 (pedido, tallas, existencias y reservas); 2 si ningún renglón tiene clave de stock (sólo muestras, renglones sin producto o tallas sin variante de un producto con variantes). Más la del permiso si el usuario no es superusuario ni admin de empresa.
+Una sola llamada con lo que hoy se ve en 3 pestañas (detalle con servicios, stock, programar). Mismo permiso que el `PATCH` (mesa de control → si no, `400`); otra empresa → `404`. Queries que no dependen del número de renglones: 5 (pedido, tallas, lo surtido, existencias y reservas); 3 si ningún renglón tiene clave de stock (sólo muestras, renglones sin producto o tallas sin variante de un producto con variantes). Más la del permiso si el usuario no es superusuario ni admin de empresa.
 
 ```json
 {
@@ -2604,15 +2604,18 @@ Una sola llamada con lo que hoy se ve en 3 pestañas (detalle con servicios, sto
     { "pedido_detalle_talla_id": 1198, "pedido_detalle_id": 689,
       "producto": "FILIPINA MEDICA LA DAMA", "color": "MARINO",
       "talla": "G", "sku": "1022703G", "variante_id": 1564, "pendiente_sku": false, "es_muestra": false,
-      "cantidad": 2, "servicios": ["BORDADO"], "stock_disponible": 2000, "faltante": 0 }
+      "cantidad": 2, "surtido": 0, "servicios": ["BORDADO"], "stock_disponible": 2000, "faltante": 0 }
   ]
 }
 ```
 
+Es el mismo cálculo con el que el `PATCH` valida la existencia: lo que la pantalla muestra es lo que el guardado acepta.
+
 - `pedido_detalle_id`: id de la partida (`PedidoDetalle`) a la que pertenece la talla; nunca `null`. Sirve para agrupar las tallas por partida (es el mismo `detalles[].id` del detalle del pedido).
+- `surtido`: piezas de la talla en pickings y renglones vivos (no cancelados). Ya salieron de ALM-00 con la TR del picking, así que no piden existencia. Una consulta agrupada para todo el pedido.
 - `stock_disponible`: existencia en el **ALM-00 (PRODUCTO TERMINADO) de la sucursal del pedido** menos reservas `ACTIVA` de otros pedidos en ese mismo almacén. Con variante se mide la variante; sin variante, el producto (filas de existencia sin variante, misma clave que WMS), pero **sólo si el producto no tiene ninguna variante** (activa o no) en la empresa del pedido. Son piezas enteras: una existencia fraccionaria se trunca. Una muestra se mide por su SKU de muestra (existencia por `variante_produccion`, ver Operaciones de Inventario): `0` hasta que se le da entrada. `null` si la muestra aún no tiene SKU generado, el renglón no tiene producto, o no tiene variante y su producto sí tiene variantes (talla sin resolver, ver issue #731).
-  - **Reparto entre renglones que comparten clave (EC-644):** el stock de una clave (misma variante, o mismo producto sin variantes — p. ej. varias tallas de un producto sin variantes, o la misma variante en dos partidas) **se reparte entre sus renglones en el orden de la respuesta** (`pedido_detalle_id`, luego id de talla): cada renglón recibe lo que queda después de los anteriores, así que la suma de piezas cubiertas nunca excede el disponible. Ej.: disponible 15 y CH/M/G de 10 → CH `15`/`0`, M `5`/`5`, G `0`/`10`. Los renglones `null` no consumen el stock de la clave.
-- `faltante`: `max(cantidad - stock_disponible, 0)`, con el `stock_disponible` ya repartido; `null` igual que arriba.
+  - **Reparto entre renglones que comparten clave (EC-644):** el stock de una clave (misma variante, o mismo producto sin variantes — p. ej. varias tallas de un producto sin variantes, o la misma variante en dos partidas) **se reparte entre sus renglones en el orden de captura** (`pedido_detalle_id`, luego id de talla) **sobre lo pendiente de surtir** (`cantidad - surtido`): cada renglón recibe lo que queda después de los anteriores, así que la suma de piezas cubiertas nunca excede el disponible. Ej.: disponible 15 y CH/M/G de 10 → CH `15`/`0`, M `5`/`5`, G `0`/`10`. Los renglones `null` no consumen el stock de la clave.
+- `faltante`: `max(cantidad - surtido - stock_disponible, 0)`, con el `stock_disponible` ya repartido; `null` igual que arriba.
 - `servicios`: `BORDADO`, `REFLEJANTE`, `CORTE_MANGA`, `CAMBIO_TALLA` que lleva esa talla.
 - `pendiente_sku`: `true` en una talla de catálogo (no muestra) sin variante de un producto que sí tiene variantes (#731), o una muestra sin SKU de producción vinculado (`sku: null`). No suma consultas. Esas piezas no se programan a `BORDADO`/`REFLEJANTE`/`CORTE_MANGA`/`EMBARQUE` (ver `PATCH`).
 - Front: pinta la tabla de `renglones`, el `<select>` de destino con `destinos_aplicables`, precarga `programacion_conf.programaciones` y guarda con el `PATCH` de abajo.
@@ -2646,6 +2649,28 @@ Una sola llamada con lo que hoy se ve en 3 pestañas (detalle con servicios, sto
     `APARTADO` no se valida. Una consulta extra en el `PATCH`, sólo si se programa alguno de esos destinos.
 
     Es todo o nada: si mandas un destino válido junto con uno inválido en el mismo PATCH, no se guarda ninguno. `EMBARQUE`/`APARTADO` son logística genérica y siempre se aceptan, sin importar qué lleve el pedido. Ver `destinos_aplicables` abajo para saber de antemano qué destinos mandar.
+  - **Validación dura de existencia: programar exige existencia real en ALM-00.**
+    - Lo programado a cada destino, menos lo que almacén ya surtió ahí, tiene que estar cubierto por el ALM-00 de la sucursal del pedido. Se mide igual que `stock_disponible` del `GET`: mismo reparto, sobre lo pendiente de surtir.
+    - `BORDADO`/`REFLEJANTE`/`CORTE_MANGA` se cubren solo con tallas que llevan ese servicio; `EMBARQUE`/`APARTADO`, con cualquiera. Se revisa cada combinación de servicios: dos destinos no se apoyan en las mismas piezas.
+    - Lo surtido en pickings viejos sin destino cuenta contra el total, como en el tope del picking: ningún grupo de destinos pide más que la demanda total menos esas piezas.
+    - Si no alcanza, responde `400` y no guarda nada:
+      ```json
+      {
+        "programaciones": "Sin existencia suficiente en ALM-00 para programar. BORDADO: programas 115 pzs por surtir y solo hay existencia para 0. Faltan: 1022703G (G) 2 pzs, ... y 33 más.",
+        "existencias": [
+          { "pedido_detalle_talla_id": 1198, "pedido_detalle_id": 689, "sku": "1022703G",
+            "producto": "FILIPINA MEDICA LA DAMA", "talla": "G", "requerido": 2, "disponible": 0, "faltante": 2 }
+        ]
+      }
+      ```
+    - `programaciones` es el texto de siempre, que el diálogo ya muestra. `existencias` lista cada talla con faltante de los destinos que no alcanzan:
+      - `requerido`: lo pendiente de surtir de la talla;
+      - `disponible`: su `stock_disponible` del `GET`, o `null` si no tiene clave de stock (talla sin SKU);
+      - `faltante`: lo que no se cubre.
+    - Se puede programar en parte, hasta lo cubierto. **Bajar, quitar o solo cambiar comentarios no pide existencia**: se valida solo si algún destino sube respecto a lo guardado.
+    - Programar **no reserva ni mueve inventario**. Dos pedidos pueden validarse contra las mismas piezas; el picking vuelve a validar la existencia física al surtir.
+    - Una entrada en ALM-00 (p. ej. `operaciones/ajuste/` con `motivo_clave=CARGA_INICIAL`) habilita programar en ese momento.
+    - Consultas extra solo si algún destino sube: 4 fijas (tallas, lo surtido, existencias y reservas; 5 con muestras), sin importar el número de tallas.
   - `fecha`, `usuario_id` y `usuario_nombre` **no se envían** — el servidor los sella solos por cada renglón de programación (igual que el resto de la auditoría de la API); si el body los incluye, se ignoran en silencio.
 - **Respuesta** (`200`):
   ```json
