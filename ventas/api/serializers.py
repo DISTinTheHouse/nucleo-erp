@@ -14,7 +14,9 @@ from ventas.models import (
     PedidoDetalleTalla,
     PedidoServicioExtra,
 )
-from ventas.services.subtotales import MSJ_DESCUENTO_MAYOR_AL_SUBTOTAL, MSJ_MONTO_NEGATIVO
+from ventas.services.subtotales import (
+    MSJ_ANTICIPO_MAYOR_AL_TOTAL, MSJ_DESCUENTO_MAYOR_AL_SUBTOTAL, MSJ_MONTO_NEGATIVO,
+)
 from ventas.services.sku_produccion_service import (
     cargar_variantes_produccion,
     skus_produccion_por_talla,
@@ -162,13 +164,16 @@ class _ImportesIvaMixin:
 # del cliente no cuenta (el bruto real lo calcula y lo revisa
 # ``recalcular_totales_cotizacion`` al guardar); lo guardado sí, porque es el del
 # servidor.
-MSJ_ANTICIPO_MAYOR_AL_TOTAL = "El anticipo no puede ser mayor al total"
+#
+# En la cotización el serializer tampoco compara ``anticipo`` contra ``gran_total``
+# (``compara_total=False``): el ``gran_total`` del cliente se ignora y la regla la
+# revisa ``recalcular_totales_cotizacion`` contra el recalculado.
 CAMPOS_MONTO_NO_NEGATIVO = ("anticipo", "flete", "seguros")
 CAMPOS_MONTO = (*CAMPOS_MONTO_NO_NEGATIVO, "gran_total")
 CAMPOS_MONTO_COTIZACION = (*CAMPOS_MONTO, "descuento_global")
 
 
-def errores_montos(valores, campos=CAMPOS_MONTO):
+def errores_montos(valores, campos=CAMPOS_MONTO, compara_total=True):
     """``{campo: [mensaje]}`` de las reglas de montos sobre ``valores`` (efectivos).
 
     Solo se revisan ``campos``: cada monto no negativo si viene, y
@@ -179,7 +184,7 @@ def errores_montos(valores, campos=CAMPOS_MONTO):
     for campo in CAMPOS_MONTO_NO_NEGATIVO:
         if campo in campos and (valores.get(campo) or 0) < 0:
             errores[campo] = [MSJ_MONTO_NEGATIVO]
-    revisa_total = "anticipo" in campos or "gran_total" in campos
+    revisa_total = compara_total and ("anticipo" in campos or "gran_total" in campos)
     if revisa_total and "anticipo" not in errores and (valores.get("anticipo") or 0) > (valores.get("gran_total") or 0):
         errores["anticipo"] = [MSJ_ANTICIPO_MAYOR_AL_TOTAL]
     if "descuento_global" in campos:
@@ -206,7 +211,7 @@ def _documento_actual(serializer):
     return serializer.context.get("documento_actual")
 
 
-def _exigir_montos(serializer, attrs, campos_monto=CAMPOS_MONTO):
+def _exigir_montos(serializer, attrs, campos_monto=CAMPOS_MONTO, compara_total=True):
     campos = {campo for campo in campos_monto if campo in attrs}
     if not campos:
         return
@@ -220,7 +225,7 @@ def _exigir_montos(serializer, attrs, campos_monto=CAMPOS_MONTO):
             return getattr(documento, campo)
         return modelo._meta.get_field(campo).get_default()
 
-    errores = errores_montos({campo: valor(campo) for campo in campos_monto}, campos)
+    errores = errores_montos({campo: valor(campo) for campo in campos_monto}, campos, compara_total)
     if errores:
         raise serializers.ValidationError(errores)
 
@@ -350,7 +355,7 @@ class CotizacionSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         _exigir_codigos_postales(self, attrs, CAMPOS_CP_COTIZACION)
-        _exigir_montos(self, attrs, CAMPOS_MONTO_COTIZACION)
+        _exigir_montos(self, attrs, CAMPOS_MONTO_COTIZACION, compara_total=False)
         return attrs
 
     class Meta:

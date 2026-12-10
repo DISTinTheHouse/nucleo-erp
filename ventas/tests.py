@@ -9462,7 +9462,9 @@ class MontosCotizacionPedidoTests(TestCase):
         self.assertEqual(self._patch(self._url_cot(), anticipo="0", flete="0", seguros="0").status_code, 200)
 
     def test_anticipo_contra_gran_total_del_payload_y_guardado(self):
-        for url in (self._url_cot(), self._url_ped()):
+        # Sólo el pedido: en la cotización el ``gran_total`` del cliente se ignora y el
+        # anticipo se compara contra el recalculado (``TotalesCotizacionDesdeRenglonesTests``).
+        for url in (self._url_ped(),):
             with self.subTest(url=url):
                 resp = self._patch(url, anticipo="200.00", gran_total="100.00")
                 self.assertEqual(resp.status_code, 400)
@@ -9501,17 +9503,22 @@ class MontosCotizacionPedidoTests(TestCase):
         resp = onboarding({"cliente": self.cliente.pk, "moneda": self.moneda.pk, "anticipo": "10.00"})
         self.assertEqual(resp.status_code, 400)
         self.assertIn("anticipo", resp.data["cotizacion"])
-        # Edición sin gran_total: contra el guardado de esa cotización (116).
-        resp = onboarding({"anticipo": "200.00"}, cotizacion_id=self.borrador.pk)
+        # Edición: contra el total que recalcula el servidor (sin renglones, 0), no
+        # contra el guardado (116) ni contra el que mande el cliente (EC-1084).
+        resp = onboarding({"anticipo": "100.00", "gran_total": "500.00"}, cotizacion_id=self.borrador.pk)
         self.assertEqual(resp.status_code, 400)
         self.assertIn("anticipo", resp.data["cotizacion"])
-        resp = onboarding({"anticipo": "100.00"}, cotizacion_id=self.borrador.pk)
+        resp = onboarding({"anticipo": "0.00"}, cotizacion_id=self.borrador.pk)
         self.assertEqual(resp.status_code, 201, resp.data)
 
     def test_patch_parcial_con_anticipo_heredado_invalido(self):
         Cotizacion.objects.filter(pk=self.borrador.pk).update(anticipo="999999.00")
         Pedido.objects.filter(pk=self.pedido.pk).update(anticipo="999999.00", flete="-1.00")
-        self.assertEqual(self._patch(self._url_cot(), observaciones="Sin montos").status_code, 200)
+        # EC-1084: la cotización recalcula su total en cada guardado y no puede quedar con
+        # un anticipo mayor; el pedido sigue sin revisar lo heredado.
+        resp = self._patch(self._url_cot(), observaciones="Sin montos")
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual([str(m) for m in resp.data["anticipo"]], [self.MAYOR])
         self.assertEqual(self._patch(self._url_ped(), observaciones="Sin montos").status_code, 200)
         # Si el payload trae el anticipo, error de campo normal.
         resp = self._patch(self._url_ped(), anticipo="999999.00")
@@ -9677,6 +9684,26 @@ class TotalesCotizacionDesdeRenglonesTests(TestCase):
         )
         self.assertEqual(resp.status_code, 200, resp.content)
         self.assertEqual((resp.json()["subtotal"], resp.json()["gran_total"]), ("120.00", "500.00"))
+
+    def test_anticipo_contra_el_total_recalculado(self):
+        """El anticipo se compara contra el ``gran_total`` del servidor, no contra el del
+        cliente: 120 − 60 + servicio 10 = 70 × 1.16 = 81.20."""
+        cotizacion = self._onboarding()
+        url = f"{COTIZACIONES_URL}{cotizacion['id']}/"
+        antes = Cotizacion.objects.filter(pk=cotizacion["id"]).values(
+            "anticipo", "descuento_global", "subtotal", "gran_total").get()
+        resp = self.api.patch(
+            url, {"descuento_global": "60.00", "anticipo": "150.00", "gran_total": "200.00"}, format="json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual([str(m) for m in resp.data["anticipo"]], [MontosCotizacionPedidoTests.MAYOR])
+        self.assertEqual(Cotizacion.objects.filter(pk=cotizacion["id"]).values(
+            "anticipo", "descuento_global", "subtotal", "gran_total").get(), antes)
+        resp = self.api.patch(
+            url, {"descuento_global": "60.00", "anticipo": "81.20", "gran_total": "1.00"}, format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual((resp.json()["anticipo"], resp.json()["gran_total"]), ("81.20", "81.20"))
 
     def _desglose(self, cotizacion_id):
         cuerpo = self.api.get(f"{COTIZACIONES_URL}{cotizacion_id}/").json()

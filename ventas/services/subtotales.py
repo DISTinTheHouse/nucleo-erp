@@ -55,6 +55,7 @@ CARGOS_SIN_REGLA = (
 
 # Mensajes de las reglas de montos; ``ventas.api.serializers`` los reusa.
 MSJ_MONTO_NEGATIVO = "Debe ser mayor o igual a 0"
+MSJ_ANTICIPO_MAYOR_AL_TOTAL = "El anticipo no puede ser mayor al total"
 MSJ_DESCUENTO_MAYOR_AL_SUBTOTAL = "El descuento global no puede ser mayor al subtotal"
 
 
@@ -75,6 +76,10 @@ def recalcular_totales_cotizacion(cotizacion):
     renglones llegan en el mismo payload) y porque no todos los caminos pasan por el
     serializer (``recomprar`` copia el descuento del pedido). El llamador está en
     ``transaction.atomic``, así que el error deshace lo guardado.
+
+    ``anticipo`` mayor al ``gran_total`` que queda (el recalculado, o el del cliente con
+    ``CARGOS_SIN_REGLA``) también es un 400, en ``anticipo``: el serializer ya no lo
+    compara contra el ``gran_total`` del cliente, que se ignora.
 
     Con algún monto de ``CARGOS_SIN_REGLA`` distinto de 0 el ``gran_total`` queda el
     que mandó el cliente (sólo se recalcula ``subtotal``): cómo entran esos montos al
@@ -107,6 +112,8 @@ def recalcular_totales_cotizacion(cotizacion):
         )
         factor = Decimal("1") + Decimal(cotizacion.iva or 0) / Decimal("100")
         nuevos["gran_total"] = (base * factor).quantize(_CENTAVO, ROUND_HALF_UP)
+    if (cotizacion.anticipo or 0) > nuevos.get("gran_total", cotizacion.gran_total or 0):
+        raise ValidationError({"anticipo": [MSJ_ANTICIPO_MAYOR_AL_TOTAL]})
     cambios = {campo: valor for campo, valor in nuevos.items() if getattr(cotizacion, campo) != valor}
     if cambios:
         Cotizacion.objects.filter(pk=cotizacion.pk).update(**cambios)
