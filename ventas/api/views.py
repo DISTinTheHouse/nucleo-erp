@@ -4,6 +4,7 @@ import json
 import logging
 import operator
 from functools import reduce
+from itertools import combinations
 from decimal import Decimal, ROUND_HALF_UP
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.serializers.json import DjangoJSONEncoder
@@ -19,6 +20,7 @@ from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from catalogo.compatibilidad import exigir_compatibilidad, matriz_onboarding
+from catalogo.tallas import ordenar_tallas
 from rest_framework.exceptions import APIException, NotFound, PermissionDenied, ValidationError
 from rest_framework.fields import ChoiceField
 from rest_framework.filters import OrderingFilter
@@ -407,6 +409,27 @@ class PedidoConOcAbiertas(ValidationError):
         }
 
 
+class ProgramacionSinExistencia(ValidationError):
+    """400 de ``PATCH pedidos/{id}/programar/`` sin existencia suficiente en ALM-00.
+
+    ``programaciones`` es el texto que el diálogo ya muestra y ``existencias`` la lista
+    ``[{pedido_detalle_talla_id, pedido_detalle_id, sku, producto, talla, requerido,
+    disponible, faltante}]``. Como en ``PedidoConOcAbiertas``, ``detail`` se asigna sin
+    ``_get_error_details`` para conservar enteros y ``None``."""
+
+    default_code = "sin_existencia"
+
+    def __init__(self, texto, existencias):
+        super().__init__()
+        self.detail = {"programaciones": texto, "existencias": existencias}
+
+    def get_codes(self):
+        return {"programaciones": self.default_code, "existencias": self.default_code}
+
+    def get_full_details(self):
+        return {clave: {"message": valor, "code": self.default_code} for clave, valor in self.detail.items()}
+
+
 def _objetos_bloqueantes(exc):
     return getattr(exc, "protected_objects", None) or getattr(exc, "restricted_objects", None) or ()
 
@@ -700,7 +723,12 @@ class CotizacionViewSet(viewsets.ModelViewSet):
             entra_a_cambios = False
 
         with transaction.atomic():
-            subtotales.recalcular_totales_cotizacion(serializer.save())  # hotfix go-live (2D)
+            # Hotfix go-live (2D). El anticipo contra el total sólo si el PATCH trae montos
+            # (EC-571/EC-1084); lo guardado lo revisan enviar-revision y autorizar.
+            subtotales.recalcular_totales_cotizacion(
+                serializer.save(),
+                revisar_anticipo=not subtotales.CAMPOS_QUE_REVISAN_ANTICIPO.isdisjoint(serializer.validated_data),
+            )
             if cotizacion.estatus == 5:
                 cotizacion.save(update_fields=["estatus", "cambios_solicitados_at"])
             if entra_a_cambios:  # #1316: solo al entrar a 5 (desde Autorizada)
@@ -1873,7 +1901,12 @@ class CotizacionViewSet(viewsets.ModelViewSet):
             _save_servicios_extras(cotizacion, servicios_extras_data)
             # Hotfix go-live (2D): el encabezado sale de los renglones guardados. El anticipo
             # contra el total real se sigue exigiendo al enviar a revisión y al autorizar.
-            subtotales.recalcular_totales_cotizacion(cotizacion)
+            # El tope de ``descuento_global`` (EC-1084) se anida en ``cotizacion``, como
+            # los demás errores del encabezado en este payload.
+            try:
+                subtotales.recalcular_totales_cotizacion(cotizacion)
+            except ValidationError as exc:
+                raise ValidationError({"cotizacion": exc.detail}) from exc
 
             # ``select_related``/``prefetch`` cubren los ``*_nombre`` del
             # serializer: sin ellos eran 3-4 queries por renglón y 1 por talla.
@@ -3682,7 +3715,8 @@ class PedidoViewSet(viewsets.ModelViewSet):
     def _exigir_programacion_cubre_surtido(pedido, programaciones):
         """Lo que almacén ya surtió hacia un destino (pickings y líneas vivos) no puede
         quedar sin programación: reprogramar por debajo dejaría piezas surtidas sin
-        destino. Para bajar más, primero se cancela el picking. Una consulta agrupada."""
+        destino. Para bajar más, primero se cancela el picking. Una consulta agrupada.
+        Devuelve lo surtido por destino, que la validación de existencia reutiliza."""
         surtido = dict(
             PickingDetalle.objects.filter(picking__pedido=pedido, picking__programacion_destino__isnull=False)
             .exclude(picking__estado=Picking.Estado.CANCELADO)
@@ -3704,6 +3738,102 @@ class PedidoViewSet(viewsets.ModelViewSet):
                 "No puedes programar menos de lo que almacén ya surtió (" + "; ".join(faltan)
                 + "). Cancela primero el picking."
             )})
+        return surtido
+
+    def _exigir_existencia_programada(self, pedido, programaciones, surtido):
+        """Programar exige existencia: lo programado a cada destino, menos lo que almacén
+        ya surtió ahí, tiene que estar cubierto por el ALM-00 de la sucursal del pedido
+        en tallas que llevan ese servicio (EMBARQUE y APARTADO: cualquier talla), sin
+        contar dos veces una pieza. Se revisa cada combinación de servicios: dos destinos
+        no pueden apoyarse en las mismas piezas. Mismo cálculo que el ``GET``
+        (``_cobertura_alm00``). Solo valida: no reserva ni mueve inventario.
+
+        Bajar, quitar o solo cambiar comentarios no pide existencia: se valida cuando
+        algún destino sube respecto a lo guardado. Si no alcanza,
+        ``ProgramacionSinExistencia`` (400) y no se guarda nada. Consultas solo si algún
+        destino sube: las de ``_cobertura_alm00``."""
+        from ventas.services.programacion_service import _DESTINOS_POR_SERVICIO
+
+        def por_destino(items):
+            total = {}
+            for p in items:
+                total[p.get("destino")] = total.get(p.get("destino"), 0) + int(p.get("cantidad") or 0)
+            return total
+
+        nuevo = por_destino(programaciones)
+        previo = por_destino((pedido.programacion_conf or {}).get("programaciones") or [])
+        if not any(cantidad > previo.get(destino, 0) for destino, cantidad in nuevo.items()):
+            return
+        demanda = {}
+        for destino, cantidad in nuevo.items():
+            por_surtir = cantidad - int(surtido.get(destino) or 0)
+            if por_surtir > 0:
+                demanda[destino] = por_surtir
+        if not demanda:
+            return
+
+        tallas, cobertura, sin_destino = self._cobertura_alm00(pedido)
+        # Como el tope del WMS (``validar_tope_programado``), lo surtido en pickings viejos
+        # sin destino cuenta contra el total programado: ningún grupo de destinos puede
+        # surtir más que la demanda total menos esas piezas.
+        tope = sum(demanda.values()) - sin_destino
+        if tope <= 0:
+            return
+        campos = dict(_DESTINOS_POR_SERVICIO)
+
+        def lleva(talla, destinos):
+            return any(d not in campos or getattr(talla, campos[d]) for d in destinos)
+
+        # Cada combinación de servicios con demanda y, si hay EMBARQUE o APARTADO, todo
+        # junto: lo que piden no puede pasar de lo cubierto en las tallas que los llevan.
+        servicios = [d for d, _ in _DESTINOS_POR_SERVICIO if d in demanda]
+        grupos = [g for n in range(1, len(servicios) + 1) for g in combinations(servicios, n)]
+        if any(d not in campos for d in demanda):
+            grupos.append(tuple(demanda))
+        fallas = []
+        for grupo in grupos:
+            # Solo la combinación mínima: si ya falló una más chica, no se repite.
+            if any(set(previa) < set(grupo) for previa, _, _ in fallas):
+                continue
+            pide = min(sum(demanda[d] for d in grupo), tope)
+            hay = sum(cobertura[t.pk]["cubierto"] for t in tallas if lleva(t, grupo))
+            if pide > hay:
+                fallas.append((grupo, pide, hay))
+        if not fallas:
+            return
+
+        existencias = []
+        for t in ordenar_tallas(tallas, grupo=lambda t: t.pedido_detalle_id):
+            cob = cobertura[t.pk]
+            if cob["pendiente"] <= cob["cubierto"] or not any(lleva(t, g) for g, _, _ in fallas):
+                continue
+            det = t.pedido_detalle
+            existencias.append({
+                "pedido_detalle_talla_id": t.pk,
+                "pedido_detalle_id": t.pedido_detalle_id,
+                "sku": (t.variante.sku if t.variante else t.sku_muestra) or None,
+                "producto": det.producto.nombre if det.producto else det.producto_nombre_externo,
+                "talla": t.talla.nombre,
+                "requerido": cob["pendiente"],
+                "disponible": cob["disponible"],
+                "faltante": cob["pendiente"] - cob["cubierto"],
+            })
+
+        def etiqueta(grupo):
+            return " + ".join(grupo) if all(d in campos for d in grupo) or len(grupo) == 1 else "En total"
+
+        resumen = "; ".join(
+            f"{etiqueta(g)}: programas {pide} pzs por surtir y solo hay existencia para {hay}"
+            for g, pide, hay in fallas
+        )
+        texto = f"Sin existencia suficiente en {self.ALMACEN_SURTIDO} para programar. {resumen}."
+        if existencias:
+            detalle = ", ".join(
+                f"{e['sku'] or e['producto']} ({e['talla']}) {e['faltante']} pzs" for e in existencias[:5]
+            )
+            mas = f" y {len(existencias) - 5} más" if len(existencias) > 5 else ""
+            texto += f" Faltan: {detalle}{mas}."
+        raise ProgramacionSinExistencia(texto, existencias)
 
     # Destinos que mueven la prenda por SKU: una talla pendiente de SKU (#731) no
     # puede ir ahí. APARTADO no se valida: apartar no consume la variante.
@@ -4189,7 +4319,9 @@ class PedidoViewSet(viewsets.ModelViewSet):
     def programar(self, request, pk=None):
         """GET: todo lo que necesita la pantalla de programar (renglones, servicios,
         stock en PRODUCTO TERMINADO, destinos y programación actual).
-        PATCH: reemplaza ``programacion_conf`` del pedido; no toca nada más.
+        PATCH: reemplaza ``programacion_conf`` del pedido; no toca nada más. Programar
+        exige existencia en ALM-00 (``_exigir_existencia_programada``), medida igual que
+        en el GET; solo valida, no reserva ni mueve inventario.
 
         Mismo permiso (mesa de control) y mismo alcance por empresa
         (``get_object`` -> ``pedidos_visibles``) que ``editar-mesa-control``,
@@ -4270,8 +4402,9 @@ class PedidoViewSet(viewsets.ModelViewSet):
                     "fecha": sello.get("fecha"), "usuario_id": sello.get("usuario_id"),
                     "usuario_nombre": sello.get("usuario_nombre"),
                 })
-            self._exigir_programacion_cubre_surtido(pedido, programaciones)
+            surtido = self._exigir_programacion_cubre_surtido(pedido, programaciones)
             self._exigir_sin_pendientes_sku(pedido, programaciones)
+            self._exigir_existencia_programada(pedido, programaciones, surtido)
             pedido.programacion_conf = {"programaciones": programaciones}
             pedido.save(update_fields=["programacion_conf", "updated_at"])
 
@@ -4289,27 +4422,58 @@ class PedidoViewSet(viewsets.ModelViewSet):
     # Las prendas siempre salen de PRODUCTO TERMINADO hacia el destino (#694).
     ALMACEN_SURTIDO = "ALM-00"
 
-    def _programar_contexto(self, pedido):
-        """Renglones del pedido con servicios y stock disponible en el ALM-00 de la
-        sucursal del pedido (existencia menos reservas activas de otros pedidos), por
-        variante o, si el producto no tiene variantes, por producto, repartido entre los
-        renglones que comparten clave en el orden de la respuesta. Queries fijas, sin
-        importar renglones."""
-        from catalogo.models import ProductoVariante
-        from ventas.services.programacion_service import _DESTINOS_LOGISTICA, _DESTINOS_POR_SERVICIO
+    def _cobertura_alm00(self, pedido, pantalla=False):
+        """Tallas del pedido en orden de captura (línea, ``id``) y lo que cubre de cada una
+        el ALM-00 de la sucursal del pedido. Es la base única del ``GET`` (``surtido``,
+        ``stock_disponible``, ``faltante``) y de la validación de existencia del ``PATCH``:
+        la pantalla y el guardado miden igual.
 
+        Devuelve ``(tallas, cobertura, sin_destino)``; ``sin_destino`` son las piezas de
+        pickings vivos sin ``programacion_destino`` (anteriores a la programación por
+        destino), que el WMS cuenta contra el total programado.
+
+        Por talla, ``{talla_id: {surtido, pendiente, disponible, cubierto}}``:
+        - ``surtido``: piezas en pickings y líneas vivos. Ya salieron de ALM-00 con la TR
+          del picking, así que no piden existencia.
+        - ``pendiente``: ``cantidad - surtido``, mínimo 0.
+        - ``disponible``: existencia de su clave menos reservas activas de otros pedidos,
+          repartida entre los renglones que comparten clave (EC-644); ``None`` sin clave.
+        - ``cubierto``: ``min(pendiente, disponible)``; 0 sin clave.
+
+        Queries fijas, sin importar renglones: tallas, lo surtido (agrupado por talla), SKU
+        de muestra si hay muestras, existencias y reservas si hay claves. ``pantalla``
+        trae además la categoría y el color que solo muestra el ``GET``."""
+        from catalogo.models import ProductoVariante
+
+        relacionados = ["pedido_detalle__producto", "talla", "variante"]
+        if pantalla:
+            relacionados += [
+                "pedido_detalle__producto__categoria_producto", "pedido_detalle__categoria_producto",
+                "pedido_detalle__color",
+            ]
         tallas = list(
             PedidoDetalleTalla.objects.filter(pedido_detalle__pedido=pedido)
-            .select_related(
-                "pedido_detalle__producto__categoria_producto", "pedido_detalle__categoria_producto",
-                "pedido_detalle__color", "talla", "variante",
-            )
+            .select_related(*relacionados)
             # Mismo criterio que el guardado al resolver la variante: variantes de la
             # empresa del pedido, activas o no.
             .annotate(producto_con_variantes=Exists(ProductoVariante.objects.filter(
                 producto_id=OuterRef("pedido_detalle__producto_id"), empresa_id=pedido.empresa_id)))
             .order_by("pedido_detalle_id", "id")
         )
+        # Una consulta agrupada (más barata que una subconsulta por renglón): lo surtido
+        # por talla y, aparte, lo de pickings viejos sin destino.
+        surtido, sin_destino = {}, 0
+        for talla_id, destino, total in (
+            PickingDetalle.objects.filter(picking__pedido=pedido)
+            .exclude(picking__estado=Picking.Estado.CANCELADO)
+            .exclude(estado=PickingDetalle.EstadoLinea.CANCELADA)
+            .order_by()
+            .values_list("pedido_detalle_talla_id", "picking__programacion_destino")
+            .annotate(total=Sum("cantidad_solicitada"))
+        ):
+            surtido[talla_id] = surtido.get(talla_id, 0) + int(total or 0)
+            if destino is None:
+                sin_destino += int(total or 0)
         # SKU de muestra por (línea, talla): una query para todas las muestras.
         muestras = {t.pedido_detalle_id for t in tallas if es_muestra(t.pedido_detalle)}
         sku_muestra_por_talla = {
@@ -4364,19 +4528,42 @@ class PedidoViewSet(viewsets.ModelViewSet):
             .exclude(pedido_detalle__pedido=pedido), "existencia__"
         ) if claves else {}
 
-        # El stock de una clave se reparte entre sus renglones en el orden de la
-        # respuesta: cada uno ve lo que dejaron los anteriores, para que la cobertura
-        # no cuente dos veces las mismas piezas (EC-644).
+        # El stock de una clave se reparte entre sus renglones en el orden de captura
+        # (línea y ``id``) sobre lo pendiente de surtir: cada uno ve lo que dejaron los
+        # anteriores, para que la cobertura no cuente dos veces las mismas piezas
+        # (EC-644). El GET reordena después para la respuesta: un producto sin
+        # variantes, cuyas tallas comparten la clave, conserva el reparto por captura.
         restante = {c: max(int((stock.get(c) or 0) - (reservado.get(c) or 0)), 0) for c in claves}
+        cobertura = {}
+        for t in tallas:
+            c = clave_por_talla[t.pk]
+            surtido_talla = int(surtido.get(t.pk) or 0)
+            pendiente = max(t.cantidad - surtido_talla, 0)
+            disponible, cubierto = None, 0
+            if c:
+                disponible = restante[c]
+                cubierto = min(pendiente, disponible)
+                restante[c] = disponible - cubierto
+            cobertura[t.pk] = {"surtido": surtido_talla, "pendiente": pendiente,
+                               "disponible": disponible, "cubierto": cubierto}
+        return tallas, cobertura, sin_destino
+
+    def _programar_contexto(self, pedido):
+        """Renglones del pedido con servicios y stock disponible en el ALM-00 de la
+        sucursal del pedido (existencia menos reservas activas de otros pedidos), por
+        variante o, si el producto no tiene variantes, por producto, repartido entre los
+        renglones que comparten clave sobre lo pendiente de surtir
+        (``_cobertura_alm00``, el mismo cálculo que valida el ``PATCH``). Queries fijas,
+        sin importar renglones."""
+        from ventas.services.programacion_service import _DESTINOS_LOGISTICA, _DESTINOS_POR_SERVICIO
+
+        tallas, cobertura, _sin_destino = self._cobertura_alm00(pedido, pantalla=True)
         renglones = []
         for t in tallas:
             det = t.pedido_detalle
             muestra = es_muestra(det)
-            c = clave_por_talla[t.pk]
-            disponible = None
-            if c:
-                disponible = restante[c]
-                restante[c] = max(disponible - t.cantidad, 0)
+            cob = cobertura[t.pk]
+            disponible = cob["disponible"]
             # Solo lectura, para que el operario ubique la prenda sin leer la
             # descripción: la categoría del producto o, en una muestra, la de la línea.
             categoria = det.producto.categoria_producto if det.producto else det.categoria_producto
@@ -4399,11 +4586,17 @@ class PedidoViewSet(viewsets.ModelViewSet):
                     not t.variante_id and det.producto_id and t.producto_con_variantes),
                 "es_muestra": muestra,
                 "cantidad": t.cantidad,
+                # Ya salió de ALM-00 con la TR de su picking: no pide existencia.
+                "surtido": cob["surtido"],
                 "servicios": [s for s, f in (("BORDADO", t.lleva_bordado), ("REFLEJANTE", t.lleva_reflejante),
                               ("CORTE_MANGA", t.lleva_corte_manga), ("CAMBIO_TALLA", t.lleva_cambio_talla)) if f],
                 "stock_disponible": disponible,
-                "faltante": None if disponible is None else max(t.cantidad - disponible, 0),
+                "faltante": None if disponible is None else cob["pendiente"] - cob["cubierto"],
             })
+        # Ya repartido el stock: dentro de cada línea, tallas de chica a grande (EC-1080).
+        # Las líneas siguen por ``id``.
+        por_talla = {r["pedido_detalle_talla_id"]: r for r in renglones}
+        renglones = [por_talla[t.pk] for t in ordenar_tallas(tallas, grupo=lambda t: t.pedido_detalle_id)]
         return {
             "pedido_id": pedido.pk,
             "folio": pedido.folio,
@@ -4583,8 +4776,14 @@ class PedidoViewSet(viewsets.ModelViewSet):
                     visible_en_factura=s.visible_en_factura,
                 )
             subtotales.recalcular_cotizacion(cotizacion)  # #1121
+            # EC-1084: el encabezado de la cotización nueva sale de sus renglones, no del
+            # pedido. Un ``descuento_global`` del pedido mayor al subtotal bruto es un 400
+            # y no se crea nada: el borrador no se podría guardar, como con #1737.
+            subtotales.recalcular_totales_cotizacion(cotizacion)
 
         cotizacion = Cotizacion.objects.filter(pk=cotizacion.pk).first()
+        # Las tallas llegan sin la ``talla`` cargada: ordenarlas (EC-1080) lee el orden
+        # en caché, una consulta solo con la caché fría (una vez por proceso y TTL).
         detalles_qs = CotizacionDetalle.objects.filter(
             cotizacion=cotizacion
         ).prefetch_related("tallas")
@@ -4753,7 +4952,8 @@ class PedidoViewSet(viewsets.ModelViewSet):
                 "color": det.color.nombre if det.color else "N/A",
                 "tallas": [],
             }
-            for dt in det.tallas.all():
+            # De chica a grande (EC-1080), sobre el prefetch: 0 consultas.
+            for dt in ordenar_tallas(det.tallas.all()):
                 # Con variante se resuelve por variante (sin mirar el
                 # producto), y sin ella por producto entre las filas que no
                 # tienen variante.

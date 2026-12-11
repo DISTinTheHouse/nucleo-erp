@@ -31,6 +31,8 @@ from wms.api.serializers import (
     TransferenciaListSerializer,
     TransferenciaRetrieveSerializer,
     TransferenciaSerializer,
+    MotivoCancelacionSerializer,
+    PickingCanceladoSerializer,
     PickingCreateSerializer,
     PickingTrasladoSerializer,
     PickingSerializer,
@@ -518,7 +520,7 @@ class PickingViewSet(
 
     @action(detail=True, methods=["post"], url_path="trasladar", url_name="trasladar")
     def trasladar(self, request, pk=None):
-        """Mueve el picking a otro almacén (p. ej. de bordados a APARTADOS)."""
+        """Mueve el picking a otro almacén (p. ej. de bordados a EMBARQUE)."""
         picking = self.get_object()  # otra empresa: 404 antes que 403
         if not request.user.tiene_permiso("C-WMS-PICKING"):  # mueve inventario (#695)
             raise PermissionDenied("No tienes permiso para trasladar pickings.")
@@ -533,16 +535,22 @@ class PickingViewSet(
         picking = self.get_queryset().get(pk=picking.pk)
         return Response(PickingSerializer(picking).data)
 
+    @extend_schema(request=MotivoCancelacionSerializer, responses=PickingCanceladoSerializer)
     @action(detail=True, methods=["post"], url_path="cancelar", url_name="cancelar")
     def cancelar(self, request, pk=None):
-        """Cancela un picking sin packing vivo ni órdenes de trabajo vivas; no mueve inventario.
-        Body ``{"motivo": "..."}`` (obligatorio). Admin de empresa, superuser o permiso
-        ``WMS-CANCELAR``. Otra empresa: 404. No borra: el documento queda cancelado con su folio."""
+        """Cancela un picking sin packing vivo ni órdenes de trabajo vivas. Sus prendas
+        regresan al almacén del que salieron (en la práctica ALM-00) con una TR ligada al
+        picking, en la misma transacción; la respuesta la trae en ``transferencia_retorno``
+        (``null`` si no había qué regresar). Body ``{"motivo": "..."}`` (obligatorio). Admin
+        de empresa, superuser o permiso ``WMS-CANCELAR``. Otra empresa: 404. No borra: el
+        documento queda cancelado con su folio."""
         picking = self.get_object()
         cancelacion_service.exigir_permiso(request.user)
         motivo = cancelacion_service.motivo_de(request.data)
-        cancelacion_service.cancelar_picking(picking, request, motivo)
-        return Response(PickingSerializer(self.get_queryset().get(pk=picking.pk)).data)
+        picking, retorno = cancelacion_service.cancelar_picking(picking, request, motivo)
+        picking = self.get_queryset().get(pk=picking.pk)
+        picking.transferencia_retorno = retorno
+        return Response(PickingCanceladoSerializer(picking).data)
 
     def respuesta_repetida(self, instancia):
         # ``ordenes_trabajo_generadas`` siempre es ``[]`` (las OT van por Producción).

@@ -519,6 +519,21 @@ class PickingService:
         ordenes_trabajo_generadas = []
         return picking, ordenes_trabajo_generadas
 
+    @staticmethod
+    def lineas_de_prendas(picking):
+        """Renglones de TR con las prendas del picking: la ``cantidad_asignada`` de sus
+        líneas vivas. Es lo que mueve ``trasladar`` y lo que regresa la cancelación."""
+        return [
+            {
+                "producto": d.producto, "producto_variante": d.producto_variante,
+                "variante_produccion": d.variante_produccion, "cantidad": d.cantidad_asignada,
+            }
+            for d in picking.picking_detalle.exclude(estado=PickingDetalle.EstadoLinea.CANCELADA)
+            .filter(cantidad_asignada__gt=0)
+            .exclude(producto__isnull=True, producto_variante__isnull=True, variante_produccion__isnull=True)
+            .select_related("producto", "producto_variante", "variante_produccion")
+        ]
+
     ESTADOS_TRASLADABLES = (
         Picking.Estado.PENDIENTE,
         Picking.Estado.ASIGNADO,
@@ -531,7 +546,7 @@ class PickingService:
     @classmethod
     @transaction.atomic
     def trasladar(cls, picking, almacen, user, observaciones=None):
-        """Mueve un picking abierto a otro almacén (p. ej. de bordados a APARTADOS).
+        """Mueve un picking abierto a otro almacén (p. ej. de bordados a EMBARQUE).
 
         Genera una transferencia (folio TR) con las prendas del picking desde el
         almacén donde están hoy hasta el nuevo, para que el inventario no las pierda.
@@ -562,17 +577,7 @@ class PickingService:
                 raise ValidationError({"picking": "No tiene acceso a la sucursal del picking."})
 
         # Trasladar solo mueve las prendas; lo surtido no cambia.
-
-        lineas = [
-            {
-                "producto": d.producto, "producto_variante": d.producto_variante,
-                "variante_produccion": d.variante_produccion, "cantidad": d.cantidad_asignada,
-            }
-            for d in picking.picking_detalle.exclude(estado=PickingDetalle.EstadoLinea.CANCELADA)
-            .filter(cantidad_asignada__gt=0)
-            .exclude(producto__isnull=True, producto_variante__isnull=True, variante_produccion__isnull=True)
-            .select_related("producto", "producto_variante", "variante_produccion")
-        ]
+        lineas = cls.lineas_de_prendas(picking)
         # Las prendas cambian de almacén: la TR las saca del actual y las mete al nuevo.
         transferencia = None
         if lineas:
