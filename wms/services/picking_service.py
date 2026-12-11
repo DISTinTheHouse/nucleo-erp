@@ -546,7 +546,7 @@ class PickingService:
     @classmethod
     @transaction.atomic
     def trasladar(cls, picking, almacen, user, observaciones=None):
-        """Mueve un picking abierto a otro almacén (p. ej. de bordados a APARTADOS).
+        """Mueve un picking abierto a otro almacén (p. ej. de bordados a EMBARQUE).
 
         Genera una transferencia (folio TR) con las prendas del picking desde el
         almacén donde están hoy hasta el nuevo, para que el inventario no las pierda.

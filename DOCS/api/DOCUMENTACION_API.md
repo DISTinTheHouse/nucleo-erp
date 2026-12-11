@@ -6381,9 +6381,9 @@ Toda sugerencia del GET (`programaciones[].almacen_sugerido`, `almacen_destino` 
 | ----------------------------------- | ----------------------------------------------------------------------------------------------------------- | ----------------------------- |
 | `almacen_sugerido` de `APARTADO`    | Nombre `APARTADOS` (sin distinguir mayúsculas), `ACTIVO`, `permite_entrada=True`.                           | Menor `id`.                   |
 | `almacen_sugerido` de `BORDADO`     | Nombre `BORDADOS` (sin distinguir mayúsculas), `ACTIVO`, `permite_entrada=True`.                            | Menor `id`.                   |
-| `almacen_sugerido` de otro destino  | `EMBARQUE` → `APARTADOS`, `CORTE_MANGA` → `CORTE DE MANGA`, `REFLEJANTE` → `REFLEJANTES`; `ACTIVO`, `permite_entrada=True`. | Menor `id`. |
+| `almacen_sugerido` de otro destino  | `EMBARQUE` → `EMBARQUE`, `CORTE_MANGA` → `CORTE DE MANGA`, `REFLEJANTE` → `REFLEJANTES`; `ACTIVO`, `permite_entrada=True`. | Menor `id`. |
 | `almacen_destino`                   | El de las programaciones del pedido si es uno solo (y no es el origen pedido); si no, el de `APARTADO`.      | Menor `id`.                   |
-| `almacen_origen`                    | `ACTIVO`, `permite_salida=True`, nunca un almacén llamado `APARTADOS` ni el destino. Sin candidato: `null`. | Menor `id`. |
+| `almacen_origen`                    | `ACTIVO`, `permite_salida=True`, nunca un almacén llamado `APARTADOS` o `EMBARQUE` ni el destino. Sin candidato: `null`. | Menor `id`. |
 
 En el listado, `almacen_sugerido` se resuelve con una sola consulta para todas las sucursales de los pedidos devueltos (hasta 50), no una por pedido. Un `almacen_origen`/`almacen_destino` enviado por query param al que el usuario tiene acceso se devuelve tal cual, sin esta regla; uno sin acceso es `400`.
 
@@ -6694,7 +6694,7 @@ Por cada línea/talla se exponen tres booleanos + su JSON config:
 
 - **Endpoint**: `POST /api/v1/wms/pickings/{id}/trasladar/`
 - **Body**: `{"almacen": <id>, "observaciones": "opcional"}`
-- Mueve el picking y **sus prendas** a otro almacén (p. ej. de Bordados a Apartados). Genera una transferencia (folio TR) del almacén donde están hoy las prendas al nuevo; se puede trasladar varias veces y cada una deja su TR. Dónde están hoy: `almacen_destino` si el picking tiene TR y destino; si no, `almacen`.
+- Mueve el picking y **sus prendas** a otro almacén (p. ej. de Bordados o Apartados a Embarque, para empacarlo). Genera una transferencia (folio TR) del almacén donde están hoy las prendas al nuevo; se puede trasladar varias veces y cada una deja su TR. Dónde están hoy: `almacen_destino` si el picking tiene TR y destino; si no, `almacen`.
 - Después: `almacen` = el nuevo, `almacen_destino` = `null`, `transferencia` = la TR del traslado (`null` si el picking no tiene líneas que mover).
 - Exige el permiso `C-WMS-PICKING` (`403` sin él). La TR se timbra con la empresa/sucursal del picking, no la del usuario.
 - El picking expone ese almacén ya resuelto como `almacen_actual` / `almacen_actual_nombre` (solo lectura) en el listado, el detalle, el alta y esta respuesta.
@@ -6809,6 +6809,7 @@ GET /api/v1/wms/surtido-pedidos/?estatus=todos&completo=1&etapa=DESPACHADO
 - **Al cancelar un envío:** el estado se recalcula con lo que siga en despachos activos; si ya no queda nada enviado, vuelve a `PENDIENTE`.
 - **Packing cancelado:** no cambia.
 - **Embarques existentes:** la migración `wms 0042` los recalcula con la misma regla.
+- **Almacén de embarque (2026-12-11):** solo se empaca lo que está en el almacén `EMBARQUE` (por nombre, sin distinguir mayúsculas, en la sucursal del picking), y el envío saca las prendas de ahí. `APARTADOS` queda para lo apartado al cliente: para embarcarlo se traslada a `EMBARQUE` con `POST /wms/pickings/{id}/trasladar/`, igual que lo que sale de bordados. Los packings creados antes en `APARTADOS` se envían desde ahí: el envío saca las prendas de donde esté el picking.
 - **`GET /wms/packings/?vista=lista`:** cada fila trae `despachos: [{id, guia, guias: [{caja, caja_numero, guia}]}]` con los envíos activos, ordenados por id (`[]` si no hay). Va en la misma consulta. El despacho no tiene folio propio, así que se identifica por `id`.
 
 ### 1) Onboarding de Packing
@@ -6828,7 +6829,7 @@ GET /api/v1/wms/surtido-pedidos/?estatus=todos&completo=1&etapa=DESPACHADO
 - Con `picking` y `vista=detalle` (EC-987), la respuesta trae solo `picking` y `packing_detalle`, sin la lista `pickings`. Sin `picking`, o con otro valor de `vista`, no cambia nada.
 - Un id no numérico o `<= 0` es `400 {"picking": ["Debe ser un id numérico mayor a 0."]}` (EC-987). Un picking que ya no es candidato es `400 {"picking": ["Picking no encontrado o sin acceso."]}`.
 - `pickings` trae hasta 50. Para buscar entre todos, usa `pickings/selector/` (abajo).
-- **Qué se ofrece**: pickings no cancelados, en APARTADOS, con el pedido sin retener y lo empacado por debajo de lo surtido (totales del picking, sin contar nada cancelado). También salen los que no tienen renglones vivos o tienen surtido 0, y los de pedidos cancelados, aunque el alta los rechaza (#1538).
+- **Qué se ofrece**: pickings no cancelados, en EMBARQUE, con el pedido sin retener y lo empacado por debajo de lo surtido (totales del picking, sin contar nada cancelado). También salen los que no tienen renglones vivos o tienen surtido 0, y los de pedidos cancelados, aunque el alta los rechaza (#1538).
 
 **Ejemplo**
 
@@ -6920,6 +6921,7 @@ GET /api/v1/wms/surtido-pedidos/?estatus=todos&completo=1&etapa=DESPACHADO
   - acceso del usuario a la sucursal
   - que cada `picking_detalle` pertenezca al `picking`
   - que la suma enviada no exceda la cantidad pendiente por empacar
+  - que las prendas del picking estén en el almacén `EMBARQUE` (`almacen_actual`); si no, `400 {"picking": "El picking PICK-000044 está en APARTADOS; trasládalo a EMBARQUE para empacarlo."}`
 - Si todo es válido, el backend genera el `packing` con su `folio` y crea sus renglones `packing_detalle`.
 
 **Body**
