@@ -1,0 +1,6 @@
+# Adopta el bucket erp-dev-files ya creado. La red del asistente NO se
+# importa: ver docs/importar-dev.md (se recrea, porque aún está vacía).
+import {
+  to = module.erp.module.storage.oci_objectstorage_bucket.files
+  id = "n/<namespace>/b/erp-dev-files"
+}

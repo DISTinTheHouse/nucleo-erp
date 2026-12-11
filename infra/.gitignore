@@ -1,0 +1,10 @@
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
+.terraform.tfstate.lock.info
+backend.tf
+# El lock se genera por plataforma; ver README (terraform providers lock).
+.terraform.lock.hcl
