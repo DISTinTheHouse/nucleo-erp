@@ -2907,6 +2907,8 @@ class PedidoProgramarTests(TestCase):
         resp = client.get(pedido_programar_url(self.pedido.pk))
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.data["total_piezas"], 120)
+        # #1805: la sucursal del pedido, la misma de la que sale ``stock_disponible``.
+        self.assertEqual(resp.data["sucursal"], self.sucursal.pk)
         self.assertEqual(resp.data["destinos_aplicables"], ["BORDADO", "REFLEJANTE", "CORTE_MANGA", "EMBARQUE", "APARTADO"])
         con_stock = next(r for r in resp.data["renglones"] if r["variante_id"] == variante.pk)
         # Solo cuenta ALM-00, no el otro almacén PT.
@@ -10811,6 +10813,8 @@ class PedidoListadoPiezasVendedorTests(TestCase):
             filas = self._listado()
         self.assertEqual(len(filas), 6)
         self.assertEqual(len(varios), len(uno))
+        # #1805: cada fila trae el id de la sucursal del pedido, sin consulta extra.
+        self.assertEqual({f["sucursal"] for f in filas.values()}, {self.sucursal.pk})
         # Solo las columnas del nombre del vendedor, no la fila completa de la cotización.
         sql_listado = " ".join(q["sql"] for q in varios.captured_queries if '"pedidos"' in q["sql"])
         self.assertNotIn("aprobado_snapshot", sql_listado)
@@ -14241,7 +14245,9 @@ class StockDigitalTests(TestCase):
         cls.admin = Usuario.objects.create(
             username="admin_sd", email="admin_sd@acme.test", empresa=cls.empresa, is_admin_empresa=True,
         )
-        cls.vendedor = Usuario.objects.create(username="vend_sd", email="vend_sd@acme.test", empresa=cls.empresa)
+        cls.vendedor = Usuario.objects.create(
+            username="vend_sd", email="vend_sd@acme.test", empresa=cls.empresa, sucursal_default=cls.sucursal,
+        )
         cls.almacenista = Usuario.objects.create(username="wms_sd", email="wms_sd@acme.test", empresa=cls.empresa)
         for usuario, codigo, claves in (
             (cls.vendedor, "VENTAS-SD", CLAVES_LECTURA_VENTAS),
@@ -14515,6 +14521,30 @@ class StockDigitalTests(TestCase):
         self.assertEqual(ids(f"sucursal={self.sucursal.pk}&solo=existencia"), [self.var_m.pk])
         for params in ("solo=otro", f"sucursal={self.sucursal_b.pk}", "variantes=1,x", "talla=abc"):
             self.assertEqual(self._get(f"{STOCK_DIGITAL_URL}?{params}").status_code, 400, params)
+
+    def test_sucursal_con_la_regla_de_mis_sucursales(self):
+        """#1799: ``?sucursal=`` acepta lo mismo que ofrece ``mis-sucursales``: activa y,
+        para quien no es admin, una de sus sucursales permitidas (M2M o por defecto)."""
+        otra = Sucursal.objects.create(empresa=self.empresa, codigo="SD2", nombre="Norte")
+        inactiva = Sucursal.objects.create(empresa=self.empresa, codigo="SD3", nombre="Cerrada", activo=False)
+        lista = f"{STOCK_DIGITAL_URL}?sucursal="
+        detalle = f"{STOCK_DIGITAL_URL}{self.var_m.pk}/?sucursal="
+        # El vendedor: su sucursal por defecto sí; otra de la empresa no asignada, no.
+        self.assertEqual(self._get(f"{lista}{self.sucursal.pk}").status_code, 200)
+        for url in (lista, detalle):
+            resp = self._get(f"{url}{otra.pk}")
+            self.assertEqual(resp.status_code, 400, url)
+            self.assertIn("sucursal", resp.data)
+        # Asignada por el M2M, ya pasa.
+        self.vendedor.sucursales.add(otra)
+        self.assertEqual(self._get(f"{lista}{otra.pk}").status_code, 200)
+        self.assertEqual(self._get(f"{detalle}{otra.pk}").status_code, 200)
+        # El admin de empresa ve cualquier sucursal activa de su empresa, nunca una inactiva.
+        self.assertEqual(self._get(f"{lista}{otra.pk}", self.admin).status_code, 200)
+        self.vendedor.sucursales.add(inactiva)
+        for user in (self.vendedor, self.admin):
+            for url in (lista, detalle):
+                self.assertEqual(self._get(f"{url}{inactiva.pk}", user).status_code, 400, (user, url))
 
     def test_permisos_alcance_y_solo_lectura(self):
         self.assertEqual(self._get(STOCK_DIGITAL_URL, self.almacenista).status_code, 403)

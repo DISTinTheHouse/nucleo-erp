@@ -18,7 +18,9 @@ fuera de rango → 404 "Página inválida.":
 - ``?producto=``, ``?categoria=``, ``?color=``, ``?talla=`` (ids).
 - ``?variantes=1,2,3``: esos SKUs (hasta 200 distintos), aunque estén inactivos.
   Presente y vacío (``?variantes=``) → ninguno, no el catálogo (#1651).
-- ``?sucursal=``: solo existencias, pedidos, OP y OC de esa sucursal.
+- ``?sucursal=``: solo existencias, pedidos, OP y OC de esa sucursal. Con la regla
+  de ``mis-sucursales`` (#1799): activa y, para quien no es superusuario ni admin
+  de empresa, una de ``sucursales_permitidas()``; si no → 400.
 - ``?solo=disponibles|faltantes|comprometidos|entradas|existencia``.
 
 Detalle ``/{variante_id}/``: los mismos totales y de dónde salen (existencia por
@@ -38,6 +40,7 @@ from catalogo.tallas import en_orden_de_talla
 from nucleo.kpis import entero_estricto, entero_param, error_de_parametro
 from nucleo.models import Sucursal
 from nucleo.permisos import CODIGOS_STOCK_DIGITAL, LecturaPorCodigo
+from nucleo.scope import sucursales_permitidas_q
 from nucleo.selectores import q_param
 from ventas.services import stock_digital as servicio
 
@@ -117,11 +120,18 @@ class StockDigitalViewSet(GenericViewSet):
         return ProductoVariante.objects.filter(empresa_id=empresa_id)
 
     def _sucursal(self):
+        """``?sucursal=`` con la regla de ``mis-sucursales`` (#1799): de la empresa
+        activa y activa; quien no es superusuario ni admin de empresa, solo las de
+        ``sucursales_permitidas()``. Una sola consulta, como antes."""
         sucursal_id = entero_param(self.request, "sucursal", positivo=True)
-        if sucursal_id and not Sucursal.objects.filter(
-            pk=sucursal_id, empresa_id=self.request.user.empresa_id,
-        ).exists():
-            raise error_de_parametro("sucursal", "No es una sucursal de tu empresa.")
+        if not sucursal_id:
+            return sucursal_id
+        user = self.request.user
+        qs = Sucursal.objects.filter(pk=sucursal_id, empresa_id=user.empresa_id, activo=True)
+        if not (user.is_superuser or getattr(user, "is_admin_empresa", False)):
+            qs = qs.filter(sucursales_permitidas_q(user, campo="pk"))
+        if not qs.exists():
+            raise error_de_parametro("sucursal", "No es una sucursal activa de tu empresa a la que tengas acceso.")
         return sucursal_id
 
     def _variantes(self):

@@ -2355,7 +2355,7 @@ Cada documento que nació del pedido, para la pestaña "Documentos" del detalle.
 Por SKU: cuánto hay, cuánto está comprometido y cuánto viene en camino. **Solo informativo**: no aparta piezas, no mueve inventario y no cambia cómo se autoriza ni cómo se surte un pedido.
 
 - **Listado**: `GET /api/v1/ventas/stock-digital/` — SKUs activos de producto terminado de la empresa activa, ordenados por SKU, paginado (`page`; `page_size` 50 por omisión, entero de 1 a 200: otro valor → `400`; `page` inválido o fuera de rango → `404 "Página inválida."`).
-  - Filtros: `q` (SKU, nombre de la variante o del producto), `producto`, `categoria`, `color`, `talla` (ids), `variantes=1,2,3` (hasta 200 ids distintos, aunque estén inactivos; p. ej. los renglones de una cotización; presente y vacío → ningún SKU, no el catálogo), `sucursal` (solo existencias, pedidos, OP y OC de esa sucursal), `solo=disponibles|faltantes|comprometidos|entradas|existencia`. Un valor inválido → `400`.
+  - Filtros: `q` (SKU, nombre de la variante o del producto), `producto`, `categoria`, `color`, `talla` (ids), `variantes=1,2,3` (hasta 200 ids distintos, aunque estén inactivos; p. ej. los renglones de una cotización; presente y vacío → ningún SKU, no el catálogo), `sucursal` (solo existencias, pedidos, OP y OC de esa sucursal; misma regla que `mis-sucursales`: activa y, si no eres superusuario ni admin de empresa, una de tus sucursales permitidas; si no → `400 {"sucursal": [...]}`, #1799), `solo=disponibles|faltantes|comprometidos|entradas|existencia`. Un valor inválido → `400`.
 - **Detalle**: `GET /api/v1/ventas/stock-digital/{variante_id}/` — los mismos totales y de dónde salen. Acepta `sucursal`. De otra empresa o inexistente → `404`.
 - **Permisos**: `R-CRM`, `R-CRM-COTIZACIONES`, `R-CRM-PEDIDOS`, `R-MESACONTROL`, `R-MESACONTROL-COTI` o `R-MESACONTROL-PEDIDOS` (admin de empresa y superusuario pasan); sin ninguno → `403`.
 - **Cálculo** (por SKU):
@@ -2596,7 +2596,7 @@ Una sola llamada con lo que hoy se ve en 3 pestañas (detalle con servicios, sto
 
 ```json
 {
-  "pedido_id": 333, "folio": "P-00105-2026",
+  "pedido_id": 333, "folio": "P-00105-2026", "sucursal": 1,
   "almacen_surtido": "ALM-00",
   "total_piezas": 8,
   "destinos_aplicables": ["BORDADO", "EMBARQUE", "APARTADO"],
@@ -2612,6 +2612,7 @@ Una sola llamada con lo que hoy se ve en 3 pestañas (detalle con servicios, sto
 
 Es el mismo cálculo con el que el `PATCH` valida la existencia: lo que la pantalla muestra es lo que el guardado acepta.
 
+- `sucursal`: id de la sucursal del pedido, la de `stock_disponible` (#1805). Sirve para abrir Stock digital con `?sucursal=` sin pedir el detalle. También viene en cada fila del listado `GET /pedidos/`.
 - `pedido_detalle_id`: id de la partida (`PedidoDetalle`) a la que pertenece la talla; nunca `null`. Sirve para agrupar las tallas por partida (es el mismo `detalles[].id` del detalle del pedido).
 - `surtido`: piezas de la talla en pickings y renglones vivos (no cancelados). Ya salieron de ALM-00 con la TR del picking, así que no piden existencia. Una consulta agrupada para todo el pedido.
 - `stock_disponible`: existencia en el **ALM-00 (PRODUCTO TERMINADO) de la sucursal del pedido** menos reservas `ACTIVA` de otros pedidos en ese mismo almacén. Con variante se mide la variante; sin variante, el producto (filas de existencia sin variante, misma clave que WMS), pero **sólo si el producto no tiene ninguna variante** (activa o no) en la empresa del pedido. Son piezas enteras: una existencia fraccionaria se trunca. Una muestra se mide por su SKU de muestra (existencia por `variante_produccion`, ver Operaciones de Inventario): `0` hasta que se le da entrada. `null` si la muestra aún no tiene SKU generado, el renglón no tiene producto, o no tiene variante y su producto sí tiene variantes (talla sin resolver, ver issue #731).
