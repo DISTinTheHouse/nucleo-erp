@@ -491,7 +491,7 @@ class DespachoService:
     @staticmethod
     def _registrar_salida(despacho, packing, rows, user):
         """Las prendas despachadas salen del inventario (del almacén donde están
-        hoy, normalmente APARTADOS): una SALIDA ligada al pedido, al costo promedio.
+        hoy: EMBARQUE, donde se empacó): una SALIDA ligada al pedido, al costo promedio.
         Sin esto seguían contando como existencia después de irse."""
         almacen = packing.picking.almacen_actual
         saldo = SaldoExistenciaAlmacen(almacen, lock=True)
