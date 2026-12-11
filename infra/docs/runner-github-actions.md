@@ -116,6 +116,10 @@ sudo -u github-runner sudo -n /usr/local/sbin/erp-deploy web
 sudo -u github-runner sudo -n systemctl restart erp-api ; echo "exit=$?"
 ```
 
+Si el restart avisa `The unit file ... changed on disk. Run 'systemctl daemon-reload'`, alguien
+editó el `.service`: corre una vez `sudo systemctl daemon-reload && sudo systemctl restart erp-api`.
+El primer intento de salud puede dar `000` mientras arranca el servicio; el script reintenta 60 s.
+
 Si cambias `infra/deploy/erp-deploy` en el repo, vuelve a correr el `install` de arriba: la copia
 de `/usr/local/sbin` es la que se ejecuta, a propósito (un push no puede cambiar lo que corre como root).
 
@@ -140,14 +144,28 @@ sudo rm actions-runner.tar.gz
 # Dependencias del runner (libicu, etc.)
 sudo ./bin/installdependencies.sh
 
+# Pedir el token sin escribirlo en el comando (no queda en el historial).
+# Pega SOLO esta línea, Enter, y en "Token:" pega el token (no se ve) + Enter.
+read -rsp "Token: " RUNNER_TOKEN; echo
+
 # Registrar (como github-runner)
 sudo -u github-runner ./config.sh --unattended \
   --url https://github.com/DISTinTheHouse/nucleo-erp \
-  --token <TOKEN> \
+  --token "$RUNNER_TOKEN" \
   --name vm-erp-app-dev-nucleo \
   --labels oci-dev \
   --work _work
+unset RUNNER_TOKEN
 ```
+
+Debe terminar con `√ Settings Saved.` Notas:
+
+- `installdependencies.sh` imprime `Unable to locate package libicu80` … `libicu75`: es normal, prueba
+  versiones de la más nueva a la más vieja y se queda con `libicu74` (Ubuntu 24.04).
+- `404 Not Found` o `Invalid configuration provided for token`: el token no llegó (texto de
+  ejemplo, o vacío). Recarga la página de GitHub para sacar uno nuevo y repite el `read`.
+- `./svc.sh: command not found`: el registro no se completó; `svc.sh` se crea hasta que sale bien.
+- El token no se comparte en chats ni tickets; si se filtra, recarga la página (vence en 1 hora).
 
 `self-hosted`, `linux` y `ARM64` se agregan solos; `oci-dev` es la que usan los workflows
 (en la VM de PROD será `oci-prod`).
@@ -176,12 +194,14 @@ cd /opt/actions-runner/lazzar-erp
 sudo -u github-runner curl -o actions-runner.tar.gz -L <URL linux-arm64>
 sudo -u github-runner tar xzf actions-runner.tar.gz
 sudo rm actions-runner.tar.gz
+read -rsp "Token: " RUNNER_TOKEN; echo
 sudo -u github-runner ./config.sh --unattended \
   --url https://github.com/LuisChavezz/lazzar-erp \
-  --token <TOKEN> \
+  --token "$RUNNER_TOKEN" \
   --name vm-erp-app-dev-lazzar \
   --labels oci-dev \
   --work _work
+unset RUNNER_TOKEN
 sudo ./svc.sh install github-runner
 sudo ./svc.sh start
 ```
