@@ -10593,9 +10593,10 @@ class ProgramarSinExistenciaTests(_OnboardingsEC987Fixture):
 
 class OnboardingPickingSkuBaseTests(TestCase):
     """EC-1093: ``picking_detalle[].sku_base`` del onboarding es el SKU de modelo/color
-    del renglón del pedido, con la regla de ``sku_base`` de ``GET /pedidos/{id}/``:
-    ``producto.codigo + color.codigo`` en el catálogo interno, ``cod_proscai`` + color
-    de los SKU de sus tallas en el oficial de Proscai, ``None`` si no se puede armar."""
+    de la VARIANTE que se surte (``catalogo.codigos.sku_base_variante``): concuerda con
+    ``producto_variante_sku`` y ``color_nombre`` de la fila aunque el renglón del pedido
+    tenga otro color. ``producto.codigo + color.codigo`` en el catálogo interno, prefijo
+    del SKU de la variante en el oficial de Proscai, ``None`` si no se puede armar."""
 
     URL = "/api/v1/wms/pickings/onboarding/"
 
@@ -10604,107 +10605,122 @@ class OnboardingPickingSkuBaseTests(TestCase):
         from catalogo.models import Color
 
         PickingGeneraTransferenciaTests.setUpTestData.__func__(cls)
-        # El renglón base (``PL01`` sin color) es el caso que no se puede armar.
-        cls.sin_color = cls.talla_row
+        # El renglón base (``PL01`` sin color ni variante) es un caso que no se puede armar.
+        cls.sin_variante = cls.talla_row
         cls.marino = Color.objects.create(nombre="Marino", codigo="703", codigo_hex="#000080")
-        cls.interno = cls._renglon(cls.producto, cls.marino, ["M"])
+        cls.rojo = Color.objects.create(nombre="Rojo", codigo="300", codigo_hex="#FF0000")
+        cls.sin_codigo = Color.objects.create(nombre="Sin código", codigo="", codigo_hex="#FFFFFF")
 
     @classmethod
-    def _renglon(cls, producto, color, tallas, skus=None, **extra):
-        """Renglón del pedido con una talla por nombre; con ``skus``, cada talla con su variante."""
+    def _renglon(cls, producto, color_linea, skus, color_variante=None, **extra):
+        """Renglón del pedido con color ``color_linea`` y una talla por SKU; cada talla
+        con su variante del color ``color_variante`` (por omisión, el del renglón)."""
         from catalogo.models import ProductoVariante, Talla
         from ventas.models import PedidoDetalle, PedidoDetalleTalla
 
-        detalle = PedidoDetalle.objects.create(pedido=cls.pedido, producto=producto, color=color, **extra)
+        detalle = PedidoDetalle.objects.create(pedido=cls.pedido, producto=producto, color=color_linea, **extra)
         filas = []
-        for i, nombre in enumerate(tallas):
-            talla = Talla.objects.create(nombre=nombre)
-            variante = None
-            if skus:
-                variante = ProductoVariante.objects.create(
-                    producto=producto, empresa=cls.empresa, color=color, talla=talla, sku=skus[i], precio_base=1,
-                )
+        for sku in skus:
+            talla = Talla.objects.create(nombre=f"T-{sku}")
+            variante = ProductoVariante.objects.create(
+                producto=producto, empresa=cls.empresa, color=color_variante or color_linea, talla=talla,
+                sku=sku, precio_base=1,
+            )
             filas.append(PedidoDetalleTalla.objects.create(
-                pedido_detalle=detalle, talla=talla, cantidad=1, variante=variante, lleva_bordado=(i == 0),
+                pedido_detalle=detalle, talla=talla, cantidad=1, variante=variante,
             ))
-        return filas[0]
+        return filas
 
-    def _oficial(self, cod_proscai, skus):
-        from catalogo.models import Color
-
-        producto = Producto.objects.create(
+    def _oficial(self, cod_proscai):
+        return Producto.objects.create(
             tipo=_tipo_producto(), empresa=self.empresa, nombre=f"Camisola {cod_proscai}", cod_proscai=cod_proscai,
         )
-        # El color conserva su código propio, que no es el del SKU (``204`` vs ``ARE``).
-        color = Color.objects.create(nombre=f"Color {cod_proscai}", codigo="204", codigo_hex="#000000")
-        return self._renglon(producto, color, [f"T{cod_proscai}{i}" for i in range(len(skus))], skus=skus)
 
     def setUp(self):
         self.api = APIClient()
         self.api.force_authenticate(self.usuario)
 
-    def _get(self, destino=None):
-        url = f"{self.URL}?pedido={self.pedido.pk}&almacen_origen={self.origen.pk}&vista=detalle"
-        if destino:
-            url += f"&programacion_destino={destino}"
-        resp = self.api.get(url)
+    def _get(self):
+        resp = self.api.get(f"{self.URL}?pedido={self.pedido.pk}&almacen_origen={self.origen.pk}&vista=detalle")
         self.assertEqual(resp.status_code, 200, resp.content)
         return resp
 
-    def _sku_base(self, destino=None):
-        filas = self._get(destino).json()["picking_detalle"]
+    def _filas(self):
+        filas = self._get().json()["picking_detalle"]
         for fila in filas:
             self.assertIn("sku_base", fila)
-        return {f["pedido_detalle_talla"]: f["sku_base"] for f in filas}
+        return {f["pedido_detalle_talla"]: f for f in filas}
 
     def test_interno_proscai_y_no_armable(self):
-        proscai = self._oficial("B00066", ["B00066ARE2XC", "B00066ARECH"])
-        diagonal = self._oficial("B00067", ["B00067M/R2XC"])
-        mezclado = self._oficial("B00068", ["B00068ARE2XC", "B00068BLACH"])
-        muestra = self._renglon(None, self.marino, ["MU"], producto_nombre_externo="Muestra bordada")
+        interno = self._renglon(self.producto, self.marino, ["PL01703M"])[0]
+        # ``204`` es el código propio del color; el SKU oficial trae ``ARE``.
+        proscai = self._renglon(self._oficial("B00066"), self.marino, ["B00066ARE2XC", "B00066ARECH"])
+        diagonal = self._renglon(self._oficial("B00067"), self.marino, ["B00067M/R2XC"])[0]
+        ajeno = self._renglon(self._oficial("B00068"), self.marino, ["X00001ARECH"])[0]
+        sin_talla = self._renglon(self._oficial("B00069"), self.marino, ["B00069ARE"])[0]
+        color_sin_codigo = self._renglon(self.producto, self.sin_codigo, ["PL01M"])[0]
 
-        sku_base = self._sku_base()
-        self.assertEqual(sku_base[self.interno.pk], "PL01703")
-        self.assertEqual(sku_base[proscai.pk], "B00066ARE")
-        self.assertEqual(sku_base[diagonal.pk], "B00067M/R")
-        self.assertIsNone(sku_base[mezclado.pk])
-        self.assertIsNone(sku_base[self.sin_color.pk])
-        self.assertIsNone(sku_base[muestra.pk])
+        filas = self._filas()
+        self.assertEqual(filas[interno.pk]["sku_base"], "PL01703")
+        self.assertEqual({filas[t.pk]["sku_base"] for t in proscai}, {"B00066ARE"})
+        self.assertEqual(filas[diagonal.pk]["sku_base"], "B00067M/R")
+        for talla in (ajeno, sin_talla, color_sin_codigo, self.sin_variante):
+            self.assertIsNone(filas[talla.pk]["sku_base"], talla)
 
-    def test_igual_en_todas_las_tallas_del_renglon_y_con_filtro_de_servicio(self):
-        """Con ``programacion_destino`` el SKU base sale de TODAS las tallas del
-        renglón, igual que en ``GET /pedidos/{id}/``: el filtro no lo cambia."""
+    def test_muestra_es_none(self):
+        from ventas.models import PedidoDetalle, PedidoDetalleTalla
+        from catalogo.models import Talla
+
+        muestra = PedidoDetalleTalla.objects.create(
+            pedido_detalle=PedidoDetalle.objects.create(
+                pedido=self.pedido, color=self.marino, producto_nombre_externo="Muestra bordada",
+            ),
+            talla=Talla.objects.create(nombre="MU"), cantidad=1,
+        )
+        self.assertIsNone(self._filas()[muestra.pk]["sku_base"])
+
+    def test_sigue_a_la_variante_si_el_color_del_renglon_difiere(self):
+        """Renglón Marino con tallas cuya variante es Roja: ``sku_base`` sale del color de
+        la variante, igual que ``producto_variante_sku`` y ``color_nombre`` de la fila."""
+        interno = self._renglon(self.producto, self.marino, ["PL01300M"], color_variante=self.rojo)[0]
+        # Proscai: dos tallas del mismo renglón con variantes de colores distintos; por
+        # renglón daría ``None`` (prefijos mezclados), por variante cada una el suyo.
+        mezclado = self._renglon(self._oficial("B00070"), self.marino, ["B00070ARE2XC"], color_variante=self.rojo)[0]
         from ventas.models import PedidoDetalleTalla
+        from catalogo.models import ProductoVariante, Talla
 
-        mezclado = self._oficial("B00069", ["B00069ARE2XC", "B00069BLACH"])
-        proscai = self._oficial("B00070", ["B00070ARE2XC", "B00070ARECH"])
-        tallas_proscai = PedidoDetalleTalla.objects.filter(pedido_detalle=proscai.pedido_detalle)
-        todas = self._sku_base()
-        self.assertEqual({todas[t.pk] for t in tallas_proscai}, {"B00070ARE"})
+        otra_talla = Talla.objects.create(nombre="T-B00070BLACH")
+        otra = PedidoDetalleTalla.objects.create(
+            pedido_detalle=mezclado.pedido_detalle, talla=otra_talla, cantidad=1,
+            variante=ProductoVariante.objects.create(
+                producto=mezclado.pedido_detalle.producto, empresa=self.empresa, color=self.marino,
+                talla=otra_talla, sku="B00070BLACH", precio_base=1,
+            ),
+        )
 
-        bordado = self._sku_base("BORDADO")
-        # Solo la primera talla lleva bordado: la de ``B00069`` sola daría ``B00069ARE``.
-        self.assertIsNone(bordado[mezclado.pk])
-        self.assertEqual(bordado[proscai.pk], "B00070ARE")
+        filas = self._filas()
+        fila = filas[interno.pk]
+        self.assertEqual(
+            (fila["sku_base"], fila["producto_variante_sku"], fila["color_nombre"]), ("PL01300", "PL01300M", "Rojo"),
+        )
+        self.assertTrue(fila["producto_variante_sku"].startswith(fila["sku_base"]))
+        for talla, esperado, color in ((mezclado, "B00070ARE", "Rojo"), (otra, "B00070BLA", "Marino")):
+            fila = filas[talla.pk]
+            self.assertEqual((fila["sku_base"], fila["color_nombre"]), (esperado, color))
+            self.assertTrue(fila["producto_variante_sku"].startswith(fila["sku_base"]))
 
     def test_no_suma_consultas_por_renglon(self):
         from django.db import connection
         from django.test.utils import CaptureQueriesContext
 
-        with CaptureQueriesContext(connection) as solo_interno:
+        self._renglon(self.producto, self.marino, ["PL01703M"])
+        self._renglon(self._oficial("B00071"), self.marino, ["B00071ARE2XC"])
+        with CaptureQueriesContext(connection) as pocos:
             self._get()
-        self._renglon(self.producto, self.marino, ["G", "XG"])
-        with CaptureQueriesContext(connection) as mas_interno:
-            self._get()
-        # Catálogo interno: ninguna consulta extra por el SKU base.
-        self.assertEqual(len(mas_interno), len(solo_interno))
-
-        self._oficial("B00071", ["B00071ARE2XC"])
-        with CaptureQueriesContext(connection) as un_oficial:
-            self._get()
-        self._oficial("B00072", ["B00072BLA2XC", "B00072BLACH"])
-        self._oficial("B00073", ["B00073M/R2XC"])
-        with CaptureQueriesContext(connection) as tres_oficiales:
-            self._get()
-        # Catálogo oficial: una sola consulta por petición, sin importar los renglones.
-        self.assertEqual(len(tres_oficiales), len(un_oficial))
+        self._renglon(self.producto, self.rojo, ["PL01300G", "PL01300XG"])
+        self._renglon(self._oficial("B00072"), self.marino, ["B00072BLA2XC", "B00072BLACH"], color_variante=self.rojo)
+        self._renglon(self._oficial("B00073"), self.marino, ["B00073M/R2XC"])
+        with CaptureQueriesContext(connection) as muchos:
+            resp = self._get()
+        self.assertEqual(len(resp.json()["picking_detalle"]), 1 + 2 + 5)
+        self.assertEqual(len(muchos), len(pocos))

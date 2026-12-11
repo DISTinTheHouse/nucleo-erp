@@ -76,8 +76,9 @@ def sku_base_renglon(producto, color, skus):
       mayúsculas (``6003703``).
     - Catálogo oficial de Proscai (producto sin ``codigo``): ``sku_base_proscai``
       sobre los SKU de las variantes del renglón (``B00066ARE``).
-    - ``None`` sin producto (muestra), sin color, con un solo código interno o si
-      los SKU oficiales no dan un prefijo único.
+    - ``None`` sin producto (muestra), sin color, si el producto tiene ``codigo``
+      y el color no, o si los SKU oficiales no dan un prefijo único. Un producto
+      sin ``codigo`` va por la regla de Proscai aunque su color sí lo tenga.
 
     ``skus``: SKU de las variantes de las tallas del renglón; solo se recorre en
     el caso Proscai, así que puede ser un generador que consulte bajo demanda.
@@ -89,3 +90,29 @@ def sku_base_renglon(producto, color, skus):
     if codigo_producto or color is None or producto is None:
         return None
     return sku_base_proscai(getattr(producto, "cod_proscai", None), list(skus))
+
+
+def sku_base_variante(variante):
+    """SKU de modelo/color (sin talla) de UNA variante: el del onboarding de surtido,
+    que sigue a la variante que se surte y no al color del renglón del pedido.
+
+    - Catálogo interno: ``variante.producto.codigo`` + ``variante.color.codigo`` sin
+      espacios y en mayúsculas (``6003703``).
+    - Catálogo oficial de Proscai (producto sin ``codigo``): ``sku_base_proscai``
+      sobre el SKU de la propia variante (``B00066ARE2XC`` -> ``B00066ARE``).
+    - ``None`` sin variante, sin producto o color, si el producto tiene ``codigo``
+      y el color no, o si el SKU oficial no empieza con ``cod_proscai`` o no trae talla.
+
+    Lee ``variante.producto`` y ``variante.color``: deben venir en el
+    ``select_related`` del llamador para no consultar por renglón.
+    """
+    if variante is None or variante.producto_id is None or variante.color_id is None:
+        return None
+    producto, color = variante.producto, variante.color
+    codigo_producto = (producto.codigo or "").strip()
+    if codigo_producto:
+        codigo_color = (color.codigo or "").strip()
+        if not codigo_color:
+            return None
+        return f"{codigo_producto}{codigo_color}".replace(" ", "").upper()
+    return sku_base_proscai(producto.cod_proscai, [variante.sku])

@@ -9974,17 +9974,17 @@ class NecesidadesAgrupadasMonedaUltimoCostoTests(TestCase):
         )
         cls.tipo = _tipo_producto()
 
-    def _material(self, nombre):
+    def _material(self, nombre, producto=None, variante=None):
         from compras.models import NecesidadCompra
 
-        producto = Producto.objects.create(tipo=self.tipo, empresa=self.empresa, nombre=nombre)
+        producto = producto or Producto.objects.create(tipo=self.tipo, empresa=self.empresa, nombre=nombre)
         NecesidadCompra.objects.create(
             empresa=self.empresa, sucursal=self.sucursal, producto=producto, cantidad=Decimal("5"),
-            pre_orden=self.pre_orden,
+            pre_orden=self.pre_orden, producto_variante=variante,
         )
         return producto
 
-    def _comprado(self, producto, moneda, precio, dias_atras=0):
+    def _comprado(self, producto, moneda, precio, dias_atras=0, variante=None):
         oc = OrdenCompra.objects.create(
             empresa=self.empresa, sucursal=self.sucursal, proveedor=self.proveedor, moneda=moneda,
             tipo_cambio=None if moneda == self.mxn else Decimal("17.5"), usuario=self.usuario,
@@ -9992,7 +9992,8 @@ class NecesidadesAgrupadasMonedaUltimoCostoTests(TestCase):
             estatus=OrdenCompra.EstatusOrdenCompra.AUTORIZADA,
         )
         OrdenCompraDetalle.objects.create(
-            orden_compra=oc, producto=producto, sucursal=self.sucursal, cantidad=1, precio=Decimal(precio),
+            orden_compra=oc, producto=producto, producto_variante=variante, sucursal=self.sucursal, cantidad=1,
+            precio=Decimal(precio),
         )
 
     def _filas(self):
@@ -10025,6 +10026,36 @@ class NecesidadesAgrupadasMonedaUltimoCostoTests(TestCase):
         )
         self.assertIsNone(filas[sin_compras.pk]["ultimo_costo"])
         self.assertIsNone(filas[sin_compras.pk]["ultimo_costo_moneda"])
+
+    def test_sku_de_resurtido_usa_la_ultima_compra_de_su_variante(self):
+        """Por variante: A comprada hoy en USD, B hace una semana en MXN y C nunca (cae a
+        la del producto). La fila sin variante del mismo producto usa la del producto."""
+        from catalogo.models import Talla
+
+        color = Color.objects.create(nombre="Negro 1093", codigo="N93", codigo_hex="#000000")
+        producto = Producto.objects.create(tipo=self.tipo, empresa=self.empresa, nombre="Playera 1093")
+        a, b, c = (
+            ProductoVariante.objects.create(
+                producto=producto, empresa=self.empresa, color=color,
+                talla=Talla.objects.create(nombre=f"{t}-1093"), sku=f"PL1093{t}", precio_base=1,
+            )
+            for t in ("CH", "M", "G")
+        )
+        self._comprado(producto, self.usd, "3.00", variante=a)
+        self._comprado(producto, self.mxn, "50.00", dias_atras=7, variante=b)
+        for variante in (a, b, c, None):
+            self._material("", producto=producto, variante=variante)
+
+        client = APIClient()
+        client.force_authenticate(user=self.usuario)
+        filas = {f["variante"]: f for f in client.get(self.URL).json() if f["material"] == producto.pk}
+        costo = {v: (f["ultimo_costo"], f["ultimo_costo_moneda"]) for v, f in filas.items()}
+        self.assertEqual(costo, {
+            a.pk: (3.0, "USD"),
+            b.pk: (50.0, "MXN"),
+            c.pk: (3.0, "USD"),     # nunca comprada: la última del producto (A, hoy)
+            None: (3.0, "USD"),     # material sin variante: la última del producto
+        })
 
     def test_moneda_no_suma_consultas_por_material(self):
         client = APIClient()

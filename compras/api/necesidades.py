@@ -69,23 +69,37 @@ def _referencia(n):
 
 
 def _ultimas_compras(empresa_id, productos):
-    """``{producto_id: (proveedor_id, proveedor_nombre, precio, fecha_oc, moneda)}``
-    del último renglón comprado (OC autorizada o recibida). ``precio`` va en la
-    moneda de esa OC, sin convertir; ``moneda`` es su ``codigo_iso``. 1 consulta
-    (DISTINCT ON)."""
+    """Último renglón comprado (OC autorizada o recibida) como
+    ``(proveedor_id, proveedor_nombre, precio, fecha_oc, moneda)``. ``precio`` va
+    en la moneda de esa OC, sin convertir; ``moneda`` es su ``codigo_iso``.
+
+    Devuelve ``(por_variante, por_producto)``: ``por_variante[(producto_id,
+    variante_id)]`` es la última compra de esa variante (``variante_id`` ``None`` =
+    renglones sin variante) y ``por_producto[producto_id]`` la última del producto
+    con cualquier variante. 1 consulta (DISTINCT ON por producto y variante); lo
+    del producto sale de esas mismas filas."""
     if not productos:
-        return {}
+        return {}, {}
     E = OrdenCompra.EstatusOrdenCompra
     filas = (
         OrdenCompraDetalle.objects.filter(
             producto_id__in=list(productos), orden_compra__empresa_id=empresa_id, orden_compra__activo=True,
             orden_compra__estatus__in=[E.AUTORIZADA, E.PARCIALMENTE_RECIBIDA, E.RECIBIDA],
         )
-        .order_by("producto_id", "-orden_compra__fecha_oc", "-id").distinct("producto_id")
-        .values_list("producto_id", "orden_compra__proveedor_id", "orden_compra__proveedor__nombre", "precio", "orden_compra__fecha_oc",
+        .order_by("producto_id", "producto_variante_id", "-orden_compra__fecha_oc", "-id")
+        .distinct("producto_id", "producto_variante_id")
+        .values_list("producto_id", "producto_variante_id", "id", "orden_compra__proveedor_id",
+                     "orden_compra__proveedor__nombre", "precio", "orden_compra__fecha_oc",
                      "orden_compra__moneda__codigo_iso")
     )
-    return {f[0]: f[1:] for f in filas}
+    por_variante, por_producto, orden = {}, {}, {}
+    for prod, var, det_id, *datos in filas:
+        por_variante[(prod, var)] = tuple(datos)
+        # El más reciente del producto: mismo criterio que el DISTINCT ON (fecha, id).
+        clave = (datos[3], det_id)
+        if prod not in orden or clave > orden[prod]:
+            orden[prod], por_producto[prod] = clave, tuple(datos)
+    return por_variante, por_producto
 
 
 class NecesidadCompraViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet):
@@ -133,12 +147,14 @@ class NecesidadCompraViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, G
         for suc, prods in productos_por_suc.items():
             ex[suc] = existencias(empresa.pk, prods, suc)
             tr[suc] = en_transito(empresa.pk, prods, suc)
-        ultimas = _ultimas_compras(empresa.pk, {p for _, p, _ in grupos})
+        ultimas_var, ultimas_prod = _ultimas_compras(empresa.pk, {p for _, p, _ in grupos})
         filas = []
         for (suc, prod, var), lista in grupos.items():
             n0 = lista[0]
             fechas = [n.fecha_requerida for n in lista if n.fecha_requerida]
-            u = ultimas.get(prod)
+            # Un SKU de resurtido usa la última compra de SU variante; si nunca se
+            # compró, la del producto. Los materiales de BOM (sin variante), la del producto.
+            u = (ultimas_var.get((prod, var)) if var else None) or ultimas_prod.get(prod)
             filas.append({
                 "material": prod,
                 # Compra directa de un SKU de resurtido: su variante (None en materiales de BOM).
