@@ -1,0 +1,60 @@
+name: deploy-oci-dev
+
+# Flujo por rama (OCI): feature/* → PR a develop → este workflow despliega en la VM de DEV.
+# Independiente de vercel.yml (Vercel + Supabase siguen igual, sin cambios).
+#
+# Seguridad: el repo es público y el job de despliegue corre en un runner
+# self-hosted dentro de la VCN. Por eso el despliegue solo se dispara con
+# push a develop o a mano (nunca con pull_request: el código de un fork no
+# llega al runner) y el runner solo puede ejecutar `sudo -n /usr/local/sbin/erp-deploy api`.
+# Guía: infra/docs/runner-github-actions.md
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    branches: [develop]
+  push:
+    branches: [develop]
+  workflow_dispatch:
+
+jobs:
+  # Mismo gate que `ci` de vercel.yml (que solo corre en PRs a main), para los PRs a develop.
+  ci:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: oci-dev-ci-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Django checks
+        env:
+          SECRET_KEY: ci-secret-key
+          DEBUG: "false"
+        run: |
+          python manage.py check
+          python manage.py makemigrations --dry-run --check
+
+  deploy:
+    # Apagado hasta registrar el runner: variable de repo OCI_DEV_DEPLOY=true
+    # (Settings → Secrets and variables → Actions → Variables). Sin ella el job
+    # se salta en vez de quedar en cola esperando un runner que no existe.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/develop' && vars.OCI_DEV_DEPLOY == 'true'
+    needs: [ci]
+    runs-on: [self-hosted, linux, ARM64, oci-dev]
+    environment: oci-dev
+    # Un despliegue a la vez; uno nuevo espera al anterior (no lo cancela a la mitad).
+    concurrency:
+      group: oci-dev-api
+      cancel-in-progress: false
+    timeout-minutes: 20
+    steps:
+      # Sin checkout: el script despliega la cabeza de develop en /srv/erp/nucleo-erp.
+      - name: Desplegar API (migrate + collectstatic + restart)
+        run: sudo -n /usr/local/sbin/erp-deploy api

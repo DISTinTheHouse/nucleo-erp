@@ -1,0 +1,5 @@
+# /etc/sudoers.d/github-runner — root:root 0440. Validar con: sudo visudo -cf /etc/sudoers.d/github-runner
+# El usuario del runner solo puede ejecutar el script de despliegue, con uno de
+# estos dos argumentos exactos. Nada más: ni systemctl suelto, ni shell, ni otro usuario.
+Defaults:github-runner !requiretty
+github-runner ALL=(root) NOPASSWD: /usr/local/sbin/erp-deploy api, /usr/local/sbin/erp-deploy web

@@ -7,7 +7,8 @@ Reglas comunes:
 - Se cancela de atrás hacia adelante: un picking con packing vivo no se cancela,
   un packing con despacho activo tampoco. Así cada paso revierte sólo lo suyo.
 - Lo que tocó el kardex no se edita: se revierte con un movimiento contrario
-  (ENTRADA de reversa del despacho, TR inversa de una transferencia).
+  (ENTRADA de reversa del despacho, TR de retorno del picking, TR inversa de una
+  transferencia).
 - Mismo orden de bloqueo que el alta (EC-574): Pedido -> Picking -> Packing -> Despacho.
 """
 
@@ -32,6 +33,7 @@ from produccion.models import OrdenesBordado, OrdenesCorteManga, OrdenesReflejan
 from ventas.models import Pedido
 from wms.models import Despacho, Estado, Packing, Picking, PickingDetalle, Transferencia
 from wms.services.existencia_service import ExistenciaService
+from wms.utils.decimales import stock_espejo
 # Texto con que el código crea las TR de un picking (alta y traslados, EC-916).
 from wms.services.transferencia_picking_service import PATRON as PATRON_TR_DE_PICKING
 from nucleo.motivo import exigir_largo_motivo
@@ -106,12 +108,16 @@ def _ordenes_trabajo_vivas(picking):
 
 @transaction.atomic
 def cancelar_picking(picking, request, motivo):
-    """Picking sin packing vivo ni órdenes de trabajo vivas. No mueve inventario (el
-    surtido no lo toca): sus líneas quedan canceladas, el pedido vuelve a tener esas
-    piezas por surtir y se liberan sus reservas activas. Si el picking ya se trasladó
-    con una TR, las prendas se quedan donde están; para regresarlas, revertir la TR."""
+    """Picking sin packing vivo ni órdenes de trabajo vivas. Sus líneas quedan
+    canceladas, el pedido vuelve a tener esas piezas por surtir y se liberan sus
+    reservas activas. Sus prendas regresan, en la misma transacción, al almacén del
+    que salieron (``_retornar_prendas``). Devuelve ``(picking, TR de retorno o None)``."""
     _bloquear_pedido(picking.pedido_id)
-    picking = Picking.objects.select_for_update(of=("self",)).get(pk=picking.pk)
+    picking = (
+        Picking.objects.select_for_update(of=("self",))
+        .select_related("empresa", "sucursal", "almacen", "almacen_destino", "transferencia")
+        .get(pk=picking.pk)
+    )
     if picking.estado == Picking.Estado.CANCELADO:
         raise ValidationError({"picking": "El picking ya está cancelado."})
     packings = list(picking.packings.exclude(estado=Estado.CANCELADO).values_list("folio", flat=True))
@@ -121,7 +127,23 @@ def cancelar_picking(picking, request, motivo):
     if ordenes:
         raise ValidationError({"picking": f"Tiene órdenes de trabajo vivas: {', '.join(ordenes)}. Cancélalas primero."})
 
-    estado_anterior = picking.estado
+    antes = {"folio": picking.folio, "estado": picking.estado}
+    despues = {}
+    ubicacion = {
+        "almacen_id": picking.almacen_id, "almacen_destino_id": picking.almacen_destino_id,
+        "transferencia_id": picking.transferencia_id,
+    }
+    # Antes de cancelar las líneas: el retorno lleva lo asignado de las líneas vivas.
+    retorno = _retornar_prendas(picking, request, motivo)
+    if retorno is not None:
+        antes.update(ubicacion)
+        despues = {
+            "almacen_id": picking.almacen_id, "almacen_destino_id": None, "transferencia_id": retorno.pk,
+            "transferencia_retorno": {
+                "id": retorno.pk, "folio": retorno.folio,
+                "almacen_origen_id": retorno.almacen_origen_id, "almacen_destino_id": retorno.almacen_destino_id,
+            },
+        }
     lineas = picking.picking_detalle.exclude(estado=PickingDetalle.EstadoLinea.CANCELADA).update(
         estado=PickingDetalle.EstadoLinea.CANCELADA
     )
@@ -129,11 +151,94 @@ def cancelar_picking(picking, request, motivo):
         picking=picking, estado=inventario_reservas.Estado.ACTIVA
     ).update(estado=inventario_reservas.Estado.LIBERADA, fecha_devolucion=timezone.now())
     _marcar(picking, "estado", Picking.Estado.CANCELADO, request.user, motivo)
-    _auditar(request, picking.empresa_id, "picking", picking,
-             {"folio": picking.folio, "estado": estado_anterior},
+    _auditar(request, picking.empresa_id, "picking", picking, antes,
              {"folio": picking.folio, "estado": picking.estado, "motivo": motivo,
-              "lineas_canceladas": lineas, "reservas_liberadas": reservas})
-    return picking
+              "lineas_canceladas": lineas, "reservas_liberadas": reservas, **despues})
+    return picking, retorno
+
+
+def _retornar_prendas(picking, request, motivo):
+    """Regresa las prendas del picking al almacén del que salieron (el origen de su
+    primera TR viva; en la práctica ALM-00) con una TR propia, ligada al picking
+    (``Transferencia.picking``), que sale de donde están hoy (``almacen_actual``),
+    también si el picking ya se trasladó. El picking queda en ese almacén, como tras
+    un ``trasladar``. ``None`` si no hay qué regresar: picking sin TR viva (nunca
+    movió prendas) o con las prendas ya en ese almacén.
+
+    Si en ``almacen_actual`` no están completas las piezas del picking, 400 y no se
+    cancela nada: regresar menos dejaría piezas por surtir que nunca volvieron, y
+    tomar las que haya del SKU podría llevarse las de otro picking."""
+    from wms.services.picking_service import PickingService
+    from wms.services.transferencia_service import TransferenciaService
+
+    primera = (
+        Transferencia.objects.filter(Q(picking_id=picking.pk) | Q(pk=picking.transferencia_id))
+        .filter(status=Transferencia.TransferenciaStatus.COMPLETADA, reversa_de__isnull=True)
+        .select_related("almacen_origen").order_by("pk").first()
+    )
+    if primera is None:
+        return None
+    actual, origen = picking.almacen_actual, primera.almacen_origen
+    if actual.pk == origen.pk:
+        return None
+    lineas = PickingService.lineas_de_prendas(picking)
+    if not lineas:
+        return None
+    try:
+        retorno = TransferenciaService.handle_store(
+            {
+                "almacen_origen": actual,
+                "almacen_destino": origen,
+                "observaciones": f"Retorno del picking {picking.folio} por cancelación: {motivo}"[:500],
+                "picking": picking,
+                "transferencia_detalle": lineas,
+            },
+            request.user, request=request, empresa=picking.empresa, sucursal=picking.sucursal,
+        )
+    except ValidationError as exc:
+        raise ValidationError({"picking": _motivo_sin_retorno(actual, origen, lineas, exc)})
+
+    picking.almacen, picking.almacen_destino, picking.transferencia = origen, None, retorno
+    nota = f"Cancelado: regresó de {actual.nombre} a {origen.nombre}. Transferencia {retorno.folio}."
+    picking.observaciones = f"{picking.observaciones}\n{nota}" if picking.observaciones else nota
+    picking.save(update_fields=["almacen", "almacen_destino", "transferencia", "observaciones", "updated_at"])
+    return retorno
+
+
+def _motivo_sin_retorno(actual, origen, lineas, exc):
+    """Texto del 400 cuando la TR de retorno no procede: qué SKU no están completos en
+    ``actual`` (una consulta) o, si es otra causa, el texto de la TR."""
+    pide, etiquetas = {}, {}
+    for r in lineas:
+        producto, variante, muestra = r["producto"], r["producto_variante"], r["variante_produccion"]
+        clave = (getattr(producto, "pk", None), getattr(variante, "pk", None), getattr(muestra, "pk", None))
+        pide[clave] = pide.get(clave, Decimal("0")) + r["cantidad"]
+        etiquetas[clave] = (
+            (muestra.sku or f"muestra {muestra.pk}") if muestra
+            else variante.sku if variante
+            else (producto.cod_proscai or producto.nombre)
+        )
+    filas = ExistenciaService.get_existencia_rows_por_clave(actual, list(pide))
+    faltan = []
+    for clave, cantidad in pide.items():
+        hay = sum((f.cantidad for f in filas.get(clave, [])), Decimal("0"))
+        if hay < cantidad:
+            faltan.append(f"{etiquetas[clave]}: hay {_piezas(hay)} de {_piezas(cantidad)}")
+    if faltan:
+        return (
+            f"No se puede cancelar: en {actual.nombre} no están completas las prendas del picking para "
+            f"regresarlas a {origen.nombre} ({'; '.join(faltan)}). Cuadra la existencia de "
+            f"{actual.nombre} y vuelve a cancelar."
+        )
+    detalle = exc.detail
+    textos = detalle.values() if isinstance(detalle, dict) else detalle if isinstance(detalle, list) else [detalle]
+    return f"No se puede cancelar: no se pudieron regresar las prendas a {origen.nombre}. " + " ".join(
+        str(t[0] if isinstance(t, list) else t) for t in textos
+    )
+
+
+def _piezas(cantidad):
+    return format(Decimal(cantidad).normalize(), "f")
 
 
 @transaction.atomic
@@ -268,9 +373,11 @@ def _reintegrar_salida(despacho, salida, user):
         return []
     # Las mismas escrituras en bloque: ``cantidad`` de las filas que ya existían (lo
     # que hacía ``save(update_fields=["cantidad"])``) y un INSERT para las nuevas.
+    for fila in filas.values():
+        fila.stock = stock_espejo(fila.cantidad)  # hotfix go-live: el espejo también
     actualizar = {fila.pk: fila for fila in filas.values() if fila.pk}
     if actualizar:
-        Existencia.objects.bulk_update(list(actualizar.values()), ["cantidad"])
+        Existencia.objects.bulk_update(list(actualizar.values()), ["cantidad", "stock"])
     if nuevas:
         Existencia.objects.bulk_create(nuevas)
 
@@ -327,7 +434,16 @@ def _movimientos_ajenos_posteriores(tr, picking_id):
     el reintegro de un despacho **cancelado** de ese picking: se compensan, y sin
     esto la reversa se bloqueaba tras cancelar despacho, packing y picking. Un
     despacho activo sí cuenta (sus piezas ya no están). Tampoco una TR ajena posterior
-    ya revertida ni su reversa (#1531). 2 consultas."""
+    ya revertida ni su reversa (#1531).
+
+    Hotfix go-live (1E): tampoco el resto del flujo **cancelado del mismo pedido**
+    (el picking duplicado de un reintento, otra parcialidad): la TR de otro picking
+    cancelado del pedido que metió piezas a este destino no se lleva las de ``tr``, la
+    reversa de una TR de ese flujo sólo devolvió lo que esa TR trajo, y la salida y el
+    reintegro de un despacho cancelado del pedido se compensan. Una TR de ese flujo que
+    sacó piezas del destino sí cuenta mientras no se revierta, y todo lo de otros
+    pedidos o sin documento (TR manual, ajuste, recepción, despacho activo) sigue
+    bloqueando. 3 consultas."""
     from wms.models import TransferenciaDetalle
 
     claves = set(tr.transferencia_detalle.values_list("producto_id", "producto_variante_id", "variante_produccion_id"))
@@ -338,8 +454,18 @@ def _movimientos_ajenos_posteriores(tr, picking_id):
         q_sku |= Q(producto_id=p, producto_variante_id=pv, variante_produccion_id=vp)
     destino = tr.almacen_destino_id
     propias = Q(pk=tr.pk)
+    pedido_id = None
     if picking_id:
         propias |= Q(picking_id=picking_id) | Q(reversa_de__picking_id=picking_id)
+        pedido_id = Picking.objects.filter(pk=picking_id).values_list("pedido_id", flat=True).first()
+    if pedido_id:
+        cancelado = Picking.Estado.CANCELADO
+        de_picking_cancelado = Q(picking__pedido_id=pedido_id, picking__estado=cancelado)
+        reversa_de_picking_cancelado = Q(
+            reversa_de__picking__pedido_id=pedido_id, reversa_de__picking__estado=cancelado,
+        )
+        propias |= (de_picking_cancelado & Q(almacen_destino_id=destino, reversa_de__isnull=True))
+        propias |= (de_picking_cancelado | reversa_de_picking_cancelado) & Q(reversa_de__isnull=False)
     tr_ajena = (
         Transferencia.objects.filter(empresa_id=tr.empresa_id, pk__gt=tr.pk)
         .filter(Q(almacen_origen_id=destino) | Q(almacen_destino_id=destino))
@@ -364,9 +490,9 @@ def _movimientos_ajenos_posteriores(tr, picking_id):
         .filter(Q(almacen_id=destino) | Q(ubicacion_origen__almacen_id=destino) | Q(ubicacion_destino__almacen_id=destino))
         .filter(movimiento_inventario__transferencia__isnull=True, movimiento_inventario__activo=True)
     )
-    if picking_id:
+    if pedido_id:
         ajenos = ajenos.exclude(movimiento_inventario__despacho_id__in=Despacho.objects.filter(
-            packing__picking_id=picking_id, estado=Despacho.Estado.CANCELADO).values("pk"))
+            packing__pedido_id=pedido_id, estado=Despacho.Estado.CANCELADO).values("pk"))
     ajeno = ajenos.order_by("pk").values_list("movimiento_inventario_id", "movimiento_inventario__tipo_movimiento").first()
     return f"el movimiento {ajeno[1].lower()} #{ajeno[0]}" if ajeno else None
 
@@ -464,8 +590,14 @@ def revertir_transferencia(transferencia, request, motivo):
     reversa.save(update_fields=["reversa_de", "picking"])
     _marcar(tr, "status", Transferencia.TransferenciaStatus.CANCELADA, request.user, motivo)
     antes = {"folio": tr.folio, "status": Transferencia.TransferenciaStatus.COMPLETADA}
+    # Movimientos afectados (hotfix go-live): el de la TR original y el de su reversa.
+    movimientos = {"original": [], "reversa": []}
+    for transferencia_id, movimiento_id in MovimientoInventario.objects.filter(
+        transferencia_id__in=(tr.pk, reversa.pk)
+    ).order_by("pk").values_list("transferencia_id", "pk"):
+        movimientos["original" if transferencia_id == tr.pk else "reversa"].append(movimiento_id)
     despues = {"folio": tr.folio, "status": tr.status, "motivo": motivo,
-               "reversa_id": reversa.pk, "reversa_folio": reversa.folio}
+               "reversa_id": reversa.pk, "reversa_folio": reversa.folio, "movimientos": movimientos}
     if picking is not None:
         # Las prendas vuelven al origen de la TR: ahí queda el picking. ``almacen_destino``
         # y ``transferencia`` no se tocan; la TR del picking ya no está COMPLETADA, así

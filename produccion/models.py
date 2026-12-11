@@ -93,7 +93,7 @@ class OrdenProduccion(models.Model):
         null=True, blank=True,
         help_text="Fecha estimada de entrega/resurtido, capturada por producción (mismo criterio que OrdenCompra.fecha_entrega_estimada)."
     )
-    usuario_asignado = models.ForeignKey('usuarios.Usuario', on_delete=models.CASCADE, null=True, blank=True)
+    usuario_asignado = models.ForeignKey('usuarios.Usuario', on_delete=models.PROTECT, null=True, blank=True)
     observaciones = models.TextField(blank=True, null=True)
     cerrar_orden = models.BooleanField(default=False)
     activo = models.BooleanField(default=True)
@@ -499,7 +499,7 @@ class OrdenesBordado(_EstatusPrevioMixin, StatusLifecycleModel):
     prioridad = models.IntegerField(default=1)  
     fecha_inicio = models.DateTimeField(auto_now_add=True)
     fecha_fin = models.DateTimeField(null=True, blank=True)
-    usuario_asignado = models.ForeignKey('usuarios.Usuario', on_delete=models.CASCADE, null=True, blank=True)
+    usuario_asignado = models.ForeignKey('usuarios.Usuario', on_delete=models.PROTECT, null=True, blank=True)
     observaciones = models.TextField(blank=True, null=True)
     activo = models.BooleanField(default=True)
     maquina_asignada = models.CharField(max_length=100, null=True, blank=True)
@@ -611,7 +611,7 @@ class BordadoAvances(StatusLifecycleModel):
     )
     fecha = models.DateTimeField(auto_now_add=True)
     cantidad_bordada = models.FloatField()
-    usuario = models.ForeignKey('usuarios.Usuario', on_delete=models.CASCADE)
+    usuario = models.ForeignKey('usuarios.Usuario', on_delete=models.PROTECT)
     comentario = models.TextField(blank=True, null=True)
     puntadas_por_pieza = models.IntegerField(default=0)
     puntadas_realizadas = models.IntegerField(default=0)
@@ -631,7 +631,7 @@ class BordadoIncidencias(StatusLifecycleModel):
     tipo_incidencia = models.IntegerField()
     descripcion = models.TextField(blank=True, null=True)
     fecha = models.DateTimeField(auto_now_add=True)
-    usuario = models.ForeignKey('usuarios.Usuario', on_delete=models.CASCADE)
+    usuario = models.ForeignKey('usuarios.Usuario', on_delete=models.PROTECT)
     activo = models.BooleanField(default=True)
 
     class Meta:
@@ -662,7 +662,7 @@ class OrdenesReflejante(_EstatusPrevioMixin, StatusLifecycleModel):
     prioridad = models.IntegerField(default=1)
     fecha_inicio = models.DateTimeField(auto_now_add=True)
     fecha_fin = models.DateTimeField(null=True, blank=True)
-    usuario_asignado = models.ForeignKey('usuarios.Usuario', on_delete=models.CASCADE, null=True, blank=True)
+    usuario_asignado = models.ForeignKey('usuarios.Usuario', on_delete=models.PROTECT, null=True, blank=True)
     observaciones = models.TextField(blank=True, null=True)
     activo = models.BooleanField(default=True)
 
@@ -727,7 +727,7 @@ class ReflejanteAvances(StatusLifecycleModel):
     orden_r = models.ForeignKey(OrdenesReflejante, on_delete=models.CASCADE)
     fecha = models.DateTimeField(auto_now_add=True)
     cantidad_aplicada = models.FloatField()
-    usuario = models.ForeignKey('usuarios.Usuario', on_delete=models.CASCADE)
+    usuario = models.ForeignKey('usuarios.Usuario', on_delete=models.PROTECT)
     comentario = models.TextField(blank=True, null=True)
     activo = models.BooleanField(default=True)
 
@@ -743,7 +743,7 @@ class ReflejanteIncidencias(StatusLifecycleModel):
     orden_r = models.ForeignKey(OrdenesReflejante, on_delete=models.CASCADE)
     descripcion = models.TextField(blank=True, null=True)
     fecha = models.DateTimeField(auto_now_add=True)
-    usuario = models.ForeignKey('usuarios.Usuario', on_delete=models.CASCADE)
+    usuario = models.ForeignKey('usuarios.Usuario', on_delete=models.PROTECT)
     activo = models.BooleanField(default=True)
 
     class Meta:
@@ -774,7 +774,7 @@ class OrdenesCorteManga(_EstatusPrevioMixin, StatusLifecycleModel):
     prioridad = models.IntegerField(default=1)
     fecha_inicio = models.DateTimeField(auto_now_add=True)
     fecha_fin = models.DateTimeField(null=True, blank=True)
-    usuario_asignado = models.ForeignKey('usuarios.Usuario', on_delete=models.CASCADE, null=True, blank=True)
+    usuario_asignado = models.ForeignKey('usuarios.Usuario', on_delete=models.PROTECT, null=True, blank=True)
     observaciones = models.TextField(blank=True, null=True)
     activo = models.BooleanField(default=True)
 
@@ -829,7 +829,7 @@ class CorteMangaAvances(StatusLifecycleModel):
     ocm = models.ForeignKey(OrdenesCorteManga, on_delete=models.CASCADE)
     fecha = models.DateTimeField(auto_now_add=True)
     cantidad = models.FloatField()
-    usuario = models.ForeignKey('usuarios.Usuario', on_delete=models.CASCADE)
+    usuario = models.ForeignKey('usuarios.Usuario', on_delete=models.PROTECT)
     comentario = models.TextField(blank=True, null=True)
     activo = models.BooleanField(default=True)
 

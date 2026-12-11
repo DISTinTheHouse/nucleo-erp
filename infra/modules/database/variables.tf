@@ -1,0 +1,101 @@
+variable "compartment_id" {
+  type = string
+}
+
+variable "env" {
+  type = string
+}
+
+variable "subnet_id" {
+  type = string
+}
+
+variable "nsg_ids" {
+  type = list(string)
+}
+
+variable "db_version" {
+  description = "Versión mayor de PostgreSQL. Supabase está en 17.6."
+  type        = string
+  default     = "17"
+}
+
+variable "shape" {
+  description = "Shape del nodo. Lista vigente: `oci psql shape-summary list-shapes --compartment-id ...`."
+  type        = string
+  default     = "VM.Standard.E5.Flex"
+}
+
+variable "ocpu_count" {
+  description = "OCPU del nodo. 2 OCPU / 32 GB es la configuración publicada más chica al diseñar (~USD 273/mes)."
+  type        = number
+  default     = 2
+}
+
+variable "memory_gbs" {
+  type    = number
+  default = 32
+}
+
+variable "instance_count" {
+  description = "Nodos. 1 = sin réplica (decisión 2026-11). Subirlo agrega réplicas de lectura."
+  type        = number
+  default     = 1
+}
+
+variable "admin_username" {
+  type    = string
+  default = "erpadmin"
+}
+
+variable "admin_password_secret_id" {
+  description = "OCID de un secreto de OCI Vault con la contraseña del admin (recomendado: no queda en el state)."
+  type        = string
+  default     = null
+}
+
+variable "admin_password_secret_version" {
+  type    = number
+  default = 1
+}
+
+variable "admin_password" {
+  description = "Alternativa a Vault: contraseña en texto. Queda en el state de Terraform; úsala solo en DEV."
+  type        = string
+  default     = null
+  sensitive   = true
+}
+
+variable "enabled_extensions" {
+  description = "Extensiones que requieren habilitarse por configuración (oci.admin_enabled_extensions). pg_trgm, pgcrypto y uuid-ossp vienen activas por defecto."
+  type        = list(string)
+  default     = ["pg_stat_statements"]
+}
+
+variable "extra_config_overrides" {
+  description = "Otros parámetros de PostgreSQL (clave → valor) para la configuración personalizada."
+  type        = map(string)
+  default     = {}
+}
+
+variable "backup_start" {
+  description = "Hora UTC del respaldo diario (09:00 UTC = 03:00 en CDMX)."
+  type        = string
+  default     = "09:00"
+}
+
+variable "backup_retention_days" {
+  type    = number
+  default = 7
+}
+
+variable "maintenance_window_start" {
+  description = "Inicio de la ventana de mantenimiento, UTC: \"{día} {hora}\"."
+  type        = string
+  default     = "sun 09:00"
+}
+
+variable "freeform_tags" {
+  type    = map(string)
+  default = {}
+}

@@ -43,7 +43,7 @@ class LotePicking(models.Model):
         CANCELADO = "CANCELADO", "Cancelado"
 
     almacen = models.ForeignKey("inventarios.Almacen", on_delete=models.CASCADE, related_name="lotes_picking")
-    operador = models.ForeignKey("usuarios.Usuario", on_delete=models.CASCADE, related_name="lotes_picking", blank=True, null=True)
+    operador = models.ForeignKey("usuarios.Usuario", on_delete=models.PROTECT, related_name="lotes_picking", blank=True, null=True)
 
     estado = models.CharField(max_length=50, choices=Estado.choices, default=Estado.PENDIENTE)
 
@@ -55,7 +55,7 @@ class LotePicking(models.Model):
     fecha_inicio = models.DateTimeField(blank=True, null=True)
     fecha_fin = models.DateTimeField(blank=True, null=True)
 
-    usuario = models.ForeignKey("usuarios.Usuario", on_delete=models.CASCADE, related_name="lotes_picking_creados")
+    usuario = models.ForeignKey("usuarios.Usuario", on_delete=models.PROTECT, related_name="lotes_picking_creados")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -95,7 +95,7 @@ class Oleada(models.Model):
     estado = models.CharField(max_length=50, choices=Estado.choices, default=Estado.ABIERTA)
     total_pedidos = models.IntegerField(default=0)
     total_lineas = models.IntegerField(default=0)
-    usuario = models.ForeignKey("usuarios.Usuario", on_delete=models.CASCADE, related_name="oleadas")
+    usuario = models.ForeignKey("usuarios.Usuario", on_delete=models.PROTECT, related_name="oleadas")
 
     class Meta:
         db_table = "oleadas"
@@ -131,7 +131,7 @@ class Picking(CancelacionMixin):
     sucursal = models.ForeignKey("nucleo.Sucursal", on_delete=models.CASCADE, related_name="pickings")
 
     pedido = models.ForeignKey("ventas.Pedido", on_delete=models.CASCADE, related_name="pickings")
-    operador = models.ForeignKey("usuarios.Usuario", on_delete=models.CASCADE, related_name="pickings_operadores")
+    operador = models.ForeignKey("usuarios.Usuario", on_delete=models.PROTECT, related_name="pickings_operadores")
     almacen = models.ForeignKey("inventarios.Almacen", on_delete=models.CASCADE, related_name="pickings")
     almacen_destino = models.ForeignKey("inventarios.Almacen", on_delete=models.CASCADE, related_name="pickings_destino", blank=True, null=True,)
 
@@ -173,7 +173,7 @@ class Picking(CancelacionMixin):
 
     observaciones = models.TextField(blank=True, null=True)
 
-    usuario = models.ForeignKey("usuarios.Usuario", on_delete=models.CASCADE, related_name="pickings_usuarios")
+    usuario = models.ForeignKey("usuarios.Usuario", on_delete=models.PROTECT, related_name="pickings_usuarios")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -243,7 +243,7 @@ class PickingDetalle(models.Model):
     cantidad_surtida = models.DecimalField(max_digits=18, decimal_places=4, default=0)
 
     estado = models.CharField(max_length=50, choices=EstadoLinea.choices, default=EstadoLinea.PENDIENTE)
-    operador = models.ForeignKey("usuarios.Usuario", on_delete=models.CASCADE, related_name="picking_detalle", blank=True, null=True)
+    operador = models.ForeignKey("usuarios.Usuario", on_delete=models.PROTECT, related_name="picking_detalle", blank=True, null=True)
 
     fecha_surtido = models.DateTimeField(blank=True, null=True)
     
@@ -301,7 +301,7 @@ class Packing(CancelacionMixin):
 
     pedido = models.ForeignKey("ventas.Pedido", on_delete=models.CASCADE, related_name="packings")
     picking = models.ForeignKey(Picking, on_delete=models.CASCADE, related_name="packings")
-    operador = models.ForeignKey("usuarios.Usuario", on_delete=models.CASCADE, related_name="packings_operadores")
+    operador = models.ForeignKey("usuarios.Usuario", on_delete=models.PROTECT, related_name="packings_operadores")
     estado = models.CharField(max_length=50, choices=EstadoPacking.choices, default=EstadoPacking.PENDIENTE)
 
     numero_cajas = models.PositiveIntegerField(default=0)
@@ -315,7 +315,7 @@ class Packing(CancelacionMixin):
     fecha_inicio = models.DateTimeField(blank=True, null=True)
     fecha_fin = models.DateTimeField(blank=True, null=True)
 
-    usuario = models.ForeignKey("usuarios.Usuario", on_delete=models.CASCADE, related_name="packings_usuarios")
+    usuario = models.ForeignKey("usuarios.Usuario", on_delete=models.PROTECT, related_name="packings_usuarios")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -582,7 +582,7 @@ class Transferencia(CancelacionMixin):
     )
 
     usuario = models.ForeignKey(
-        "usuarios.Usuario", on_delete=models.CASCADE, related_name="transferencias"
+        "usuarios.Usuario", on_delete=models.PROTECT, related_name="transferencias"
     )
     observaciones = models.TextField(blank=True, null=True)
     fecha_creacion = models.DateTimeField(auto_now_add=True)
@@ -693,7 +693,7 @@ class EtiquetaRFIDImpresion(models.Model):
     )
     usuario = models.ForeignKey(
         "usuarios.Usuario",
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
         related_name="etiquetas_rfid_impresiones",
         null=True,
         blank=True,

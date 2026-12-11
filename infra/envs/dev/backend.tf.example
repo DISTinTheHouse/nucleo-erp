@@ -1,0 +1,20 @@
+# Solo para correr Terraform desde tu máquina. En Resource Manager NO copies
+# este archivo: el servicio guarda y bloquea el state por su cuenta.
+#
+# Guarda el state en un bucket (p. ej. erp-tfstate, en LAZZAR-ERP, privado y
+# versionado) por la API S3 de Object Storage. Las credenciales son una
+# Customer Secret Key en AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY.
+terraform {
+  backend "s3" {
+    bucket                      = "erp-tfstate"
+    key                         = "dev/terraform.tfstate"
+    region                      = "mx-monterrey-1"
+    endpoints                   = { s3 = "https://<namespace>.compat.objectstorage.mx-monterrey-1.oraclecloud.com" }
+    skip_region_validation      = true
+    skip_credentials_validation = true
+    skip_requesting_account_id  = true
+    skip_metadata_api_check     = true
+    skip_s3_checksum            = true
+    use_path_style              = true
+  }
+}

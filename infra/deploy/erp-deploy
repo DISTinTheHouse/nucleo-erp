@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# erp-deploy — despliega el backend (api) o el frontend (web) del ERP en esta VM.
+#
+# Uso (lo llama el runner de GitHub Actions con sudo, ver sudoers-github-runner):
+#   sudo -n /usr/local/sbin/erp-deploy api
+#   sudo -n /usr/local/sbin/erp-deploy web
+#
+# Instalado como root:root 0755 en /usr/local/sbin/erp-deploy. La rama de cada app
+# se lee de /etc/erp/deploy.conf (root:root 0644), nunca del workflow: el runner
+# solo puede pedir "despliega api" o "despliega web", no qué rama ni qué comando.
+#
+# El trabajo (git, pip, npm, manage.py) corre como el dueño del checkout (ubuntu),
+# con sus llaves de despliegue y sus .env; solo el reinicio del servicio corre como root.
+# Despliega la CABEZA de la rama configurada, no un SHA: un run retrasado vuelve a
+# desplegar la cabeza vigente, nunca código viejo.
+set -euo pipefail
+
+CONF=/etc/erp/deploy.conf
+[ -r "$CONF" ] || { echo "Falta $CONF" >&2; exit 2; }
+# shellcheck disable=SC1090
+. "$CONF"
+
+APP_USER="${APP_USER:-ubuntu}"
+API_DIR="${API_DIR:-/srv/erp/nucleo-erp}"
+WEB_DIR="${WEB_DIR:-/srv/erp/lazzar-erp}"
+API_PORT="${API_PORT:-8000}"
+WEB_PORT="${WEB_PORT:-3000}"
+
+target="${1:-}"
+case "$target" in
+  api) dir="$API_DIR"; branch="${API_BRANCH:?API_BRANCH no definido en $CONF}"; service=erp-api ;;
+  web) dir="$WEB_DIR"; branch="${WEB_BRANCH:?WEB_BRANCH no definido en $CONF}"; service=erp-web ;;
+  *) echo "Uso: erp-deploy api|web" >&2; exit 2 ;;
+esac
+
+# Una sola ejecución por app a la vez, aunque lleguen dos runs juntos.
+exec 9>"/run/lock/erp-deploy-$target.lock"
+flock -w 900 9 || { echo "Otro despliegue de $target sigue corriendo" >&2; exit 3; }
+
+as_app() { sudo -u "$APP_USER" -H bash -euo pipefail -c "cd '$dir' && $1"; }
+
+echo "::group::git → origin/$branch"
+as_app "git fetch --prune origin '+refs/heads/$branch:refs/remotes/origin/$branch'
+        git checkout -f -B '$branch' 'origin/$branch'
+        git log -1 --format='Desplegando %h %s (%an)'"
+echo "::endgroup::"
+
+if [ "$target" = api ]; then
+  echo "::group::pip install"
+  as_app ".venv/bin/pip install --disable-pip-version-check -q -r requirements.txt"
+  echo "::endgroup::"
+  echo "::group::migrate"
+  as_app ".venv/bin/python manage.py migrate --noinput"
+  echo "::endgroup::"
+  echo "::group::collectstatic"
+  as_app ".venv/bin/python manage.py collectstatic --noinput -v 0"
+  echo "::endgroup::"
+  health_cmd=(curl -fsS -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:$API_PORT/healthz/")
+else
+  echo "::group::npm ci"
+  as_app "npm ci --no-audit --no-fund"
+  echo "::endgroup::"
+  echo "::group::npm run build"
+  as_app "npm run build"
+  echo "::endgroup::"
+  health_cmd=(curl -fsS -o /dev/null -I -w '%{http_code}\n' "http://127.0.0.1:$WEB_PORT/")
+fi
+
+echo "::group::systemctl restart $service"
+systemctl restart "$service"
+echo "::endgroup::"
+
+# El servicio tarda unos segundos en escuchar: hasta 60 s antes de dar el deploy por fallido.
+for i in $(seq 1 30); do
+  if "${health_cmd[@]}"; then
+    echo "$service sano tras ${i} intento(s)."
+    exit 0
+  fi
+  sleep 2
+done
+echo "$service no respondió en 60 s. Revisa: journalctl -u $service -n 100" >&2
+systemctl status "$service" --no-pager -l | tail -20 >&2 || true
+exit 1

@@ -4,8 +4,10 @@ Si el front pierde la respuesta de un ``POST`` y lo reintenta, sin esto el cobro
 el pago se creaba dos veces. Con el encabezado (opcional, un UUID por intento de
 captura), el reintento devuelve el documento ya creado en lugar de crear otro.
 
-Sólo lo usan ``CobroViewSet`` y ``PagoViewSet``; las bases compartidas de finanzas
-no lo llevan.
+Lo usan ``CobroViewSet`` y ``PagoViewSet`` (las bases compartidas de finanzas no lo
+llevan) y, desde el hotfix de WMS, las altas de surtido (picking), embarque (packing) y
+traspaso (TR manual): un timeout del front duplicaba el PICK y su TR. Esas vistas no
+crean con ``super().create`` y llaman ``alta_idempotente`` con su propia alta.
 """
 
 import hashlib
@@ -31,10 +33,22 @@ LOCK_TIMEOUT_RESERVA_MS = 5000
 CAMPO_ERROR = "idempotency_key"
 
 # El front muestra estos textos tal cual: lenguaje de negocio, sin "clave", "UUID" ni
-# el nombre del encabezado. ``{documento}`` es "cobro" o "pago".
+# el nombre del encabezado. ``{documento}`` es "cobro", "pago", "surtido", "embarque" o
+# "traspaso"; "factura" usa los de ``MENSAJES_FEMENINO``.
 MENSAJE_FORMATO = "No se pudo registrar el {documento}. Recarga la página e inténtalo de nuevo."
 MENSAJE_OTRO_BODY = "Este {documento} ya se registró con otros datos. Revisa el listado antes de registrar otro."
 MENSAJE_YA_NO_EXISTE = "El {documento} registrado con este envío ya fue eliminado."
+# Los mismos textos en femenino (hotfix go-live: alta de facturas).
+MENSAJES_FEMENINO = {
+    MENSAJE_FORMATO: "No se pudo registrar la {documento}. Recarga la página e inténtalo de nuevo.",
+    MENSAJE_OTRO_BODY: "Esta {documento} ya se registró con otros datos. Revisa el listado antes de registrar otra.",
+    MENSAJE_YA_NO_EXISTE: "La {documento} registrada con este envío ya fue eliminada.",
+}
+
+
+def mensaje(plantilla, documento, femenino=False):
+    """``plantilla`` con el nombre del documento, en femenino si lo es."""
+    return (MENSAJES_FEMENINO[plantilla] if femenino else plantilla).format(documento=documento)
 
 # #1639: código estable de cada error del alta, legible por máquina, para que el front
 # no los distinga por el texto. Va en un encabezado y no en el cuerpo: el 409 de
@@ -87,7 +101,7 @@ def huella_del_body(data):
     return hashlib.sha256(texto.encode("utf-8")).hexdigest()
 
 
-def clave_del_encabezado(request, documento="documento"):
+def clave_del_encabezado(request, documento="documento", femenino=False):
     """El UUID del encabezado, ``None`` si no viene; 400 si viene mal formado."""
     valor = request.headers.get(ENCABEZADO)
     if valor is None:
@@ -95,7 +109,7 @@ def clave_del_encabezado(request, documento="documento"):
     try:
         return uuid.UUID(valor.strip())
     except (ValueError, AttributeError):
-        raise ValidationError({CAMPO_ERROR: [MENSAJE_FORMATO.format(documento=documento)]}, code=CODIGO_CLAVE_INVALIDA)
+        raise ValidationError({CAMPO_ERROR: [mensaje(MENSAJE_FORMATO, documento, femenino)]}, code=CODIGO_CLAVE_INVALIDA)
 
 
 def codigo_de_error(exc):
@@ -148,6 +162,7 @@ class AltaIdempotenteMixin:
 
     idempotencia_endpoint = None
     idempotencia_documento = "documento"  # para los mensajes: "cobro", "pago"
+    idempotencia_femenino = False  # "factura": "la", "esta", "registrada"
     lock_timeout_reserva_ms = LOCK_TIMEOUT_RESERVA_MS
 
     @staticmethod
@@ -162,12 +177,23 @@ class AltaIdempotenteMixin:
         """Documentos que el usuario ve en ``retrieve``, sin los filtros del listado."""
         raise NotImplementedError
 
+    def respuesta_repetida(self, instancia):
+        """Cuerpo de la repetición: el mismo serializer que respondió el alta. Lo
+        sobrescriben las vistas cuyo alta responde con un serializer de lectura."""
+        return self.get_serializer(instancia).data
+
     def create(self, request, *args, **kwargs):
-        clave = clave_del_encabezado(request, self.idempotencia_documento)
+        crear = super().create
+        return self.alta_idempotente(request, lambda: crear(request, *args, **kwargs))
+
+    def alta_idempotente(self, request, alta):
+        """El cuerpo de ``create``. ``alta``: función sin argumentos que crea el
+        documento y regresa la respuesta del alta (con ``id`` en ``data``)."""
+        clave = clave_del_encabezado(request, self.idempotencia_documento, self.idempotencia_femenino)
         empresa_id = getattr(request.user, "empresa_id", None)
         if clave is None or empresa_id is None:
             # Sin empresa el alta responde su 400 de siempre: no hay nada que reservar.
-            return super().create(request, *args, **kwargs)
+            return alta()
 
         huella = huella_del_body(request.data)
         filtro = {
@@ -185,7 +211,7 @@ class AltaIdempotenteMixin:
             except IntegrityError:
                 # El ROLLBACK TO SAVEPOINT ya devolvió ``lock_timeout`` a su valor.
                 return self._repetir_alta(ClaveIdempotencia.objects.get(**filtro), huella)
-            response = super().create(request, *args, **kwargs)
+            response = alta()
             registro.objeto_id = response.data["id"]
             registro.status_code = response.status_code
             registro.save(update_fields=["objeto_id", "status_code"])
@@ -194,18 +220,22 @@ class AltaIdempotenteMixin:
     def _repetir_alta(self, registro, huella):
         if registro.huella != huella:
             raise ValidationError(
-                {CAMPO_ERROR: [MENSAJE_OTRO_BODY.format(documento=self.idempotencia_documento)]},
+                {CAMPO_ERROR: [mensaje(MENSAJE_OTRO_BODY, self.idempotencia_documento, self.idempotencia_femenino)]},
                 code=CODIGO_OTRO_BODY,
             )
         # El mismo alcance que ``GET {id}/``: si el usuario ya no ve el documento
         # (p. ej. perdió la sucursal, #753), 404 como ese detalle, sin revelar que existe.
         instancia = self.visibles_para_repetir().filter(pk=registro.objeto_id).first()
         if instancia is None:
-            modelo = self.get_serializer_class().Meta.model
-            if modelo._default_manager.filter(
-                pk=registro.objeto_id, empresa_id=registro.empresa_id, activo=True,
-            ).exists():
+            modelo = self.visibles_para_repetir().model
+            existe = modelo._default_manager.filter(pk=registro.objeto_id, empresa_id=registro.empresa_id)
+            if any(campo.name == "activo" for campo in modelo._meta.get_fields()):
+                existe = existe.filter(activo=True)  # borrado lógico (cobros, pagos)
+            if existe.exists():
                 get_object_or_404(self.visibles_para_repetir(), pk=registro.objeto_id)  # el 404 del detalle
-            raise DocumentoIdempotenteYaNoExiste(MENSAJE_YA_NO_EXISTE.format(documento=self.idempotencia_documento))
-        data = self.get_serializer(instancia).data
-        return Response(data, status=registro.status_code, headers=self.get_success_headers(data))
+            raise DocumentoIdempotenteYaNoExiste(
+                mensaje(MENSAJE_YA_NO_EXISTE, self.idempotencia_documento, self.idempotencia_femenino)
+            )
+        data = self.respuesta_repetida(instancia)
+        encabezados = self.get_success_headers(data) if hasattr(self, "get_success_headers") else None
+        return Response(data, status=registro.status_code, headers=encabezados)

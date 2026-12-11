@@ -895,36 +895,52 @@ def _instante_param(request, nombre):
     return instante
 
 
-def _error_de_google(exc, *, rechazo, reconectar, caida):
+def _marcar_reconexion(integration):
+    """#1796: Google rechazó el acceso (``invalid_grant`` al refrescar o 401/403 de su
+    API). Queda en ``metadata["reconnect_required"]`` para que ``oauth/status`` lo diga
+    hasta que el callback de OAuth reconecte; antes solo lo decía la llamada que falló.
+    Sin migración; no escribe si ya estaba marcada."""
+    metadata = integration.metadata or {}
+    if metadata.get("reconnect_required"):
+        return
+    integration.metadata = {**metadata, "reconnect_required": True}
+    integration.save(update_fields=["metadata", "updated_at"])
+
+
+def _error_de_google(exc, *, integration, rechazo, reconectar, caida):
     """#1717: el código del ``HTTPError`` de Google decide la respuesta: su 400 es un
     error de la petición (``rechazo``), 401/403 piden reconectar (``reconectar``, como la
-    integración sin permisos) y el resto (5xx, 429…) es un 502 (``caida``). Lo comparten
-    Calendar y Gmail (#1790)."""
+    integración sin permisos, y marcan la integración, #1796) y el resto (5xx, 429…) es un
+    502 (``caida``). Lo comparten Calendar y Gmail (#1790)."""
     if exc.code == 400:
         return Response({"ok": False, "error": rechazo}, status=status.HTTP_400_BAD_REQUEST)
     if exc.code in (401, 403):
+        _marcar_reconexion(integration)
         return Response(reconectar, status=status.HTTP_400_BAD_REQUEST)
     return Response(caida, status=status.HTTP_502_BAD_GATEWAY)
 
 
 def _token_de_google(integration, *, reconectar, caida):
     """``(access_token, None)``, o ``(None, Response)`` si Google no refresca el token.
-    Su 400 es ``invalid_grant`` (refresh token revocado o vencido) y pide reconectar;
-    otro ``HTTPError``, sin red o sin respuesta a tiempo, 502. Antes la excepción salía
-    como un 500 sin manejar (#1717 en Calendar, #1790 en Gmail)."""
+    Su 400 es ``invalid_grant`` (refresh token revocado o vencido): pide reconectar y
+    marca la integración (#1796); otro ``HTTPError``, sin red o sin respuesta a tiempo,
+    502. Antes la excepción salía como un 500 sin manejar (#1717 en Calendar, #1790 en
+    Gmail)."""
     try:
         return _google_drive_refresh_token(integration), None
     except urllib.error.HTTPError as e:
         if e.code == 400:
+            _marcar_reconexion(integration)
             return None, Response(reconectar, status=status.HTTP_400_BAD_REQUEST)
         return None, Response(caida, status=status.HTTP_502_BAD_GATEWAY)
     except (urllib.error.URLError, TimeoutError):  # sin red o sin respuesta a tiempo
         return None, Response(caida, status=status.HTTP_502_BAD_GATEWAY)
 
 
-def _error_de_google_calendar(exc):
+def _error_de_google_calendar(exc, integration):
     return _error_de_google(
         exc,
+        integration=integration,
         rechazo="Google Calendar rechazó los parámetros de la consulta.",
         reconectar=CALENDARIO_RECONECTAR,
         caida=CALENDARIO_SIN_RESPUESTA,
@@ -1012,7 +1028,7 @@ class GoogleCalendarEventsAPIView(APIView):
                 },
             )
         except urllib.error.HTTPError as e:
-            return _error_de_google_calendar(e)
+            return _error_de_google_calendar(e, integration)
         except Exception:
             return Response(
                 {"ok": False, "error": "Error inesperado al cargar eventos."},
@@ -1344,6 +1360,8 @@ class GoogleOAuthCallbackAPIView(APIView):
             "scope": token_data.get("scope", "") or integration.metadata.get("scope", ""),
             "token_type": token_data.get("token_type", ""),
         }
+        # #1796: reconectar con éxito quita la marca de acceso rechazado.
+        integration.metadata.pop("reconnect_required", None)
         integration.save()
 
         return _final_redirect(next_url, {"ok": "1", "provider": CloudIntegration.PROVIDER_GOOGLE_DRIVE})
@@ -1357,7 +1375,10 @@ class GoogleOAuthStatusAPIView(APIView):
             user=request.user, provider=CloudIntegration.PROVIDER_GOOGLE_DRIVE
         ).first()
         if not integration:
-            return Response({"ok": True, "connected": False, "provider": CloudIntegration.PROVIDER_GOOGLE_DRIVE})
+            return Response({
+                "ok": True, "connected": False, "provider": CloudIntegration.PROVIDER_GOOGLE_DRIVE,
+                "reconnect_required": False,
+            })
 
         scopes = integration.metadata.get("scope", "") if integration.metadata else ""
         return Response(
@@ -1369,6 +1390,9 @@ class GoogleOAuthStatusAPIView(APIView):
                 "token_expires_at": integration.token_expires_at,
                 "has_refresh_token": bool((integration.refresh_token or "").strip()),
                 "scope": scopes,
+                # #1796: Google rechazó el acceso (``_marcar_reconexion``) y aún no se
+                # reconecta. ``connected`` no cambia: solo dice que hay un token guardado.
+                "reconnect_required": bool((integration.metadata or {}).get("reconnect_required")),
             }
         )
 
@@ -1417,9 +1441,10 @@ def _token_de_gmail(integration, sin_respuesta):
     )
 
 
-def _error_de_gmail(exc, *, rechazo, sin_respuesta):
+def _error_de_gmail(exc, *, integration, rechazo, sin_respuesta):
     return _error_de_google(
-        exc, rechazo=rechazo, reconectar=GMAIL_RECONECTAR, caida={"ok": False, "error": sin_respuesta}
+        exc, integration=integration, rechazo=rechazo, reconectar=GMAIL_RECONECTAR,
+        caida={"ok": False, "error": sin_respuesta},
     )
 
 
@@ -1540,7 +1565,8 @@ class GoogleGmailMessagesAPIView(APIView):
             )
         except urllib.error.HTTPError as e:
             return _error_de_gmail(
-                e, rechazo="Gmail rechazó los parámetros de la consulta.", sin_respuesta=sin_respuesta
+                e, integration=integration, rechazo="Gmail rechazó los parámetros de la consulta.",
+                sin_respuesta=sin_respuesta,
             )
         except Exception:
             return Response({"ok": False, "error": "Error inesperado al consultar Gmail."}, status=status.HTTP_502_BAD_GATEWAY)
@@ -1581,7 +1607,8 @@ class GoogleGmailMessageDetailAPIView(APIView):
             )
         except urllib.error.HTTPError as e:
             return _error_de_gmail(
-                e, rechazo="Gmail rechazó el identificador del correo.", sin_respuesta=sin_respuesta
+                e, integration=integration, rechazo="Gmail rechazó el identificador del correo.",
+                sin_respuesta=sin_respuesta,
             )
         except Exception:
             return Response({"ok": False, "error": "Error inesperado al cargar el correo."}, status=status.HTTP_502_BAD_GATEWAY)
@@ -1743,7 +1770,8 @@ class GoogleGmailSendAPIView(APIView):
             )
         except urllib.error.HTTPError as e:
             return _error_de_gmail(
-                e, rechazo="Gmail rechazó el correo. Revisa el destinatario y el contenido.",
+                e, integration=integration,
+                rechazo="Gmail rechazó el correo. Revisa el destinatario y el contenido.",
                 sin_respuesta=sin_respuesta,
             )
         except Exception:

@@ -123,6 +123,7 @@ Importante:
 
 - **Endpoint**: `GET /api/v1/ai/google/oauth/status/`
 - Útil para saber si ya está conectado y qué scopes tiene.
+- `reconnect_required` (#1796, siempre presente; `false` sin integración): `true` cuando Google rechazó el acceso guardado (un refresh con `invalid_grant`, o un `401`/`403` de Calendar o Gmail). Se queda así hasta que el callback reconecta con éxito o se desconecta la cuenta. `connected` no cambia: solo dice que hay un token guardado. Un `5xx`, `429` o sin red no lo marcan.
 
 ### Gmail (API)
 
@@ -391,7 +392,7 @@ API completa para gestionar el personal de la empresa (cajeros, vendedores, gere
 - **Crear**: `POST /api/v1/usuarios/`
 - **Detalle**: `GET /api/v1/usuarios/{id}/`
 - **Editar**: `PATCH /api/v1/usuarios/{id}/`
-- **Eliminar**: `DELETE /api/v1/usuarios/{id}/`
+- **Eliminar**: `DELETE /api/v1/usuarios/{id}/`. Si el usuario registró documentos operativos (OC, recepciones, movimientos, ajustes o reservas de inventario, OP y órdenes de bordado, reflejante o corte de manga con sus avances, picking, packing, transferencias, etiquetas RFID, pólizas, despachos…) → `409 {"detail": "No se puede eliminar porque tiene registros ligados: …"}` y no se borra nada (#1711; antes el borrado se llevaba esos documentos en cascada). Para darlo de baja, bloquéalo (`PATCH {"estatus": "bloqueado"}`, que apaga `is_active`). Sin historial se borra con `204`.
 
 ### Ejemplo: Crear Usuario (Cajero)
 
@@ -2591,7 +2592,7 @@ Una vez que el pedido ya fue aceptado/autorizado, mesa de control reparte sus pi
 
 #### `GET /api/v1/ventas/pedidos/{id}/programar/` — pantalla única
 
-Una sola llamada con lo que hoy se ve en 3 pestañas (detalle con servicios, stock, programar). Mismo permiso que el `PATCH` (mesa de control → si no, `400`); otra empresa → `404`. Queries que no dependen del número de renglones: 4 (pedido, tallas, existencias y reservas); 2 si ningún renglón tiene clave de stock (sólo muestras, renglones sin producto o tallas sin variante de un producto con variantes). Más la del permiso si el usuario no es superusuario ni admin de empresa.
+Una sola llamada con lo que hoy se ve en 3 pestañas (detalle con servicios, stock, programar). Mismo permiso que el `PATCH` (mesa de control → si no, `400`); otra empresa → `404`. Queries que no dependen del número de renglones: 5 (pedido, tallas, lo surtido, existencias y reservas); 3 si ningún renglón tiene clave de stock (sólo muestras, renglones sin producto o tallas sin variante de un producto con variantes). Más la del permiso si el usuario no es superusuario ni admin de empresa.
 
 ```json
 {
@@ -2604,16 +2605,19 @@ Una sola llamada con lo que hoy se ve en 3 pestañas (detalle con servicios, sto
     { "pedido_detalle_talla_id": 1198, "pedido_detalle_id": 689,
       "producto": "FILIPINA MEDICA LA DAMA", "color": "MARINO",
       "talla": "G", "sku": "1022703G", "variante_id": 1564, "pendiente_sku": false, "es_muestra": false,
-      "cantidad": 2, "servicios": ["BORDADO"], "stock_disponible": 2000, "faltante": 0 }
+      "cantidad": 2, "surtido": 0, "servicios": ["BORDADO"], "stock_disponible": 2000, "faltante": 0 }
   ]
 }
 ```
 
+Es el mismo cálculo con el que el `PATCH` valida la existencia: lo que la pantalla muestra es lo que el guardado acepta.
+
 - `sucursal`: id de la sucursal del pedido, la de `stock_disponible` (#1805). Sirve para abrir Stock digital con `?sucursal=` sin pedir el detalle. También viene en cada fila del listado `GET /pedidos/`.
 - `pedido_detalle_id`: id de la partida (`PedidoDetalle`) a la que pertenece la talla; nunca `null`. Sirve para agrupar las tallas por partida (es el mismo `detalles[].id` del detalle del pedido).
+- `surtido`: piezas de la talla en pickings y renglones vivos (no cancelados). Ya salieron de ALM-00 con la TR del picking, así que no piden existencia. Una consulta agrupada para todo el pedido.
 - `stock_disponible`: existencia en el **ALM-00 (PRODUCTO TERMINADO) de la sucursal del pedido** menos reservas `ACTIVA` de otros pedidos en ese mismo almacén. Con variante se mide la variante; sin variante, el producto (filas de existencia sin variante, misma clave que WMS), pero **sólo si el producto no tiene ninguna variante** (activa o no) en la empresa del pedido. Son piezas enteras: una existencia fraccionaria se trunca. Una muestra se mide por su SKU de muestra (existencia por `variante_produccion`, ver Operaciones de Inventario): `0` hasta que se le da entrada. `null` si la muestra aún no tiene SKU generado, el renglón no tiene producto, o no tiene variante y su producto sí tiene variantes (talla sin resolver, ver issue #731).
-  - **Reparto entre renglones que comparten clave (EC-644):** el stock de una clave (misma variante, o mismo producto sin variantes — p. ej. varias tallas de un producto sin variantes, o la misma variante en dos partidas) **se reparte entre sus renglones en el orden de la respuesta** (`pedido_detalle_id`, luego id de talla): cada renglón recibe lo que queda después de los anteriores, así que la suma de piezas cubiertas nunca excede el disponible. Ej.: disponible 15 y CH/M/G de 10 → CH `15`/`0`, M `5`/`5`, G `0`/`10`. Los renglones `null` no consumen el stock de la clave.
-- `faltante`: `max(cantidad - stock_disponible, 0)`, con el `stock_disponible` ya repartido; `null` igual que arriba.
+  - **Reparto entre renglones que comparten clave (EC-644):** el stock de una clave (misma variante, o mismo producto sin variantes — p. ej. varias tallas de un producto sin variantes, o la misma variante en dos partidas) **se reparte entre sus renglones en el orden de captura** (`pedido_detalle_id`, luego id de talla) **sobre lo pendiente de surtir** (`cantidad - surtido`): cada renglón recibe lo que queda después de los anteriores, así que la suma de piezas cubiertas nunca excede el disponible. Ej.: disponible 15 y CH/M/G de 10 → CH `15`/`0`, M `5`/`5`, G `0`/`10`. Los renglones `null` no consumen el stock de la clave.
+- `faltante`: `max(cantidad - surtido - stock_disponible, 0)`, con el `stock_disponible` ya repartido; `null` igual que arriba.
 - `servicios`: `BORDADO`, `REFLEJANTE`, `CORTE_MANGA`, `CAMBIO_TALLA` que lleva esa talla.
 - `pendiente_sku`: `true` en una talla de catálogo (no muestra) sin variante de un producto que sí tiene variantes (#731), o una muestra sin SKU de producción vinculado (`sku: null`). No suma consultas. Esas piezas no se programan a `BORDADO`/`REFLEJANTE`/`CORTE_MANGA`/`EMBARQUE` (ver `PATCH`).
 - Front: pinta la tabla de `renglones`, el `<select>` de destino con `destinos_aplicables`, precarga `programacion_conf.programaciones` y guarda con el `PATCH` de abajo.
@@ -2647,6 +2651,28 @@ Una sola llamada con lo que hoy se ve en 3 pestañas (detalle con servicios, sto
     `APARTADO` no se valida. Una consulta extra en el `PATCH`, sólo si se programa alguno de esos destinos.
 
     Es todo o nada: si mandas un destino válido junto con uno inválido en el mismo PATCH, no se guarda ninguno. `EMBARQUE`/`APARTADO` son logística genérica y siempre se aceptan, sin importar qué lleve el pedido. Ver `destinos_aplicables` abajo para saber de antemano qué destinos mandar.
+  - **Validación dura de existencia: programar exige existencia real en ALM-00.**
+    - Lo programado a cada destino, menos lo que almacén ya surtió ahí, tiene que estar cubierto por el ALM-00 de la sucursal del pedido. Se mide igual que `stock_disponible` del `GET`: mismo reparto, sobre lo pendiente de surtir.
+    - `BORDADO`/`REFLEJANTE`/`CORTE_MANGA` se cubren solo con tallas que llevan ese servicio; `EMBARQUE`/`APARTADO`, con cualquiera. Se revisa cada combinación de servicios: dos destinos no se apoyan en las mismas piezas.
+    - Lo surtido en pickings viejos sin destino cuenta contra el total, como en el tope del picking: ningún grupo de destinos pide más que la demanda total menos esas piezas.
+    - Si no alcanza, responde `400` y no guarda nada:
+      ```json
+      {
+        "programaciones": "Sin existencia suficiente en ALM-00 para programar. BORDADO: programas 115 pzs por surtir y solo hay existencia para 0. Faltan: 1022703G (G) 2 pzs, ... y 33 más.",
+        "existencias": [
+          { "pedido_detalle_talla_id": 1198, "pedido_detalle_id": 689, "sku": "1022703G",
+            "producto": "FILIPINA MEDICA LA DAMA", "talla": "G", "requerido": 2, "disponible": 0, "faltante": 2 }
+        ]
+      }
+      ```
+    - `programaciones` es el texto de siempre, que el diálogo ya muestra. `existencias` lista cada talla con faltante de los destinos que no alcanzan:
+      - `requerido`: lo pendiente de surtir de la talla;
+      - `disponible`: su `stock_disponible` del `GET`, o `null` si no tiene clave de stock (talla sin SKU);
+      - `faltante`: lo que no se cubre.
+    - Se puede programar en parte, hasta lo cubierto. **Bajar, quitar o solo cambiar comentarios no pide existencia**: se valida solo si algún destino sube respecto a lo guardado.
+    - Programar **no reserva ni mueve inventario**. Dos pedidos pueden validarse contra las mismas piezas; el picking vuelve a validar la existencia física al surtir.
+    - Una entrada en ALM-00 (p. ej. `operaciones/ajuste/` con `motivo_clave=CARGA_INICIAL`) habilita programar en ese momento.
+    - Consultas extra solo si algún destino sube: 4 fijas (tallas, lo surtido, existencias y reservas; 5 con muestras), sin importar el número de tallas.
   - `fecha`, `usuario_id` y `usuario_nombre` **no se envían** — el servidor los sella solos por cada renglón de programación (igual que el resto de la auditoría de la API); si el body los incluye, se ignoran en silencio.
 - **Respuesta** (`200`):
   ```json
@@ -6357,9 +6383,9 @@ Toda sugerencia del GET (`programaciones[].almacen_sugerido`, `almacen_destino` 
 | ----------------------------------- | ----------------------------------------------------------------------------------------------------------- | ----------------------------- |
 | `almacen_sugerido` de `APARTADO`    | Nombre `APARTADOS` (sin distinguir mayúsculas), `ACTIVO`, `permite_entrada=True`.                           | Menor `id`.                   |
 | `almacen_sugerido` de `BORDADO`     | Nombre `BORDADOS` (sin distinguir mayúsculas), `ACTIVO`, `permite_entrada=True`.                            | Menor `id`.                   |
-| `almacen_sugerido` de otro destino  | `EMBARQUE` → `APARTADOS`, `CORTE_MANGA` → `CORTE DE MANGA`, `REFLEJANTE` → `REFLEJANTES`; `ACTIVO`, `permite_entrada=True`. | Menor `id`. |
+| `almacen_sugerido` de otro destino  | `EMBARQUE` → `EMBARQUE`, `CORTE_MANGA` → `CORTE DE MANGA`, `REFLEJANTE` → `REFLEJANTES`; `ACTIVO`, `permite_entrada=True`. | Menor `id`. |
 | `almacen_destino`                   | El de las programaciones del pedido si es uno solo (y no es el origen pedido); si no, el de `APARTADO`.      | Menor `id`.                   |
-| `almacen_origen`                    | `ACTIVO`, `permite_salida=True`, nunca un almacén llamado `APARTADOS` ni el destino. Sin candidato: `null`. | Menor `id`. |
+| `almacen_origen`                    | `ACTIVO`, `permite_salida=True`, nunca un almacén llamado `APARTADOS` o `EMBARQUE` ni el destino. Sin candidato: `null`. | Menor `id`. |
 
 En el listado, `almacen_sugerido` se resuelve con una sola consulta para todas las sucursales de los pedidos devueltos (hasta 50), no una por pedido. Un `almacen_origen`/`almacen_destino` enviado por query param al que el usuario tiene acceso se devuelve tal cual, sin esta regla; uno sin acceso es `400`.
 
@@ -6670,7 +6696,7 @@ Por cada línea/talla se exponen tres booleanos + su JSON config:
 
 - **Endpoint**: `POST /api/v1/wms/pickings/{id}/trasladar/`
 - **Body**: `{"almacen": <id>, "observaciones": "opcional"}`
-- Mueve el picking y **sus prendas** a otro almacén (p. ej. de Bordados a Apartados). Genera una transferencia (folio TR) del almacén donde están hoy las prendas al nuevo; se puede trasladar varias veces y cada una deja su TR. Dónde están hoy: `almacen_destino` si el picking tiene TR y destino; si no, `almacen`.
+- Mueve el picking y **sus prendas** a otro almacén (p. ej. de Bordados o Apartados a Embarque, para empacarlo). Genera una transferencia (folio TR) del almacén donde están hoy las prendas al nuevo; se puede trasladar varias veces y cada una deja su TR. Dónde están hoy: `almacen_destino` si el picking tiene TR y destino; si no, `almacen`.
 - Después: `almacen` = el nuevo, `almacen_destino` = `null`, `transferencia` = la TR del traslado (`null` si el picking no tiene líneas que mover).
 - Exige el permiso `C-WMS-PICKING` (`403` sin él). La TR se timbra con la empresa/sucursal del picking, no la del usuario.
 - El picking expone ese almacén ya resuelto como `almacen_actual` / `almacen_actual_nombre` (solo lectura) en el listado, el detalle, el alta y esta respuesta.
@@ -6785,6 +6811,7 @@ GET /api/v1/wms/surtido-pedidos/?estatus=todos&completo=1&etapa=DESPACHADO
 - **Al cancelar un envío:** el estado se recalcula con lo que siga en despachos activos; si ya no queda nada enviado, vuelve a `PENDIENTE`.
 - **Packing cancelado:** no cambia.
 - **Embarques existentes:** la migración `wms 0042` los recalcula con la misma regla.
+- **Almacén de embarque (2026-12-11):** solo se empaca lo que está en el almacén `EMBARQUE` (por nombre, sin distinguir mayúsculas, en la sucursal del picking), y el envío saca las prendas de ahí. `APARTADOS` queda para lo apartado al cliente: para embarcarlo se traslada a `EMBARQUE` con `POST /wms/pickings/{id}/trasladar/`, igual que lo que sale de bordados. Los packings creados antes en `APARTADOS` se envían desde ahí: el envío saca las prendas de donde esté el picking.
 - **`GET /wms/packings/?vista=lista`:** cada fila trae `despachos: [{id, guia, guias: [{caja, caja_numero, guia}]}]` con los envíos activos, ordenados por id (`[]` si no hay). Va en la misma consulta. El despacho no tiene folio propio, así que se identifica por `id`.
 
 ### 1) Onboarding de Packing
@@ -6804,7 +6831,7 @@ GET /api/v1/wms/surtido-pedidos/?estatus=todos&completo=1&etapa=DESPACHADO
 - Con `picking` y `vista=detalle` (EC-987), la respuesta trae solo `picking` y `packing_detalle`, sin la lista `pickings`. Sin `picking`, o con otro valor de `vista`, no cambia nada.
 - Un id no numérico o `<= 0` es `400 {"picking": ["Debe ser un id numérico mayor a 0."]}` (EC-987). Un picking que ya no es candidato es `400 {"picking": ["Picking no encontrado o sin acceso."]}`.
 - `pickings` trae hasta 50. Para buscar entre todos, usa `pickings/selector/` (abajo).
-- **Qué se ofrece**: pickings no cancelados, en APARTADOS, con el pedido sin retener y lo empacado por debajo de lo surtido (totales del picking, sin contar nada cancelado). También salen los que no tienen renglones vivos o tienen surtido 0, y los de pedidos cancelados, aunque el alta los rechaza (#1538).
+- **Qué se ofrece**: pickings no cancelados, en EMBARQUE, con el pedido sin retener y lo empacado por debajo de lo surtido (totales del picking, sin contar nada cancelado). También salen los que no tienen renglones vivos o tienen surtido 0, y los de pedidos cancelados, aunque el alta los rechaza (#1538).
 
 **Ejemplo**
 
@@ -6896,6 +6923,7 @@ GET /api/v1/wms/surtido-pedidos/?estatus=todos&completo=1&etapa=DESPACHADO
   - acceso del usuario a la sucursal
   - que cada `picking_detalle` pertenezca al `picking`
   - que la suma enviada no exceda la cantidad pendiente por empacar
+  - que las prendas del picking estén en el almacén `EMBARQUE` (`almacen_actual`); si no, `400 {"picking": "El picking PICK-000044 está en APARTADOS; trasládalo a EMBARQUE para empacarlo."}`
 - Si todo es válido, el backend genera el `packing` con su `folio` y crea sus renglones `packing_detalle`.
 
 **Body**
@@ -7461,10 +7489,19 @@ Cancelar **no borra**: el documento conserva su folio, queda en estado cancelado
 |---|---|---|---|
 | `POST /api/v1/wms/despachos/{id}/cancelar/` | `estado = ACTIVO` y **sin `fecha_entrega`** (entregado → `400 {"despacho": "El despacho ya se entregó; registra una devolución."}`, #1361) | `estado → CANCELADO`. Las prendas regresan al almacén con una **ENTRADA** ligada al despacho que espeja su SALIDA renglón por renglón, al mismo costo. Sus líneas vuelven a estar disponibles en `despachos/onboarding/` y el packing deja de contar como despachado. Despachos antiguos sin SALIDA se cancelan sin movimiento. | `200` despacho (`DespachoSerializer`) |
 | `POST /api/v1/wms/packings/{id}/cancelar/` | Sin despachos `ACTIVO` | `estado → CANCELADO` y sus líneas también. No mueve inventario. El picking vuelve a quedar por empacar. | `200` packing (`PackingSerializer`) |
-| `POST /api/v1/wms/pickings/{id}/cancelar/` | Sin packing vivo y sin órdenes de bordado/reflejante/corte de manga vivas ligadas al picking | `estado → "Cancelado"`, líneas `CANCELADA`, reservas activas `LIBERADA`. No mueve inventario: las piezas vuelven a estar pendientes de surtir. Si el picking se trasladó con una TR, las prendas se quedan en ese almacén (para regresarlas, revertir la TR). | `200` picking (`PickingSerializer`) |
+| `POST /api/v1/wms/pickings/{id}/cancelar/` | Sin packing vivo y sin órdenes de bordado/reflejante/corte de manga vivas ligadas al picking; con las prendas completas en su `almacen_actual` (ver abajo) | `estado → "Cancelado"`, líneas `CANCELADA`, reservas activas `LIBERADA`. Las piezas vuelven a estar pendientes de surtir y sus prendas **regresan al almacén del que salieron** con una TR de retorno, en la misma transacción (ver abajo). | `200` picking (`PickingSerializer`) + `transferencia_retorno` |
 | `POST /api/v1/wms/transferencias/{id}/revertir/` | TR `COMPLETADA`, que no sea reversa ni esté revertida, y que sea manual o de un picking **ya cancelado**; si es de un picking, que sea **la última TR viva de su cadena** (ver abajo) | Crea la TR inversa (destino → origen, mismas piezas, **folio propio**, `reversa_de` = la original) y la original queda `CANCELADA`. Si es de un picking, el picking queda en el origen de la TR revertida (ver abajo). Si el almacén destino ya no tiene las piezas → `400 {"transferencia"}` de inventario insuficiente. Si después de la TR algo ajeno movió esos SKU en el almacén destino (otra TR que no sea de la cadena del mismo picking, picking, despacho —salvo uno ya **cancelado** del mismo picking, cuya salida y reintegro se compensan—, recepción o ajuste) → `400 {"transferencia": "Después de TR-… hubo movimientos ajenos…"}` (#1362): haz una TR manual o un ajuste. | `201 {"original": {...}, "reversa": {...}}` (forma del listado de TR) |
 
 **Entrega del despacho (#1361)** — `POST /api/v1/wms/despachos/{id}/entregar/`, body `{"recibio": "Nombre", "fecha_entrega": "2026-11-24T10:00:00-06:00"}` (ambos opcionales; sin fecha, ahora). `400` si la fecha es futura o anterior al alta del despacho (o de su packing en los antiguos), y si `recibio` pasa de 150 caracteres (ya no se corta). Permiso `C-WMS-ENVIO`. Llena `fecha_entrega`, `entregado_por` y `recibio` (vienen en `DespachoSerializer`, con `entregado_por_nombre` desde EC-979: nombre o correo, `null` sin entrega; `fecha_entrega` también en `despachos[]` de `ventas/pedidos/{id}/documentos/`) y deja un `AuditoriaEvento` `ENTREGAR`. Una sola vez (`400` si ya está entregado o cancelado). Un despacho entregado ya no se cancela: es una devolución.
+
+**Retorno de las prendas al cancelar el picking**
+
+- Cancelar el picking crea una TR propia, **«Retorno del picking PK-… por cancelación: {motivo}»**, ligada al picking (`Transferencia.picking`). Sale de donde están hoy las prendas (`almacen_actual`, también si el picking se trasladó con `trasladar/`) y va al almacén del que salieron: el origen de la primera TR viva del picking, en la práctica **ALM-00**. Es **una sola TR**, aunque haya traslados, con la `cantidad_asignada` de las líneas vivas (lo mismo que mueve `trasladar/`). Las TR del alta y de los traslados quedan `COMPLETADA`: son lo que pasó.
+- El picking queda como tras un traslado: `almacen` = ese origen, `almacen_destino = null`, `transferencia` = la TR de retorno (`transferencia_folio`), así que `almacen_actual` (detalle, listado y filtro `?almacen_actual=`) dice dónde están sus prendas. Se agrega una nota en `observaciones`, y el `AuditoriaEvento` `CANCELAR` del picking guarda `almacen_id`, `almacen_destino_id` y `transferencia_id` de antes y la `transferencia_retorno` (`id`, `folio`, almacenes).
+- Respuesta: el picking más `"transferencia_retorno": {"id": 512, "folio": "TR-A-000512"}`, o `null` si no había qué regresar: picking sin TR viva (anterior a las TR o que no movió prendas) o con las prendas ya en ese almacén.
+- **Si en `almacen_actual` no están completas las prendas** (alguien movió o ajustó piezas de esos SKU) → `400 {"picking": "No se puede cancelar: en APARTADOS no están completas las prendas del picking para regresarlas a PRODUCTO TERMINADO (SKU-123: hay 2 de 4). Cuadra la existencia de APARTADOS y vuelve a cancelar."}` y no se cancela ni se mueve nada. No hay retorno parcial: regresar menos dejaría piezas por surtir que nunca volvieron, y tomar las que haya del SKU podría llevarse las de otro picking. Otra causa de la TR (p. ej. sin acceso a la sucursal de un almacén) → `400 {"picking": "No se puede cancelar: no se pudieron regresar las prendas a …"}`.
+- Con packing vivo sigue siendo `400`: primero se cancela el packing (y antes su despacho).
+- Revertir después una TR del picking: la de retorno es la última TR viva de su cadena, así que la del alta o la de un traslado responden `400 "… Revierte primero TR-…"` (no se devuelve dos veces). `revertir/` sigue sirviendo para los pickings cancelados **antes** de este cambio, cuyas prendas se quedaron en el destino.
 
 **Reversa de las TR de un picking (EC-949)**
 

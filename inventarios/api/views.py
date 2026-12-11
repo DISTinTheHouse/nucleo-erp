@@ -425,7 +425,7 @@ class ExistenciaViewSet(ExportacionArchivoMixin, viewsets.ModelViewSet):
         almacen_id = por_almacen_mod.almacen_id_requerido(request)
         qs = Existencia.objects.filter(almacen_id=almacen_id)
         # Mismo alcance que ``get_queryset``: un almacén ajeno da vacío, no 403.
-        qs = qs.filter(almacen__in=self._almacenes_en_alcance())
+        qs = por_almacen_mod.con_piezas(qs.filter(almacen__in=self._almacenes_en_alcance()))
         maximo = por_almacen_mod.max_stock(qs)
         return almacen_id, maximo, por_almacen_mod.anotar(qs, maximo)
 
@@ -823,7 +823,7 @@ class ExistenciaViewSet(ExportacionArchivoMixin, viewsets.ModelViewSet):
         for bucket in productos.values():
             disponible = bucket["disponible_por_talla"]
             produccion = bucket["produccion_por_talla"]
-            tallas = sorted(set(disponible) | set(produccion))
+            tallas = sorted(set(disponible) | set(produccion), key=_clave_talla_reporte)
             resultados.append({
                 "producto_id": bucket["producto_id"],
                 "codigo": bucket["codigo"],
@@ -843,7 +843,8 @@ class ExistenciaViewSet(ExportacionArchivoMixin, viewsets.ModelViewSet):
                 "produccion_total": str(self._quantize_qty(sum(produccion.values(), Decimal("0")))),
                 "compras_pendiente_cantidad": str(self._quantize_qty(bucket["compras_pendiente_cantidad"])),
                 "compras_por_talla": {
-                    t: str(self._quantize_qty(c)) for t, c in sorted(bucket["compras_por_talla"].items())
+                    t: str(self._quantize_qty(bucket["compras_por_talla"][t]))
+                    for t in sorted(bucket["compras_por_talla"], key=_clave_talla_reporte)
                 },
                 "ordenes_produccion": list(bucket["ordenes_produccion"].values()),
                 "ordenes_compra": list(bucket["ordenes_compra"].values()),
@@ -858,6 +859,14 @@ class ExistenciaViewSet(ExportacionArchivoMixin, viewsets.ModelViewSet):
         respuesta = paginador.get_paginated_response(pagina)
         respuesta.data["resultados"] = respuesta.data.pop("results")
         return respuesta
+
+
+def _clave_talla_reporte(nombre):
+    """Tallas del reporte de existencias/producción/compras de chica a grande
+    (``talla_sort_key``, EC-1080), no alfabéticas; ``"N/A"`` (sin talla) al final."""
+    from catalogo.tallas import talla_sort_key
+
+    return (nombre == "N/A", talla_sort_key(nombre))
 
 
 def motivo_clave_de(data):

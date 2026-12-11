@@ -49,12 +49,12 @@ def folio_preview(empresa, sucursal, tipo_documento="Picking"):
         return None
 
 
-# Destino de la programación -> almacén por nombre (mismo criterio que APARTADOS).
-# EMBARQUE no tiene almacén propio: sale de APARTADOS.
-# Almacén sugerido por destino de programación.
+# Destino de la programación -> almacén sugerido, por nombre (mismo criterio que
+# APARTADOS). EMBARQUE tiene almacén propio: lo que se embarca ya no sale de
+# APARTADOS, que queda para lo apartado al cliente (petición de almacén, 2026-12-11).
 ALMACEN_POR_DESTINO = {
     "APARTADO": "APARTADOS",
-    "EMBARQUE": "APARTADOS",
+    "EMBARQUE": "EMBARQUE",
     "BORDADO": "BORDADOS",
     "CORTE_MANGA": "CORTE DE MANGA",
     "REFLEJANTE": "REFLEJANTES",
@@ -64,14 +64,19 @@ ALMACEN_POR_DESTINO = {
 ALMACEN_ACTIVO = "ACTIVO"
 
 
-def surtido_por_destino_de_pedidos(pedido_ids):
+def surtido_por_destino_de_pedidos(pedido_ids, incluir_sin_destino=False):
     """{pedido_id: {programacion_destino: Σ cantidad_asignada}} de los pickings no
-    cancelados (renglones no cancelados) de esos pedidos. Una consulta."""
+    cancelados (renglones no cancelados) de esos pedidos. Una consulta.
+
+    Con ``incluir_sin_destino``, lo de los pickings sin ``programacion_destino``
+    (anteriores a la programación por destino) va en la llave ``None``."""
     from wms.models import Picking, PickingDetalle
 
+    filas = PickingDetalle.objects.filter(picking__pedido_id__in=pedido_ids)
+    if not incluir_sin_destino:
+        filas = filas.filter(picking__programacion_destino__isnull=False)
     filas = (
-        PickingDetalle.objects.filter(picking__pedido_id__in=pedido_ids, picking__programacion_destino__isnull=False)
-        .exclude(picking__estado=Picking.Estado.CANCELADO)
+        filas.exclude(picking__estado=Picking.Estado.CANCELADO)
         .exclude(estado=PickingDetalle.EstadoLinea.CANCELADA)
         .values("picking__pedido_id", "picking__programacion_destino")
         .annotate(total=Sum("cantidad_asignada"))
@@ -82,9 +87,9 @@ def surtido_por_destino_de_pedidos(pedido_ids):
     return out
 
 
-def surtido_por_destino(pedido):
+def surtido_por_destino(pedido, incluir_sin_destino=False):
     """``surtido_por_destino_de_pedidos`` de un solo pedido."""
-    return surtido_por_destino_de_pedidos([pedido.pk])[pedido.pk]
+    return surtido_por_destino_de_pedidos([pedido.pk], incluir_sin_destino)[pedido.pk]
 
 
 def programaciones_de(pedido, almacenes=None, surtido=None):
@@ -371,15 +376,17 @@ def sugerir_origen(pedido, destino):
     """Sugiere el almacén origen del GET onboarding: el ``ACTIVO`` con
     ``permite_salida`` de menor pk en la sucursal del pedido.
 
-    Nunca APARTADOS (con cualquier flag) ni ``destino``, porque el POST rechaza
-    origen = destino con 400: sin otro candidato devuelve ``None``.
+    Nunca APARTADOS ni EMBARQUE (con cualquier flag), que son destinos, ni
+    ``destino``, porque el POST rechaza origen = destino con 400: sin otro
+    candidato devuelve ``None``.
     """
     candidatos = Almacen.objects.filter(
         empresa_id=pedido.empresa_id,
         sucursal_id=pedido.sucursal_id,
         estatus=ALMACEN_ACTIVO,
         permite_salida=True,
-    ).exclude(nombre__iexact=ALMACEN_POR_DESTINO["APARTADO"])
+    ).exclude(nombre__iexact=ALMACEN_POR_DESTINO["APARTADO"]).exclude(
+        nombre__iexact=ALMACEN_POR_DESTINO["EMBARQUE"])
     if destino is not None:
         candidatos = candidatos.exclude(pk=destino.pk)
     return candidatos.order_by("pk").first()

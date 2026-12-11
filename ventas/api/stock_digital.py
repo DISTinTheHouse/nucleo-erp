@@ -10,8 +10,9 @@ Alcance: la empresa activa del usuario, superusuario incluido (el stock es de un
 empresa); sin empresa no se ve nada. Códigos: ``CODIGOS_STOCK_DIGITAL``.
 
 Listado (50 por página, ``?page_size=`` entero de 1 a 200; otro valor → 400),
-SKUs activos de producto terminado ordenados por SKU. ``?page=`` inválido o fuera
-de rango → 404 "Página inválida.":
+SKUs activos de producto terminado ordenados por producto, color y talla de chica a
+grande (``_en_orden``, EC-1080), también con ``?variantes=``. ``?page=`` inválido o
+fuera de rango → 404 "Página inválida.":
 
 - ``?q=`` SKU, nombre de la variante o del producto.
 - ``?producto=``, ``?categoria=``, ``?color=``, ``?talla=`` (ids).
@@ -35,6 +36,7 @@ from rest_framework.response import Response
 from rest_framework.viewsets import GenericViewSet
 
 from catalogo.models import Producto, ProductoVariante
+from catalogo.tallas import en_orden_de_talla
 from nucleo.kpis import entero_estricto, entero_param, error_de_parametro
 from nucleo.models import Sucursal
 from nucleo.permisos import CODIGOS_STOCK_DIGITAL, LecturaPorCodigo
@@ -87,6 +89,21 @@ def _fila(v, totales):
         "activo": v.activo and producto.activo,
         **totales,
     }
+
+
+def _en_orden(qs):
+    """Producto, color y talla de chica a grande (EC-1080), en la BD para que la página
+    salga ya ordenada. Producto y color van por su código Proscai, el prefijo del SKU
+    (``A00149`` + ``GRO`` + talla): se conserva el agrupamiento que daba ordenar por SKU
+    y solo cambia el orden de las tallas, que el sufijo del SKU dejaba alfabético
+    (``2XCH``, ``2XG``, ``CH``…). Sin talla al final; ``sku`` y ``pk`` desempatan.
+
+    Con la caché del orden fría suma una consulta al catálogo de tallas, una vez por
+    proceso y por TTL (``catalogo.tallas.orden_tallas``), no por fila. Ya no usa el índice
+    de ``sku``: en la copia local, 5 → 35 ms la página 1 y 72 → 146 ms la 300."""
+    return en_orden_de_talla(
+        qs, "producto__cod_proscai", "producto_id", "color__cod_proscai", "color_id", desempate=("sku", "pk"),
+    )
 
 
 class StockDigitalViewSet(GenericViewSet):
@@ -174,9 +191,7 @@ class StockDigitalViewSet(GenericViewSet):
         # La página sale de la BD (``COUNT`` + ``LIMIT``/``OFFSET``), con o sin ``solo``:
         # con ``solo`` se traían y ordenaban todos los ids del filtro en cada petición (con
         # el catálogo oficial, ~53 mil variantes; #1664).
-        pagina = self.paginate_queryset(
-            self._buscar(qs, empresa_id).order_by("sku", "pk").values_list("pk", flat=True)
-        )
+        pagina = self.paginate_queryset(_en_orden(self._buscar(qs, empresa_id)).values_list("pk", flat=True))
         if pagina and not solo:
             datos = servicio.totales(empresa_id, pagina, sucursal_id)
         variantes = ProductoVariante.objects.select_related(

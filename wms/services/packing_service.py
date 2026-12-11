@@ -10,15 +10,17 @@ from nucleo.kpis import error_de_parametro
 
 from ventas.services.retencion_service import bloquear_pedido_vivo
 from ventas.models import Pedido
-from wms.utils.decimales import normalizar_decimal
+from wms.utils.decimales import MENSAJE_PIEZAS_ENTERAS, es_pieza_entera, normalizar_decimal
 from wms.utils.folios import generate_folio
 from nucleo.scope import empresa_ids_lectura
 from wms.models import Packing, PackingCaja, PackingDetalle, Picking, PickingDetalle, Transferencia
 from wms.scope import documentos_wms_visibles
+from wms.services.picking_pipeline.catalogs import ALMACEN_POR_DESTINO
 from wms.services.picking_pipeline.context import parse_pk_estricto
 
 
-ALMACEN_APARTADOS = "APARTADOS"
+# Solo se empaca (y por tanto se despacha) lo que está en EMBARQUE.
+ALMACEN_EMBARQUE = ALMACEN_POR_DESTINO["EMBARQUE"]
 
 
 CM3_POR_M3 = Decimal("1000000")
@@ -44,11 +46,11 @@ def movido_a_destino_q():
              transferencia__status=Transferencia.TransferenciaStatus.COMPLETADA)
 
 
-def en_apartados_q():
-    """Pickings cuyas prendas están hoy en APARTADOS (misma regla que ``Picking.almacen_actual``)."""
+def en_embarque_q():
+    """Pickings cuyas prendas están hoy en EMBARQUE (misma regla que ``Picking.almacen_actual``)."""
     movido = movido_a_destino_q()
-    return (movido & Q(almacen_destino__nombre__iexact=ALMACEN_APARTADOS)) | (
-        ~movido & Q(almacen__nombre__iexact=ALMACEN_APARTADOS))
+    return (movido & Q(almacen_destino__nombre__iexact=ALMACEN_EMBARQUE)) | (
+        ~movido & Q(almacen__nombre__iexact=ALMACEN_EMBARQUE))
 
 
 class PackingService:
@@ -126,7 +128,7 @@ class PackingService:
         (EC-987): la lista y el ``?picking=`` del onboarding, y ``pickings/selector/``.
 
         Empresa activa y sus sucursales, no cancelados, con el pedido sin retener, en
-        APARTADOS y con algo por empacar (``_ids_por_empacar``). ``ids`` acota a esos
+        EMBARQUE y con algo por empacar (``_ids_por_empacar``). ``ids`` acota a esos
         pickings, sin saltar ninguna regla, y evita sumar el resto del historial.
         """
         try:
@@ -144,7 +146,7 @@ class PackingService:
             # #1538: cancelado o dado de baja, igual que ``bloquear_pedido_vivo``.
             .exclude(pedido__estatus=Pedido.ESTATUS_CANCELADO)
             .exclude(pedido__activo=False)
-            .filter(en_apartados_q())
+            .filter(en_embarque_q())
             .select_related(
                 "pedido",
                 "pedido__cliente",
@@ -356,6 +358,9 @@ class PackingService:
                         )
                     }
                 )
+            if not es_pieza_entera(cantidad_empacada):
+                # Hotfix go-live: también aquí, no sólo en el serializer (cajas incluidas).
+                raise ValidationError({"packing_detalle": f"{MENSAJE_PIEZAS_ENTERAS} (cantidad_empacada)"})
 
             picking_detalle_id = int(picking_detalle_id)
             requested_by_picking_detalle[picking_detalle_id] += cantidad_empacada
@@ -473,12 +478,12 @@ class PackingService:
         )
 
         PackingService._validate_context(picking, user)
-        # Solo se empaca lo que ya llegó a APARTADOS: antes el picking puede ir y
-        # venir entre almacenes (bordados, etc.) y el despacho saca de donde esté.
+        # Solo se empaca lo que ya llegó a EMBARQUE: antes el picking puede ir y
+        # venir entre almacenes (apartados, bordados, etc.) y el despacho saca de donde esté.
         actual = picking.almacen_actual
-        if (actual.nombre or "").strip().upper() != ALMACEN_APARTADOS:
+        if (actual.nombre or "").strip().upper() != ALMACEN_EMBARQUE:
             raise ValidationError({"picking": (
-                f"El picking {picking.folio} está en {actual.nombre}; trasládalo a APARTADOS para empacarlo.")})
+                f"El picking {picking.folio} está en {actual.nombre}; trasládalo a EMBARQUE para empacarlo.")})
         if cajas:
             try:
                 resolved_rows = PackingService._resolve_requested_rows(picking, packing_detalle)

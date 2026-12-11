@@ -17,18 +17,25 @@ serializan filas.
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
-from django.db.models import Case, CharField, Count, DecimalField, F, IntegerField, Q, Sum, Value, When, Window
+from django.db.models import (
+    Case, CharField, Count, DecimalField, Exists, F, IntegerField, OuterRef, Q, Subquery, Sum, Value, When, Window,
+)
 from django.db.models.functions import Coalesce, Collate, NullIf, Round, RowNumber, Trim
 from django.utils import timezone
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter
+from rest_framework.exceptions import ValidationError
 
-from nucleo.kpis import entero_param, error_de_parametro, rango_fechas
-from nucleo.listados import OrdenamientoEstableFilter, estatus_param
+from nucleo.kpis import entero_estricto, entero_param, error_de_parametro, rango_fechas, vacio
+from nucleo.listados import (
+    OrdenamientoEstableFilter, decimal_param, estatus_param, filtrar_rango, nombre_para_mostrar_sql,
+)
+from nucleo.models import Moneda
 from nucleo.opciones_filtros import clave_orden
 from nucleo.selectores import q_param
 from terceros.models import Cliente
-from ventas.models import Cotizacion
+from usuarios.models import Usuario
+from ventas.models import Cotizacion, CotizacionDetalleTalla
 
 # Acciones que pasan por los filtros del listado en ``CotizacionViewSet._apply_filters``.
 # Las de detalle no: un filtro suelto en una acción de detalle (``get_object()``
@@ -50,6 +57,17 @@ POR_COLUMNA_MAXIMO = 100
 ESTATUS_VALIDOS = frozenset(e for e, _ in Cotizacion.CHOICES_ESTATUS)
 SIN_CLIENTE = "sin_cliente"
 ETIQUETA_SIN_CLIENTE = "Sin cliente"
+SIN_MONEDA = "sin_moneda"
+ETIQUETA_SIN_MONEDA = "Sin moneda"
+SIN_VENDEDOR = "sin_vendedor"
+ETIQUETA_SIN_VENDEDOR = "Sin vendedor"
+# Código de moneda como lo agrupan el filtro y el catálogo (EC-1072): recortado, y
+# vacío o solo espacios cuenta como sin moneda (como ``moneda_codigo || null`` del
+# front). Por código y no por ``moneda_id``: cada empresa puede tener su "MXN" además
+# de la global, y ``kpis/`` ya agrupa por código.
+MONEDA_CODIGO = NullIf(Trim(F("moneda__codigo_iso")), Value(""))
+# Lo que ``?moneda=`` acepta como código: lo que cabe en ``Moneda.codigo_iso``.
+MONEDA_CODIGO_LARGO_MAXIMO = Moneda._meta.get_field("codigo_iso").max_length
 CENTAVOS = Decimal("0.01")
 # Parámetros que lee ``filtrar``: ÚNICA lista. De ella salen el schema del listado,
 # ``kpis/`` y ``tablero/`` (``PARAMETROS_FILTRO_OPENAPI``) y lo que esas dos acciones
@@ -63,9 +81,27 @@ PARAMETROS_FILTRO_OPENAPI = (
     OpenApiParameter("cliente", OpenApiTypes.STR, description=(
         f"Id del cliente, o `{SIN_CLIENTE}` para las cotizaciones sin cliente."
     )),
-    OpenApiParameter("vendedor", OpenApiTypes.INT, description="Id del vendedor."),
+    OpenApiParameter("vendedor", OpenApiTypes.STR, description=(
+        f"Id del vendedor, o `{SIN_VENDEDOR}` para las cotizaciones sin vendedor."
+    )),
     OpenApiParameter("fecha_desde", OpenApiTypes.DATE, description="Día local de creación, desde (YYYY-MM-DD), inclusivo."),
     OpenApiParameter("fecha_hasta", OpenApiTypes.DATE, description="Día local de creación, hasta (YYYY-MM-DD), inclusivo."),
+    OpenApiParameter("moneda", OpenApiTypes.STR, description=(
+        f"Código de la moneda (el `value` de `opciones/`, p. ej. `MXN`), o `{SIN_MONEDA}` para las "
+        "cotizaciones sin moneda o con código vacío. Agrupa todas las monedas con ese código "
+        "(la global y la de la empresa). Un código que no está en el alcance no trae filas."
+    )),
+    OpenApiParameter("piezas_min", OpenApiTypes.INT, description="Piezas (columna `piezas`), desde, inclusivo."),
+    OpenApiParameter("piezas_max", OpenApiTypes.INT, description="Piezas (columna `piezas`), hasta, exclusivo."),
+    OpenApiParameter("importe_sin_iva_min", OpenApiTypes.DECIMAL, description=(
+        "Importe sin IVA (columna `importe_sin_iva`), desde, inclusivo. Sólo el número: no agrupa "
+        "por moneda. Se calcula en SQL (redondeo de la mitad hacia arriba): en un empate exacto de "
+        "medio centavo (sólo con IVA 4, 12, 20…) puede diferir un centavo del valor que pinta la columna."
+    )),
+    OpenApiParameter("importe_sin_iva_max", OpenApiTypes.DECIMAL, description=(
+        "Importe sin IVA (columna `importe_sin_iva`), hasta, exclusivo. Mismo cálculo en SQL que "
+        "`importe_sin_iva_min` (puede diferir un centavo en un empate de medio centavo)."
+    )),
 )
 PARAMETROS_FILTRO = frozenset(p.name for p in PARAMETROS_FILTRO_OPENAPI)
 
@@ -84,6 +120,90 @@ def cliente_param(request):
         raise error_de_parametro("cliente", f"Debe ser un entero válido o `{SIN_CLIENTE}`.")
 
 
+def moneda_param(request):
+    """``?moneda=<código>`` → el código recortado; ``?moneda=sin_moneda`` →
+    ``SIN_MONEDA``; vacío → ``None``. Inválido (400) es sólo el formato: letras o
+    dígitos ASCII, hasta el largo de ``Moneda.codigo_iso``. Un código bien formado que
+    no está en el alcance no trae filas, como un id de cliente ajeno: sin oráculo."""
+    valor = (request.query_params.get("moneda") or "").strip()
+    if not valor:
+        return None
+    if valor == SIN_MONEDA:
+        return SIN_MONEDA
+    if not (valor.isascii() and valor.isalnum() and len(valor) <= MONEDA_CODIGO_LARGO_MAXIMO):
+        raise error_de_parametro("moneda", (
+            f"Debe ser un código de moneda (hasta {MONEDA_CODIGO_LARGO_MAXIMO} letras o dígitos) o `{SIN_MONEDA}`."
+        ))
+    return valor
+
+
+def vendedor_param(request):
+    """``?vendedor=<id>`` → entero (``entero_estricto``, EC-829); ``?vendedor=sin_vendedor``
+    → ``SIN_VENDEDOR``; vacío → ``None``; otro valor → 400."""
+    valor = request.query_params.get("vendedor")
+    if not vacio(valor) and valor.strip() == SIN_VENDEDOR:
+        return SIN_VENDEDOR
+    try:
+        return entero_estricto(valor, "vendedor")
+    except ValidationError:
+        raise error_de_parametro("vendedor", f"Debe ser un entero válido o `{SIN_VENDEDOR}`.")
+
+
+def _piezas_param(request, nombre, campo=None):
+    """``piezas_min``/``piezas_max``: entero con signo, como en pedidos (EC-829)."""
+    return entero_param(request, nombre, con_signo=True)
+
+
+def _importe_param(request, nombre, campo=None):
+    """``importe_sin_iva_min``/``_max`` con la precisión de ``gran_total`` (de donde
+    sale el importe): fuera de rango → 400, no un 500 de Postgres."""
+    return decimal_param(request, nombre, Cotizacion, "gran_total")
+
+
+def anotar_piezas(qs):
+    """``piezas``: Σ cantidades de las tallas de la cotización, la columna del
+    listado. Subconsulta correlacionada y no ``Sum`` sobre el join (ver
+    ``CotizacionViewSet._anotar_listado``). Sólo para pintar filas: para filtrar,
+    ``filtrar_piezas``."""
+    piezas_qs = (
+        CotizacionDetalleTalla.objects.filter(cotizacion_detalle__cotizacion_id=OuterRef("pk"))
+        .values("cotizacion_detalle__cotizacion_id")
+        .annotate(total=Sum("cantidad"))
+        .values("total")
+    )
+    return qs.annotate(piezas=Coalesce(Subquery(piezas_qs[:1]), 0))
+
+
+def filtrar_piezas(qs, minimo, maximo):
+    """``piezas`` en ``[minimo, maximo)`` (cualquiera ``None``: sin ese extremo), con
+    UNA pasada agrupada por cotización sobre las tallas del alcance y no con la
+    subconsulta correlacionada de ``anotar_piezas`` en el WHERE: ésa se evalúa para
+    cada cotización del alcance antes del ``LIMIT``, y con ~50 000 cotizaciones el
+    listado tardaba ~2-3 s contra ~0.5-0.8 s así; ``kpis/`` y ``tablero/``, ~0.5-0.9 s
+    contra ~0.1-0.3 s (EC-1072, copia local con datos sintéticos).
+
+    Mismo resultado que filtrar la columna: una cotización sin tallas tiene 0 piezas
+    y entra si 0 cae en el rango. ``cantidad`` tiene ``CHECK (cantidad >= 0)``: un
+    rango sin máximo y con mínimo <= 0 no excluye nada y no se aplica."""
+    if maximo is None and (minimo is None or minimo <= 0):
+        return qs
+    sumas = (
+        CotizacionDetalleTalla.objects.filter(cotizacion_detalle__cotizacion_id__in=qs.order_by().values("pk"))
+        .order_by()
+        .values("cotizacion_detalle__cotizacion_id")
+        .annotate(total=Sum("cantidad"))
+    )
+    if minimo is not None:
+        sumas = sumas.filter(total__gte=minimo)
+    if maximo is not None:
+        sumas = sumas.filter(total__lt=maximo)
+    condicion = Q(pk__in=sumas.values("cotizacion_detalle__cotizacion_id"))
+    if (minimo is None or minimo <= 0) and (maximo is None or maximo > 0):
+        sin_tallas = ~Exists(CotizacionDetalleTalla.objects.filter(cotizacion_detalle__cotizacion_id=OuterRef("pk")))
+        condicion |= sin_tallas
+    return qs.filter(condicion)
+
+
 def inicio_del_dia(fecha):
     """Medianoche local (``TIME_ZONE``) de ``fecha`` como datetime aware."""
     return timezone.make_aware(datetime.combine(fecha, time.min))
@@ -95,12 +215,20 @@ def filtrar(request, qs):
 
     - ``estatus``: uno o varios del catálogo (``estatus_param``).
     - ``cliente``: id o ``sin_cliente``.
-    - ``vendedor``: id.
+    - ``vendedor``: id o ``sin_vendedor``.
     - ``fecha_desde``/``fecha_hasta``: día local de ``created_at``, ambos inclusivos.
       Como rango aware (``>=`` medianoche de ``desde``, ``<`` medianoche del día
       siguiente a ``hasta``) y no ``created_at__date``: el cast a fecha local
       descarta el índice de ``created_at``.
     - ``q``: OC, razón social, nombre o RFC del cliente; si es numérico, también el id.
+    - ``moneda``: código (``MONEDA_CODIGO``: recortado; agrupa la moneda global y la
+      de la empresa con ese código) o ``sin_moneda`` para las cotizaciones sin moneda
+      o con código vacío (EC-1072).
+    - ``piezas_min``/``piezas_max`` e ``importe_sin_iva_min``/``importe_sin_iva_max``
+      (EC-1072): mínimo inclusivo, máximo exclusivo (como ``filtrar_rango`` de los
+      rangos de pedidos y ``matchesRangeFilter`` del front). Piezas con
+      ``filtrar_piezas`` (pasada agrupada); el importe es ``IMPORTE_SIN_IVA``, el
+      mismo que ordena.
     """
     estatus = estatus_param(request, ESTATUS_VALIDOS)
     if estatus is not None:
@@ -112,8 +240,10 @@ def filtrar(request, qs):
     elif cliente is not None:
         qs = qs.filter(cliente_id=cliente)
 
-    vendedor = entero_param(request, "vendedor")
-    if vendedor is not None:
+    vendedor = vendedor_param(request)
+    if vendedor == SIN_VENDEDOR:
+        qs = qs.filter(vendedor__isnull=True)
+    elif vendedor is not None:
         qs = qs.filter(vendedor_id=vendedor)
 
     fecha_desde, fecha_hasta = rango_fechas(request)
@@ -139,6 +269,24 @@ def filtrar(request, qs):
         if q.isascii() and q.isdigit():
             q_filter = q_filter | Q(id=int(q))
         qs = qs.filter(q_filter)
+
+    moneda = moneda_param(request)
+    if moneda is not None:
+        qs = qs.alias(moneda_codigo_filtro=MONEDA_CODIGO)
+        if moneda == SIN_MONEDA:
+            qs = qs.filter(moneda_codigo_filtro__isnull=True)
+        else:
+            qs = qs.filter(moneda_codigo_filtro=moneda)
+
+    qs = filtrar_piezas(qs, _piezas_param(request, "piezas_min"), _piezas_param(request, "piezas_max"))
+
+    if not all(vacio(request.query_params.get(n)) for n in ("importe_sin_iva_min", "importe_sin_iva_max")):
+        # ``alias``: sólo para el WHERE, no viaja en el SELECT ni en el GROUP BY de ``kpis``.
+        # Es la expresión SQL (mitad hacia arriba), no ``importes_iva`` (al par): en un
+        # empate exacto de medio centavo el filtro puede diferir un centavo de la columna
+        # (``CotizacionImporteSinIvaSqlTests``).
+        qs = qs.alias(importe_sin_iva=IMPORTE_SIN_IVA)
+    qs = filtrar_rango(request, qs, "importe_sin_iva", _importe_param)
     return qs
 
 
@@ -269,6 +417,31 @@ IMPORTE_SIN_IVA = Case(
 MONEDA_ORDEN = Collate(NullIf(F("moneda__codigo_iso"), Value("")), "C")
 
 
+# EC-1081: las columnas Piezas, Vendedor y Moneda, con el nombre del campo de la fila.
+# ``piezas`` ordena por la MISMA subconsulta de ``anotar_piezas`` que pinta la columna
+# (no se calcula dos veces). Con ~50 000 cotizaciones (copia local, ``jit = off`` como
+# Supabase) la página tarda ~0.3-0.55 s; un ``Sum`` sobre el join tardaba ~4 s (y su
+# ``count`` ~5 s), y un LEFT JOIN a una pasada agrupada (~0.2 s) no se puede expresar
+# en el ORM sin una vista o internals de Django. Con JIT encendido la subconsulta sube a
+# ~1.3-1.6 s: si algún día se activa en la base, revisar esto.
+CAMPO_ORDEN_PIEZAS = "piezas"
+CAMPO_ORDEN_VENDEDOR = "vendedor_nombre"
+CAMPO_ORDEN_MONEDA = "moneda_codigo"
+# Término de ``?ordering=`` → (alias de orden, expresión). Sin valor (sin vendedor; sin
+# moneda o código vacío) va AL FINAL en los dos sentidos, como ``vendedor_nombre`` en
+# pedidos y el ``sortUndefined: "last"`` del front.
+# - Vendedor: la etiqueta de la fila y del catálogo de ``opciones/`` (nombre completo
+#   o, si queda vacío, el correo: ``nombre_para_mostrar_sql``), con la collation de la
+#   base, como ``vendedor_nombre`` en pedidos.
+# - Moneda: el código de ``MONEDA_CODIGO`` (recortado, vacío = sin moneda), el mismo
+#   que filtra y que lista ``opciones/``; collation ``C``, como el grupo de moneda de
+#   ``importe_sin_iva``.
+ORDEN_CON_ALIAS = {
+    CAMPO_ORDEN_VENDEDOR: ("orden_vendedor_nombre", nombre_para_mostrar_sql("vendedor")),
+    CAMPO_ORDEN_MONEDA: ("orden_moneda_codigo", Collate(MONEDA_CODIGO, "C")),
+}
+
+
 def _orden(campo):
     """Expresiones de ``order_by`` de un término de ``?ordering=``.
 
@@ -276,66 +449,158 @@ def _orden(campo):
     (``quoteAmountSorting.ts``): primero la moneda (código ascendente, sin moneda al
     final) y dentro de ella el importe. En descendente TanStack invierte la
     comparación completa: códigos al revés, sin moneda PRIMERO e importe de mayor a
-    menor. El desempate por ``id`` lo agrega ``OrdenamientoEstableFilter``."""
-    if campo.lstrip("-") != CAMPO_ORDEN_IMPORTE:
-        return [campo]
-    if campo.startswith("-"):
-        return [F("orden_moneda").desc(nulls_first=True), F("orden_importe_sin_iva").desc()]
-    return [F("orden_moneda").asc(nulls_last=True), F("orden_importe_sin_iva").asc()]
+    menor. ``vendedor_nombre`` y ``moneda_codigo``: los vacíos al final en los dos
+    sentidos (``ORDEN_CON_ALIAS``). ``piezas`` es la columna anotada del listado (nunca
+    nula: 0 sin tallas). El desempate por ``id`` lo agrega ``OrdenamientoEstableFilter``."""
+    nombre, descendente = campo.lstrip("-"), campo.startswith("-")
+    if nombre == CAMPO_ORDEN_IMPORTE:
+        if descendente:
+            return [F("orden_moneda").desc(nulls_first=True), F("orden_importe_sin_iva").desc()]
+        return [F("orden_moneda").asc(nulls_last=True), F("orden_importe_sin_iva").asc()]
+    if nombre in ORDEN_CON_ALIAS:
+        alias = F(ORDEN_CON_ALIAS[nombre][0])
+        return [alias.desc(nulls_last=True) if descendente else alias.asc(nulls_last=True)]
+    return [campo]
 
 
 class OrdenamientoCotizacionesFilter(OrdenamientoEstableFilter):
     """``?ordering=`` del listado de cotizaciones (y de mesa de control): la lista
     blanca de la vista, con ``id`` de desempate, y ``importe_sin_iva`` agrupado por
-    moneda. Las dos columnas de orden se anotan sólo cuando se piden."""
+    moneda. Las columnas de orden se anotan sólo cuando se piden; ``piezas`` sólo
+    existe donde el listado la anota (``list``): en otra acción se descarta, como
+    cualquier término inválido."""
+
+    def remove_invalid_fields(self, queryset, fields, view, request):
+        validos = super().remove_invalid_fields(queryset, fields, view, request)
+        if CAMPO_ORDEN_PIEZAS not in queryset.query.annotations:
+            validos = [f for f in validos if f.lstrip("-") != CAMPO_ORDEN_PIEZAS]
+        return validos
 
     def filter_queryset(self, request, queryset, view):
         ordering = self.get_ordering(request, queryset, view)
         if not ordering:
             return queryset
-        if any(campo.lstrip("-") == CAMPO_ORDEN_IMPORTE for campo in ordering):
+        nombres = {campo.lstrip("-") for campo in ordering}
+        if CAMPO_ORDEN_IMPORTE in nombres:
             queryset = queryset.annotate(orden_moneda=MONEDA_ORDEN, orden_importe_sin_iva=IMPORTE_SIN_IVA)
+        # ``alias``: sólo para el ORDER BY, no viaja en el SELECT.
+        queryset = queryset.alias(**{
+            alias: expresion for nombre, (alias, expresion) in ORDEN_CON_ALIAS.items() if nombre in nombres
+        })
         return queryset.order_by(*[expr for campo in ordering for expr in _orden(campo)])
+
+    def get_schema_operation_parameters(self, view):
+        parametros = super().get_schema_operation_parameters(view)
+        campos = getattr(view, "ordering_fields", None) or []
+        valores = f": {', '.join(f'`{c}`' for c in campos)}" if campos else ""
+        for parametro in parametros:
+            if parametro["name"] == self.ordering_param:
+                parametro["description"] = (
+                    f"Uno o varios campos separados por coma, `-` para descendente{valores}. "
+                    "Otro valor se ignora (queda el orden por defecto: más reciente primero). "
+                    "Siempre desempata por `id` en la dirección del primer campo. "
+                    "`importe_sin_iva` agrupa por código de moneda (sin moneda al final; en "
+                    "descendente todo se invierte y sin moneda va primero). `piezas`: la columna "
+                    "`piezas` (0 sin tallas). `vendedor_nombre`: nombre completo o correo, como la "
+                    "columna; sin vendedor al final en los dos sentidos. `moneda_codigo`: el código "
+                    "recortado, como `?moneda=`; sin moneda o código vacío al final en los dos sentidos."
+                )
+        return parametros
 
 
 # --- Opciones de filtros -----------------------------------------------------------
 
 
 def opciones(qs):
-    """Opciones del filtro de cliente sobre el conjunto visible completo (no reaccionan
-    a filtros, como ``pedidos_listado.opciones``), en UNA consulta. La etiqueta es la
-    razón social o, si está vacía, el nombre; "Sin cliente" va al final y sólo si
-    alguna cotización visible no tiene cliente. Cada cliente lleva además su
-    ``nombre`` (el contacto, recortado): el buscador del filtro lo compara sin
-    mostrarlo, porque la etiqueta ya no lo incluye (lazzar-erp#478).
+    """Opciones de los filtros de cliente, vendedor y moneda sobre el conjunto visible
+    completo (no reaccionan a filtros, como ``pedidos_listado.opciones``), en UNA
+    consulta. Cada ``value`` es el parámetro del listado (``?cliente=``,
+    ``?vendedor=``, ``?moneda=``).
 
-    Primero se deduplican los clientes (``Cliente`` por ``pk__in`` de los
-    ``cliente_id`` visibles) y sólo entonces se arma la etiqueta, una por cliente y
-    no una por cotización. "Sin cliente" va en la misma consulta (``UNION ALL`` con
-    una fila de marca, ``[:1]``: basta con que exista una)."""
+    - ``cliente``: la etiqueta es la razón social o, si está vacía, el nombre; "Sin
+      cliente" va al final y sólo si alguna cotización visible no tiene cliente. Cada
+      cliente lleva además su ``nombre`` (el contacto, recortado): el buscador del
+      filtro lo compara sin mostrarlo, porque la etiqueta ya no lo incluye
+      (lazzar-erp#478).
+    - ``vendedor`` (EC-1072): nombre completo o, si queda vacío, el correo
+      (``nombre_para_mostrar``, como ``vendedor_nombre`` del listado y el catálogo de
+      ``pedidos/opciones/``); "Sin vendedor" al final y sólo si alguna cotización
+      visible no tiene.
+    - ``moneda`` (EC-1072): una opción por código (``MONEDA_CODIGO``; ``value`` y
+      ``label`` son el código), aunque la empresa tenga su moneda además de la global;
+      "Sin moneda" al final y sólo si alguna cotización visible no tiene moneda o su
+      código está vacío.
+
+    Primero se deduplican (``Cliente``/``Usuario``/``Moneda`` por ``pk__in`` de los
+    ids visibles; los códigos con ``DISTINCT``) y sólo entonces se arma cada
+    etiqueta, una por fila del catálogo y no una por cotización. Todo va en la misma
+    consulta: ``UNION ALL`` de los tres catálogos, con una columna que dice de cuál es
+    cada fila, y las marcas "Sin cliente"/"Sin vendedor"/"Sin moneda" como filas sin
+    ``pk`` (``[:1]``: basta con que exista una)."""
+    from ventas.utils.helpers import nombre_para_mostrar
+
     visibles = qs.order_by()
+    texto = CharField()
+
+    def fila(tipo, *columnas):
+        return (Value(tipo, output_field=texto), *columnas)
+
+    def marca(tipo, sin):
+        nulo = Value(None, output_field=texto)
+        return sin.values_list(*fila(tipo, Value(None, output_field=IntegerField()), nulo, nulo, nulo))[:1]
+
     clientes = (
         Cliente.objects.filter(pk__in=visibles.filter(cliente__isnull=False).values("cliente_id"))
         .order_by()
-        .values_list("pk", Coalesce(NullIf(Trim(F("razon_social")), Value("")), F("nombre")), "nombre")
+        .values_list(*fila(
+            "cliente", "pk", Coalesce(NullIf(Trim(F("razon_social")), Value("")), F("nombre")), "nombre",
+            Value(None, output_field=texto),
+        ))
     )
-    marca_sin_cliente = (
-        visibles.filter(cliente__isnull=True)
-        .values_list(
-            Value(None, output_field=IntegerField()),
-            Value(ETIQUETA_SIN_CLIENTE, output_field=CharField()),
-            Value(None, output_field=CharField()),
-        )[:1]
+    vendedores = (
+        Usuario.objects.filter(pk__in=visibles.filter(vendedor__isnull=False).values("vendedor_id"))
+        .order_by()
+        .values_list(*fila("vendedor", "pk", "first_name", "last_name", "email"))
     )
-    filas = list(clientes.union(marca_sin_cliente, all=True))
-    opciones_cliente = sorted(
-        (
-            {"value": pk, "label": (label or "").strip(), "nombre": (nombre or "").strip()}
-            for pk, label, nombre in filas
-            if pk is not None
-        ),
-        key=lambda o: (clave_orden(o["label"]), o["value"]),
+    # Un código por fila (``DISTINCT``): el ``pk`` no viaja, sólo una marca no nula.
+    codigo = NullIf(Trim(F("codigo_iso")), Value(""))
+    monedas = (
+        Moneda.objects.filter(pk__in=visibles.filter(moneda__isnull=False).values("moneda_id"))
+        .alias(codigo_normalizado=codigo)
+        .filter(codigo_normalizado__isnull=False)
+        .order_by()
+        .values_list(*fila(
+            "moneda", Value(0, output_field=IntegerField()), codigo,
+            Value(None, output_field=texto), Value(None, output_field=texto),
+        ))
+        .distinct()
     )
-    if any(pk is None for pk, _, _ in filas):
-        opciones_cliente.append({"value": SIN_CLIENTE, "label": ETIQUETA_SIN_CLIENTE})
-    return {"cliente": opciones_cliente}
+    filas = list(clientes.union(
+        marca("cliente", visibles.filter(cliente__isnull=True)),
+        vendedores,
+        marca("vendedor", visibles.filter(vendedor__isnull=True)),
+        monedas,
+        marca("moneda", visibles.alias(moneda_codigo_opcion=MONEDA_CODIGO).filter(moneda_codigo_opcion__isnull=True)),
+        all=True,
+    ))
+
+    catalogos = {"cliente": [], "vendedor": [], "moneda": []}
+    sin = set()
+    for tipo, pk, a, b, c in filas:
+        if pk is None:
+            sin.add(tipo)
+        elif tipo == "cliente":
+            catalogos[tipo].append({"value": pk, "label": (a or "").strip(), "nombre": (b or "").strip()})
+        elif tipo == "vendedor":
+            catalogos[tipo].append({"value": pk, "label": nombre_para_mostrar(a, b, c)})
+        else:
+            catalogos[tipo].append({"value": a, "label": a})
+    for opciones_tipo in catalogos.values():
+        opciones_tipo.sort(key=lambda o: (clave_orden(o["label"] or ""), o["value"]))
+    if "cliente" in sin:
+        catalogos["cliente"].append({"value": SIN_CLIENTE, "label": ETIQUETA_SIN_CLIENTE})
+    if "vendedor" in sin:
+        catalogos["vendedor"].append({"value": SIN_VENDEDOR, "label": ETIQUETA_SIN_VENDEDOR})
+    if "moneda" in sin:
+        catalogos["moneda"].append({"value": SIN_MONEDA, "label": ETIQUETA_SIN_MONEDA})
+    return catalogos

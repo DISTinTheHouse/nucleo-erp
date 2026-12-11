@@ -11,9 +11,11 @@ https://docs.djangoproject.com/en/4.2/ref/settings/
 """
 
 import os
+import re
 from datetime import timedelta
 from pathlib import Path
 from decouple import config
+from django.core.exceptions import ImproperlyConfigured
 import dj_database_url
 from corsheaders.defaults import default_headers
 
@@ -374,7 +376,33 @@ FRONTEND_ORIGINS_DESARROLLO = [
     'http://localhost:3001', 'https://localhost:3001',
     'http://localhost:3002', 'https://localhost:3002',
 ]
-FRONTEND_ORIGINS = FRONTEND_ORIGINS_PRODUCCION + FRONTEND_ORIGINS_DESARROLLO
+# Orígenes adicionales por ambiente (p. ej. el front de DEV en OCI), separados
+# por comas en ``FRONTEND_ORIGINS_EXTRA``. Mismo criterio que arriba: orígenes
+# exactos, solo ``https://`` y sin comodines, ruta ni barra final; un valor que
+# no cumpla detiene el arranque en vez de abrir CORS en silencio.
+_ORIGEN_EXTRA_VALIDO = re.compile(r'^https://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[0-9]{1,5})?$')
+
+
+def _frontend_origins_extra(valor):
+    origenes = []
+    for origen in (o.strip() for o in valor.split(',')):
+        if not origen:
+            continue
+        if not _ORIGEN_EXTRA_VALIDO.fullmatch(origen):
+            raise ImproperlyConfigured(
+                f'FRONTEND_ORIGINS_EXTRA: {origen!r} no es un origen https exacto '
+                '(esperado: https://host[:puerto], sin comodines, ruta ni barra final).'
+            )
+        if origen not in origenes:
+            origenes.append(origen)
+    return origenes
+
+
+FRONTEND_ORIGINS_EXTRA = _frontend_origins_extra(config('FRONTEND_ORIGINS_EXTRA', default=''))
+FRONTEND_ORIGINS = FRONTEND_ORIGINS_PRODUCCION + FRONTEND_ORIGINS_DESARROLLO + [
+    o for o in FRONTEND_ORIGINS_EXTRA
+    if o not in FRONTEND_ORIGINS_PRODUCCION + FRONTEND_ORIGINS_DESARROLLO
+]
 
 CORS_ALLOW_ALL_ORIGINS = False
 CORS_ALLOW_CREDENTIALS = config('CORS_ALLOW_CREDENTIALS', default=True, cast=bool)

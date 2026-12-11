@@ -652,3 +652,127 @@ class GmailErroresDeGoogleTests(TestCase):
                 self.assertNotIn("reconnect_required", resp.json())
                 refrescar.assert_not_called()
                 http_json.assert_not_called()
+
+
+class GoogleReconexionEnStatusTests(TestCase):
+    """#1796: cuando Google rechaza el acceso (``invalid_grant`` al refrescar o 401/403
+    de Calendar o Gmail), ``oauth/status`` lo dice con ``reconnect_required: true`` hasta
+    que el callback de OAuth reconecta. ``connected`` y los demás campos no cambian; un
+    5xx, 429 o sin red no marcan nada."""
+
+    STATUS = "/api/v1/ai/google/oauth/status/"
+    CALENDARIO = "/api/v1/ai/google/calendar/events/"
+    GMAIL = "/api/v1/ai/google/gmail/messages/"
+
+    def setUp(self):
+        from rest_framework.test import APIClient
+
+        from ia.models import CloudIntegration
+        from usuarios.models import Usuario
+
+        self.user = Usuario.objects.create(username="google-1796", email="google-1796@test.local")
+        self.integracion = CloudIntegration.objects.create(
+            user=self.user, provider=CloudIntegration.PROVIDER_GOOGLE_DRIVE, access_token="tok",
+            refresh_token="ref", account_email="yo@x.mx",
+            metadata={"scope": "https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/gmail.modify"},
+        )
+        self.api = APIClient()
+        self.api.force_authenticate(user=self.user)
+
+    @staticmethod
+    def _http_error(codigo):
+        import urllib.error
+
+        return urllib.error.HTTPError("https://www.googleapis.com/", codigo, "error", None, None)
+
+    def _llamar(self, ruta, *, google=None, refresh=None):
+        from unittest.mock import MagicMock
+
+        http_json = MagicMock(side_effect=google, return_value={"items": [], "messages": []})
+        refrescar = MagicMock(side_effect=refresh, return_value="tok")
+        with patch("ia.api.views._http_json", http_json), \
+                patch("ia.api.views._google_drive_refresh_token", refrescar):
+            return self.api.get(ruta)
+
+    def _status(self):
+        resp = self.api.get(self.STATUS)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    def _desmarcar(self):
+        self.integracion.refresh_from_db()
+        self.integracion.metadata.pop("reconnect_required", None)
+        self.integracion.save()
+
+    def test_sin_rechazo_es_false_y_los_demas_campos_no_cambian(self):
+        data = self._status()
+        self.assertIs(data["reconnect_required"], False)
+        self.assertIs(data["connected"], True)
+        self.assertEqual(data["account_email"], "yo@x.mx")
+        self.integracion.delete()
+        self.assertEqual(self._status(), {
+            "ok": True, "connected": False, "provider": "google_drive", "reconnect_required": False,
+        })
+
+    def test_rechazos_de_google_marcan_la_integracion(self):
+        casos = [
+            (self.CALENDARIO, {"refresh": self._http_error(400)}),  # invalid_grant
+            (self.CALENDARIO, {"google": self._http_error(401)}),
+            (self.CALENDARIO, {"google": self._http_error(403)}),
+            (self.GMAIL, {"refresh": self._http_error(400)}),
+            (self.GMAIL, {"google": self._http_error(401)}),
+            (self.GMAIL, {"google": self._http_error(403)}),
+        ]
+        for ruta, error in casos:
+            with self.subTest(ruta=ruta, error=error):
+                self._desmarcar()
+                resp = self._llamar(ruta, **error)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIs(resp.json()["reconnect_required"], True)
+                data = self._status()
+                self.assertIs(data["reconnect_required"], True)
+                self.assertIs(data["connected"], True)  # sin cambio
+                # La marca no borra lo demás de ``metadata``.
+                self.integracion.refresh_from_db()
+                self.assertIn("calendar", self.integracion.metadata["scope"])
+
+    def test_caida_sin_red_o_parametro_invalido_no_marcan(self):
+        import urllib.error
+
+        casos = [
+            {"google": self._http_error(500)}, {"google": self._http_error(429)},
+            {"google": urllib.error.URLError("caído")}, {"google": self._http_error(400)},
+            {"refresh": self._http_error(503)}, {"refresh": urllib.error.URLError("caído")},
+            {"refresh": TimeoutError("lento")},
+        ]
+        for ruta in (self.CALENDARIO, self.GMAIL):
+            for error in casos:
+                with self.subTest(ruta=ruta, error=error):
+                    self._llamar(ruta, **error)
+                    self.assertIs(self._status()["reconnect_required"], False)
+
+    def test_reconectar_con_exito_quita_la_marca(self):
+        from unittest.mock import MagicMock
+
+        from django.core import signing
+
+        from ia.api.views import IA_GOOGLE_OAUTH_STATE_SALT
+
+        self._llamar(self.CALENDARIO, refresh=self._http_error(400))
+        self.assertIs(self._status()["reconnect_required"], True)
+
+        state = signing.dumps({"uid": self.user.pk, "next": ""}, salt=IA_GOOGLE_OAUTH_STATE_SALT)
+        google = MagicMock(side_effect=[
+            {"access_token": "nuevo", "refresh_token": "ref2", "expires_in": 3600,
+             "scope": "https://www.googleapis.com/auth/calendar", "token_type": "Bearer"},
+            {"email": "yo@x.mx"},
+        ])
+        with patch("ia.api.views._http_json", google):
+            resp = self.client.get("/api/v1/ai/google/oauth/callback/", {"code": "abc", "state": state}, secure=True)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json()["ok"], "1")
+        data = self._status()
+        self.assertIs(data["reconnect_required"], False)
+        self.integracion.refresh_from_db()
+        self.assertEqual(self.integracion.access_token, "nuevo")
+        self.assertNotIn("reconnect_required", self.integracion.metadata)

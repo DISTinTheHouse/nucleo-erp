@@ -244,7 +244,9 @@ class ExistenciaPorAlmacenSerializer(serializers.Serializer):
     id = serializers.IntegerField()
     producto_info = serializers.SerializerMethodField()
     ubicacion_info = serializers.SerializerMethodField()
-    stock = serializers.IntegerField()
+    # Hotfix go-live: ``max(int(cantidad), 0)``, no la columna ``stock`` (ver
+    # ``existencias_por_almacen.PIEZAS``).
+    stock = serializers.IntegerField(source="piezas")
     cantidad = serializers.DecimalField(max_digits=18, decimal_places=4)
     fecha_actualizacion = serializers.DateTimeField(allow_null=True)
     estado = serializers.ChoiceField(choices=["full", "ok", "low", "critical"])
