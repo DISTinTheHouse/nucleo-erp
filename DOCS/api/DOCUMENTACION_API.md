@@ -4466,7 +4466,7 @@ No mandes `pago` dentro de `pago_detalles`: mismo caso.
 ### Recomendación de implementación para Next.js
 
 1. **Facturación por piezas (parcial)**: un pedido se factura en parcialidades, por talla.
-   - `GET /facturas/onboarding/?pedido={id}` → piezas por talla para armar el formulario: `tallas[]` con `pedido_detalle_talla`, `producto_nombre`, `talla_nombre`, `precio_unitario` (sin IVA), `cantidad_pedida`, `cantidad_facturada`, `cantidad_pendiente`, más `porcentaje_impuesto` y totales de piezas. Sin `?pedido=` sigue devolviendo el listado de facturas.
+   - `GET /facturas/onboarding/?pedido={id}` → piezas por talla para armar el formulario: `tallas[]` con `pedido_detalle_talla`, `producto_nombre`, `talla_nombre`, `color_nombre` (color del renglón del pedido; `null` sin color, p. ej. muestras, EC-1093), `precio_unitario` (sin IVA), `cantidad_pedida`, `cantidad_facturada`, `cantidad_pendiente`, más `porcentaje_impuesto` y totales de piezas. Sin `?pedido=` sigue devolviendo el listado de facturas.
    - `POST /facturas/onboarding/` con `{"pedido": id, "factura_detalles": [{"pedido_detalle_talla": id, "cantidad": n}]}` → crea la factura (Borrador) con esas piezas. El servidor deriva renglón, producto, precio e IVA (`Pedido.iva`); rechaza con 400 en `factura_detalles` si una cantidad no es entera, viene repetida o excede lo pendiente.
    - `POST /facturas/desde-pedido/` factura **todo lo que quede pendiente** del pedido; 400 en `pedido` si ya no hay piezas pendientes.
    - `pedido`, `serie_folio` y `pedido_detalle_talla` solo aceptan registros de tu empresa: uno de otra empresa responde igual que un id inexistente (`400` por campo). `cantidad` es obligatoria por renglón.
@@ -6510,6 +6510,8 @@ Siempre presente (shape igual cuando no hay pedido seleccionado: zeros en string
 | `total_surtido`        | `str` | `SUM(PickingDetalle.cantidad_surtida)` en pickings activos.                  | Card: "Surtido"             |
 | `pct_asignado_pedido`  | `str` | `100 * total_asignado / total_prendas_pedido` (4 decimales fijos).           | Progress bar: "% Asignado"  |
 | `pct_surtido_pedido`   | `str` | `100 * total_surtido / total_prendas_pedido` (4 decimales fijos).            | Progress bar: "% Surtido"   |
+
+**`picking_detalle[].sku_base` (EC-1093)**: SKU de modelo/color sin talla de la **variante que se surte** en el renglón (`producto_variante`), no del color del renglón del pedido: siempre concuerda con `producto_variante_sku` y `color_nombre` de la misma fila (`catalogo.codigos.sku_base_variante`). Catálogo interno: `codigo` del producto de la variante + `codigo` del color de la variante, sin espacios y en mayúsculas (`6003703`). Catálogo oficial de Proscai (producto sin `codigo`): `cod_proscai` + los 3 caracteres de color del SKU de la propia variante (`B00066ARE2XC` → `B00066ARE`). `null` en muestras, en tallas sin variante, si el producto tiene `codigo` y el color no, o si el SKU oficial no empieza con `cod_proscai` o no trae talla. Sin consultas extra. Difiere a propósito de `sku_base` en `GET /ventas/pedidos/{id}/`, que es por renglón del pedido (su color y los SKU de todas sus tallas).
 
 **Notas sobre existencia y picking parcial**
 

@@ -67,7 +67,8 @@ class FacturaService:
         """
         tallas = list(
             PedidoDetalleTalla.objects.filter(pedido_detalle__pedido=pedido)
-            .select_related('pedido_detalle__producto', 'talla')
+            # ``pedido_detalle__color``: ``color_nombre`` del onboarding de piezas (EC-1093).
+            .select_related('pedido_detalle__producto', 'pedido_detalle__color', 'talla')
             .order_by('pedido_detalle_id', 'id')
         )
 

@@ -8,6 +8,7 @@ from rest_framework.exceptions import ValidationError
 from nucleo.kpis import error_de_parametro
 
 from auditoria.models import AuditoriaEvento
+from catalogo.codigos import sku_base_variante
 from ventas.models import Pedido, PedidoDetalleTalla
 from ventas.services.retencion_service import exigir_no_retenido
 from ventas.services.sku_produccion_service import es_muestra
@@ -308,6 +309,12 @@ class PickingService:
                     "producto_variante_sku": getattr(talla.variante, "sku", None),
                     "producto_codigo": getattr(producto, "codigo", None),
                     "producto_cod_proscai": getattr(producto, "cod_proscai", None),
+                    # SKU de modelo/color sin talla de la variante que se surte (EC-1093):
+                    # mismo color que ``producto_variante_sku`` y ``color_nombre``, aunque
+                    # el renglón del pedido diga otro. ``variante__producto``/``__color``
+                    # ya vienen en el ``select_related``: 0 consultas. ``None`` en muestras,
+                    # sin variante o si no se puede armar.
+                    "sku_base": sku_base_variante(talla.variante),
                     # Muestra: se surte por su SKU de muestra (``null`` si aún no tiene).
                     "es_muestra": es_muestra(talla.pedido_detalle),
                     "variante_produccion": getattr(muestra, "pk", None),

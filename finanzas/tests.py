@@ -17745,3 +17745,51 @@ class HotfixGoLiveFacturasTests(FinanzasBase):
         resp = self._post(3)
         self.assertEqual(resp.status_code, 200, resp.data)
         self.assertEqual(Factura.objects.filter(pedido=self.a["pedido"]).count(), 1)
+
+
+class ColorEnOnboardingPiezasTests(FinanzasBase):
+    """EC-1093: ``GET /facturas/onboarding/?pedido=`` trae ``color_nombre`` por pieza,
+    el color del renglón del pedido; ``None`` sin color (p. ej. una muestra)."""
+
+    def _tallas(self):
+        resp = self._client(self.a["usuario"]).get(ONBOARDING_URL, {"pedido": self.a["pedido"].pk})
+        self.assertEqual(resp.status_code, 200, resp.data)
+        return {t["pedido_detalle_talla"]: t for t in resp.data["tallas"]}
+
+    def _muestra(self, color=None):
+        return PedidoDetalleTalla.objects.create(
+            pedido_detalle=PedidoDetalle.objects.create(
+                pedido=self.a["pedido"], producto_nombre_externo="Muestra bordada",
+                color=color, precio_unitario=Decimal("50.00"),
+            ),
+            talla=self.talla, cantidad=1,
+        )
+
+    def test_color_del_renglon_y_none_sin_color(self):
+        from catalogo.models import Color
+
+        marino = Color.objects.create(nombre="Marino", codigo="703", codigo_hex="#000080")
+        PedidoDetalle.objects.filter(pk=self.a["detalle"].pk).update(color=marino)
+        muestra_sin_color = self._muestra()
+        muestra_con_color = self._muestra(color=marino)
+
+        tallas = self._tallas()
+        self.assertEqual(tallas[self.a["talla_pedido"].pk]["color_nombre"], "Marino")
+        sin_color = tallas[muestra_sin_color.pk]
+        self.assertIsNone(sin_color["color_nombre"])
+        self.assertEqual(sin_color["producto_nombre"], "Muestra bordada")
+        self.assertEqual(tallas[muestra_con_color.pk]["color_nombre"], "Marino")
+
+    def test_color_no_suma_consultas_por_pieza(self):
+        from catalogo.models import Color
+
+        client = self._client(self.a["usuario"])
+        params = {"pedido": self.a["pedido"].pk}
+        with CaptureQueriesContext(connection) as una:
+            self.assertEqual(client.get(ONBOARDING_URL, params).status_code, 200)
+        for i in range(3):
+            self._muestra(color=Color.objects.create(nombre=f"C{i}", codigo=f"C{i}", codigo_hex="#000000"))
+        with CaptureQueriesContext(connection) as cuatro:
+            resp = client.get(ONBOARDING_URL, params)
+        self.assertEqual(len(resp.data["tallas"]), 4)
+        self.assertEqual(len(cuatro.captured_queries), len(una.captured_queries))
