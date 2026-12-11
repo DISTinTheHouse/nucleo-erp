@@ -8657,8 +8657,8 @@ class TopesOnboardingPickingEC987Tests(_OnboardingsEC987Fixture):
         datos = self._onboarding()
         ids = {clave: [a["id"] for a in datos[clave]] for clave in ("almacenes", "almacenes_origen", "almacenes_destino")}
         self.assertEqual((ids["almacenes_origen"], ids["almacenes_destino"]), ([salida.pk], [entrada.pk]))
-        # Los 3 primeros por código y, al final, los dos que no cabían.
-        self.assertEqual(ids["almacenes"], [self.destino.pk, self.otro.pk, self.origen.pk, salida.pk, entrada.pk])
+        # Los 3 primeros por código (BOR, EMB, PT) y, al final, los dos que no cabían.
+        self.assertEqual(ids["almacenes"], [self.otro.pk, self.destino.pk, self.origen.pk, salida.pk, entrada.pk])
         self.assertIs(datos["almacenes_truncado"], True)
         self.assertEqual((datos["almacenes_origen_truncado"], datos["almacenes_destino_truncado"]), (False, False))
         # La misma fila que en ``almacenes``.
@@ -8750,7 +8750,7 @@ class TopesOnboardingPickingEC987Tests(_OnboardingsEC987Fixture):
         self.assertTrue(datos["almacenes_truncado"])
         for clave in ("almacenes", "almacenes_origen", "almacenes_destino"):
             with self.subTest(clave=clave):
-                self.assertEqual([a["codigo"] for a in datos[clave]], ["APA", "BOR"])
+                self.assertEqual([a["codigo"] for a in datos[clave]], ["BOR", "EMB"])
 
     def test_consultas(self):
         """Con todo dentro del tope no hay consultas nuevas; con recorte, dos fijas."""
