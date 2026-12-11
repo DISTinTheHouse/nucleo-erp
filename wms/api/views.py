@@ -31,6 +31,8 @@ from wms.api.serializers import (
     TransferenciaListSerializer,
     TransferenciaRetrieveSerializer,
     TransferenciaSerializer,
+    MotivoCancelacionSerializer,
+    PickingCanceladoSerializer,
     PickingCreateSerializer,
     PickingTrasladoSerializer,
     PickingSerializer,
@@ -533,16 +535,22 @@ class PickingViewSet(
         picking = self.get_queryset().get(pk=picking.pk)
         return Response(PickingSerializer(picking).data)
 
+    @extend_schema(request=MotivoCancelacionSerializer, responses=PickingCanceladoSerializer)
     @action(detail=True, methods=["post"], url_path="cancelar", url_name="cancelar")
     def cancelar(self, request, pk=None):
-        """Cancela un picking sin packing vivo ni órdenes de trabajo vivas; no mueve inventario.
-        Body ``{"motivo": "..."}`` (obligatorio). Admin de empresa, superuser o permiso
-        ``WMS-CANCELAR``. Otra empresa: 404. No borra: el documento queda cancelado con su folio."""
+        """Cancela un picking sin packing vivo ni órdenes de trabajo vivas. Sus prendas
+        regresan al almacén del que salieron (en la práctica ALM-00) con una TR ligada al
+        picking, en la misma transacción; la respuesta la trae en ``transferencia_retorno``
+        (``null`` si no había qué regresar). Body ``{"motivo": "..."}`` (obligatorio). Admin
+        de empresa, superuser o permiso ``WMS-CANCELAR``. Otra empresa: 404. No borra: el
+        documento queda cancelado con su folio."""
         picking = self.get_object()
         cancelacion_service.exigir_permiso(request.user)
         motivo = cancelacion_service.motivo_de(request.data)
-        cancelacion_service.cancelar_picking(picking, request, motivo)
-        return Response(PickingSerializer(self.get_queryset().get(pk=picking.pk)).data)
+        picking, retorno = cancelacion_service.cancelar_picking(picking, request, motivo)
+        picking = self.get_queryset().get(pk=picking.pk)
+        picking.transferencia_retorno = retorno
+        return Response(PickingCanceladoSerializer(picking).data)
 
     def respuesta_repetida(self, instancia):
         # ``ordenes_trabajo_generadas`` siempre es ``[]`` (las OT van por Producción).

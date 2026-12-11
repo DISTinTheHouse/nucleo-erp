@@ -7,7 +7,8 @@ Reglas comunes:
 - Se cancela de atrás hacia adelante: un picking con packing vivo no se cancela,
   un packing con despacho activo tampoco. Así cada paso revierte sólo lo suyo.
 - Lo que tocó el kardex no se edita: se revierte con un movimiento contrario
-  (ENTRADA de reversa del despacho, TR inversa de una transferencia).
+  (ENTRADA de reversa del despacho, TR de retorno del picking, TR inversa de una
+  transferencia).
 - Mismo orden de bloqueo que el alta (EC-574): Pedido -> Picking -> Packing -> Despacho.
 """
 
@@ -107,12 +108,16 @@ def _ordenes_trabajo_vivas(picking):
 
 @transaction.atomic
 def cancelar_picking(picking, request, motivo):
-    """Picking sin packing vivo ni órdenes de trabajo vivas. No mueve inventario (el
-    surtido no lo toca): sus líneas quedan canceladas, el pedido vuelve a tener esas
-    piezas por surtir y se liberan sus reservas activas. Si el picking ya se trasladó
-    con una TR, las prendas se quedan donde están; para regresarlas, revertir la TR."""
+    """Picking sin packing vivo ni órdenes de trabajo vivas. Sus líneas quedan
+    canceladas, el pedido vuelve a tener esas piezas por surtir y se liberan sus
+    reservas activas. Sus prendas regresan, en la misma transacción, al almacén del
+    que salieron (``_retornar_prendas``). Devuelve ``(picking, TR de retorno o None)``."""
     _bloquear_pedido(picking.pedido_id)
-    picking = Picking.objects.select_for_update(of=("self",)).get(pk=picking.pk)
+    picking = (
+        Picking.objects.select_for_update(of=("self",))
+        .select_related("empresa", "sucursal", "almacen", "almacen_destino", "transferencia")
+        .get(pk=picking.pk)
+    )
     if picking.estado == Picking.Estado.CANCELADO:
         raise ValidationError({"picking": "El picking ya está cancelado."})
     packings = list(picking.packings.exclude(estado=Estado.CANCELADO).values_list("folio", flat=True))
@@ -122,7 +127,23 @@ def cancelar_picking(picking, request, motivo):
     if ordenes:
         raise ValidationError({"picking": f"Tiene órdenes de trabajo vivas: {', '.join(ordenes)}. Cancélalas primero."})
 
-    estado_anterior = picking.estado
+    antes = {"folio": picking.folio, "estado": picking.estado}
+    despues = {}
+    ubicacion = {
+        "almacen_id": picking.almacen_id, "almacen_destino_id": picking.almacen_destino_id,
+        "transferencia_id": picking.transferencia_id,
+    }
+    # Antes de cancelar las líneas: el retorno lleva lo asignado de las líneas vivas.
+    retorno = _retornar_prendas(picking, request, motivo)
+    if retorno is not None:
+        antes.update(ubicacion)
+        despues = {
+            "almacen_id": picking.almacen_id, "almacen_destino_id": None, "transferencia_id": retorno.pk,
+            "transferencia_retorno": {
+                "id": retorno.pk, "folio": retorno.folio,
+                "almacen_origen_id": retorno.almacen_origen_id, "almacen_destino_id": retorno.almacen_destino_id,
+            },
+        }
     lineas = picking.picking_detalle.exclude(estado=PickingDetalle.EstadoLinea.CANCELADA).update(
         estado=PickingDetalle.EstadoLinea.CANCELADA
     )
@@ -130,11 +151,94 @@ def cancelar_picking(picking, request, motivo):
         picking=picking, estado=inventario_reservas.Estado.ACTIVA
     ).update(estado=inventario_reservas.Estado.LIBERADA, fecha_devolucion=timezone.now())
     _marcar(picking, "estado", Picking.Estado.CANCELADO, request.user, motivo)
-    _auditar(request, picking.empresa_id, "picking", picking,
-             {"folio": picking.folio, "estado": estado_anterior},
+    _auditar(request, picking.empresa_id, "picking", picking, antes,
              {"folio": picking.folio, "estado": picking.estado, "motivo": motivo,
-              "lineas_canceladas": lineas, "reservas_liberadas": reservas})
-    return picking
+              "lineas_canceladas": lineas, "reservas_liberadas": reservas, **despues})
+    return picking, retorno
+
+
+def _retornar_prendas(picking, request, motivo):
+    """Regresa las prendas del picking al almacén del que salieron (el origen de su
+    primera TR viva; en la práctica ALM-00) con una TR propia, ligada al picking
+    (``Transferencia.picking``), que sale de donde están hoy (``almacen_actual``),
+    también si el picking ya se trasladó. El picking queda en ese almacén, como tras
+    un ``trasladar``. ``None`` si no hay qué regresar: picking sin TR viva (nunca
+    movió prendas) o con las prendas ya en ese almacén.
+
+    Si en ``almacen_actual`` no están completas las piezas del picking, 400 y no se
+    cancela nada: regresar menos dejaría piezas por surtir que nunca volvieron, y
+    tomar las que haya del SKU podría llevarse las de otro picking."""
+    from wms.services.picking_service import PickingService
+    from wms.services.transferencia_service import TransferenciaService
+
+    primera = (
+        Transferencia.objects.filter(Q(picking_id=picking.pk) | Q(pk=picking.transferencia_id))
+        .filter(status=Transferencia.TransferenciaStatus.COMPLETADA, reversa_de__isnull=True)
+        .select_related("almacen_origen").order_by("pk").first()
+    )
+    if primera is None:
+        return None
+    actual, origen = picking.almacen_actual, primera.almacen_origen
+    if actual.pk == origen.pk:
+        return None
+    lineas = PickingService.lineas_de_prendas(picking)
+    if not lineas:
+        return None
+    try:
+        retorno = TransferenciaService.handle_store(
+            {
+                "almacen_origen": actual,
+                "almacen_destino": origen,
+                "observaciones": f"Retorno del picking {picking.folio} por cancelación: {motivo}"[:500],
+                "picking": picking,
+                "transferencia_detalle": lineas,
+            },
+            request.user, request=request, empresa=picking.empresa, sucursal=picking.sucursal,
+        )
+    except ValidationError as exc:
+        raise ValidationError({"picking": _motivo_sin_retorno(actual, origen, lineas, exc)})
+
+    picking.almacen, picking.almacen_destino, picking.transferencia = origen, None, retorno
+    nota = f"Cancelado: regresó de {actual.nombre} a {origen.nombre}. Transferencia {retorno.folio}."
+    picking.observaciones = f"{picking.observaciones}\n{nota}" if picking.observaciones else nota
+    picking.save(update_fields=["almacen", "almacen_destino", "transferencia", "observaciones", "updated_at"])
+    return retorno
+
+
+def _motivo_sin_retorno(actual, origen, lineas, exc):
+    """Texto del 400 cuando la TR de retorno no procede: qué SKU no están completos en
+    ``actual`` (una consulta) o, si es otra causa, el texto de la TR."""
+    pide, etiquetas = {}, {}
+    for r in lineas:
+        producto, variante, muestra = r["producto"], r["producto_variante"], r["variante_produccion"]
+        clave = (getattr(producto, "pk", None), getattr(variante, "pk", None), getattr(muestra, "pk", None))
+        pide[clave] = pide.get(clave, Decimal("0")) + r["cantidad"]
+        etiquetas[clave] = (
+            (muestra.sku or f"muestra {muestra.pk}") if muestra
+            else variante.sku if variante
+            else (producto.cod_proscai or producto.nombre)
+        )
+    filas = ExistenciaService.get_existencia_rows_por_clave(actual, list(pide))
+    faltan = []
+    for clave, cantidad in pide.items():
+        hay = sum((f.cantidad for f in filas.get(clave, [])), Decimal("0"))
+        if hay < cantidad:
+            faltan.append(f"{etiquetas[clave]}: hay {_piezas(hay)} de {_piezas(cantidad)}")
+    if faltan:
+        return (
+            f"No se puede cancelar: en {actual.nombre} no están completas las prendas del picking para "
+            f"regresarlas a {origen.nombre} ({'; '.join(faltan)}). Cuadra la existencia de "
+            f"{actual.nombre} y vuelve a cancelar."
+        )
+    detalle = exc.detail
+    textos = detalle.values() if isinstance(detalle, dict) else detalle if isinstance(detalle, list) else [detalle]
+    return f"No se puede cancelar: no se pudieron regresar las prendas a {origen.nombre}. " + " ".join(
+        str(t[0] if isinstance(t, list) else t) for t in textos
+    )
+
+
+def _piezas(cantidad):
+    return format(Decimal(cantidad).normalize(), "f")
 
 
 @transaction.atomic
