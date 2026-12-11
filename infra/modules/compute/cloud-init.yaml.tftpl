@@ -1,0 +1,190 @@
+#cloud-config
+# Bootstrap de la VM del ERP (Ubuntu 24.04 aarch64), igual a lo que quedó
+# funcionando en DEV el 2026-12-09. Deja el sistema listo; lo que lleva
+# secretos (deploy keys, .env) y el código se ponen después: ver
+# infra/docs/desplegar-app.md.
+package_update: true
+packages:
+  - nginx
+  - git
+  - curl
+  - ca-certificates
+  - python3.12-venv
+  - python3.12-dev
+  - build-essential
+  - libpq-dev
+  - postgresql-client-common
+
+write_files:
+  # ---------- Nginx: un server por host ----------
+  - path: /etc/nginx/sites-available/erp
+    content: |
+      # El LB termina TLS y siempre manda X-Forwarded-Proto; si no viene
+      # (curl directo a la VM), se usa el esquema de esta conexión.
+      map $http_x_forwarded_proto $erp_proto {
+          default $http_x_forwarded_proto;
+          ""      $scheme;
+      }
+
+      upstream erp_api { server 127.0.0.1:8000; keepalive 16; }
+      upstream erp_web { server 127.0.0.1:3000; keepalive 16; }
+
+      # Health check del LB (Host = IP) y hosts desconocidos.
+      server {
+          listen ${app_port} default_server;
+          server_name _;
+          location = /healthz/ {
+              proxy_pass http://erp_api;
+              proxy_set_header Host localhost;
+              # Con ENVIRONMENT=production Django redirige HTTP a HTTPS; el
+              # health check llega por HTTP y espera 200, no 301.
+              proxy_set_header X-Forwarded-Proto https;
+          }
+          location / { return 444; }
+      }
+
+      # API (Django)
+      server {
+          listen ${app_port};
+          server_name ${api_hostname};
+          client_max_body_size 25m;
+
+          location /static/ {
+              alias /srv/erp/nucleo-erp/staticfiles/;
+              expires 30d;
+              access_log off;
+          }
+          location / {
+              proxy_pass http://erp_api;
+              proxy_http_version 1.1;
+              proxy_set_header Connection "";
+              proxy_set_header Host $host;
+              proxy_set_header X-Forwarded-Host $host;
+              proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+              proxy_set_header X-Forwarded-Proto $erp_proto;
+              proxy_read_timeout 120s;
+          }
+      }
+
+      # Web (Next.js)
+      server {
+          listen ${app_port};
+          server_name ${web_hostname};
+          client_max_body_size 25m;
+
+          location /_next/static/ {
+              proxy_pass http://erp_web;
+              expires 365d;
+              access_log off;
+          }
+          location / {
+              proxy_pass http://erp_web;
+              proxy_http_version 1.1;
+              proxy_set_header Upgrade $http_upgrade;
+              proxy_set_header Connection $http_connection;
+              proxy_set_header Host $host;
+              proxy_set_header X-Forwarded-Host $host;
+              proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+              proxy_set_header X-Forwarded-Proto $erp_proto;
+              proxy_read_timeout 120s;
+          }
+      }
+
+  # ---------- systemd ----------
+  # ConditionPathExists: los servicios quedan habilitados pero no arrancan
+  # (ni reintentan) hasta que el código esté desplegado.
+  - path: /etc/systemd/system/erp-api.service
+    content: |
+      [Unit]
+      Description=ERP Lazzar API (gunicorn)
+      After=network-online.target postgresql.service
+      Wants=network-online.target
+      ConditionPathExists=/srv/erp/nucleo-erp/.venv/bin/gunicorn
+      ConditionPathExists=/srv/erp/nucleo-erp/.env
+
+      [Service]
+      Type=simple
+      User=ubuntu
+      Group=ubuntu
+      WorkingDirectory=/srv/erp/nucleo-erp
+      ExecStart=/srv/erp/nucleo-erp/.venv/bin/gunicorn ERP.wsgi:application --bind 127.0.0.1:8000 --workers ${gunicorn_workers} --timeout 120 --access-logfile - --error-logfile -
+      ExecReload=/bin/kill -s HUP $MAINPID
+      Restart=on-failure
+      RestartSec=5
+      KillMode=mixed
+      TimeoutStopSec=30
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/systemd/system/erp-web.service
+    content: |
+      [Unit]
+      Description=ERP Lazzar Web (Next.js)
+      After=network-online.target
+      Wants=network-online.target
+      ConditionPathExists=/srv/erp/lazzar-erp/.next/BUILD_ID
+
+      [Service]
+      Type=simple
+      User=ubuntu
+      Group=ubuntu
+      WorkingDirectory=/srv/erp/lazzar-erp
+      Environment=NODE_ENV=production
+      ExecStart=/srv/erp/lazzar-erp/node_modules/.bin/next start -p 3000 -H 127.0.0.1
+      Restart=on-failure
+      RestartSec=5
+      TimeoutStopSec=30
+
+      [Install]
+      WantedBy=multi-user.target
+
+  # ---------- SSH a GitHub con deploy keys (las llaves se copian a mano) ----------
+  - path: /home/ubuntu/.ssh/config
+    owner: ubuntu:ubuntu
+    permissions: '0600'
+    defer: true
+    content: |
+      Host github-nucleo
+        HostName github.com
+        User git
+        IdentityFile ~/.ssh/github_nucleo
+        IdentitiesOnly yes
+
+      Host github-lazzar
+        HostName github.com
+        User git
+        IdentityFile ~/.ssh/github_lazzar
+        IdentitiesOnly yes
+
+runcmd:
+  - mkdir -p /srv/erp
+  - chown ubuntu:ubuntu /srv/erp
+  # Fija la llave de GitHub para que el primer clone no pregunte.
+  - sudo -u ubuntu sh -c 'ssh-keyscan -t ed25519 github.com >> /home/ubuntu/.ssh/known_hosts'
+  # Las imágenes de Ubuntu de OCI rechazan por iptables todo menos SSH,
+  # aunque la NSG lo permita: se abre el puerto de Nginx antes del REJECT.
+  - iptables -I INPUT 6 -m state --state NEW -p tcp --dport ${app_port} -j ACCEPT
+  - netfilter-persistent save
+  # lazzar-erp exige Node 24.x (engines + engine-strict en .npmrc).
+  - curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
+  - apt-get install -y nodejs
+%{ if install_local_postgres ~}
+  # PostgreSQL 17 local (solo DEV). Las extensiones van en template1 para que
+  # toda base nueva las tenga; pg_trgm no la crea ninguna migración.
+  - apt-get install -y postgresql-common
+  - /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+  - apt-get install -y postgresql-17
+  - sudo -u postgres psql -d template1 -c "CREATE EXTENSION IF NOT EXISTS pg_trgm; CREATE EXTENSION IF NOT EXISTS pgcrypto; CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\";"
+%{ else ~}
+  # Cliente 17 para pg_dump/psql contra la base gestionada.
+  - apt-get install -y postgresql-common
+  - /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+  - apt-get install -y postgresql-client-17
+%{ endif ~}
+  - rm -f /etc/nginx/sites-enabled/default
+  - ln -sf /etc/nginx/sites-available/erp /etc/nginx/sites-enabled/erp
+  - systemctl daemon-reload
+  - systemctl enable erp-api erp-web
+  - systemctl enable --now nginx
+  - systemctl reload nginx

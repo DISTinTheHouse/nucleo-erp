@@ -1,0 +1,4 @@
+tenancy_ocid            = "ocid1.tenancy.oc1..xxxxx"
+home_region             = "mx-monterrey-1"
+budget_amount           = 1600
+budget_alert_recipients = "<correos separados por coma>"
