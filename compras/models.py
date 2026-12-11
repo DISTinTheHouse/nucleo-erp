@@ -134,7 +134,7 @@ class OrdenCompra(StatusLifecycleModel):
     # Pesos por unidad de ``moneda``; obligatorio si no es MXN. Convierte el
     # precio de la OC al costo en pesos del inventario que se recibe (#809).
     tipo_cambio = models.DecimalField(max_digits=12, decimal_places=6, null=True, blank=True)
-    usuario = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    usuario = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
     pedido = models.ForeignKey(Pedido, on_delete=models.SET_NULL, related_name='ordenes_compra', null=True, blank=True)
     # Una OC puede surtir varios pedidos. ``pedido`` (FK) se conserva por
     # compatibilidad y siempre refleja el primero de ``pedidos``.
@@ -324,7 +324,7 @@ class Recepcion(models.Model):
     proveedor = models.ForeignKey(Proveedor, on_delete=models.CASCADE, related_name='recepciones', null=True, blank=True)
     almacen = models.ForeignKey(Almacen, on_delete=models.CASCADE)
     transportista = models.ForeignKey(Transportista, on_delete=models.CASCADE, related_name='recepciones', null=True)
-    usuario = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='recepciones')
+    usuario = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='recepciones')
 
     folio = models.CharField(max_length=30, unique=True)
     remision = models.CharField(max_length=50, null=True)
@@ -537,7 +537,7 @@ class RecepcionRFIDEncuadre(models.Model):
     )
     usuario = models.ForeignKey(
         settings.AUTH_USER_MODEL,
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
         related_name="rfid_encuadres_recepcion",
     )
     serie_codigo = models.CharField(max_length=2, default="RC")

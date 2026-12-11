@@ -138,7 +138,7 @@ class AjusteInventario(StatusLifecycleModel):
     almacen = models.ForeignKey(Almacen, on_delete=models.PROTECT, related_name="ajustes_inventario")
 
     fecha_ajuste = models.DateTimeField(auto_now_add=True, null=True, blank=True)
-    usuario = models.ForeignKey('usuarios.Usuario', on_delete=models.CASCADE)
+    usuario = models.ForeignKey('usuarios.Usuario', on_delete=models.PROTECT)
     motivo = models.CharField(max_length=100)
     # Clave del catálogo (``MotivoAjuste``); ``motivo`` queda como texto libre.
     motivo_clave = models.CharField(max_length=20, choices=MotivoAjuste.choices, default=MotivoAjuste.OTRO)
@@ -206,7 +206,7 @@ class MovimientoInventario(StatusLifecycleModel):
     
     tipo_movimiento = models.CharField(max_length=50, choices=TipoMovimiento.choices, default=TipoMovimiento.ENTRADA)
     fecha_movimiento = models.DateTimeField(auto_now_add=True, null=True, blank=True)
-    usuario = models.ForeignKey('usuarios.Usuario', on_delete=models.CASCADE)
+    usuario = models.ForeignKey('usuarios.Usuario', on_delete=models.PROTECT)
     observaciones = models.TextField(max_length=150, null=True, blank=True)
 
     recepcion = models.ForeignKey('compras.Recepcion', on_delete=models.CASCADE, null=True, blank=True)
@@ -290,7 +290,7 @@ class inventario_reservas(models.Model):
     fecha_reserva = models.DateTimeField(auto_now_add=True, null=True, blank=True)
     fecha_aplicacion = models.DateTimeField(null=True, blank=True)
     fecha_devolucion = models.DateTimeField(null=True, blank=True)
-    usuario = models.ForeignKey('usuarios.Usuario', on_delete=models.CASCADE)
+    usuario = models.ForeignKey('usuarios.Usuario', on_delete=models.PROTECT)
     class Meta:
         db_table = "inventario_reservas"
         verbose_name = "Inventario Reserva"

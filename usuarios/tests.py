@@ -6,7 +6,7 @@ from auth_kit.mfa.models import MFAMethod
 from django.conf import settings
 from django.contrib.admin.sites import site
 from django.db import connection, transaction
-from django.test import RequestFactory, TestCase
+from django.test import RequestFactory, SimpleTestCase, TestCase
 from django.test.utils import CaptureQueriesContext
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.test import APIClient
@@ -1027,11 +1027,11 @@ class EsMesaControlTests(_DosEmpresasMixin, TestCase):
 
 
 class BorrarUsuarioConHistorialTests(_DosEmpresasMixin, TestCase):
-    """EC-1040: las FK ``usuario`` en CASCADE de ``Recepcion`` y ``MovimientoInventario``
-    alcanzan la ENTRADA de una inspección de calidad, protegida por
-    ``CalidadInspeccion.movimiento_inventario``. Borrar al usuario que registró una
-    recepción inspeccionada se rechaza (400 en la API, aviso en el Web Core) sin
-    tocar nada; un usuario sin ese historial se borra como antes."""
+    """#1711: las FK ``usuario`` de los documentos operativos (``Recepcion``,
+    ``MovimientoInventario``, OC, OP, WMS…) son ``PROTECT``. Borrar al usuario que los
+    registró se rechaza (409 en la API, aviso en el Web Core) sin tocar nada, haya o no
+    inspección de calidad de por medio (antes solo esa la frenaba, EC-1040); un usuario
+    sin historial se borra como antes."""
 
     URL = "/api/v1/usuarios/"
 
@@ -1091,7 +1091,8 @@ class BorrarUsuarioConHistorialTests(_DosEmpresasMixin, TestCase):
         self.assertTrue(CalidadInspeccion.objects.filter(
             pk=self.inspeccion.pk, movimiento_inventario=self.movimiento).exists())
 
-    MENSAJE_INSPECCION = "No se puede eliminar porque tiene registros ligados: inspecciones de calidad."
+    # Lo bloquean sus propios documentos (#1711), ya no la inspección que el CASCADE alcanzaba.
+    MENSAJE_HISTORIAL = "No se puede eliminar porque tiene registros ligados: movimientos inventario, recepciones."
 
     def test_api_rechaza_con_409_y_no_borra_nada(self):
         """Mismo 409 ``{"detail": ...}`` que finanzas (``nucleo.borrado``, #1714)."""
@@ -1101,8 +1102,24 @@ class BorrarUsuarioConHistorialTests(_DosEmpresasMixin, TestCase):
                 client.force_authenticate(user=quien)
                 resp = client.delete(f"{self.URL}{self.con_historial.pk}/")
                 self.assertEqual(resp.status_code, 409, resp.content[:300])
-                self.assertEqual(resp.json(), {"detail": self.MENSAJE_INSPECCION})
+                self.assertEqual(resp.json(), {"detail": self.MENSAJE_HISTORIAL})
                 self._intacto()
+
+    def test_sin_inspeccion_tampoco_borra_su_recepcion_ni_su_movimiento(self):
+        """#1711: sin inspección de por medio, el CASCADE se llevaba la recepción y su
+        movimiento (kardex descuadrado) y el usuario se borraba con 204."""
+        from compras.models import Recepcion
+        from inventarios.models import MovimientoInventario
+
+        self.inspeccion.delete()
+        client = APIClient()
+        client.force_authenticate(user=self.admin)
+        resp = client.delete(f"{self.URL}{self.con_historial.pk}/")
+        self.assertEqual(resp.status_code, 409, resp.content[:300])
+        self.assertEqual(resp.json(), {"detail": self.MENSAJE_HISTORIAL})
+        self.assertTrue(Usuario.objects.filter(pk=self.con_historial.pk).exists())
+        self.assertTrue(Recepcion.objects.filter(pk=self.recepcion.pk, usuario=self.con_historial).exists())
+        self.assertTrue(MovimientoInventario.objects.filter(pk=self.movimiento.pk, usuario=self.con_historial).exists())
 
     def test_el_mensaje_dice_lo_que_bloquea(self):
         """Bloqueado por otra FK ``PROTECT`` (póliza que creó), no por inventario."""
@@ -1143,7 +1160,7 @@ class BorrarUsuarioConHistorialTests(_DosEmpresasMixin, TestCase):
         web.force_login(self.root)
         resp = web.post(reverse("usuarios:usuario_delete", kwargs={"pk": self.con_historial.pk}))
         self.assertRedirects(resp, reverse("usuarios:usuario_list"), fetch_redirect_response=False)
-        self.assertEqual([str(m) for m in get_messages(resp.wsgi_request)], [self.MENSAJE_INSPECCION])
+        self.assertEqual([str(m) for m in get_messages(resp.wsgi_request)], [self.MENSAJE_HISTORIAL])
         self._intacto()
         self.assertFalse(AuditoriaEvento.objects.filter(accion="DELETE", tabla="usuarios").exists())
 
@@ -1168,6 +1185,32 @@ class BorrarUsuarioConHistorialTests(_DosEmpresasMixin, TestCase):
             (evento.id_registro, evento.empresa_id, evento.usuario_id, evento.modulo),
             (str(pk), self.empresa.pk, self.root.pk, "usuarios"),
         )
+
+
+class FkUsuarioSinCascadaTests(SimpleTestCase):
+    """#1711: borrar un usuario solo arrastra sus datos personales y de sesión. Una FK
+    nueva al usuario en CASCADE (p. ej. el autor de un documento) tiene que decidirse:
+    ``PROTECT`` para conservar el historial operativo, o agregarse aquí si es personal."""
+
+    PERSONALES = {
+        ("account", "EmailAddress"), ("admin", "LogEntry"), ("authtoken", "Token"),
+        ("authtoken", "TokenProxy"), ("finanzas", "ClaveIdempotencia"), ("ia", "CloudIntegration"),
+        ("mfa", "MFAMethod"), ("notificaciones", "Notificacion"), ("seguridad", "UsuarioPermiso"),
+        ("seguridad", "UsuarioRol"),
+    }
+
+    def test_solo_datos_personales_se_borran_en_cascada(self):
+        from django.apps import apps
+        from django.db import models
+
+        en_cascada = {
+            (m._meta.app_label, m.__name__, f.name)
+            for m in apps.get_models()
+            for f in m._meta.get_fields()
+            if isinstance(f, models.ForeignKey) and f.remote_field.model is Usuario
+            and f.remote_field.on_delete is models.CASCADE
+        }
+        self.assertEqual({(app, modelo) for app, modelo, _ in en_cascada} - self.PERSONALES, set(), en_cascada)
 
 
 class CatalogoYLecturaUsuariosTests(_DosEmpresasMixin, TestCase):

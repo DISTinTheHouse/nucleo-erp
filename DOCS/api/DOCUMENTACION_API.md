@@ -391,7 +391,7 @@ API completa para gestionar el personal de la empresa (cajeros, vendedores, gere
 - **Crear**: `POST /api/v1/usuarios/`
 - **Detalle**: `GET /api/v1/usuarios/{id}/`
 - **Editar**: `PATCH /api/v1/usuarios/{id}/`
-- **Eliminar**: `DELETE /api/v1/usuarios/{id}/`
+- **Eliminar**: `DELETE /api/v1/usuarios/{id}/`. Si el usuario registró documentos operativos (OC, recepciones, movimientos, ajustes o reservas de inventario, OP y órdenes de bordado, reflejante o corte de manga con sus avances, picking, packing, transferencias, etiquetas RFID, pólizas, despachos…) → `409 {"detail": "No se puede eliminar porque tiene registros ligados: …"}` y no se borra nada (#1711; antes el borrado se llevaba esos documentos en cascada). Para darlo de baja, bloquéalo (`PATCH {"estatus": "bloqueado"}`, que apaga `is_active`). Sin historial se borra con `204`.
 
 ### Ejemplo: Crear Usuario (Cajero)
 
