@@ -66,3 +66,26 @@ def sku_base_proscai(cod_proscai, skus):
         return None
     prefijos = {s[:largo] for s in skus}
     return prefijos.pop() if len(prefijos) == 1 else None
+
+
+def sku_base_renglon(producto, color, skus):
+    """SKU de modelo/color (sin talla) de un renglón de pedido: la regla de
+    ``sku_base`` en ``GET /pedidos/{id}/``, compartida con el onboarding de surtido.
+
+    - Catálogo interno: ``producto.codigo`` + ``color.codigo`` sin espacios y en
+      mayúsculas (``6003703``).
+    - Catálogo oficial de Proscai (producto sin ``codigo``): ``sku_base_proscai``
+      sobre los SKU de las variantes del renglón (``B00066ARE``).
+    - ``None`` sin producto (muestra), sin color, con un solo código interno o si
+      los SKU oficiales no dan un prefijo único.
+
+    ``skus``: SKU de las variantes de las tallas del renglón; solo se recorre en
+    el caso Proscai, así que puede ser un generador que consulte bajo demanda.
+    """
+    codigo_producto = (getattr(producto, "codigo", None) or "").strip()
+    codigo_color = (getattr(color, "codigo", None) or "").strip()
+    if codigo_producto and codigo_color:
+        return f"{codigo_producto}{codigo_color}".replace(" ", "").upper()
+    if codigo_producto or color is None or producto is None:
+        return None
+    return sku_base_proscai(getattr(producto, "cod_proscai", None), list(skus))

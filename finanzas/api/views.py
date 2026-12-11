@@ -1383,6 +1383,8 @@ class FacturaViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, FinanzasBaseVi
                 'producto_nombre': producto.nombre if producto else detalle.producto_nombre_externo,
                 'talla': talla.talla_id,
                 'talla_nombre': talla.talla.nombre,
+                # Color del renglón del pedido; ``None`` sin color (p. ej. muestras).
+                'color_nombre': detalle.color.nombre if detalle.color_id else None,
                 'precio_unitario': str(pieza['precio_unitario']),
                 'cantidad_pedida': int(pieza['cantidad_pedida']),
                 'cantidad_facturada': int(pieza['cantidad_facturada']),

@@ -69,8 +69,10 @@ def _referencia(n):
 
 
 def _ultimas_compras(empresa_id, productos):
-    """``{producto_id: (proveedor_id, proveedor_nombre, precio, fecha_oc)}`` del
-    último renglón comprado (OC autorizada o recibida). 1 consulta (DISTINCT ON)."""
+    """``{producto_id: (proveedor_id, proveedor_nombre, precio, fecha_oc, moneda)}``
+    del último renglón comprado (OC autorizada o recibida). ``precio`` va en la
+    moneda de esa OC, sin convertir; ``moneda`` es su ``codigo_iso``. 1 consulta
+    (DISTINCT ON)."""
     if not productos:
         return {}
     E = OrdenCompra.EstatusOrdenCompra
@@ -80,7 +82,8 @@ def _ultimas_compras(empresa_id, productos):
             orden_compra__estatus__in=[E.AUTORIZADA, E.PARCIALMENTE_RECIBIDA, E.RECIBIDA],
         )
         .order_by("producto_id", "-orden_compra__fecha_oc", "-id").distinct("producto_id")
-        .values_list("producto_id", "orden_compra__proveedor_id", "orden_compra__proveedor__nombre", "precio", "orden_compra__fecha_oc")
+        .values_list("producto_id", "orden_compra__proveedor_id", "orden_compra__proveedor__nombre", "precio", "orden_compra__fecha_oc",
+                     "orden_compra__moneda__codigo_iso")
     )
     return {f[0]: f[1:] for f in filas}
 
@@ -152,6 +155,8 @@ class NecesidadCompraViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, G
                 "en_transito": _f(tr[suc].get(prod, CERO)),
                 "proveedor_habitual": {"id": u[0], "nombre": u[1]} if u and u[0] else None,
                 "ultimo_costo": _f(u[2]) if u else None,
+                # Moneda de la OC de ese costo (EC-1093): el costo no se convierte.
+                "ultimo_costo_moneda": u[4] if u else None,
                 "necesidades": [
                     {"id": n.pk, "cantidad": _f(n.cantidad), "pre_orden": n.pre_orden_id, "pedido": n.pedido_id,
                      "pedido_folio": n.pedido.folio if n.pedido_id else None, "origen": n.pre_orden.origen,

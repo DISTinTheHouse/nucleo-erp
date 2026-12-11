@@ -8,6 +8,7 @@ from rest_framework.exceptions import ValidationError
 from nucleo.kpis import error_de_parametro
 
 from auditoria.models import AuditoriaEvento
+from catalogo.codigos import sku_base_renglon
 from ventas.models import Pedido, PedidoDetalleTalla
 from ventas.services.retencion_service import exigir_no_retenido
 from ventas.services.sku_produccion_service import es_muestra
@@ -262,6 +263,8 @@ class PickingService:
             .select_related(
                 "talla",
                 "pedido_detalle__producto",
+                # ``sku_base`` (EC-1093) sale de producto + color del renglón.
+                "pedido_detalle__color",
                 "variante",
                 "variante__talla",
                 "variante__color",
@@ -283,6 +286,23 @@ class PickingService:
             picking_maps=picking_maps,
         )
 
+        # ``sku_base`` del catálogo oficial de Proscai sale de los SKU de TODAS las
+        # tallas del renglón (misma regla que ``GET /pedidos/{id}/``), no solo de las
+        # que deja ``programacion_destino``. Una consulta por petición y solo si algún
+        # renglón la necesita; el catálogo interno no consulta nada.
+        skus_por_detalle = None
+
+        def skus_del_renglon(detalle_id):
+            nonlocal skus_por_detalle
+            if skus_por_detalle is None:
+                skus_por_detalle = defaultdict(list)
+                for det_id, sku in PedidoDetalleTalla.objects.filter(
+                    pedido_detalle__pedido=pedido, variante__isnull=False
+                ).values_list("pedido_detalle_id", "variante__sku"):
+                    skus_por_detalle[det_id].append(sku)
+            yield from skus_por_detalle.get(detalle_id, ())
+
+        sku_base_por_detalle = {}
         detalle_payload = []
         for snap in snapshots:
             talla = snap.talla
@@ -291,6 +311,10 @@ class PickingService:
             requiere_corte_manga = bool(getattr(talla, "lleva_corte_manga", False))
             muestra = talla.sku_muestra_obj
             producto = talla.pedido_detalle.producto
+            if talla.pedido_detalle_id not in sku_base_por_detalle:
+                sku_base_por_detalle[talla.pedido_detalle_id] = sku_base_renglon(
+                    producto, talla.pedido_detalle.color, skus_del_renglon(talla.pedido_detalle_id)
+                )
 
             detalle_payload.append(
                 {
@@ -308,6 +332,9 @@ class PickingService:
                     "producto_variante_sku": getattr(talla.variante, "sku", None),
                     "producto_codigo": getattr(producto, "codigo", None),
                     "producto_cod_proscai": getattr(producto, "cod_proscai", None),
+                    # SKU de modelo/color sin talla (``6003703``, ``B00066ARE``); ``None``
+                    # en muestras, sin color o si no se puede armar (EC-1093).
+                    "sku_base": sku_base_por_detalle[talla.pedido_detalle_id],
                     # Muestra: se surte por su SKU de muestra (``null`` si aún no tiene).
                     "es_muestra": es_muestra(talla.pedido_detalle),
                     "variante_produccion": getattr(muestra, "pk", None),

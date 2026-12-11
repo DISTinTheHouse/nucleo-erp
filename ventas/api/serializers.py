@@ -21,7 +21,7 @@ from ventas.services.sku_produccion_service import (
     cargar_variantes_produccion,
     skus_produccion_por_talla,
 )
-from catalogo.codigos import sku_base_proscai
+from catalogo.codigos import sku_base_renglon
 from catalogo.tallas import ListaEnOrdenDeTalla, ordenar_tallas
 from catalogo.compatibilidad import exigir_compatibilidad
 from nucleo.models import SatClaveProdServ, SatClaveUnidad
@@ -695,30 +695,17 @@ class PedidoDetalleReadSerializer(serializers.ModelSerializer):
         fields = "__all__"
 
     def get_sku_base(self, obj):
-        # SKU del renglón (producto + color) sin la talla. Concatena y normaliza
-        # (sin espacios, mayúsculas) igual que el snapshot ``sku`` de
-        # ``_save_cotizacion_detalle`` (``ventas/utils/helpers.py``), pero NO
-        # con su regla para códigos faltantes: aquel conserva las partes que
-        # haya (``703M`` sin producto), aquí falta uno -> ``None``. Sin
-        # producto (muestra), sin color o sin alguno de los dos códigos ->
-        # ``None``. Sale de las FK del renglón, que
-        # ``_pedido_detalles_prefetch()`` ya trae con ``select_related`` — no
-        # de los SKU de las variantes.
-        producto, color = obj.producto, obj.color
-        codigo_producto = (getattr(producto, "codigo", None) or "").strip()
-        codigo_color = (getattr(color, "codigo", None) or "").strip()
-        if codigo_producto and codigo_color:
-            return f"{codigo_producto}{codigo_color}".replace(" ", "").upper()
-        if codigo_producto or color is None:
-            return None
-        # Catálogo oficial de Proscai: el producto no tiene ``codigo`` y el color del
-        # SKU no es ``color.codigo``, así que sale de los SKU de sus tallas
-        # (``cod_proscai`` + color). Las variantes ya vienen en el prefetch de las
-        # tallas (``select_related("variante")``): 0 consultas.
-        return sku_base_proscai(
-            getattr(producto, "cod_proscai", None),
-            [t.variante.sku for t in obj.tallas.all() if t.variante_id],
-        )
+        # Regla compartida con el onboarding de surtido (``sku_base_renglon``).
+        # Sale de las FK del renglón, que ``_pedido_detalles_prefetch()`` ya trae
+        # con ``select_related``; en el catálogo oficial de Proscai, de los SKU
+        # de sus tallas, que ya vienen en el prefetch (``select_related("variante")``):
+        # 0 consultas.
+        # Función generadora y no ``(... for t in obj.tallas.all())``: esa evalúa
+        # ``obj.tallas.all()`` al crearse, aunque el catálogo interno no la use.
+        def skus():
+            yield from (t.variante.sku for t in obj.tallas.all() if t.variante_id)
+
+        return sku_base_renglon(obj.producto, obj.color, skus())
 
     def get_tallas(self, obj):
         # Reusamos la clase PedidoDetalleTallaReadSerializer pero le inyectamos

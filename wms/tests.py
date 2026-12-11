@@ -10589,3 +10589,122 @@ class ProgramarSinExistenciaTests(_OnboardingsEC987Fixture):
         self.assertEqual(resp.status_code, 400, resp.content)
         self.assertIn("excede la existencia disponible en el almacén origen", str(resp.json()))
         self.assertEqual(self._huella(), antes)
+
+
+class OnboardingPickingSkuBaseTests(TestCase):
+    """EC-1093: ``picking_detalle[].sku_base`` del onboarding es el SKU de modelo/color
+    del renglón del pedido, con la regla de ``sku_base`` de ``GET /pedidos/{id}/``:
+    ``producto.codigo + color.codigo`` en el catálogo interno, ``cod_proscai`` + color
+    de los SKU de sus tallas en el oficial de Proscai, ``None`` si no se puede armar."""
+
+    URL = "/api/v1/wms/pickings/onboarding/"
+
+    @classmethod
+    def setUpTestData(cls):
+        from catalogo.models import Color
+
+        PickingGeneraTransferenciaTests.setUpTestData.__func__(cls)
+        # El renglón base (``PL01`` sin color) es el caso que no se puede armar.
+        cls.sin_color = cls.talla_row
+        cls.marino = Color.objects.create(nombre="Marino", codigo="703", codigo_hex="#000080")
+        cls.interno = cls._renglon(cls.producto, cls.marino, ["M"])
+
+    @classmethod
+    def _renglon(cls, producto, color, tallas, skus=None, **extra):
+        """Renglón del pedido con una talla por nombre; con ``skus``, cada talla con su variante."""
+        from catalogo.models import ProductoVariante, Talla
+        from ventas.models import PedidoDetalle, PedidoDetalleTalla
+
+        detalle = PedidoDetalle.objects.create(pedido=cls.pedido, producto=producto, color=color, **extra)
+        filas = []
+        for i, nombre in enumerate(tallas):
+            talla = Talla.objects.create(nombre=nombre)
+            variante = None
+            if skus:
+                variante = ProductoVariante.objects.create(
+                    producto=producto, empresa=cls.empresa, color=color, talla=talla, sku=skus[i], precio_base=1,
+                )
+            filas.append(PedidoDetalleTalla.objects.create(
+                pedido_detalle=detalle, talla=talla, cantidad=1, variante=variante, lleva_bordado=(i == 0),
+            ))
+        return filas[0]
+
+    def _oficial(self, cod_proscai, skus):
+        from catalogo.models import Color
+
+        producto = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=self.empresa, nombre=f"Camisola {cod_proscai}", cod_proscai=cod_proscai,
+        )
+        # El color conserva su código propio, que no es el del SKU (``204`` vs ``ARE``).
+        color = Color.objects.create(nombre=f"Color {cod_proscai}", codigo="204", codigo_hex="#000000")
+        return self._renglon(producto, color, [f"T{cod_proscai}{i}" for i in range(len(skus))], skus=skus)
+
+    def setUp(self):
+        self.api = APIClient()
+        self.api.force_authenticate(self.usuario)
+
+    def _get(self, destino=None):
+        url = f"{self.URL}?pedido={self.pedido.pk}&almacen_origen={self.origen.pk}&vista=detalle"
+        if destino:
+            url += f"&programacion_destino={destino}"
+        resp = self.api.get(url)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp
+
+    def _sku_base(self, destino=None):
+        filas = self._get(destino).json()["picking_detalle"]
+        for fila in filas:
+            self.assertIn("sku_base", fila)
+        return {f["pedido_detalle_talla"]: f["sku_base"] for f in filas}
+
+    def test_interno_proscai_y_no_armable(self):
+        proscai = self._oficial("B00066", ["B00066ARE2XC", "B00066ARECH"])
+        diagonal = self._oficial("B00067", ["B00067M/R2XC"])
+        mezclado = self._oficial("B00068", ["B00068ARE2XC", "B00068BLACH"])
+        muestra = self._renglon(None, self.marino, ["MU"], producto_nombre_externo="Muestra bordada")
+
+        sku_base = self._sku_base()
+        self.assertEqual(sku_base[self.interno.pk], "PL01703")
+        self.assertEqual(sku_base[proscai.pk], "B00066ARE")
+        self.assertEqual(sku_base[diagonal.pk], "B00067M/R")
+        self.assertIsNone(sku_base[mezclado.pk])
+        self.assertIsNone(sku_base[self.sin_color.pk])
+        self.assertIsNone(sku_base[muestra.pk])
+
+    def test_igual_en_todas_las_tallas_del_renglon_y_con_filtro_de_servicio(self):
+        """Con ``programacion_destino`` el SKU base sale de TODAS las tallas del
+        renglón, igual que en ``GET /pedidos/{id}/``: el filtro no lo cambia."""
+        from ventas.models import PedidoDetalleTalla
+
+        mezclado = self._oficial("B00069", ["B00069ARE2XC", "B00069BLACH"])
+        proscai = self._oficial("B00070", ["B00070ARE2XC", "B00070ARECH"])
+        tallas_proscai = PedidoDetalleTalla.objects.filter(pedido_detalle=proscai.pedido_detalle)
+        todas = self._sku_base()
+        self.assertEqual({todas[t.pk] for t in tallas_proscai}, {"B00070ARE"})
+
+        bordado = self._sku_base("BORDADO")
+        # Solo la primera talla lleva bordado: la de ``B00069`` sola daría ``B00069ARE``.
+        self.assertIsNone(bordado[mezclado.pk])
+        self.assertEqual(bordado[proscai.pk], "B00070ARE")
+
+    def test_no_suma_consultas_por_renglon(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        with CaptureQueriesContext(connection) as solo_interno:
+            self._get()
+        self._renglon(self.producto, self.marino, ["G", "XG"])
+        with CaptureQueriesContext(connection) as mas_interno:
+            self._get()
+        # Catálogo interno: ninguna consulta extra por el SKU base.
+        self.assertEqual(len(mas_interno), len(solo_interno))
+
+        self._oficial("B00071", ["B00071ARE2XC"])
+        with CaptureQueriesContext(connection) as un_oficial:
+            self._get()
+        self._oficial("B00072", ["B00072BLA2XC", "B00072BLACH"])
+        self._oficial("B00073", ["B00073M/R2XC"])
+        with CaptureQueriesContext(connection) as tres_oficiales:
+            self._get()
+        # Catálogo oficial: una sola consulta por petición, sin importar los renglones.
+        self.assertEqual(len(tres_oficiales), len(un_oficial))
