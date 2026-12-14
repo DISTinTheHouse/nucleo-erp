@@ -15,7 +15,9 @@ db_admin_password_secret_id = "<OCID del secreto de Vault>"
 # Sin Vault: define db_admin_password con la variable de entorno
 # TF_VAR_db_admin_password (nunca en este archivo; queda en el state).
 
-api_hostname = "api-dev.<dominio>"
-web_hostname = "dev.<dominio>"
+api_hostname = "dev-api.portal-lazzar.com"
+web_hostname = "dev.portal-lazzar.com"
 
+# Certificado RSA importado en OCI Certificates (ver infra/docs/certificado-https.md).
+# El DEV actual usa un certificado administrado por el LB, creado a mano.
 lb_certificate_ids = []

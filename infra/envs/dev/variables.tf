@@ -51,7 +51,7 @@ variable "db_admin_password" {
 }
 
 variable "api_hostname" {
-  description = "Host del API (Django). DEV: api-dev.<dominio>."
+  description = "Host del API (Django). DEV: dev-api.portal-lazzar.com."
   type        = string
 }
 
@@ -61,7 +61,7 @@ variable "web_hostname" {
 }
 
 variable "lb_certificate_ids" {
-  description = "Certificados (OCI Certificates) para el listener 443. Vacío = solo HTTP."
+  description = "Certificados (OCI Certificates, llave RSA) para el listener 443. Vacío = solo HTTP."
   type        = list(string)
   default     = []
 }

@@ -24,6 +24,7 @@ infra/
     ├── desplegar-app.md           después del apply: llaves, .env, build y arranque (DEV y PROD)
     ├── levantar-django-dev.md     detalle de Django en DEV (plantilla .env completa)
     ├── levantar-next-dev.md       detalle de Next y Nginx por host
+    ├── certificado-https.md       certificado Let's Encrypt (RSA) para el LB y su renovación
     └── almacenamiento-archivos.md dónde viven hoy los archivos y cómo pasar a Object Storage
 ```
 
