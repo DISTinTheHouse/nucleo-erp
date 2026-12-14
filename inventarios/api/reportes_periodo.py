@@ -609,9 +609,13 @@ RUTAS_ALMACEN_POR_LADO = {
         ),
     },
     "SALIDA": {
+        # La recepción, para la SALIDA de una devolución a proveedor: no lleva ubicación
+        # ni almacén porque lo rechazado nunca entró (#1866); como su ENTRADA de
+        # cancelación, sale en el almacén de su recepción.
         "origen": (
             "ubicacion_origen__almacen",
             "almacen",
+            "movimiento_inventario__recepcion__almacen",
             "movimiento_inventario__ajuste_inventario__almacen",
         ),
     },
@@ -1049,7 +1053,11 @@ def reporte_movimientos(user, query_params):
 
         cantidad = to_decimal(cantidad)
         costo_unitario = to_decimal(costo_unitario)
-        if tipo == "ENTRADA":
+        if tipo in ("ENTRADA", "SALIDA") and antes is not None and antes == despues:
+            # Documental, sin cambio de existencia: la devolución a proveedor y su
+            # cancelación. Efecto 0, como en el kardex (#1709, #1866).
+            signed = Decimal("0")
+        elif tipo == "ENTRADA":
             signed = cantidad
         elif tipo == "SALIDA":
             signed = -cantidad

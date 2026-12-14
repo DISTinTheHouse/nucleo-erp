@@ -709,7 +709,9 @@ class CalidadInspeccionDetalle(models.Model):
     cantidad_inspeccionada = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     cantidad_aprobada = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     cantidad_rechazada = models.DecimalField(max_digits=10, decimal_places=2, default=0)
-    resultado = models.TextField(max_length=20, choices=RESULTADO_CHOICES, default='aprobado')
+    # Sin default (#1881): el que tenía, 'aprobado', no está en los choices. La API siempre
+    # lo exige; así tampoco un alta por ORM o el admin lo dejan con un valor inválido.
+    resultado = models.TextField(max_length=20, choices=RESULTADO_CHOICES)
     motivo_rechazo = models.TextField(blank=True, null=True)
 
     class Meta:
@@ -774,8 +776,11 @@ class DevolucionProveedor(models.Model):
     fecha = models.DateTimeField(auto_now_add=True)
     usuario = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name='+')
     total = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    # #1866: con ``related_name`` el movimiento llega a su devolución en la misma consulta
+    # (``inventarios.api.origen``): su origen es la devolución, no la recepción.
     movimiento_inventario = models.ForeignKey(
-        'inventarios.MovimientoInventario', on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+        'inventarios.MovimientoInventario', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='devoluciones_proveedor',
     )
     motivo_cancelacion = models.TextField(blank=True, default='')
     fecha_cancelacion = models.DateTimeField(null=True, blank=True)
@@ -784,7 +789,8 @@ class DevolucionProveedor(models.Model):
     )
     # ENTRADA de delta 0 que deja la cancelación (EC-1040); antes solo quedaba en la auditoría.
     movimiento_cancelacion = models.ForeignKey(
-        'inventarios.MovimientoInventario', on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+        'inventarios.MovimientoInventario', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='devoluciones_proveedor_canceladas',
     )
     activo = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)

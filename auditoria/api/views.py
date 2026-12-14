@@ -3,7 +3,10 @@
 Solo lectura, empresa activa (superusuario incluido). Para quien no es
 superusuario ni admin de empresa, además, solo las sucursales de
 ``sucursales_permitidas()`` (#1063). ``total`` sale ``null`` si el usuario no
-puede ver importes (misma regla que el pedido, EC-784).
+puede ver los importes de ese tipo de documento con la regla de su módulo (#1848,
+``ReglasDeImportes``): pedido la de ventas (EC-784), OC y devolución a proveedor la de
+compras, salida a maquila ``R-PRODUCCION-COSTOS`` y los de finanzas la lectura de su
+sección.
 
 Paginación por cursor sobre ``-id`` (sin ``COUNT``), 50 por página (``limit``
 hasta 200). Sin ``?ordering=`` ni ``?search=`` (#1064). Filtros (400 si son
@@ -39,6 +42,69 @@ from ..models import BitacoraDocumento
 from .serializers import BitacoraDocumentoSerializer, LineaTiempoSerializer
 
 CODIGOS_BITACORA = ("R-CORE", "R-CORE-REPORTES")
+
+
+def _ve_importes_de_compras(request):
+    from compras.services.orden_compra_view_service import puede_ver_contabilidad
+
+    return puede_ver_contabilidad(request.user)
+
+
+def _ve_costos_de_maquila(request):
+    # La regla de ``salidas-maquila/`` (#1211): su ``total`` solo con ``R-PRODUCCION-COSTOS``.
+    from produccion.api.serializers import PERMISO_COSTOS_PRODUCCION
+
+    return PERMISO_COSTOS_PRODUCCION in permisos_de_la_peticion(request)
+
+
+def _lectura_de_seccion_finanzas(nombre_vista):
+    """La lectura de la sección de finanzas del documento (``R-CONTABILIDAD`` o el código de
+    su sección), como sus secciones en la vista 360 del pedido (#1243)."""
+
+    def regla(request):
+        from finanzas.api import views as finanzas_views
+
+        seccion = getattr(getattr(finanzas_views, nombre_vista), "codigo_lectura_seccion", None)
+        return finanzas_views.lee_seccion_finanzas(permisos_de_la_peticion(request), seccion)
+
+    return regla
+
+
+#: #1848: la regla de importes de cada tipo de documento con ``total``, la de su módulo.
+#: Un tipo que no está aquí no tiene ``total`` en la bitácora; si lo tuviera, sale ``null``.
+REGLA_IMPORTES_POR_TIPO = {
+    "pedido": ("ventas", lambda request: tiene_claves_de_importes(request.user, CLAVES_IMPORTES_PEDIDO)),
+    "orden_compra": ("compras", _ve_importes_de_compras),
+    "devolucion_proveedor": ("compras", _ve_importes_de_compras),
+    "salida_maquila": ("maquila", _ve_costos_de_maquila),
+    "factura": ("factura", _lectura_de_seccion_finanzas("FacturaViewSet")),
+    "factura_proveedor": ("factura_proveedor", _lectura_de_seccion_finanzas("FacturaProveedorViewSet")),
+    "cobro": ("cobro", _lectura_de_seccion_finanzas("CobroViewSet")),
+    "pago": ("pago", _lectura_de_seccion_finanzas("PagoViewSet")),
+    "nota_credito": ("nota_credito", _lectura_de_seccion_finanzas("NotaCreditoViewSet")),
+    "movimiento_bancario": ("movimiento_bancario", _lectura_de_seccion_finanzas("MovimientoBancarioViewSet")),
+}
+
+
+class ReglasDeImportes:
+    """``ver(tipo_documento)``: si el ``total`` de ese tipo se ve (#1848). Cada regla se
+    evalúa una sola vez por petición y solo si la página trae ese tipo; las de ventas y
+    compras comparten las claves de departamento y las demás los permisos de la petición,
+    ya resueltos: sin consultas por fila."""
+
+    def __init__(self, request):
+        self.request = request
+        self._resueltas = {}
+
+    def ver(self, tipo_documento):
+        familia, regla = REGLA_IMPORTES_POR_TIPO.get(tipo_documento, (None, None))
+        if regla is None:
+            return False
+        if familia not in self._resueltas:
+            self._resueltas[familia] = bool(regla(self.request))
+        return self._resueltas[familia]
+
+
 MAX_LINEA_TIEMPO = 500
 _NIVELES_DERIVADOS = 5
 
@@ -145,7 +211,7 @@ class BitacoraDocumentoViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_serializer_context(self):
         ctx = super().get_serializer_context()
-        ctx["ver_importes"] = tiene_claves_de_importes(self.request.user, CLAVES_IMPORTES_PEDIDO)
+        ctx["ver_importes"] = ReglasDeImportes(self.request)
         return ctx
 
     def get_queryset(self):

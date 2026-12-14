@@ -943,7 +943,7 @@ Movimientos del ledger (`MovimientoInventario`, EC-1038): una fila por movimient
     | Columna | Campo |
     |---|---|
     | Fecha | `fecha` |
-    | Documento | `documento` (`RECEPCION`, `ORDEN_PRODUCCION`, `TRANSFERENCIA`, `AJUSTE`, `FACTURA`, `PEDIDO`, `MOVIMIENTO_MANUAL`) |
+    | Documento | `documento` (`DEVOLUCION_PROVEEDOR`, `RECEPCION`, `ORDEN_PRODUCCION`, `TRANSFERENCIA`, `AJUSTE`, `FACTURA`, `PEDIDO`, `MOVIMIENTO_MANUAL`) |
     | TM | `tm` (`ENTRADA`, `SALIDA`, `AJUSTE`, `TRANSFERENCIA`) |
     | Costo | `costo_unitario` |
     | Entradas | `entradas` |
@@ -956,6 +956,7 @@ Movimientos del ledger (`MovimientoInventario`, EC-1038): una fila por movimient
 
   - **Notas**:
     - Una transferencia sale en **dos renglones**: salida del almacén origen y entrada al destino. Sin ubicaciones (picking), los almacenes salen de la transferencia.
+    - **Devolución a proveedor (#1866)**: su SALIDA (al aplicarse) y la ENTRADA de su cancelación salen con `documento: "DEVOLUCION_PROVEEDOR"` y `folio_referencia` el folio de la devolución (antes `RECEPCION` con el folio de la recepción, que también llevan). Son de delta 0 (`efecto: "SIN_CAMBIO"`): lo rechazado nunca entró a la existencia. `origen_tipo`/`origen_folio`/`origen_id` siguen la misma regla (ver abajo).
     - El AJUSTE se muestra como entrada o salida por la diferencia contra la existencia anterior (de su evento de auditoría; si no hay evento, contra el saldo anterior).
     - Los movimientos por pedido sin ubicación no guardan almacén: salen con `almacen_id: null` y no aparecen al filtrar por `almacen`.
     - `resumen.existencia_sin_movimiento`: stock que se cargó sin movimiento (carga inicial). Se suma al `saldo_inicial` para que `saldo_final` = `existencia_actual`.
@@ -994,13 +995,13 @@ Movimientos del ledger (`MovimientoInventario`, EC-1038): una fila por movimient
   - `almacen_id` (alias `almacen`): opcional; si no se envía, el reporte incluye todos los almacenes visibles para el usuario. Mismas reglas que existencias (EC-822): primer alias no vacío, no numérico/`0`/negativo → `400 {"almacen": ...}`, ajeno o inexistente → `200` vacío.
   - `sku`: SKU exacto (de catálogo o de producción).
   - `producto_id` (alias `producto`), `usuario_id` (alias `usuario`), `ubicacion_id` (alias `ubicacion`, origen o destino): ids estrictos; no numérico/`0`/negativo → `400` con su clave.
-  - `referencia`: folio exacto del documento de origen (sin distinguir mayúsculas): pedido, recepción, transferencia, picking, OP o factura; también los folios sintéticos `AJ-<id>`, `DEV-<id>` y `MOV-<id>`.
+  - `referencia`: folio exacto del documento de origen (sin distinguir mayúsculas): pedido, recepción, transferencia, picking, OP, factura o devolución a proveedor (su salida y la entrada de su cancelación, #1866); también los folios sintéticos `AJ-<id>`, `DEV-<id>` y `MOV-<id>`.
   - `q`: búsqueda libre; cada palabra debe estar en el SKU, el nombre del producto/variante, las observaciones o un folio.
   - `ordering`: `fecha`, `tipo`, `sku`, `producto`, `cantidad`, `costo_unitario`, `usuario`, `movimiento`, con `-` para descendente y separados por coma (`ordering=sku,-fecha`). Default `-fecha`. Otro valor → `400 {"ordering": ...}`.
   - Permiso `R-CORE-REPORTES` (también en `exportar/`) y fecha inexistente → `400`, igual que existencias.
   - `filtros` de la respuesta devuelve todos los filtros aplicados (`almacen_id`, `tipo_movimiento`, `sku`, `producto_id`, `usuario_id`, `ubicacion_id`, `referencia`, `q`).
-- **Signo y costo por renglón**: `cantidad` sigue siendo la del renglón (en `AJUSTE`, la cantidad final contada). `cantidad_signed` es el efecto en el almacén de la fila: `+` entrada, `−` salida, en `AJUSTE` la diferencia (`cantidad_despues − cantidad_antes`; en ajustes viejos, el `delta` de la bitácora) y en `TRANSFERENCIA` depende del filtro: **sin `almacen_id` es `0`** (la pieza no sale de la empresa) y no cuenta en `neto_piezas`/`neto_costo`; **con `almacen_id`**, `−` si sale de ese almacén y `+` si entra, y así cuenta en el neto. `costo_total = cantidad_signed × costo_unitario`, con el mismo signo. Las transferencias traen además `almacen_origen_id`/`almacen_origen_nombre` y `almacen_destino_id`/`almacen_destino_nombre` (`null` en otros tipos).
-- **Origen siempre lleno**: `origen_tipo` (`PEDIDO`, `RECEPCION`, `TRANSFERENCIA`, `AJUSTE`, `OP`, `PICKING`, `DEVOLUCION`), `origen_folio` y `origen_id`. Precedencia: recepción (`RECEPCION`; si es SALIDA, devolución a proveedor → `DEVOLUCION`) → transferencia (`PICKING` con el folio del picking si la generó uno, si no `TRANSFERENCIA`) → despacho de WMS (`PICKING`, folio del picking) → OP (`folio_op`) → devolución de cliente (`DEV-<id>`) → pedido → factura sin pedido (`DEVOLUCION`, folio de la factura) → ajuste (`AJ-<id>`) → sin documento (`AJUSTE`, `MOV-<id del movimiento>`). Además: `recepcion_folio` y `op_folio` junto a los `*_id` de siempre.
+- **Signo y costo por renglón**: `cantidad` sigue siendo la del renglón (en `AJUSTE`, la cantidad final contada). `cantidad_signed` es el efecto en el almacén de la fila: `+` entrada, `−` salida, en `AJUSTE` la diferencia (`cantidad_despues − cantidad_antes`; en ajustes viejos, el `delta` de la bitácora) y en `TRANSFERENCIA` depende del filtro: **sin `almacen_id` es `0`** (la pieza no sale de la empresa) y no cuenta en `neto_piezas`/`neto_costo`; **con `almacen_id`**, `−` si sale de ese almacén y `+` si entra, y así cuenta en el neto. `costo_total = cantidad_signed × costo_unitario`, con el mismo signo. Una ENTRADA o SALIDA **documental** (`cantidad_antes = cantidad_despues`: la de una devolución a proveedor y la de su cancelación, lo rechazado nunca entró) tiene `cantidad_signed` `0` y no cuenta en `neto_piezas`/`neto_costo` ni en las piezas de `por_tipo` (sí en `registros`), como en el kardex (#1709); su SALIDA sale en el almacén de su recepción, igual que la ENTRADA de la cancelación (antes no salía y la cancelación sumaba +N, #1866). Las transferencias traen además `almacen_origen_id`/`almacen_origen_nombre` y `almacen_destino_id`/`almacen_destino_nombre` (`null` en otros tipos).
+- **Origen siempre lleno**: `origen_tipo` (`PEDIDO`, `RECEPCION`, `TRANSFERENCIA`, `AJUSTE`, `OP`, `PICKING`, `DEVOLUCION`), `origen_folio` y `origen_id`. Precedencia: devolución a proveedor (#1866: su SALIDA y la ENTRADA de su cancelación → `DEVOLUCION` con el folio y el id de la devolución, no los de la recepción) → recepción (`RECEPCION`; otra SALIDA de la recepción, p. ej. la reversa de calidad → `DEVOLUCION` con el folio de la recepción) → transferencia (`PICKING` con el folio del picking si la generó uno, si no `TRANSFERENCIA`) → despacho de WMS (`PICKING`, folio del picking) → OP (`folio_op`) → devolución de cliente (`DEV-<id>`) → pedido → factura sin pedido (`DEVOLUCION`, folio de la factura) → ajuste (`AJ-<id>`) → sin documento (`AJUSTE`, `MOV-<id del movimiento>`). Además: `recepcion_folio` y `op_folio` junto a los `*_id` de siempre.
 - **Campos WMS y contables por renglón**:
   - `ubicacion_origen_id`/`_nombre` y `ubicacion_destino_id`/`_nombre` (además de `ubicacion_id`, la del lado de la fila). Las transferencias de picking no llevan ubicaciones: vienen en null.
   - `saldo_antes`/`saldo_despues`: existencia de la fila afectada (la ubicación, o el almacén si el renglón no trae ubicación: `saldo_nivel` = `UBICACION`/`ALMACEN`) guardada al mover; `saldo_negativo` si quedó < 0. Null en transferencias y en movimientos anteriores a esos campos.
@@ -1189,7 +1190,7 @@ Cambios del promedio, el más reciente primero (paginado). Mismo permiso. Otro a
 
 #### Campos nuevos para capturar el costo
 
-- **OC — `tipo_cambio`** (pesos por unidad de la moneda): se manda en el encabezado de `POST/PUT .../ordenes/onboarding/` y se devuelve en la OC. Es **obligatorio si la moneda no es MXN**: si falta → `400 {"tipo_cambio": "La orden está en USD: captura el tipo de cambio (pesos por USD)."}`. En MXN se ignora y queda `null`. Las 3 OC en USD que ya existían piden el tipo de cambio la próxima vez que se editen y al autorizarlas (`aceptar/`, #1853).
+- **OC — `tipo_cambio`** (pesos por unidad de la moneda): se manda en el encabezado de `POST/PUT .../ordenes/onboarding/` y se devuelve en la OC. Es **obligatorio si la moneda no es MXN**: si falta → `400 {"tipo_cambio": "La orden está en USD: captura el tipo de cambio (pesos por USD)."}`. En MXN no lleva: queda `null`, y uno con valor → `400 {"tipo_cambio": "La orden está en MXN: no lleva tipo de cambio."}` sin escribir nada (#1857; antes se descartaba en silencio). `null`, `""` o no mandarlo pasan; al cambiar una OC de otra moneda a MXN el que tenía se limpia. Las 3 OC en USD que ya existían piden el tipo de cambio la próxima vez que se editen y al autorizarlas (`aceptar/`, #1853).
 - **OP — `costo_maquila_unitario`** (MXN por pieza, `>= 0`, opcional): se captura en `PATCH /api/v1/produccion/orden-produccion/{id}/`. Es el costo de confección, externa con maquilero (`centro_confeccion`) o interna de LAZZAR. Debe estar capturado **antes de recibir** el producto terminado.
 
 ## 🏷️ 9. Catálogo de Productos
@@ -1643,7 +1644,7 @@ El vendedor realiza el onboarding desde **Cotizaciones**. Al guardar la cotizaci
 
 ### 1) Obtener datos para el formulario (búsquedas y catálogos)
 
-- **Endpoint**: `GET /api/v1/ventas/cotizaciones/onboarding/` (también `GET /api/v1/ventas/mesa-control/onboarding/`, por herencia)
+- **Endpoint**: `GET /api/v1/ventas/cotizaciones/onboarding/`. `/api/v1/ventas/mesa-control/onboarding/` ya no existe (#1722; era una copia heredada que nadie usaba): GET `404`, POST `405`. Mesa de Control usa esta misma ruta para capturar cotizaciones y `pedidos/{id}/editar-mesa-control/` para editar pedidos.
 - **Alcance**: sólo la empresa activa del usuario, superusuario incluido; sin empresa, listas vacías. Un vendedor que no es admin de empresa sólo ve sus clientes.
 - **Query Params (opcionales)**:
   - `cliente_q`: busca clientes por razón social, nombre o RFC.
@@ -2403,6 +2404,7 @@ Por SKU: cuánto hay, cuánto está comprometido y cuánto viene en camino. **So
 - Ver cotizaciones pendientes: filtra por `estatus=2 (Por Autorizar)` y `estatus=5 (Cambios Por Autorizar)`.
 - Autorizar cotización:
   - **Endpoint**: `POST /api/v1/ventas/cotizaciones/{id}/autorizar/`
+  - **Reintento seguro (#1850)**: `Idempotency-Key` opcional; misma clave → `201` con la cotización y el pedido ya generado, también entre `/cotizaciones/` y `/mesa-control/` (ver «Compras - Reintentos seguros», acciones que no son altas).
   - Efecto: se **duplica** la cotización a `Pedido` con folio `P-xxxxxx`:
     - detalle (productos/tallas) + precios snapshot (`precio_lista` / `precio_unitario`)
     - servicios por talla (bordado/serigrafía + configs)
@@ -3098,7 +3100,14 @@ Respuesta (`GET` lista/detalle, y `orden_compra` de onboarding/PUT/aceptar) aña
   6. Moneda distinta de MXN sin `tipo_cambio` → `400 {"tipo_cambio": "La orden está en USD: captura el tipo de cambio (pesos por USD)."}`.
   7. Serie de folio activa → `400 {"folio": [...]}` (como antes).
 - Una OC creada con `desde-necesidades/` nace en Borrador sin precios ni almacén, y una OC vieja puede no tenerlos: se completan editándola (`PUT` u `onboarding/` con `orden_compra_id`) antes de autorizar.
+- **`faltantes_autorizar` (#1882)**: lo que `aceptar/` le pediría hoy a la OC, en el orden de la lista anterior: `renglones` (sin renglones), `proveedor`, `precio` (algún renglón en 0), `almacen`, `tipo_cambio`. `[]` = se puede autorizar; `null` = su estatus ya no se autoriza (solo Borrador y Por autorizar). `proveedor` también se puede resolver al autorizar, con `{"proveedor": id}` en el body de `aceptar/`. Sale en el detalle (`GET ordenes/{id}/`, de los renglones ya cargados, sin consultas extra) y en el `orden_compra` de las respuestas de `onboarding/` (alta y edición), `PUT ordenes/{id}/` y `desde-necesidades/` (dos subconsultas en la misma consulta de la OC). No está en el listado. Guardar sin ellos sigue permitido; `aceptar/` sigue respondiendo un faltante por intento, el primero de esta lista. `precio` dice que falta, no el importe: sale también sin permiso de importes.
 - Consultas: las mismas que antes (16, fijas por renglón): el conteo de renglones reemplaza al `exists()` y la moneda llega con la OC bloqueada.
+
+### Necesidades de compra agrupadas
+
+`GET /api/v1/compras/necesidades/agrupadas/` → las necesidades pendientes de la empresa activa, una fila por material (y variante) y sucursal: `material`, `variante`, `sku`, `material_nombre`, `material_codigo`, `unidad`, `sucursal`, `total_requerido`, `pedidos`, `fecha_mas_urgente`, `existencia`, `en_transito`, `proveedor_habitual` (`{id, nombre}` o `null`), `ultimo_costo` y `ultimo_costo_moneda` (precio y moneda del renglón de la última OC del material, sin convertir, EC-1093), `puede_ver_importes` y `necesidades[]`. Sin empresa → `[]`.
+
+- **Importes (#1849):** `ultimo_costo` es el precio de un renglón de OC, así que sigue la regla de la OC (`puede_ver_contabilidad`, la misma de `ordenes/`). Sin ella, `ultimo_costo` y `ultimo_costo_moneda` llegan `null` y cada fila trae `"puede_ver_importes": false`: úsalo para distinguir "sin permiso" de "sin compras previas" (también `null`). Cantidades, existencias y proveedor no cambian. Una consulta más por petición (los roles del usuario), ninguna por fila; superusuario y admin, ninguna.
 
 ### Cancelar una orden de compra
 
@@ -3143,6 +3152,23 @@ Verificación de Compras (11 dic 2026; #1850): un timeout del front con reintent
 - La clave es por empresa activa, usuario y acción: la misma clave en el alta de OC y en la de recepción no choca.
 - **El alta de OC va en un solo `POST`** (encabezado y `detalle`, una sola transacción). Mandar el encabezado y luego los renglones en otro `POST` dejaba encabezados sin renglones cuando el segundo fallaba.
 - `desde-necesidades/` sin clave ya no duplicaba (la necesidad deja de estar pendiente), pero el reintento respondía `400 {"necesidades": "Solo se consolidan necesidades pendientes."}` sin decir si la primera se aplicó; con la clave responde la OC creada.
+
+### Acciones que no son altas (#1850)
+
+El mismo encabezado, con las mismas reglas y códigos, en acciones cuyo reintento sin clave no duplicaba (bloqueo de fila y validación de estatus) pero respondía un `400` que no dice si la primera petición se aplicó:
+
+| Endpoint | Reintento sin clave | Con la misma clave y el mismo body |
+|---|---|---|
+| `POST /api/v1/compras/calidad-inspecciones/onboarding/` | `400 {"estatus": "La recepción no está en espera de calidad."}` | `200` con la misma forma del alta (`calidad_inspeccion`, `movimiento_id`, `movimiento_inventario_id`); la inspección en su estado actual (`anulada` si se revirtió) |
+| `DELETE /api/v1/compras/ordenes/{id}/` | `404 {"detail": "Orden de compra no encontrada."}` | `204` sin cuerpo, sin otra auditoría |
+| `POST /api/v1/ventas/mesa-control/{id}/autorizar/` y `.../cotizaciones/{id}/autorizar/` | `400 {"cotizacion": "La cotización debe estar EN REVISION para ser autorizada."}` | `201 {cotizacion, pedido}` con el pedido ya generado; **una sola clave para las dos rutas**. Si ese pedido ya no está activo → `409 {"detail": "El pedido que generó esta autorización ya fue eliminado."}` (`idempotency_conflict`) |
+| `POST /api/v1/wms/pickings/{id}/trasladar/` | `400` (ya está en ese almacén) | `200` con el surtido en su estado actual, sin otra TR |
+| `POST /api/v1/wms/despachos/` y `POST /api/v1/wms/despachos/onboarding/` | `400` (las líneas ya se despacharon) | `201` con el despacho en su estado actual (`CANCELADO` incluido), sin otra SALIDA |
+
+- **La clave queda ligada al documento de la URL** en las acciones `{id}/…`: la misma clave sobre otro documento cuenta como otros datos → `400` `idempotency_mismatch`, y no se aplica.
+- **Permisos antes que la clave**: sin el permiso de la acción (Mesa de Control, `C-` de recepciones o de OC, `C-WMS-PICKING`, `C-WMS-ENVIO`) responde su `403`/`400` de siempre y no se aparta la clave.
+- Un rechazo no aparta la clave, tampoco el `404` que la baja de OC responde sin lanzar: la misma clave sirve para el envío corregido.
+- Claves (`ClaveIdempotencia.endpoint`): `compras.calidad.onboarding`, `compras.ordenes.destroy`, `ventas.cotizaciones.autorizar`, `wms.pickings.trasladar` y `wms.despachos`. El alta del surtido conserva `wms.pickings`.
 
 ## 🧾 Compras - Ruta Crítica de Orden de Compra
 
@@ -3260,6 +3286,7 @@ Seguimiento **informativo** de la OC: la fecha en que compras supo que llegó la
 - Debe enviarse exactamente un origen: `orden_compra` o `orden_produccion`.
 - **Llaves del `400`** (#1640, #1642): un documento de origen que ya no se puede recibir responde con su llave, nunca en `detalle`: `{"orden_compra": ["La orden de compra no tiene productos para recibir."]}`, `{"orden_produccion": ["La orden de producción no tiene productos para recibir."]}` o `{"salida_maquila": ["La SM SM-… no tiene piezas pendientes."]}` (además de `estatus`). `recepcion` siempre es objeto: sin origen o con los dos, `{"recepcion": {"non_field_errors": ["Debes enviar exactamente uno de orden_compra u orden_produccion."]}}`; un campo del encabezado, `{"recepcion": {"<campo>": ["..."]}}`. `detalle` es solo del paso de renglones (sin renglones: `{"detalle": ["La recepción debe tener al menos un renglón con cantidad recibida."]}`).
 - La OP cuenta solo sus renglones activos; la OC, todos (sus renglones no tienen baja lógica: al editarla se borran y se vuelven a crear) (#1641).
+- **Piezas enteras en la OC (#1880)**: `cantidad_recibida` de un renglón de OC va entera (`3`, `"3.0000"`), la misma regla que la captura del front. La única fracción que pasa es la del renglón que suma exactamente su pendiente (`cantidad_pendiente` de `busqueda.ordenes_compra[].detalle[]`): es lo que mandan "Todo" y "Recibir todo" para cerrar un saldo fraccionario, de una recepción anterior o de un rechazo de Calidad (EC-900). Si no → `400 {"detalle": {"<i>": {"cantidad_recibida": ["Solo se aceptan piezas enteras."]}}}` en el primer renglón fraccionario, sin crear nada ni consumir folio; con un pendiente fraccionario el mensaje agrega «El pendiente fraccionario se recibe completo: 10.5.». Un renglón repetido (otra ubicación o lote) cuenta por su suma. La OP y la SM de OB/OR no cambian (la SM admite 2 decimales, #1308).
 - Para `OC`, el backend toma el `producto` desde `OrdenCompraDetalle`.
 - Para `OP`, el backend toma `producto` y `producto_variante` desde `OrdenProduccionDetalle`.
 - Si el almacén requiere ubicación, `ubicacion` es obligatoria.
@@ -3348,6 +3375,7 @@ Ya NO trae `movimiento_id`/`movimiento_inventario_id` — no hubo movimiento de 
 
 - **Quién:** admin de la empresa o superusuario; otro usuario, `403`. Una recepción de otra empresa, `404`. Sin `motivo` o con más de 500 caracteres (tras quitar espacios de los extremos), `400 {"motivo"}`.
 - **Solo antes de calidad:** `estatus` En calidad (`4`) sin inspección ni movimiento de inventario; la de una SM de OB/OR, que no pasa por calidad, Cerrada (`5`). Ya inspeccionada, de antes del flujo de calidad o ya cancelada: `400 {"estatus"}`.
+  - Movimiento de inventario = una ENTRADA de la recepción que sigue en existencia (#1710). No cuentan la de una inspección anulada (`revertir/` ya la sacó), las de delta 0 (cancelar una devolución a proveedor) ni las SALIDAs. Antes, una sola inspección anulada hacía que no contara ninguna entrada de la recepción, también las de otras inspecciones.
 - **SM:** su factura de maquila en Borrador se cancela y la SM vuelve a Enviada (`fecha_recepcion` nula): lo recibido con esa recepción vuelve a estar pendiente. Si la recepción tiene otra factura de proveedor sin cancelar (la de maquila ya Registrada, o una de OC), `400 {"facturas_proveedores"}`: se cancela primero en Finanzas.
 - **OC:** se recalcula su estatus (Autorizada / Parcialmente recibida / Recibida); después la OC se puede cancelar con `ordenes/{id}/cancelar/`. El `DELETE` de la OC sigue rechazando cualquier recepción, aun cancelada.
 - **OP:** si ya está Completada, `400 {"op"}` (también cuando la completó esa misma recepción con `cerrar_orden`, #1326).
@@ -3413,7 +3441,7 @@ Ya NO trae `movimiento_id`/`movimiento_inventario_id` — no hubo movimiento de 
 - `recepcion` debe existir, ser de tu empresa y estar en `estatus = EN_CALIDAD` (4). Cualquier otro estatus → 400.
 - **Se inspecciona TODO el detalle de la recepción en un solo POST.** No hay inspección parcial por rondas — si faltó un `recepcion_detalle` o mandaste uno de otra recepción, 400. Una recepción ya inspeccionada no admite un segundo POST.
 - Por renglón: `cantidad_aprobada + cantidad_rechazada` debe ser > 0 y **sumar exactamente `cantidad_recibida`** de ese renglón. Más → `400 {"detalle": "El renglón 101 inspecciona más de lo recibido."}`; menos → `400 {"detalle": "El renglón 101 inspecciona menos de lo recibido: aprobada + rechazada deben sumar 3."}` (verificación de Compras, 11 dic 2026: la recepción se cierra con la inspección y lo no inspeccionado no entraba al inventario ni quedaba para devolver). Calidad guarda 2 decimales: con `cantidad_recibida` de más decimales se compara contra lo recibido truncado a 2 (`2.3456` → `2.34`). Nada se escribe con el `400`.
-- `resultado` es una etiqueta descriptiva (`cuarentena`, `liberado`, `concesion_cc`, `concesion lazzar` **— así, con espacio, no es typo tuyo**, `rechazo`); no fuerza nada sobre el split de cantidades, ese lo controlas tú con `cantidad_aprobada`/`cantidad_rechazada`.
+- `resultado` es una etiqueta descriptiva (`cuarentena`, `liberado`, `concesion_cc`, `concesion lazzar` **— así, con espacio, no es typo tuyo**, `rechazo`); no fuerza nada sobre el split de cantidades, ese lo controlas tú con `cantidad_aprobada`/`cantidad_rechazada`. Es obligatorio y no tiene valor por omisión (#1881): el modelo tenía `aprobado`, que no está entre esos valores; la API ya lo exigía, ahora tampoco un alta por ORM o por el admin lo dejan así. Las filas que ya tengan `aprobado` no se tocan.
 - Solo `cantidad_aprobada` (la que sea, en cualquier renglón) abona `Existencia` y genera `MovimientoInventario`. `cantidad_rechazada` no entra a almacén. Lo rechazado o en cuarentena (también la `cantidad_rechazada` de un renglón `liberado` o en concesión, p. ej. 5 aprobadas y 1 rechazada del mismo SKU) se puede devolver si la recepción tiene proveedor u OC (ver [Devolución a proveedor](#-compras---devolución-a-proveedor-rechazo--cuarentena-de-calidad)). No hay flujo de scrap.
 - Al terminar, la `Recepcion` pasa a `estatus = CERRADA` (5) siempre — sea que se aprobó todo, nada, o mixto.
 - `inspector` es un `id` de `hr.Empleado`, **no** el usuario autenticado — `Usuario` y `Empleado` no están ligados en este sistema. El frontend debe traer el selector de inspectores del catálogo de arriba, no asumir el usuario en sesión.
@@ -3540,10 +3568,12 @@ Base: `/api/v1/compras/devoluciones-proveedor/`. Permisos: leer `R-WMS-RECEPCION
 - **Recepción inactiva (EC-990):** su inspección no se puede devolver. `pendientes/` y el alta responden `400 {"calidad_inspeccion": "Inspección no encontrada."}`, igual que con una de otra empresa. Las devoluciones que ya existían se siguen consultando y cancelando.
 - `POST .../` body `{"calidad_inspeccion": id, "motivo": "...", "detalles": [{"calidad_detalle": id, "cantidad": "1"}]}` (`detalles` opcional = todo lo pendiente) → `201` con el documento. Errores `400`: sin `motivo`, inspección anulada, nada pendiente, cantidad no numérica o no finita (`NaN`, `Infinity`), cantidad mayor a la pendiente. El mensaje de `detalles` nombra el renglón por su artículo, p. ej. `"Playera (SKU PL-01, talla M, color Azul): se pueden devolver hasta 0."` (no por su id).
 - `POST .../{id}/cancelar/` body `{"motivo"}` → `200`; llena `motivo_cancelacion`, `fecha_cancelacion`, `cancelado_por`. Ya cancelada → `400`.
-- `GET .../` (filtros `recepcion`, `calidad_inspeccion`, `orden_compra`, `proveedor` —enteros; otro valor → `400`— y `estatus`) y `GET .../{id}/`. Paginación opcional como OC y recepciones (EC-973): sin `?limit=` la lista completa; con `?limit=&offset=` → `{count, next, previous, results}` (`limit` tope 500, inválido → `400`). `?search=` en `folio`, folio de la recepción y de la OC, nombre y razón social del proveedor. `?ordering=` en `id`, `folio`, `fecha`, `estatus`, `total`, `proveedor__nombre`, `proveedor__razon_social` (el de la columna `proveedor_nombre`), `recepcion__folio`, `orden_compra__folio` (por defecto `-fecha, -id`).
+- `GET .../` (filtros `recepcion`, `calidad_inspeccion`, `orden_compra`, `proveedor` —enteros; otro valor → `400`— y `estatus`) y `GET .../{id}/`. Paginación opcional como OC y recepciones (EC-973): sin `?limit=` la lista completa; con `?limit=&offset=` → `{count, next, previous, results}` (`limit` tope 500, inválido → `400`). `?search=` en `folio`, folio de la recepción y de la OC, nombre y razón social del proveedor. `?ordering=` en `id`, `folio`, `fecha`, `estatus`, `total`, `proveedor__nombre` (el de `proveedor_nombre`), `proveedor__razon_social` (el de `proveedor_razon_social`), `recepcion__folio`, `orden_compra__folio` (por defecto `-fecha, -id`).
 - Calidad con algo por devolver: `GET /api/v1/compras/calidad-inspecciones/` (lista y detalle) trae `tiene_devolucion_pendiente` (bool, misma regla que `pendientes/`: algún renglón con `cantidad_pendiente > 0`; anulada → `false`) y el listado acepta `?devolucion_pendiente=true|false` (inválido → `400`). Acotado a la empresa activa como el resto del listado.
 
-Campos: `folio` (serie `DEVOLUCION_PROVEEDOR` de la sucursal si existe; si no `DVP-AAMMDDhhmmss…`), `estatus` (`aplicada`/`cancelada`), `motivo`, `fecha`, `usuario`, `total` (cantidad × costo MXN del renglón de la OC), `movimiento_inventario`, `almacen` y `almacen_nombre`, `sucursal_nombre` (como en recepciones; nunca `null`, ambos obligatorios, aunque `almacen_nombre` puede ser `""` porque `Almacen.nombre` tiene `default=''`; en lista y detalle, sin consultas extra, EC-975), `detalles[]` (`producto_nombre`, `producto_variante_sku`, `producto_variante_talla`, `producto_variante_color` —como en `pendientes/`—, `cantidad`, `costo_unitario`, `importe`).
+Campos: `folio` (serie `DEVOLUCION_PROVEEDOR` de la sucursal si existe; si no `DVP-AAMMDDhhmmss…`), `estatus` (`aplicada`/`cancelada`), `proveedor_nombre` (el `nombre` del proveedor, como en la OC, la recepción y la inspección; hasta #1865 era la razón social) y `proveedor_razon_social` (#1865), `motivo`, `fecha`, `usuario`, `total` (cantidad × costo MXN del renglón de la OC), `movimiento_inventario`, `almacen` y `almacen_nombre`, `sucursal_nombre` (como en recepciones; nunca `null`, ambos obligatorios, aunque `almacen_nombre` puede ser `""` porque `Almacen.nombre` tiene `default=''`; en lista y detalle, sin consultas extra, EC-975), `detalles[]` (`producto_nombre`, `producto_variante_sku`, `producto_variante_talla`, `producto_variante_color` —como en `pendientes/`—, `cantidad`, `costo_unitario`, `importe`).
+
+**Importes (#1847):** los de la devolución son los de la OC (el costo de su renglón), así que siguen la regla de la OC (`puede_ver_contabilidad`: superusuario, admin de empresa o un rol activo de departamento Mesa de Control, ventas, compras o contabilidad). Sin ella, lista, detalle, alta y `cancelar/` **omiten** `total` y `costo_unitario`/`importe` de cada `detalles[]` (cantidades, artículo y estatus no cambian) y `?ordering=total`/`-total` se ignora en silencio (queda el orden por defecto, como en la OC). Cada documento trae `"puede_ver_importes": true|false` para distinguir "sin permiso" de "sin importe". Una consulta más por petición (los roles del usuario), ninguna por fila; superusuario y admin, ninguna.
 
 Inventario: lo rechazado nunca entró a `Existencia`, así que la **SALIDA** (y la ENTRADA al cancelar) es de delta 0: queda el movimiento ligado a la recepción, costeado con `inventarios.services.costeo` al promedio vigente, sin descontar stock. Cada alta/cancelación deja un `AuditoriaEvento` (`devoluciones_proveedor`) y entra en la bitácora de documentos (`tipo=devolucion_proveedor`, origen la recepción; el alta ya registra el `total` real).
 
@@ -3731,6 +3761,8 @@ Todo se ve en `GET /api/v1/auditoria/documentos/?tipo=...&documento_id=...` y en
 | Encuadre | `encuadre_rfid` (nuevo) | `Pendiente → Aceptado` y `→ Cancelado` |
 
 `folio` (#1374): la inspección lleva el de su recepción y el encuadre el de su OC (u OP); ninguno tiene folio propio.
+
+**`total` (#1848):** en `documentos/` y en `linea-tiempo/` cada fila muestra su `total` solo si el usuario puede ver los importes de ese tipo de documento con la regla de su módulo; si no, `null` (el renglón sale igual). Pedido: la de pedidos (contabilidad de ventas o de compras, EC-784). `orden_compra` y `devolucion_proveedor`: la de la OC (`puede_ver_contabilidad`). `salida_maquila`: `R-PRODUCCION-COSTOS`, como `salidas-maquila/`. `factura`: `R-CONTABILIDAD` o `R-CONTABILIDAD-FACTURACION`; `cobro`: `R-CONTABILIDAD` o `R-CONTABILIDAD-CXC`; `factura_proveedor`, `pago`, `nota_credito` y `movimiento_bancario`: `R-CONTABILIDAD` (la lectura de su sección en Finanzas, como en la vista 360 del pedido, #1243). Superusuario y admin de empresa ven todos. Antes la regla de pedidos valía para todos los tipos: un rol de ventas veía el `total` de salidas a maquila y de documentos de Finanzas. Cada regla se evalúa una vez por petición y solo si la página trae ese tipo: sin consultas por fila.
 
 La línea de tiempo de la OC o de la recepción ya incluye la inspección, sus movimientos (entrada y salida de la reversa) y los cambios de estatus. El motivo completo, quién y cuándo están en el documento (`motivo_anulacion`/`anulada_por`, `motivo_cierre`/`cerrada_por`, `motivo_cancelacion`/`cancelado_por`) y en `AuditoriaEvento`.
 
@@ -5421,7 +5453,7 @@ Respuesta `200`: `{"msg": "Estatus actualizado", "op_id", "estatus_op", "estatus
 
 - **Endpoints CRUD**:
   - `GET /api/v1/produccion/orden-bordado/` — listado (ligero, con cobertura)
-  - `POST /api/v1/produccion/orden-bordado/` — alta
+  - `POST /api/v1/produccion/orden-bordado/` — alta: `201` como `onboarding/` (#1875; antes `200`)
   - `GET /api/v1/produccion/orden-bordado/{id}/` — detalle
     - Entrega: encabezado OB + `detalles[]` completo (ubicaciones/configuración bordado), `cantidad_cubierta/contratada`, parcialidad por línea (`cantidad_pedido/asignada/pendiente`), `otras_ordenes_del_pedido[]`, `reparto_por_talla_aproximado`.
     - **Nuevo (último cambio)**: `pedido_vinculado: {id, folio}`, `avances[]` (historial de producción por operador), `resumen_avance` (totales + % avance), `maquina_asignada`.
@@ -5506,7 +5538,7 @@ Respuesta `200`: `{"msg": "Estatus actualizado", "op_id", "estatus_op", "estatus
 | `pedidos[].detalles[]`                     | Líneas del pedido que llevan servicio de bordado (una por cada combinación `producto + talla + color`) y con `cantidad > 0` —mismo criterio que aplica el POST, para no ofrecer renglones que luego rechaza—. Incluye `cantidad_pedido` y el preview de ubicaciones/foto/notas extraído desde `bordado_config`. Un pedido que sí aparece viaja con **todas** sus líneas, incluidas las ya agotadas (`cantidad_pendiente = 0`), para que el frontend pueda marcarlas.                                                                                                                                                                                                                                          |
 | `cantidad_asignada` / `cantidad_pendiente` | Por línea. `cantidad_asignada` es la suma de `OrdenBordadoDetalle.cantidad` de **todas las OBs activas** de ese pedido para esa línea; `cantidad_pendiente = max(0, cantidad_pedido - cantidad_asignada)`. Es el valor con el que el frontend debe pre-llenar el selector de cantidades: usar `cantidad_pedido` ofrece piezas ya programadas y el POST las rechaza con 400. Los renglones de OB cuya `talla` quedó en `NULL` (los genera el pipeline de picking cuando la talla no trae `variante`) no se pueden atribuir a una talla concreta y se descuentan del pendiente de las líneas del mismo `pedido_detalle`, así que el **total por renglón** es exacto aunque el reparto por talla sea aproximado. |
 | `operadores`                               | `Usuarios` activos de la empresa ordenados por nombre/email.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `preview.folio_ob_sugerido`                | Usa SSoT `SerieFolio.preview_siguiente_folio()` (mismo modelo `nucleo.models.SerieFolio`). **Preview SIN consumo** (no gasta folio, no incrementa `folio_actual`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `preview.folio_ob_sugerido`                | Usa SSoT `SerieFolio.preview_siguiente_folio()` (mismo modelo `nucleo.models.SerieFolio`). **Preview SIN consumo** (no gasta folio, no incrementa `folio_actual`). `null` sin serie activa, con el rango agotado o si el cálculo falla; una falla inesperada queda en el log del servidor con la empresa y la sucursal (#1874) en lugar de perderse.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | Sin empresa / sin sucursales asignadas     | Devuelve listas vacías `[]` sin error.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 
 **POST onboarding**
@@ -5985,7 +6017,7 @@ Lo que controla el cupo ahora:
 
 - **Endpoints CRUD**:
   - `GET /api/v1/produccion/orden-reflejante/` — listado (ligero, con cobertura)
-  - `POST /api/v1/produccion/orden-reflejante/` — alta
+  - `POST /api/v1/produccion/orden-reflejante/` — alta: `201` como `onboarding/` (#1875; antes `200`)
   - `GET /api/v1/produccion/orden-reflejante/{id}/` — detalle
     - **Nuevo**: `pedido_vinculado: {id, folio}`.
 - **Endpoints onboarding**:
@@ -6051,7 +6083,7 @@ Lo que controla el cupo ahora:
 | `pedidos[].programado`                 | `{cantidad, fecha, usuario_nombre}` del destino `REFLEJANTE` — nunca `null` aquí, porque sin programación el pedido no aparece (ver fila de arriba). Informativo; no cambia cómo se arma la OR. |
 | `pedidos[].detalles`                   | Una fila por combinación `producto + talla + color` del pedido con `lleva_reflejante=True`. `pedido_detalle_talla_id` es el PK que usará el body de POST.          |
 | `operadores`                           | `Usuarios` activos de la empresa ordenados por nombre/email.                                                                                                       |
-| `preview.folio_or_sugerido`            | Usa SSoT `SerieFolio.preview_siguiente_folio()` (mismo modelo `nucleo.models.SerieFolio`). **Preview SIN consumo** (no gasta folio, no incrementa `folio_actual`). |
+| `preview.folio_or_sugerido`            | Usa SSoT `SerieFolio.preview_siguiente_folio()` (mismo modelo `nucleo.models.SerieFolio`). **Preview SIN consumo** (no gasta folio, no incrementa `folio_actual`). `null` sin serie activa, con el rango agotado o si el cálculo falla; una falla inesperada queda en el log del servidor con la empresa y la sucursal (#1874) en lugar de perderse. |
 | Sin empresa / sin sucursales asignadas | Devuelve listas vacías `[]` sin error.                                                                                                                             |
 
 **POST onboarding**
@@ -6164,7 +6196,7 @@ Cuando la solicitud de OR parcial sí excede el cupo restante (validación de su
 
 - **Endpoints CRUD**:
   - `GET /api/v1/produccion/orden-corte-manga/` — listado (ligero)
-  - `POST /api/v1/produccion/orden-corte-manga/` — alta
+  - `POST /api/v1/produccion/orden-corte-manga/` — alta: `201` como `onboarding/` (#1875; antes `200`)
   - `GET /api/v1/produccion/orden-corte-manga/{id}/` — detalle
     - **Nuevo**: `pedido_vinculado: {id, folio}`.
 - **Endpoints onboarding**:
@@ -6229,7 +6261,7 @@ Cuando la solicitud de OR parcial sí excede el cupo restante (validación de su
 | `pedidos[].programado`                 | `{cantidad, fecha, usuario_nombre}` del destino `CORTE_MANGA` — nunca `null` aquí, porque sin programación el pedido no aparece (ver fila de arriba). Informativo; no cambia cómo se arma la OCM. |
 | `pedidos[].detalles`                   | Una fila por combinación `producto + talla + color` del pedido con `lleva_corte_manga=True`. `pedido_detalle_talla_id` es el PK que usará el body de POST.         |
 | `operadores`                           | `Usuarios` activos de la empresa ordenados por nombre/email.                                                                                                       |
-| `preview.folio_ocm_sugerido`           | Usa SSoT `SerieFolio.preview_siguiente_folio()` (mismo modelo `nucleo.models.SerieFolio`). **Preview SIN consumo** (no gasta folio, no incrementa `folio_actual`). |
+| `preview.folio_ocm_sugerido`           | Usa SSoT `SerieFolio.preview_siguiente_folio()` (mismo modelo `nucleo.models.SerieFolio`). **Preview SIN consumo** (no gasta folio, no incrementa `folio_actual`). `null` sin serie activa, con el rango agotado o si el cálculo falla; una falla inesperada queda en el log del servidor con la empresa y la sucursal (#1874) en lugar de perderse. |
 | Sin empresa / sin sucursales asignadas | Devuelve listas vacías `[]` sin error.                                                                                                                             |
 
 **POST onboarding**
@@ -6745,6 +6777,7 @@ Por cada línea/talla se exponen tres booleanos + su JSON config:
 - El picking expone ese almacén ya resuelto como `almacen_actual` / `almacen_actual_nombre` (solo lectura) en el listado, el detalle, el alta y esta respuesta.
 - Solo estados Pendiente/Asignado/En proceso/Pausado/Parcial/Completado; lo surtido no lo impide y no cambia. El almacén debe ser de la misma empresa y sucursal, activo, permitir entradas y ser distinto al actual. Sin existencia suficiente en el almacén actual → `400` y no se mueve nada. Se limpian las `ubicacion` de línea de otro almacén y se registra en observaciones y en auditoría (`TRASLADO_PICKING`).
 - Respuesta `200` con el picking actualizado; `400` si no cumple; `404` si es de otra empresa/sucursal.
+- **Reintento seguro (#1850)**: `Idempotency-Key` opcional; misma clave y mismo body → `200` con el surtido, sin otra TR. La misma clave con otro almacén → `400` `idempotency_mismatch` (ver «Compras - Reintentos seguros»).
 
 ### 3) Listar Pickings
 
@@ -7299,6 +7332,7 @@ Fila de `vista=lista` (mismos nombres y valores que el detalle, más `piezas`):
 
 - **Endpoint**: `POST /api/v1/wms/despachos/onboarding/` (o `POST /api/v1/wms/despachos/`)
 - **Permiso (EC-986)**: `C-WMS-ENVIO`, con la misma regla y el mismo `403` que el onboarding; se revisa antes que el body.
+- **Reintento seguro (#1850)**: `Idempotency-Key` opcional, la misma clave en las dos rutas; misma clave y mismo body → `201` con el despacho ya creado, sin otra SALIDA (ver «Compras - Reintentos seguros»).
 - **Objetivo**: registrar qué líneas empacadas salen hacia logística, con o sin `envio` asociado en ese momento.
 
 **Flujo actual**

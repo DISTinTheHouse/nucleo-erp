@@ -434,6 +434,22 @@ class OrdenCompraRetrieveSerializer(OrdenCompraSerializer):
     )
     pedido_vinculado = serializers.SerializerMethodField()
     documentos = serializers.SerializerMethodField()
+    # Lo que ``aceptar/`` le pediría hoy (#1882): ``[]`` se puede autorizar, ``null`` ya no
+    # aplica por su estatus. De los renglones ya precargados (``detalles``): sin consultas.
+    faltantes_autorizar = serializers.SerializerMethodField()
+
+    @extend_schema_field({
+        "type": "array", "nullable": True,
+        "items": {"type": "string", "enum": ["renglones", "proveedor", "precio", "almacen", "tipo_cambio"]},
+    })
+    def get_faltantes_autorizar(self, obj):
+        from compras.services.orden_compra_view_service import ESTATUS_AUTORIZABLES_OC, faltantes_para_autorizar
+
+        if obj.estatus not in ESTATUS_AUTORIZABLES_OC:
+            return None
+        renglones = obj.ordencompradetalle_set.all()
+        sin_precio = sum(1 for r in renglones if r.precio is not None and r.precio <= 0)
+        return faltantes_para_autorizar(obj, len(renglones), sin_precio)
 
     def get_pedido_vinculado(self, obj):
         from compras.services.orden_compra_view_service import pedido_vinculado_de_oc
@@ -444,7 +460,9 @@ class OrdenCompraRetrieveSerializer(OrdenCompraSerializer):
         return listar_documentos_orden_compra(obj)
 
     class Meta(OrdenCompraSerializer.Meta):
-        fields = OrdenCompraSerializer.Meta.fields + ['detalles', 'recepciones', 'pedido_vinculado', 'documentos']
+        fields = OrdenCompraSerializer.Meta.fields + [
+            'detalles', 'recepciones', 'pedido_vinculado', 'documentos', 'faltantes_autorizar',
+        ]
 
 
 class OrdenCompraOnboardingHeaderSerializer(serializers.Serializer):

@@ -11046,3 +11046,151 @@ class VistaCatalogosOnboardingPickingEC1097Tests(_OnboardingsEC987Fixture):
         for n in range(5):
             self._pedido_por_surtir(f"P-1097-{n}")
         self.assertEqual(self._consultas(self.URL, vista="catalogos"), antes)
+
+
+class WmsAccionesIdempotentes1850Tests(_SurtidoPorEmpacarTestCase):
+    """#1850: ``Idempotency-Key`` en ``trasladar/`` del surtido y en el alta de despacho
+    (``POST despachos/`` y ``POST despachos/onboarding/``). Sin la clave, el reintento tras
+    una respuesta perdida respondía un 400 (ya está en ese almacén, ya se despachó) que no
+    dice si la primera petición se aplicó. Con ella, la misma respuesta sin otra TR, otro
+    despacho ni otro movimiento de inventario."""
+
+    TRASLADAR = "/api/v1/wms/pickings/{}/trasladar/"
+    DESPACHOS = "/api/v1/wms/despachos/"
+
+    @staticmethod
+    def _escrito():
+        from inventarios.models import Existencia, MovimientoInventario
+        from wms.models import Despacho, Transferencia
+
+        return (
+            Transferencia.objects.count(), MovimientoInventario.objects.count(), Despacho.objects.count(),
+            sorted(Existencia.objects.values_list("pk", "cantidad")),
+        )
+
+    def _trasladar(self, almacen, clave=None, picking=None):
+        headers = {"Idempotency-Key": str(clave)} if clave else {}
+        return self.api.post(
+            self.TRASLADAR.format((picking or self.picking).pk), {"almacen": almacen.pk}, format="json",
+            headers=headers,
+        )
+
+    def _despachar_con(self, packing, clave=None, url=None):
+        headers = {"Idempotency-Key": str(clave)} if clave else {}
+        return self.api.post(url or self.DESPACHOS, {
+            "packing": packing["id"], "despacho_detalle": [{"packing_detalle": d["id"]} for d in packing["packing_detalle"]],
+            "tipo_envio": "PAQUETERIA", "paqueteria": "ESTAFETA", "guia": "G-1850",
+        }, format="json", headers=headers)
+
+    # --- trasladar/ ------------------------------------------------------------------
+
+    def test_trasladar_reintento_con_la_misma_clave_no_crea_otra_tr(self):
+        import uuid
+
+        clave = uuid.uuid4()
+        primero = self._trasladar(self.otro, clave)
+        self.assertEqual(primero.status_code, 200, primero.content)
+        antes = self._escrito()
+
+        repetido = self._trasladar(self.otro, clave)
+
+        self.assertEqual(repetido.status_code, 200, repetido.content)
+        self.assertEqual(repetido.json(), primero.json())
+        self.assertEqual(self._escrito(), antes)
+        sin_clave = self._trasladar(self.otro)
+        self.assertEqual(sin_clave.status_code, 400, sin_clave.content)  # ya está ahí
+
+    def test_trasladar_misma_clave_con_otro_almacen_es_400(self):
+        import uuid
+
+        from inventarios.models import Almacen
+
+        clave = uuid.uuid4()
+        self.assertEqual(self._trasladar(self.otro, clave).status_code, 200)
+        antes = self._escrito()
+        apartados = Almacen.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, codigo="APA", nombre="APARTADOS",
+            permite_entrada=True, permite_salida=True,
+        )
+
+        resp = self._trasladar(apartados, clave)
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"idempotency_key": [
+            "Este surtido ya se registró con otros datos. Revisa el listado antes de registrar otro."]})
+        self.assertEqual(resp["X-Error-Code"], "idempotency_mismatch")
+        self.assertEqual(self._escrito(), antes)
+
+    def test_trasladar_la_clave_no_choca_con_la_del_alta(self):
+        """Va por acción: la clave del alta del surtido no se repite como traslado."""
+        import uuid
+
+        from finanzas.models import ClaveIdempotencia
+
+        clave = uuid.uuid4()
+        ClaveIdempotencia.objects.create(
+            empresa=self.empresa, usuario=self.usuario, endpoint="wms.pickings", clave=clave,
+            huella="x" * 64, objeto_id=self.picking.pk, status_code=201,
+        )
+        resp = self._trasladar(self.otro, clave)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.picking.refresh_from_db()
+        self.assertEqual(self.picking.almacen_id, self.otro.pk)
+
+    # --- alta de despacho -------------------------------------------------------------
+
+    def test_despacho_reintento_con_la_misma_clave_no_despacha_dos_veces(self):
+        import uuid
+
+        for n, url in enumerate((self.DESPACHOS, f"{self.DESPACHOS}onboarding/")):
+            with self.subTest(url=url):
+                linea = self.linea_m if n == 0 else self.linea_g
+                packing = self._empacar_ok((linea, 1))
+                clave = uuid.uuid4()
+                primero = self._despachar_con(packing, clave, url)
+                self.assertEqual(primero.status_code, 201, primero.content)
+                antes = self._escrito()
+
+                repetido = self._despachar_con(packing, clave, url)
+
+                self.assertEqual(repetido.status_code, 201, repetido.content)
+                self.assertEqual(repetido.json(), primero.json())
+                self.assertEqual(self._escrito(), antes)
+                sin_clave = self._despachar_con(packing, url=url)
+                self.assertEqual(sin_clave.status_code, 400, sin_clave.content)
+
+    def test_despacho_misma_clave_con_otro_body_es_400(self):
+        import uuid
+
+        packing = self._empacar_ok((self.linea_m, 1))
+        otro = self._empacar_ok((self.linea_g, 1))
+        clave = uuid.uuid4()
+        self.assertEqual(self._despachar_con(packing, clave).status_code, 201)
+        antes = self._escrito()
+
+        resp = self._despachar_con(otro, clave)
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"idempotency_key": [
+            "Este despacho ya se registró con otros datos. Revisa el listado antes de registrar otro."]})
+        self.assertEqual(resp["X-Error-Code"], "idempotency_mismatch")
+        self.assertEqual(self._escrito(), antes)
+
+    def test_despacho_cancelado_se_repite_con_su_estado(self):
+        """La repetición responde el estado actual (cancelado), no otro despacho."""
+        import uuid
+
+        packing = self._empacar_ok((self.linea_m, 1))
+        clave = uuid.uuid4()
+        primero = self._despachar_con(packing, clave)
+        cancelar = self.api.post(
+            f"{self.DESPACHOS}{primero.json()['id']}/cancelar/", {"motivo": "Guía equivocada"}, format="json",
+        )
+        self.assertEqual(cancelar.status_code, 200, cancelar.content)
+        antes = self._escrito()
+
+        repetido = self._despachar_con(packing, clave)
+
+        self.assertEqual(repetido.status_code, 201, repetido.content)
+        self.assertEqual((repetido.json()["id"], repetido.json()["estado"]), (primero.json()["id"], "CANCELADO"))
+        self.assertEqual(self._escrito(), antes)
