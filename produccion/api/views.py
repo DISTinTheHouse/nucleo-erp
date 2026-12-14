@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import logging
 
 from django.db.models.functions import JSONObject
 from django.contrib.postgres.expressions import ArraySubquery
@@ -145,6 +146,8 @@ from produccion.services.recalculo_consumo_service import RecalculoConsumoTelaSe
 from produccion.services.orden_corte_manga_service import OrdenCorteMangaService
 from produccion.api import onboarding_pedidos as pedidos_onboarding
 from wms.services.picking_pipeline.context import parse_pk_estricto
+
+logger = logging.getLogger(__name__)
 
 
 def _tallas_ot_prefetch(flag, con_variante=False):
@@ -489,7 +492,11 @@ def _vista_onboarding_orden(request):
 
 def _preview_folio_onboarding(user, empresa, funcion):
     """Folio siguiente con la sucursal por omisión del usuario, sólo si es de la empresa
-    activa (#1039); ``None`` si no se puede calcular."""
+    activa (#1039); ``None`` sin serie, con el rango agotado o si falla.
+
+    #1874: la vista previa no bloquea el formulario, pero un error inesperado (BD, formato
+    de la serie, un bug) queda en el log con su traza: antes se veía igual que "sin serie"
+    y solo se descubría en el alta, que sí consume folio."""
     sucursal_default = getattr(user, "sucursal_default", None)
     if sucursal_default is None or sucursal_default.empresa_id != empresa.pk:
         return None
@@ -498,6 +505,10 @@ def _preview_folio_onboarding(user, empresa, funcion):
 
         return getattr(folios, funcion)(empresa.pk, sucursal_default.pk)
     except Exception:
+        logger.exception(
+            "No se pudo calcular la vista previa del folio (%s) de la empresa %s, sucursal %s.",
+            funcion, empresa.pk, sucursal_default.pk,
+        )
         return None
 
 
@@ -2342,7 +2353,7 @@ class OrdenBordadoViewSet(_ListadoOrdenServicioMixin, ListadoPaginableMixin, _Es
         orden_bordado = OrdenBordadoService.save(serializer.validated_data, request.user)
         return Response(
             _respuesta_alta(orden_bordado, OrdenBordadoDetalle, OrdenBordadoSerializer, "bordado_config", OrdenBordadoService._tallas_bordado_qs),
-            status=status.HTTP_200_OK,
+            status=status.HTTP_201_CREATED,  # #1875: como el POST de onboarding/
         )
 
     @extend_schema(
@@ -2764,7 +2775,7 @@ class OrdenReflejanteViewSet(
         orden_reflejante = OrdenReflejanteService.save(serializer.validated_data, request.user)
         return Response(
             _respuesta_alta(orden_reflejante, OrdenReflejanteDetalle, OrdenReflejanteSerializer, "reflejante_config", OrdenReflejanteService._tallas_reflejante_qs),
-            status=status.HTTP_200_OK,
+            status=status.HTTP_201_CREATED,  # #1875: como el POST de onboarding/
         )
 
     def perform_destroy(self, instance):
@@ -3136,7 +3147,7 @@ class OrdenesCorteMangaViewSet(
         orden_corte_manga = OrdenCorteMangaService.save(serializer.validated_data, request.user)
         return Response(
             _respuesta_alta(orden_corte_manga, OrdenCorteMangaDetalle, OrdenesCorteMangaSerializer, "corte_manga_config", OrdenCorteMangaService._tallas_corte_manga_qs),
-            status=status.HTTP_200_OK,
+            status=status.HTTP_201_CREATED,  # #1875: como el POST de onboarding/
         )
 
     def perform_destroy(self, instance):

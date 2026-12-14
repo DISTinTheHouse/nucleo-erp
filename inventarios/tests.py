@@ -1441,6 +1441,8 @@ class AuxiliarMovimientosTests(TestCase):
         m = {k: None for k in (
             "movimiento_inventario__recepcion_id", "movimiento_inventario__transferencia_id",
             "movimiento_inventario__op_id", "movimiento_inventario__ajuste_inventario_id",
+            # Devolución a proveedor (#1866), anotada con ``origen.nombres_valores()``.
+            "o_devprov_id", "o_devprov_folio", "o_devprov_cancelada_id", "o_devprov_cancelada_folio",
         )}
         m.update({
             "movimiento_inventario__factura_id": 1, "movimiento_inventario__factura__folio": "F-1",

@@ -38,6 +38,13 @@ from inventarios.models import (
     TipoMovimiento,
     inventario_reservas,
 )
+from finanzas.api.idempotencia import (
+    PARAMETRO_IDEMPOTENCY_KEY,
+    AltaIdempotenteBase,
+    CodigoDeErrorEnEncabezadoMixin,
+    DocumentoIdempotenteYaNoExiste,
+)
+from finanzas.api.views import ConcurrencyConflictsAs409Mixin
 from finanzas.models import Factura, FacturaDetalle, NotaCreditoDetalle
 from ventas.models import (
     Cotizacion,
@@ -623,7 +630,15 @@ def _notificar_cambios_solicitados(cotizacion):
     )
 
 
-class CotizacionViewSet(viewsets.ModelViewSet):
+class CotizacionViewSet(
+    ConcurrencyConflictsAs409Mixin, CodigoDeErrorEnEncabezadoMixin, AltaIdempotenteBase, viewsets.ModelViewSet,
+):
+    # #1850: ``Idempotency-Key`` (opcional) solo en ``autorizar/``; la base no envuelve
+    # ``create``. Una sola clave para ``/cotizaciones/`` y ``/mesa-control/``: el reintento
+    # por cualquiera de las dos rutas responde el pedido ya generado.
+    idempotencia_endpoint = "ventas.cotizaciones.autorizar"
+    idempotencia_documento = "autorización"
+    idempotencia_femenino = True
     # #1020: lecturas con código R-*; el detalle también desde ``/orders/[id]``.
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
     # Lecturas sin código R-* a propósito; cualquier otra no declarada se niega (#1108).
@@ -2500,10 +2515,41 @@ class CotizacionViewSet(viewsets.ModelViewSet):
             }
         )
 
+    @extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY])
     @action(detail=True, methods=["post"], url_path="autorizar")
     def autorizar(self, request, pk=None):
-        user = request.user
-        self._require_mesa_control(user)
+        self._require_mesa_control(request.user)
+        # #1850: con ``Idempotency-Key``, el reintento tras una respuesta perdida responde la
+        # cotización y su pedido (201) en lugar del 400 "debe estar EN REVISION". Se resuelve
+        # antes de ``get_object()``: en Mesa de Control la autorizada ya no está en su listado.
+        return self.alta_idempotente(request, lambda: self._autorizar(request))
+
+    def objeto_id_de_respuesta(self, response):
+        return response.data["cotizacion"]["id"]
+
+    def visibles_para_repetir(self):
+        # En ``autorizar/`` el queryset es solo el alcance: los filtros del listado aplican
+        # únicamente a sus acciones (``cotizaciones_listado.ACCIONES_FILTRADAS``).
+        return self.get_queryset()
+
+    def respuesta_repetida(self, cotizacion):
+        """La cotización y el pedido que generó, en su estado actual, con el contexto del
+        detalle del pedido (el del alta da por hecho un pedido sin surtido ni documentos)."""
+        pedido = (
+            Pedido.objects.filter(cotizacion=cotizacion, activo=True)
+            .select_related("cotizacion")
+            .prefetch_related(_pedido_detalles_prefetch(), _pedido_servicios_extras_prefetch())
+            .order_by("-id")
+            .first()
+        )
+        if pedido is None:
+            raise DocumentoIdempotenteYaNoExiste("El pedido que generó esta autorización ya fue eliminado.")
+        return {
+            "cotizacion": CotizacionSerializer(cotizacion).data,
+            "pedido": PedidoSerializer(pedido, context=PedidoViewSet._contexto_detalle(pedido)).data,
+        }
+
+    def _autorizar(self, request):
         cotizacion = self.get_object()
         empresa = cotizacion.empresa
 
@@ -5239,6 +5285,13 @@ class MesaControlViewSet(CotizacionViewSet):
     # numérico → 404.
     tablero = None
 
+    # ``onboarding/`` (#1722) no se publica aquí: la heredada era una copia idéntica de
+    # ``cotizaciones/onboarding/`` (mismo permiso y datos, sin el alcance de Mesa de
+    # Control) que nadie usa; las cotizaciones se capturan por esa y Mesa de Control
+    # edita pedidos por ``pedidos/{id}/editar-mesa-control/``. Como ``tablero``: GET
+    # ``/mesa-control/onboarding/`` cae en el detalle → 404, y POST → 405.
+    onboarding = None
+
     # ``opciones/`` con el mismo código que el listado, como ``kpis/``. En
     # ``CotizacionViewSet`` va sin código (``acciones_sin_codigo``), acotada al
     # vendedor; aquí ve toda la empresa, y un operador del departamento MESACONTROL
@@ -5248,6 +5301,11 @@ class MesaControlViewSet(CotizacionViewSet):
 
     def get_queryset(self):
         return self._alcance_mesa(cotizaciones_base().filter(estatus__in=self.ESTATUS_LISTADO))
+
+    def visibles_para_repetir(self):
+        # #1850: la cotización ya autorizada (estatus 3) sale del listado [2, 5], no del
+        # alcance de Mesa de Control: el reintento de ``autorizar/`` la sigue viendo.
+        return self._alcance_mesa(cotizaciones_base())
 
     @extend_schema(
         summary="KPIs de cotizaciones de Mesa de Control (todos los estatus)",

@@ -16,12 +16,12 @@ del frontend y la acción no puedan divergir:
   maquila en Borrador, que la cancelación anula.
 """
 
-from django.db.models import Exists, OuterRef
+from django.db.models import Exists, F, OuterRef, Q
 from rest_framework.exceptions import ValidationError
 
 from compras.models import CalidadInspeccion, Recepcion
 from finanzas.models import FacturaProveedor
-from inventarios.models import MovimientoInventario
+from inventarios.models import MovimientoInventario, MovimientoInventarioDetalle
 from produccion.models import OrdenProduccion
 
 # ``Recepcion.motivo_cancelacion`` (como ``Pedido.motivo_cancelacion``).
@@ -41,10 +41,32 @@ def _inspecciones_vivas(recepcion_ref):
 
 
 def _entradas_sin_reversa(recepcion_ref):
-    """Movimientos de la recepción, salvo los de una calidad revertida: con calidad
-    anulada, su ENTRADA y la SALIDA de la reversa ya se compensaron."""
-    return MovimientoInventario.objects.filter(recepcion=recepcion_ref).exclude(
-        Exists(CalidadInspeccion.objects.filter(recepcion=OuterRef("recepcion_id"), estado=CalidadInspeccion.ESTADO_ANULADA))
+    """ENTRADAs de la recepción que siguen en el inventario (#1710).
+
+    Cuenta cada ENTRADA que movió la existencia, salvo la de una inspección anulada:
+    ``revertir/`` ya la sacó con su SALIDA (``CalidadInspeccion.movimiento_inventario``,
+    EC-1040). Antes bastaba con que *alguna* inspección de la recepción estuviera anulada
+    para descartar todos sus movimientos, también las entradas de otras inspecciones.
+
+    No cuentan:
+    - las de delta 0: tienen renglones y en todos ``cantidad_antes == cantidad_despues``
+      (cancelar una devolución a proveedor no mueve la existencia). Un renglón sin la foto
+      (``null``, entradas viejas) o una ENTRADA sin renglones sí cuentan: no se sabe si
+      movió;
+    - las SALIDAs (reversa de calidad, devolución): solo existen con una inspección, y la
+      viva ya bloquea aparte (``_inspecciones_vivas``).
+    """
+    renglones = MovimientoInventarioDetalle.objects.filter(movimiento_inventario=OuterRef("pk"))
+    movio_o_sin_foto = renglones.filter(
+        Q(cantidad_antes__isnull=True) | Q(cantidad_despues__isnull=True) | ~Q(cantidad_antes=F("cantidad_despues"))
+    )
+    de_inspeccion_anulada = CalidadInspeccion.objects.filter(
+        movimiento_inventario=OuterRef("pk"), estado=CalidadInspeccion.ESTADO_ANULADA,
+    )
+    return (
+        MovimientoInventario.objects.filter(recepcion=recepcion_ref, tipo_movimiento="ENTRADA")
+        .exclude(Exists(renglones) & ~Exists(movio_o_sin_foto))
+        .exclude(Exists(de_inspeccion_anulada))
     )
 
 

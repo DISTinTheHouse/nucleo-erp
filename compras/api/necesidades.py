@@ -22,6 +22,7 @@ from rest_framework.response import Response
 from rest_framework.viewsets import GenericViewSet
 
 from compras.models import NecesidadCompra, OrdenCompra, OrdenCompraDetalle
+from compras.services.orden_compra_view_service import puede_ver_contabilidad
 from nucleo.kpis import entero_param
 
 N = NecesidadCompra.Estatus
@@ -131,11 +132,18 @@ class NecesidadCompraViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, G
         """Pendientes por material y sucursal: total, pedidos, fecha más urgente,
         existencia, en tránsito, proveedor habitual y último costo (de la última
         compra del material) y las necesidades que agrupa. 4 consultas + 2 por
-        sucursal distinta."""
+        sucursal distinta.
+
+        #1849: ``ultimo_costo`` es el ``precio`` de un renglón de OC, así que sigue la
+        regla de importes de la OC (``puede_ver_contabilidad``, una vez por petición):
+        sin ella ``ultimo_costo`` y ``ultimo_costo_moneda`` salen ``null`` y
+        ``puede_ver_importes: false`` en cada fila distingue "sin permiso" de "sin
+        compras previas"."""
         from produccion.services.pre_orden_service import en_transito, existencias
         empresa = getattr(request.user, "empresa", None)
         if empresa is None:
             return Response([])
+        ver_importes = puede_ver_contabilidad(request.user)
         necs = list(self.get_queryset().filter(estatus=N.PENDIENTE))
         grupos = defaultdict(list)
         for n in necs:
@@ -170,9 +178,10 @@ class NecesidadCompraViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, G
                 "existencia": _f(ex[suc].get(prod, CERO)),
                 "en_transito": _f(tr[suc].get(prod, CERO)),
                 "proveedor_habitual": {"id": u[0], "nombre": u[1]} if u and u[0] else None,
-                "ultimo_costo": _f(u[2]) if u else None,
+                "ultimo_costo": _f(u[2]) if u and ver_importes else None,
                 # Moneda de la OC de ese costo (EC-1093): el costo no se convierte.
-                "ultimo_costo_moneda": u[4] if u else None,
+                "ultimo_costo_moneda": u[4] if u and ver_importes else None,
+                "puede_ver_importes": ver_importes,
                 "necesidades": [
                     {"id": n.pk, "cantidad": _f(n.cantidad), "pre_orden": n.pre_orden_id, "pedido": n.pedido_id,
                      "pedido_folio": n.pedido.folio if n.pedido_id else None, "origen": n.pre_orden.origen,

@@ -1,5 +1,6 @@
 import logging
 from nucleo.motivo import exigir_largo_motivo
+from datetime import timedelta
 from decimal import ROUND_DOWN, Decimal
 from types import SimpleNamespace
 
@@ -102,7 +103,10 @@ from compras.api.serializers import (
 )
 from compras.services.orden_compra_view_service import (
     CAMPOS_CONTABILIDAD_OC,
+    ESTATUS_AUTORIZABLES_OC,
     SIN_PERMISO_CONTABILIDAD,
+    con_renglones_para_autorizar,
+    faltantes_para_autorizar,
     puede_ver_contabilidad,
     quitar_montos_orden_compra,
 )
@@ -416,10 +420,8 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
         OrdenCompra.EstatusOrdenCompra.BORRADOR,
         OrdenCompra.EstatusOrdenCompra.POR_AUTORIZAR,
     }
-    ESTATUS_ACEPTABLES = {
-        OrdenCompra.EstatusOrdenCompra.BORRADOR,
-        OrdenCompra.EstatusOrdenCompra.POR_AUTORIZAR,
-    }
+    # La misma lista con la que el detalle calcula ``faltantes_autorizar`` (#1882).
+    ESTATUS_ACEPTABLES = ESTATUS_AUTORIZABLES_OC
     # ``update`` (PUT) edita cualquier estatus salvo estos y CANCELADA.
     ESTATUS_CON_RECEPCIONES = {
         OrdenCompra.EstatusOrdenCompra.PARCIALMENTE_RECIBIDA,
@@ -854,10 +856,13 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
     def _aplicar_tipo_cambio(oc, header):
         """``tipo_cambio`` del encabezado (#809): en MXN no aplica y queda ``null``;
         en otra moneda es obligatorio (400 si falta), porque convierte el precio de la
-        OC al costo en pesos del inventario que se recibe."""
+        OC al costo en pesos del inventario que se recibe. En MXN, uno con valor es 400
+        (#1857): antes se descartaba en silencio y el cliente no se enteraba."""
         if "tipo_cambio" in header:
             oc.tipo_cambio = header.get("tipo_cambio")
         if OrdenCompraViewSet._exigir_tipo_cambio(oc) == "MXN":
+            if header.get("tipo_cambio") not in (None, ""):
+                raise ValidationError({"tipo_cambio": "La orden está en MXN: no lleva tipo de cambio."})
             oc.tipo_cambio = None
 
     @staticmethod
@@ -1066,13 +1071,24 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
         return ids
 
     def _oc_para_respuesta(self, pk):
-        return con_pre_ordenes(
+        # ``con_renglones_para_autorizar``: los conteos de ``faltantes_autorizar`` (#1882),
+        # en la misma consulta.
+        return con_renglones_para_autorizar(con_pre_ordenes(
             OrdenCompra.objects.select_related(
                 "proveedor", "pedido", "solicitud_compra", "empresa", "sucursal", "almacen", "moneda", "usuario",
                 "cerrada_por",
             )
             .prefetch_related("pedidos")
-        ).get(pk=pk)
+        )).get(pk=pk)
+
+    @staticmethod
+    def _orden_compra_con_faltantes(oc):
+        """La OC serializada más ``faltantes_autorizar`` (#1882): lo que ``aceptar/`` le
+        pediría hoy, para avisarlo al guardar y no hasta autorizar. ``oc`` viene de
+        ``_oc_para_respuesta`` (con los conteos anotados)."""
+        data = OrdenCompraSerializer(oc).data
+        data["faltantes_autorizar"] = faltantes_para_autorizar(oc, oc.renglones_total, oc.renglones_sin_precio)
+        return data
 
     def _respuesta_oc(self, oc):
         detalles_qs = (
@@ -1082,7 +1098,7 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
         )
         return Response(
             {
-                "orden_compra": OrdenCompraSerializer(self._oc_para_respuesta(oc.pk)).data,
+                "orden_compra": self._orden_compra_con_faltantes(self._oc_para_respuesta(oc.pk)),
                 "detalle": OrdenCompraDetalleSerializer(detalles_qs, many=True).data,
             },
             status=status.HTTP_200_OK,
@@ -1397,8 +1413,9 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
         return self.alta_idempotente(request, alta)
 
     def _respuesta_desde_necesidades(self, oc):
+        # Nace en Borrador sin precios ni almacén: ``faltantes_autorizar`` lo dice desde ya (#1882).
         return Response(
-            {"orden_compra": OrdenCompraSerializer(self._oc_para_respuesta(oc.pk)).data},
+            {"orden_compra": self._orden_compra_con_faltantes(self._oc_para_respuesta(oc.pk))},
             status=status.HTTP_201_CREATED,
         )
 
@@ -1603,11 +1620,27 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
 
         return self._respuesta_oc(oc)
 
+    @extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY])
     def destroy(self, request, pk=None, *args, **kwargs):
+        _exigir_permiso_oc(request, PERMISO_ELIMINAR_OC)
+        # #1850: con ``Idempotency-Key``, el reintento tras una respuesta perdida responde el
+        # mismo 204 en lugar del 404 de la OC que ya no está (ver ``repeticion_sin_documento``).
+        return self.alta_idempotente(request, lambda: self._eliminar(request, pk))
+
+    def objeto_id_de_respuesta(self, response):
+        if self.action == "destroy":  # 204 sin cuerpo: la OC es la de la URL
+            return int(self.kwargs[self.lookup_url_kwarg or self.lookup_field])
+        return super().objeto_id_de_respuesta(response)
+
+    def repeticion_sin_documento(self, registro):
+        # La OC ya se dio de baja y no se relee: el reintento responde lo que la baja.
+        if self.action == "destroy":
+            return Response(status=registro.status_code)
+        return None
+
+    def _eliminar(self, request, pk):
         user = request.user
         empresa = getattr(user, "empresa", None)
-
-        _exigir_permiso_oc(request, PERMISO_ELIMINAR_OC)
         # Baja por error de captura, no cancelación (esa es ``cancelar``): solo
         # procede sobre una OC que nunca llegó a comprometer nada con el
         # proveedor. Cualquier recepción o factura, aun cancelada, prueba que la
@@ -3511,7 +3544,7 @@ class RecepcionViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelViewS
 @extend_schema_view(list=extend_schema(parameters=[
     *inspecciones_listado.PARAMETROS_FILTRO_OPENAPI, inspecciones_listado.PARAMETRO_ORDERING_OPENAPI,
 ]))
-class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
+class CalidadInspeccionViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelViewSet):
     """Filtro de calidad entre Recepción y Existencia.
 
     Una ``Recepcion`` sale de ``onboarding()`` en ``EN_CALIDAD`` sin haber
@@ -3532,6 +3565,11 @@ class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
     }
     # ``onboarding/`` exige el suyo según el método: ``R-`` para leer, ``C-`` para registrar.
     acciones_sin_codigo = ("onboarding",)
+    # #1850: ``Idempotency-Key`` en ``POST onboarding/`` (``compras.calidad.onboarding``).
+    idempotencia_prefijo = "calidad"
+    idempotencia_documento = "inspección"
+    documento_en_respuesta = "calidad_inspeccion"
+    idempotencia_campo_empresa = "recepcion__empresa_id"
     queryset = CalidadInspeccion.objects.all().select_related(
         "recepcion__proveedor", "recepcion__almacen", "inspector", "anulada_por",
         # Pedido(s) de cada recepción y, con ellos, su ``origen_folio`` (OC, OP o SM).
@@ -3985,6 +4023,7 @@ class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
             "inspectores": inspectores,
         }
 
+    @extend_schema(methods=["POST"], parameters=[PARAMETRO_IDEMPOTENCY_KEY])
     @action(detail=False, methods=["get", "post"], url_path="onboarding")
     def onboarding(self, request):
         if request.method in SAFE_METHODS:
@@ -3998,7 +4037,47 @@ class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
             raise ValidationError({"empresa": "El usuario no tiene empresa asignada."})
         # Liberar calidad es lo que mete la mercancía al inventario.
         _exigir_permiso_oc(request, PERMISO_CREAR_RECEPCIONES)
+        # #1850: con ``Idempotency-Key``, el reintento tras una respuesta perdida responde la
+        # inspección ya registrada en lugar del 400 "La recepción no está en espera de calidad".
+        return self.alta_idempotente(request, lambda: self._alta_onboarding(request, empresa))
 
+    def respuesta_repetida(self, instancia):
+        """Los tres campos del alta, con la inspección en su estado actual (anulada, si se
+        revirtió). ``movimiento_id`` es el evento de auditoría de su ENTRADA: solo existe si
+        aprobó algo y se creó en la misma transacción, justo después del movimiento, así que
+        se busca en esa ventana por el índice ``(empresa, created_at)``, sin barrer la tabla."""
+        movimiento_id = None
+        fecha = None
+        if instancia.movimiento_inventario_id:
+            fecha = (
+                MovimientoInventario.objects.filter(pk=instancia.movimiento_inventario_id)
+                .values_list("fecha_movimiento", flat=True)
+                .first()
+            )
+        if fecha is not None:
+            movimiento_id = (
+                AuditoriaEvento.objects.filter(
+                    empresa_id=instancia.recepcion.empresa_id,
+                    created_at__gte=fecha - timedelta(minutes=1),
+                    created_at__lte=fecha + timedelta(minutes=10),
+                    modulo="inventarios",
+                    accion="ENTRADA",
+                    tabla="existencias",
+                    id_registro=str(instancia.recepcion.almacen_id),
+                    antes_json__calidad_inspeccion_id=instancia.pk,
+                )
+                .order_by("created_at", "id_evento")
+                .values_list("id_evento", flat=True)
+                .first()
+            )
+        return {
+            "calidad_inspeccion": CalidadInspeccionSerializer(instancia).data,
+            "movimiento_id": movimiento_id,
+            "movimiento_inventario_id": instancia.movimiento_inventario_id,
+        }
+
+    def _alta_onboarding(self, request, empresa):
+        user = request.user
         serializer = CalidadInspeccionInputSerializer(data=request.data or {})
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data

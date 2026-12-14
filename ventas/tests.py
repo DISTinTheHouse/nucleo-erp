@@ -7,6 +7,7 @@ producción en solo lectura o dentro de una transacción con rollback (ver
 """
 
 import time
+import uuid
 from types import SimpleNamespace
 from unittest.mock import patch
 from datetime import date, datetime, timedelta
@@ -2568,10 +2569,19 @@ class CotizacionOnboardingTopeProductosTests(TestCase):
                 self.assertEqual(self._ids(busqueda), self.orden_completo)
                 self.assertIs(busqueda["productos_truncado"], False)
 
-    def test_mesa_control_hereda_el_mismo_onboarding(self):
-        resp = self._get(url="/api/v1/ventas/mesa-control/onboarding/", solo="productos", producto_limit=2)
-        self.assertEqual(resp.status_code, 200, resp.content)
-        self.assertEqual(self._ids(resp.json()["busqueda"]), self.orden_completo[:2])
+    def test_1722_mesa_control_ya_no_publica_onboarding(self):
+        """#1722: ``mesa-control/onboarding/`` era una copia heredada de
+        ``cotizaciones/onboarding/`` que nadie usaba. Ya no existe (GET 404 por el detalle,
+        POST 405, como ``tablero/``) y la de cotizaciones responde igual que antes al mismo
+        usuario de Mesa de Control."""
+        url = "/api/v1/ventas/mesa-control/onboarding/"
+        self.assertEqual(self._get(url=url, solo="productos", producto_limit=2).status_code, 404)
+        client = APIClient()
+        client.force_authenticate(user=self.admin)
+        antes = Cotizacion.objects.count()
+        self.assertEqual(client.post(url, {"cotizacion": {"cliente": self.clientes[0].pk}}, format="json").status_code, 405)
+        self.assertEqual(Cotizacion.objects.count(), antes)
+        self.assertEqual(self._ids(self._busqueda(solo="productos", producto_limit=2)), self.orden_completo[:2])
 
     def test_consultas_no_crecen_con_los_productos(self):
         def contar(**params):
@@ -9331,6 +9341,151 @@ class AutorizarCotizacionRendimientoTests(TestCase):
 
 
 
+class AutorizarCotizacionIdempotenteTests(TestCase):
+    """#1850: ``Idempotency-Key`` en ``autorizar/`` (``/cotizaciones/`` y ``/mesa-control/``).
+
+    Sin la clave, el reintento tras una respuesta perdida responde 400 "debe estar EN
+    REVISION", que no dice si se generó el pedido. Con ella, la cotización y el mismo pedido
+    (201), sin otro pedido, folio ni aviso al vendedor."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.moneda = Moneda.objects.create(codigo_iso="MXN", nombre="Peso")
+        cls.empresa = Empresa.objects.create(codigo="idem-au", razon_social="Idem SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="IAU", nombre="idem")
+        SerieFolio.objects.create(empresa=cls.empresa, sucursal=cls.sucursal, tipo_documento="PEDIDO", serie="P")
+        cls.admin = Usuario.objects.create(
+            username="idem-au@idem.test", email="idem-au@idem.test", empresa=cls.empresa, is_admin_empresa=True,
+        )
+        # Mesa de control sin admin: ve la cotización por el listado de Mesa (estatus 2 y 5).
+        cls.mesa = Usuario.objects.create(username="idem-au-mesa@idem.test", email="idem-au-mesa@idem.test", empresa=cls.empresa)
+        rol = Rol.objects.create(
+            empresa=cls.empresa, codigo="MESA-IAU", nombre="Mesa", estatus=Rol.Estatus.ACTIVO,
+            clave_departamento="MESACONTROL",
+        )
+        UsuarioRol.objects.create(usuario=cls.mesa, rol=rol, empresa=cls.empresa)
+        cls.cliente = Cliente.objects.create(empresa=cls.empresa, nombre="Cliente", razon_social="Cliente SA")
+        cls.talla = Talla.objects.create(nombre="M")
+        cls.color = Color.objects.create(nombre="Rojo", codigo="ROJ", codigo_hex="#f00")
+        cls.producto = Producto.objects.create(tipo=_tipo_producto(), empresa=cls.empresa, nombre="Prod", codigo="PIAU")
+        cls.variante = ProductoVariante.objects.create(
+            producto=cls.producto, empresa=cls.empresa, color=cls.color, talla=cls.talla, sku="PIAU-ROJ-M",
+            precio_base=100,
+        )
+
+    def _cotizacion(self):
+        cotizacion = Cotizacion.objects.create(
+            empresa=self.empresa, vendedor=self.admin, sucursal=self.sucursal, cliente=self.cliente,
+            moneda=self.moneda, estatus=2, persona_pagos="Pagos", correo_facturas="p@idem.test",
+            telefono_pagos="8100000000", forma_pago="03", metodo_pago="PUE", uso_cfdi="G03",
+            subtotal="100.00", gran_total="116.00",
+        )
+        detalle = CotizacionDetalle.objects.create(
+            cotizacion=cotizacion, producto=self.producto, color=self.color, precio_unitario="10.00",
+            subtotal_linea="30.00",
+        )
+        CotizacionDetalleTalla.objects.create(
+            cotizacion_detalle=detalle, talla=self.talla, cantidad=3, variante=self.variante,
+            precio_unitario="10.00", subtotal_talla="30.00",
+        )
+        return cotizacion
+
+    def _autorizar(self, cotizacion, clave=None, ruta="cotizaciones", user=None):
+        api = APIClient()
+        api.force_authenticate(user or self.admin)
+        headers = {"Idempotency-Key": str(clave)} if clave else {}
+        return api.post(f"/api/v1/ventas/{ruta}/{cotizacion.pk}/autorizar/", headers=headers)
+
+    def _escrito(self):
+        return (
+            Pedido.objects.filter(empresa=self.empresa).count(),
+            SerieFolio.objects.get(empresa=self.empresa, tipo_documento="PEDIDO").folio_actual,
+            Notificacion.objects.count(),
+        )
+
+    def test_reintento_con_la_misma_clave_responde_el_mismo_pedido(self):
+        for ruta, user in (("cotizaciones", self.admin), ("mesa-control", self.mesa)):
+            with self.subTest(ruta=ruta):
+                cotizacion, clave = self._cotizacion(), uuid.uuid4()
+                primero = self._autorizar(cotizacion, clave, ruta, user)
+                self.assertEqual(primero.status_code, 201, primero.content)
+                antes = self._escrito()
+
+                repetido = self._autorizar(cotizacion, clave, ruta, user)
+
+                self.assertEqual(repetido.status_code, 201, repetido.content)
+                self.assertEqual(repetido.json(), primero.json())
+                self.assertEqual(self._escrito(), antes)
+
+    def test_una_sola_clave_para_las_dos_rutas(self):
+        cotizacion, clave = self._cotizacion(), uuid.uuid4()
+        primero = self._autorizar(cotizacion, clave, "mesa-control")
+        self.assertEqual(primero.status_code, 201, primero.content)
+
+        repetido = self._autorizar(cotizacion, clave, "cotizaciones")
+
+        self.assertEqual(repetido.status_code, 201, repetido.content)
+        self.assertEqual(repetido.json()["pedido"]["id"], primero.json()["pedido"]["id"])
+        self.assertEqual(Pedido.objects.filter(cotizacion=cotizacion).count(), 1)
+
+    def test_sin_clave_el_reintento_sigue_siendo_400(self):
+        cotizacion = self._cotizacion()
+        self.assertEqual(self._autorizar(cotizacion).status_code, 201)
+
+        resp = self._autorizar(cotizacion)
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"cotizacion": "La cotización debe estar EN REVISION para ser autorizada."})
+
+    def test_misma_clave_en_otra_cotizacion_es_400_y_no_la_autoriza(self):
+        primera, segunda, clave = self._cotizacion(), self._cotizacion(), uuid.uuid4()
+        self.assertEqual(self._autorizar(primera, clave).status_code, 201)
+
+        resp = self._autorizar(segunda, clave)
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"idempotency_key": [
+            "Esta autorización ya se registró con otros datos. Revisa el listado antes de registrar otra."]})
+        self.assertEqual(resp["X-Error-Code"], "idempotency_mismatch")
+        segunda.refresh_from_db()
+        self.assertEqual(segunda.estatus, 2)
+        self.assertFalse(Pedido.objects.filter(cotizacion=segunda).exists())
+
+    def test_pedido_eliminado_es_409(self):
+        cotizacion, clave = self._cotizacion(), uuid.uuid4()
+        self.assertEqual(self._autorizar(cotizacion, clave).status_code, 201)
+        Pedido.objects.filter(cotizacion=cotizacion).update(activo=False)
+
+        resp = self._autorizar(cotizacion, clave)
+
+        self.assertEqual(resp.status_code, 409, resp.content)
+        self.assertEqual(resp.json(), {"detail": "El pedido que generó esta autorización ya fue eliminado."})
+        self.assertEqual(resp["X-Error-Code"], "idempotency_conflict")
+
+    def test_rechazada_no_aparta_la_clave(self):
+        cotizacion, clave = self._cotizacion(), uuid.uuid4()
+        Cotizacion.objects.filter(pk=cotizacion.pk).update(estatus=1)
+        self.assertEqual(self._autorizar(cotizacion, clave).status_code, 400)
+
+        Cotizacion.objects.filter(pk=cotizacion.pk).update(estatus=2)
+        resp = self._autorizar(cotizacion, clave)
+
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(Pedido.objects.filter(cotizacion=cotizacion).count(), 1)
+
+    def test_la_clave_no_salta_mesa_de_control(self):
+        from finanzas.models import ClaveIdempotencia
+
+        vendedor = Usuario.objects.create(
+            username="idem-au-vend@idem.test", email="idem-au-vend@idem.test", empresa=self.empresa,
+        )
+        resp = self._autorizar(self._cotizacion(), uuid.uuid4(), user=vendedor)
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("permiso", resp.json())
+        self.assertFalse(ClaveIdempotencia.objects.exists())
+
+
 class AutorizarCotizacionNotificaVendedorTests(TestCase):
     """Al autorizar, el vendedor recibe cotización # y folio del pedido (P-xxxx)."""
 
@@ -12877,8 +13032,8 @@ class CotizacionTableroTests(_CotizacionesModoServidorBase, TestCase):
 class MesaControlSinAccionesModoServidorTests(_CotizacionesModoServidorBase, TestCase):
     """EC-811: ``tablero/`` no se publica en ``/mesa-control/`` (heredaría de
     ``CotizacionViewSet``); su listado no cambia y las acciones que ya heredaba
-    siguen. ``kpis/`` sí, desde EC-1061 (``MesaControlKpisTests``), y ``opciones/``
-    desde EC-1072 (``MesaControlOpcionesTests``)."""
+    siguen, salvo ``onboarding/``, retirada en #1722. ``kpis/`` sí, desde EC-1061
+    (``MesaControlKpisTests``), y ``opciones/`` desde EC-1072 (``MesaControlOpcionesTests``)."""
 
     def test_acciones_nuevas_responden_404(self):
         for accion in ("tablero",):
@@ -12892,10 +13047,10 @@ class MesaControlSinAccionesModoServidorTests(_CotizacionesModoServidorBase, Tes
 
         acciones = {a.__name__ for a in MesaControlViewSet.get_extra_actions()}
         self.assertNotIn("tablero", acciones)
-        # Las heredadas de antes siguen, ``kpis`` propio (EC-1061) y ``opciones`` (EC-1072).
-        self.assertLessEqual(
-            {"onboarding", "enviar_revision", "autorizar", "rechazar", "kpis", "opciones"}, acciones,
-        )
+        # Ni ``onboarding`` desde #1722 (``test_1722_mesa_control_ya_no_publica_onboarding``).
+        self.assertNotIn("onboarding", acciones)
+        # Las demás heredadas siguen, ``kpis`` propio (EC-1061) y ``opciones`` (EC-1072).
+        self.assertLessEqual({"enviar_revision", "autorizar", "rechazar", "kpis", "opciones"}, acciones)
         self.assertLessEqual(
             {"opciones", "kpis", "tablero"}, {a.__name__ for a in CotizacionViewSet.get_extra_actions()},
         )

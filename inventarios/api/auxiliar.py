@@ -25,7 +25,7 @@ from auditoria.models import AuditoriaEvento
 from catalogo.models import ProductoVariante, VarianteProductoProduccion
 from inventarios.models import Existencia, MovimientoInventarioDetalle
 
-from .origen import anotar_origen, nombres_valores, resolver_origen
+from .origen import anotar_origen, devolucion_proveedor, nombres_valores, resolver_origen
 
 CERO = Decimal("0")
 LIMITE_OPCIONES = 20
@@ -89,6 +89,11 @@ def opcion(v):
 
 
 def _documento(m):
+    # #1866: la devolución a proveedor (su SALIDA o la ENTRADA de su cancelación) con su
+    # folio, antes que la recepción de la que también cuelga.
+    devolucion = devolucion_proveedor(lambda campo: m[f"o_{campo}"])
+    if devolucion:
+        return "DEVOLUCION_PROVEEDOR", devolucion[1]
     if m["movimiento_inventario__recepcion_id"]:
         return "RECEPCION", m["movimiento_inventario__recepcion__folio"]
     if m["movimiento_inventario__transferencia_id"]:

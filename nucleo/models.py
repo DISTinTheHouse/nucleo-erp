@@ -400,13 +400,15 @@ class SerieFolio(StatusLifecycleModel):
 
     @classmethod
     def preview_siguiente_folio(cls, empresa_id, sucursal_id, tipos_documento):
-        """Preview del siguiente folio sin lock ni persistencia. Devuelve str o None."""
+        """Preview del siguiente folio sin lock ni persistencia. Devuelve str, o None sin
+        serie o con el rango agotado. Cualquier otro error sube al llamador (#1874), que
+        decide si lo registra: antes se tragaba y parecía "sin serie"."""
         serie_folio = cls.resolve(empresa_id, sucursal_id, tipos_documento, lock=False)
         if serie_folio is None:
             return None
         try:
             folio_formateado, _, _ = serie_folio.get_siguiente_folio()
-        except Exception:
+        except ValueError:  # "Rango de folios agotado": no hay siguiente que mostrar
             return None
         return folio_formateado
 

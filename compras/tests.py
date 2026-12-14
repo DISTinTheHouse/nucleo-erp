@@ -18,9 +18,10 @@ from datetime import date, timedelta
 from decimal import Decimal
 from unittest import mock
 
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import OperationalError, connection, connections, transaction
 from django.db.models import F
-from django.test import TestCase, TransactionTestCase, override_settings
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -62,6 +63,19 @@ def _conceder(usuario, *claves):
         UsuarioPermiso.objects.create(
             usuario=usuario, permiso=permiso, tipo=UsuarioPermiso.TIPO_GRANT, empresa=usuario.empresa,
         )
+
+
+def _rol_departamento(usuario, clave_departamento):
+    """Rol activo de ``clave_departamento`` (p. ej. ``COMPRAS``) para ``usuario`` en su
+    empresa activa: la regla de importes de compras (#1847) se resuelve por departamento."""
+    from seguridad.models import Rol, UsuarioRol
+
+    rol = Rol.objects.create(
+        empresa=usuario.empresa, codigo=f"R-{clave_departamento}-{usuario.pk}", nombre=clave_departamento,
+        estatus=Rol.Estatus.ACTIVO, clave_departamento=clave_departamento,
+    )
+    UsuarioRol.objects.create(usuario=usuario, rol=rol, empresa=usuario.empresa)
+    return rol
 
 
 RECEPCIONES_URL = "/api/v1/compras/recepciones/"
@@ -1775,6 +1789,206 @@ class OrdenCompraCancelacionTests(TestCase):
             self._eliminar(oc, user=self.b["usuario"]), {"detail": "Orden de compra no encontrada."},
             oc, self._estado(oc), status_code=404,
         )
+
+
+
+class CalidadDetalleResultadoSinDefault1881Tests(SimpleTestCase):
+    """#1881: ``CalidadInspeccionDetalle.resultado`` tenía ``default='aprobado'``, que no
+    está en sus choices: un alta por ORM sin ``resultado`` quedaba con un valor que el
+    front no reconoce y el admin mostraba ``Cuarentena`` sin que nadie la eligiera."""
+
+    def test_resultado_no_tiene_default_y_se_exige(self):
+        campo = CalidadInspeccionDetalle._meta.get_field("resultado")
+        self.assertFalse(campo.has_default())
+        detalle = CalidadInspeccionDetalle(cantidad_inspeccionada=1, cantidad_aprobada=1)
+        with self.assertRaises(DjangoValidationError) as ctx:
+            detalle.clean_fields(exclude={"calidad_inspeccion", "recepcion_detalle"})
+        self.assertIn("resultado", ctx.exception.message_dict)
+
+    def test_ningun_default_queda_fuera_de_sus_choices(self):
+        """Invariante de todo el proyecto: un default fijo de un campo con choices es uno
+        de ellos (o ``None``/``""`` donde el campo los admite)."""
+        from django.apps import apps
+        from django.db.models.fields import NOT_PROVIDED
+
+        fuera = []
+        for modelo in apps.get_models():
+            for campo in modelo._meta.concrete_fields:
+                if not campo.choices or campo.default is NOT_PROVIDED or callable(campo.default):
+                    continue
+                if campo.default is None and campo.null or campo.default == "" and campo.blank:
+                    continue
+                if campo.default not in {valor for valor, _ in campo.flatchoices}:
+                    fuera.append(f"{modelo._meta.label}.{campo.name}={campo.default!r}")
+        self.assertEqual(fuera, [])
+
+
+class OrdenCompraFaltantesAutorizar1882Tests(TestCase):
+    """#1882: el detalle de la OC y las respuestas de alta y edición traen
+    ``faltantes_autorizar``, lo que ``aceptar/`` le pediría hoy, en su orden: ``[]`` se
+    puede autorizar, ``null`` ya no aplica por su estatus. Antes el faltante (p. ej. el
+    almacén) aparecía hasta autorizar, uno por intento. Guardar sin ellos sigue permitido."""
+
+    setUpTestData = classmethod(OrdenCompraCancelacionTests.setUpTestData.__func__)
+    _client = OrdenCompraCancelacionTests._client
+    _oc = OrdenCompraCancelacionTests._oc
+    _lista_para_autorizar = OrdenCompraCancelacionTests._lista_para_autorizar
+    #: Faltante → clave del ``400`` de ``aceptar/``.
+    CLAVE_DEL_400 = {
+        "renglones": "detalle", "proveedor": "proveedor", "precio": "detalle",
+        "almacen": "almacen", "tipo_cambio": "tipo_cambio",
+    }
+
+    def _faltantes(self, oc):
+        resp = self._client().get(f"{ORDENES_URL}{oc.pk}/")
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        return resp.json()["faltantes_autorizar"]
+
+    def test_el_detalle_dice_lo_que_falta_y_aceptar_falla_con_el_primero(self):
+        usd = Moneda.objects.create(codigo_iso="USD", nombre="Dólar 1882")
+        BORRADOR = OrdenCompra.EstatusOrdenCompra.BORRADOR
+
+        def sin_proveedor(oc):
+            OrdenCompra.objects.filter(pk=oc.pk).update(proveedor=None)
+
+        def sin_renglones(oc):
+            OrdenCompraDetalle.objects.filter(orden_compra=oc).delete()
+
+        def en_usd(oc):
+            self._lista_para_autorizar(oc)
+            OrdenCompra.objects.filter(pk=oc.pk).update(moneda=usd)
+
+        casos = (
+            ("recién capturada", lambda oc: None, ["precio", "almacen"]),
+            ("sin proveedor", sin_proveedor, ["proveedor", "precio", "almacen"]),
+            ("sin renglones", sin_renglones, ["renglones", "almacen"]),
+            ("en USD sin tipo de cambio", en_usd, ["tipo_cambio"]),
+            ("completa", self._lista_para_autorizar, []),
+        )
+        for nombre, preparar, esperado in casos:
+            with self.subTest(nombre):
+                oc = self._oc(BORRADOR)
+                preparar(oc)
+                self.assertEqual(self._faltantes(oc), esperado)
+                resp = self._client().post(f"{ORDENES_URL}{oc.pk}/aceptar/", {}, format="json")
+                if esperado:
+                    self.assertEqual(resp.status_code, 400, resp.content[:300])
+                    self.assertEqual(list(resp.json()), [self.CLAVE_DEL_400[esperado[0]]])
+                else:
+                    self.assertEqual(resp.status_code, 200, resp.content[:300])
+                    # Ya autorizada, no aplica.
+                    self.assertIsNone(self._faltantes(oc))
+
+    def test_null_fuera_de_borrador_y_por_autorizar(self):
+        E = OrdenCompra.EstatusOrdenCompra
+        for estatus in (E.BORRADOR, E.POR_AUTORIZAR):
+            with self.subTest(estatus=estatus):
+                self.assertEqual(self._faltantes(self._oc(estatus)), ["precio", "almacen"])
+        for estatus in set(E) - {E.BORRADOR, E.POR_AUTORIZAR}:
+            with self.subTest(estatus=estatus):
+                self.assertIsNone(self._faltantes(self._oc(estatus)))
+
+    def test_alta_y_edicion_lo_devuelven_al_guardar(self):
+        cuerpo = {
+            "orden_compra": {"proveedor": self.a["proveedor"].pk},
+            "detalle": [{"producto": self.a["producto"].pk, "cantidad": 2, "precio": "10.00"}],
+        }
+        resp = self._client().post(f"{ORDENES_URL}onboarding/", cuerpo, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        self.assertEqual(resp.json()["orden_compra"]["faltantes_autorizar"], ["almacen"])
+        oc_id = resp.json()["orden_compra"]["id"]
+
+        resp = self._client().put(
+            f"{ORDENES_URL}{oc_id}/", {"orden_compra": {"almacen": self.a["almacen"].pk}}, format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        self.assertEqual(resp.json()["orden_compra"]["faltantes_autorizar"], [])
+
+        resp = self._client().post(
+            f"{ORDENES_URL}onboarding/",
+            {"orden_compra_id": oc_id, "orden_compra": {"almacen": None},
+             "detalle": [{"producto": self.a["producto"].pk, "cantidad": 2, "precio": "0"}]},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        self.assertEqual(resp.json()["orden_compra"]["faltantes_autorizar"], ["precio", "almacen"])
+
+    def test_sin_consultas_por_renglon(self):
+        """Del detalle precargado y de la consulta de la OC: no crece con los renglones."""
+        def contar(n):
+            oc = self._oc(OrdenCompra.EstatusOrdenCompra.BORRADOR)
+            for _ in range(n - 1):
+                OrdenCompraDetalle.objects.create(
+                    orden_compra=oc, producto=self.a["producto"], sucursal=self.a["sucursal"], cantidad=1,
+                )
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(self._faltantes(oc), ["precio", "almacen"])
+            return len(ctx.captured_queries)
+
+        self.assertEqual(contar(1), contar(6))
+
+
+class OrdenCompraTipoCambioMxn1857Tests(TestCase):
+    """#1857: en una OC en MXN un ``tipo_cambio`` con valor es 400 en el alta y la edición
+    (``onboarding/`` y ``PUT``), sin escribir nada; antes se guardaba ``null`` y la
+    respuesta era de éxito. Sin él (o ``null``/``""``) pasa y queda ``null``, también al
+    pasar una OC de USD a MXN. Fuera de MXN sigue siendo obligatorio (#809)."""
+
+    ERROR = {"tipo_cambio": "La orden está en MXN: no lleva tipo de cambio."}
+    setUpTestData = classmethod(OrdenCompraCancelacionTests.setUpTestData.__func__)
+    _client = OrdenCompraCancelacionTests._client
+    _oc = OrdenCompraCancelacionTests._oc
+
+    def _alta(self, **encabezado):
+        cuerpo = {
+            "orden_compra": {"proveedor": self.a["proveedor"].pk, **encabezado},
+            "detalle": [{"producto": self.a["producto"].pk, "cantidad": 2, "precio": "10.00"}],
+        }
+        return self._client().post(f"{ORDENES_URL}onboarding/", cuerpo, format="json")
+
+    def test_alta_en_mxn_con_tipo_cambio_es_400_y_no_crea_nada(self):
+        antes = OrdenCompra.objects.count()
+        for valor in ("17.50", "1", 1):
+            with self.subTest(tipo_cambio=valor):
+                resp = self._alta(tipo_cambio=valor)
+                self.assertEqual(resp.status_code, 400, resp.content[:300])
+                self.assertEqual(resp.json(), self.ERROR)
+                self.assertEqual(OrdenCompra.objects.count(), antes)
+
+    def test_alta_en_mxn_sin_tipo_cambio_o_vacio_queda_null(self):
+        for encabezado in ({}, {"tipo_cambio": None}, {"tipo_cambio": ""}):
+            with self.subTest(encabezado=encabezado):
+                resp = self._alta(**encabezado)
+                self.assertEqual(resp.status_code, 200, resp.content[:300])
+                oc = OrdenCompra.objects.get(pk=resp.json()["orden_compra"]["id"])
+                self.assertIsNone(oc.tipo_cambio)
+
+    def test_edicion_en_mxn_con_tipo_cambio_es_400_sin_cambios(self):
+        oc = self._oc(OrdenCompra.EstatusOrdenCompra.BORRADOR)
+        for metodo, url, cuerpo in (
+            ("put", f"{ORDENES_URL}{oc.pk}/", {"orden_compra": {"tipo_cambio": "17.50", "referencia": "R-1857"}}),
+            ("post", f"{ORDENES_URL}onboarding/",
+             {"orden_compra_id": oc.pk, "orden_compra": {"tipo_cambio": "17.50", "referencia": "R-1857"}}),
+        ):
+            with self.subTest(metodo=metodo):
+                resp = getattr(self._client(), metodo)(url, cuerpo, format="json")
+                self.assertEqual(resp.status_code, 400, resp.content[:300])
+                self.assertEqual(resp.json(), self.ERROR)
+                oc.refresh_from_db()
+                self.assertEqual((oc.tipo_cambio, oc.referencia), (None, None))
+
+    def test_de_usd_a_mxn_sin_tipo_cambio_lo_limpia(self):
+        usd = Moneda.objects.create(codigo_iso="USD", nombre="Dólar 1857")
+        oc = self._oc(OrdenCompra.EstatusOrdenCompra.BORRADOR)
+        OrdenCompra.objects.filter(pk=oc.pk).update(moneda=usd, tipo_cambio=Decimal("17.50"))
+        resp = self._client().put(f"{ORDENES_URL}{oc.pk}/", {"orden_compra": {"moneda": self.moneda.pk}}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        oc.refresh_from_db()
+        self.assertEqual((oc.moneda_id, oc.tipo_cambio), (self.moneda.pk, None))
+        # Fuera de MXN sigue siendo obligatorio (#809).
+        resp = self._client().put(f"{ORDENES_URL}{oc.pk}/", {"orden_compra": {"moneda": usd.pk}}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content[:300])
+        self.assertIn("tipo_cambio", resp.json())
 
 
 class HistorialOCProveedorTests(TestCase):
@@ -6850,6 +7064,7 @@ class DevolucionProveedorContratoTests(TestCase):
         nombre, SKU, talla y color como ``pendientes/``, sin consultas por renglón."""
         from auditoria.models import BitacoraDocumento
 
+        _rol_departamento(self.a["usuario"], "COMPRAS")  # ve el total (#1847)
         inspeccion = self._inspeccion()
         oc = OrdenCompra.objects.create(
             empresa=self.a["empresa"], sucursal=self.a["sucursal"], proveedor=self.a["proveedor"],
@@ -6887,9 +7102,11 @@ class DevolucionProveedorContratoTests(TestCase):
         self._devolucion(self._inspeccion(variante=False), "2")
         self.assertEqual(consultas(), una)
 
-    def test_ordena_por_la_razon_social_que_muestra(self):
-        """#1419: ``proveedor_nombre`` es la razón social y se ordena con
-        ``?ordering=proveedor__razon_social`` (el nombre comercial va al revés)."""
+    def test_ordena_por_el_nombre_que_muestra(self):
+        """#1419, #1865: ``proveedor_nombre`` es el nombre del proveedor, como en la OC, la
+        recepción y la inspección, y se ordena con ``?ordering=proveedor__nombre``; la razón
+        social viaja en ``proveedor_razon_social`` y se ordena con ``proveedor__razon_social``
+        (aquí, al revés que el nombre)."""
         segundo = Proveedor.objects.get(pk=self.a["proveedor"].pk)
         segundo.pk, segundo._state.adding = None, True
         segundo.codigo, segundo.nombre, segundo.razon_social = "PROV-1419", "AAA comercial", "ZZZ SA"
@@ -6900,13 +7117,22 @@ class DevolucionProveedorContratoTests(TestCase):
         dev = self._devolucion(self._inspeccion(), "1", folio="DVP-1419-Z")
         type(dev).objects.filter(pk=dev.pk).update(proveedor=segundo)
 
-        for orden, esperado in (("proveedor__razon_social", ["AAA SA", "ZZZ SA"]),
-                                ("-proveedor__razon_social", ["ZZZ SA", "AAA SA"]),
-                                ("proveedor__nombre", ["ZZZ SA", "AAA SA"])):
+        casos = (
+            ("proveedor__nombre", "proveedor_nombre", ["AAA comercial", "ZZZ comercial"]),
+            ("-proveedor__nombre", "proveedor_nombre", ["ZZZ comercial", "AAA comercial"]),
+            ("proveedor__razon_social", "proveedor_razon_social", ["AAA SA", "ZZZ SA"]),
+            ("-proveedor__razon_social", "proveedor_razon_social", ["ZZZ SA", "AAA SA"]),
+        )
+        for orden, llave, esperado in casos:
             with self.subTest(ordering=orden):
                 resp = self._client().get(self.URL, {"ordering": orden})
                 self.assertEqual(resp.status_code, 200, resp.content[:300])
-                self.assertEqual([d["proveedor_nombre"] for d in resp.json()], esperado)
+                self.assertEqual([d[llave] for d in resp.json()], esperado)
+        # Mismo proveedor, misma llave que su OC (``proveedor_nombre`` = ``nombre``).
+        detalle = self._client().get(f"{self.URL}{dev.pk}/").json()
+        self.assertEqual(
+            (detalle["proveedor_nombre"], detalle["proveedor_razon_social"]), ("AAA comercial", "ZZZ SA"),
+        )
 
     # --- EC-975: almacén y sucursal por nombre; otra empresa ------------------------
 
@@ -6933,7 +7159,11 @@ class DevolucionProveedorContratoTests(TestCase):
         # ``sucursal``/``almacen`` en el ``select_related`` serían 2 más por documento.
         with CaptureQueriesContext(connection) as permiso:
             self.assertTrue(self.a["usuario"].tiene_permiso("R-WMS-RECEPCIONES"))
-        propias = 2
+        # #1847: y la regla de importes de compras (los roles del usuario), una vez por petición.
+        from compras.services.orden_compra_view_service import puede_ver_contabilidad
+        with CaptureQueriesContext(connection) as regla:
+            self.assertFalse(puede_ver_contabilidad(self.a["usuario"]))
+        propias = 2 + len(regla)
         self.assertEqual((detalle, una), (len(permiso) + propias, len(permiso) + propias))
 
         self._devolucion(self._inspeccion(), "1")
@@ -6996,6 +7226,7 @@ class DevolucionProveedorAltaYCancelacion1407Tests(TestCase):
         from compras.api.views import CalidadInspeccionViewSet
 
         a = self.a
+        _rol_departamento(a["usuario"], "COMPRAS")  # ve el costo de la devolución (#1847)
         usd = Moneda.objects.create(codigo_iso="USD", nombre="Dólar 1472")
         oc = OrdenCompra.objects.create(
             empresa=a["empresa"], sucursal=a["sucursal"], proveedor=a["proveedor"], moneda=usd,
@@ -7161,6 +7392,76 @@ class DevolucionProveedorAltaYCancelacion1407Tests(TestCase):
         self.assertEqual(resp.status_code, 400, resp.content[:300])
         self.assertEqual(resp.json(), {"estatus": "La devolución ya está cancelada."})
         self.assertEqual(MovimientoInventario.objects.filter(recepcion_id=inspeccion.recepcion_id).count(), 2)
+
+    def test_1866_kardex_y_reportes_con_el_folio_de_la_devolucion(self):
+        """#1866: la SALIDA de una devolución y la ENTRADA de su cancelación salen en el
+        kardex (``documento``/``folio_referencia``), el reporte por periodo y el listado de
+        movimientos (``origen_*``) con el folio y el id de la devolución, no los de la
+        recepción de la que también cuelgan: dos devoluciones de la misma recepción se
+        distinguen y ``?referencia=`` con el folio de una encuentra solo sus movimientos."""
+        from compras.models import DevolucionProveedor
+
+        inspeccion = self._inspeccion()
+        cd = inspeccion.detalles.get().pk
+        primera = self._alta(inspeccion.pk, [{"calidad_detalle": cd, "cantidad": "1"}]).json()
+        segunda = self._alta(inspeccion.pk).json()
+        self.assertEqual(self._cancelar(primera["id"]).status_code, 200)
+        cancelacion = DevolucionProveedor.objects.get(pk=primera["id"]).movimiento_cancelacion_id
+        self.assertIsNotNone(cancelacion)
+        self.assertNotEqual(primera["folio"], segunda["folio"])
+        movimientos = {
+            primera["movimiento_inventario"]: (primera["id"], primera["folio"]),
+            cancelacion: (primera["id"], primera["folio"]),
+            segunda["movimiento_inventario"]: (segunda["id"], segunda["folio"]),
+        }
+        admin = Usuario.objects.create(
+            username="admin-1866@acme-cx.test", email="admin-1866@acme-cx.test", empresa=self.a["empresa"],
+            sucursal_default=self.a["sucursal"], is_admin_empresa=True,
+        )
+        api = APIClient()
+        api.force_authenticate(admin)
+        url = "/api/v1/inventarios/movimientos/"
+
+        resp = api.get(f"{url}auxiliar/", {"producto_variante": self.variante.pk})
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        kardex = {f["movimiento_inventario_id"]: f for f in resp.json()["results"]}
+        for mov, (dev_id, folio) in movimientos.items():
+            with self.subTest(kardex=mov):
+                fila = kardex[mov]
+                self.assertEqual(
+                    (fila["documento"], fila["folio_referencia"], fila["origen_tipo"], fila["origen_folio"],
+                     fila["origen_id"], fila["efecto"]),
+                    ("DEVOLUCION_PROVEEDOR", folio, "DEVOLUCION", folio, dev_id, "SIN_CAMBIO"),
+                )
+
+        hoy = timezone.localdate().isoformat()
+        for dev in (primera, segunda):
+            with self.subTest(referencia=dev["folio"]):
+                resp = api.get(
+                    f"{url}reporte-movimientos-periodo/",
+                    {"fecha_inicio": hoy, "fecha_final": hoy, "referencia": dev["folio"]},
+                )
+                self.assertEqual(resp.status_code, 200, resp.content[:300])
+                filas = resp.json()["results"]
+                self.assertEqual(
+                    {f["movimiento_inventario_id"] for f in filas},
+                    {m for m, (dev_id, _) in movimientos.items() if dev_id == dev["id"]},
+                )
+                self.assertEqual(
+                    {(f["origen_tipo"], f["origen_folio"], f["origen_id"], f["almacen_id"], f["cantidad_signed"])
+                     for f in filas},
+                    {("DEVOLUCION", dev["folio"], dev["id"], self.a["almacen"].pk, "0.0000")},
+                )
+                # Documental: no suma ni resta piezas (antes la cancelación sumaba +N).
+                self.assertEqual(resp.json()["resumen"]["neto_piezas"], "0.0000")
+
+        resp = api.get(url)
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        listado = {f["id"]: (f["origen_tipo"], f["origen_folio"], f["origen_id"]) for f in resp.json()}
+        self.assertEqual(
+            {mov: listado[mov] for mov in movimientos},
+            {mov: ("DEVOLUCION", folio, dev_id) for mov, (dev_id, folio) in movimientos.items()},
+        )
 
     def test_recepcion_inactiva_no_admite_devolucion(self):
         """EC-990: como en Calidad, su inspección no existe para ``pendientes/`` ni para
@@ -9614,6 +9915,70 @@ class CalidadReversaMovimientoPropioTests(TestCase):
         self.oc.refresh_from_db()
         self.assertEqual(self.oc.estatus, OrdenCompra.EstatusOrdenCompra.CANCELADA)
 
+    # --- #1710: solo se descarta lo que la reversa compensó ----------------------
+
+    def _entradas_sin_reversa(self):
+        from compras.services.cancelacion_recepcion import _entradas_sin_reversa
+
+        return set(_entradas_sin_reversa(self.recepcion).values_list("pk", flat=True))
+
+    def _entrada_suelta(self, antes, despues):
+        """ENTRADA ligada a la recepción que ninguna inspección abonó ni revirtió."""
+        mov = MovimientoInventario.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], tipo_movimiento="ENTRADA",
+            usuario=self.a["usuario"], recepcion=self.recepcion,
+        )
+        MovimientoInventarioDetalle.objects.create(
+            movimiento_inventario=mov, producto=self.a["producto"], producto_variante=self.variante,
+            cantidad=Decimal("5"), cantidad_antes=antes, cantidad_despues=despues,
+        )
+        return mov
+
+    def _cancelar_recepcion(self):
+        return self._client().post(f"{RECEPCIONES_URL}{self.recepcion.pk}/cancelar/", {"motivo": "Error"}, format="json")
+
+    def test_1710_la_anulada_no_descarta_la_entrada_de_otra_inspeccion(self):
+        """Con la regla vieja, una inspección anulada descartaba también la entrada de la
+        siguiente inspección; hoy solo ``_inspecciones_vivas`` evitaba cancelar."""
+        primera = self._inspeccionar(aprobada=6)
+        self.assertEqual(self._revertir(primera).status_code, 200)
+        segunda = self._inspeccionar(aprobada=4)
+
+        self.assertEqual(self._entradas_sin_reversa(), {segunda.movimiento_inventario_id})
+
+        self.assertEqual(self._revertir(segunda).status_code, 200)
+        self.assertEqual(self._entradas_sin_reversa(), set())
+        resp = self._cancelar_recepcion()
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+
+    def test_1710_entrada_sin_reversa_bloquea_aunque_haya_una_anulada(self):
+        inspeccion = self._inspeccionar(aprobada=6)
+        self.assertEqual(self._revertir(inspeccion).status_code, 200)
+        for antes, despues in ((Decimal("0"), Decimal("5")), (None, None)):  # sin foto: se cuenta
+            with self.subTest(antes=antes):
+                suelta = self._entrada_suelta(antes, despues)
+                try:
+                    self.assertEqual(self._entradas_sin_reversa(), {suelta.pk})
+
+                    resp = self._cancelar_recepcion()
+                    self.assertEqual(resp.status_code, 400, resp.content[:300])
+                    self.assertEqual(resp.json(), {"estatus": (
+                        "La recepción ya pasó por calidad y no puede cancelarse: lo aprobado ya es existencia.")})
+                    self.assertFalse(
+                        self._client().get(f"{RECEPCIONES_URL}{self.recepcion.pk}/").json()["puede_cancelar"])
+                finally:
+                    suelta.delete()
+
+    def test_1710_delta_cero_de_la_devolucion_no_bloquea(self):
+        """Cancelar una devolución deja una ENTRADA de delta 0: no es existencia."""
+        inspeccion = self._inspeccionar(aprobada=0)
+        dev = self._devolver_y_cancelar(inspeccion, 10)
+        self.assertIsNotNone(dev.movimiento_cancelacion_id)
+        self.assertEqual(self._revertir(inspeccion).status_code, 200)
+
+        self.assertEqual(self._entradas_sin_reversa(), set())
+        self.assertTrue(self._client().get(f"{RECEPCIONES_URL}{self.recepcion.pk}/").json()["puede_cancelar"])
+
 
 def _backfill_1040():
     """Módulo de la migración 0040 (su nombre empieza con dígito: no se importa normal)."""
@@ -10026,6 +10391,106 @@ class OpReabiertaPorCalidadTests(TestCase):
         )
 
 
+class DevolucionProveedorImportes1847Tests(TestCase):
+    """#1847: los importes de la devolución a proveedor (``total``; ``costo_unitario`` e
+    ``importe`` por renglón) son el costo de la OC y siguen su regla
+    (``puede_ver_contabilidad``). Con solo ``R-WMS-RECEPCIONES`` viajaban en la respuesta
+    aunque el front los ocultara. Sin la regla: sin esas llaves, ``puede_ver_importes:
+    false`` y ``?ordering=total`` se ignora, en el listado, el detalle, el alta y
+    ``cancelar/``. Fixture de ``DevolucionProveedorContratoTests``."""
+
+    URL = DevolucionProveedorContratoTests.URL
+    _client = DevolucionProveedorContratoTests._client
+    _inspeccion = DevolucionProveedorContratoTests._inspeccion
+    _devolucion = DevolucionProveedorContratoTests._devolucion
+
+    @classmethod
+    def setUpTestData(cls):
+        DevolucionProveedorContratoTests.setUpTestData.__func__(cls)
+        cls.almacen_user = cls.a["usuario"]  # R-/C-WMS-RECEPCIONES, sin departamento de compras
+        cls.comprador = Usuario.objects.create(
+            username="comprador@1847.test", email="comprador@1847.test", empresa=cls.a["empresa"],
+            sucursal_default=cls.a["sucursal"],
+        )
+        _conceder(cls.comprador, "R-WMS-RECEPCIONES", "C-WMS-RECEPCIONES")
+        _rol_departamento(cls.comprador, "COMPRAS")
+
+    def _con_importes(self, total, costo):
+        from compras.models import DevolucionProveedor, DevolucionProveedorDetalle
+
+        dev = self._devolucion(self._inspeccion(), "2")
+        DevolucionProveedor.objects.filter(pk=dev.pk).update(total=Decimal(total))
+        DevolucionProveedorDetalle.objects.filter(devolucion=dev).update(
+            costo_unitario=Decimal(costo), importe=Decimal(total))
+        return dev
+
+    def _sin_importes(self, data):
+        self.assertIs(data["puede_ver_importes"], False)
+        self.assertNotIn("total", data)
+        for renglon in data["detalles"]:
+            self.assertNotIn("costo_unitario", renglon)
+            self.assertNotIn("importe", renglon)
+            self.assertEqual(renglon["cantidad"], "2.0000")  # lo demás no cambia
+
+    def test_listado_y_detalle_sin_la_regla_no_traen_importes(self):
+        dev = self._con_importes("25.00", "12.50")
+
+        for data in (
+            self._client(self.almacen_user).get(f"{self.URL}{dev.pk}/").json(),
+            self._client(self.almacen_user).get(self.URL).json()[0],
+            self._client(self.almacen_user).get(self.URL, {"limit": 5}).json()["results"][0],
+        ):
+            self._sin_importes(data)
+
+        for data in (
+            self._client(self.comprador).get(f"{self.URL}{dev.pk}/").json(),
+            self._client(self.comprador).get(self.URL).json()[0],
+        ):
+            self.assertIs(data["puede_ver_importes"], True)
+            self.assertEqual(Decimal(data["total"]), Decimal("25.00"))
+            self.assertEqual(Decimal(data["detalles"][0]["costo_unitario"]), Decimal("12.50"))
+            self.assertEqual(Decimal(data["detalles"][0]["importe"]), Decimal("25.00"))
+
+    def test_alta_y_cancelar_sin_la_regla_tampoco(self):
+        inspeccion = self._inspeccion()
+
+        alta = self._client(self.almacen_user).post(
+            self.URL, {"calidad_inspeccion": inspeccion.pk, "motivo": "Defecto",
+                       "detalles": [{"calidad_detalle": inspeccion.detalles.get().pk, "cantidad": "2"}]},
+            format="json",
+        )
+        self.assertEqual(alta.status_code, 201, alta.content[:300])
+        self._sin_importes(alta.json())
+
+        cancelada = self._client(self.almacen_user).post(
+            f"{self.URL}{alta.json()['id']}/cancelar/", {"motivo": "Error"}, format="json")
+        self.assertEqual(cancelada.status_code, 200, cancelada.content[:300])
+        self._sin_importes(cancelada.json())
+
+    def test_ordenar_por_total_sin_la_regla_se_ignora(self):
+        devs = [self._con_importes(total, "1") for total in ("30.00", "10.00", "20.00")]
+        por_defecto = [d.pk for d in reversed(devs)]  # ``-fecha, -id``
+
+        def ids(user, orden):
+            return [f["id"] for f in self._client(user).get(self.URL, {"ordering": orden}).json()]
+
+        self.assertEqual(ids(self.almacen_user, "total"), por_defecto)
+        self.assertEqual(ids(self.almacen_user, "-total"), por_defecto)
+        self.assertEqual(ids(self.comprador, "total"), [devs[1].pk, devs[2].pk, devs[0].pk])
+        self.assertEqual(ids(self.comprador, "-total"), [devs[0].pk, devs[2].pk, devs[1].pk])
+
+    def test_la_regla_no_suma_consultas_por_fila(self):
+        self._con_importes("5.00", "1")
+        client = self._client(self.almacen_user)
+        with CaptureQueriesContext(connection) as una:
+            self.assertEqual(client.get(self.URL).status_code, 200)
+        for _ in range(3):
+            self._con_importes("5.00", "1")
+        with CaptureQueriesContext(connection) as cuatro:
+            self.assertEqual(len(client.get(self.URL).json()), 4)
+        self.assertEqual(len(cuatro), len(una))
+
+
 class NecesidadesAgrupadasMonedaUltimoCostoTests(TestCase):
     """EC-1093: ``GET /compras/necesidades/agrupadas/`` trae ``ultimo_costo_moneda``,
     la moneda (``codigo_iso``) de la OC de la que sale ``ultimo_costo``. El costo no
@@ -10044,7 +10509,10 @@ class NecesidadesAgrupadasMonedaUltimoCostoTests(TestCase):
         metodo = SatMetodoPago.objects.create(codigo="PUE", descripcion="Pago en una sola exhibición")
         cls.empresa = Empresa.objects.create(codigo="ec1093", razon_social="EC1093 SA")
         cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="E1093", nombre="EC1093")
-        cls.usuario = Usuario.objects.create(username="u@ec1093.test", email="u@ec1093.test", empresa=cls.empresa)
+        # Admin: ve importes (#1849); la regla con roles la prueban las de #1849.
+        cls.usuario = Usuario.objects.create(
+            username="u@ec1093.test", email="u@ec1093.test", empresa=cls.empresa, is_admin_empresa=True,
+        )
         cls.proveedor = Proveedor.objects.create(
             empresa=cls.empresa, nombre="Proveedor 1093", moneda=cls.mxn, sat_regimen_fiscal=regimen,
             sat_forma_pago=forma, sat_metodo_pago=metodo, codigo="PROV-1093", razon_social="Proveedor 1093 SA",
@@ -10149,6 +10617,52 @@ class NecesidadesAgrupadasMonedaUltimoCostoTests(TestCase):
         with CaptureQueriesContext(connection) as cuatro:
             resp = client.get(self.URL)
         self.assertEqual(len(resp.json()), 4)
+        self.assertEqual(len(cuatro.captured_queries), len(uno.captured_queries))
+
+    def _con_rol(self, nombre, clave_departamento):
+        from seguridad.models import Rol, UsuarioRol
+
+        user = Usuario.objects.create(username=f"{nombre}@ec1093.test", email=f"{nombre}@ec1093.test", empresa=self.empresa)
+        rol = Rol.objects.create(
+            empresa=self.empresa, codigo=f"R-{nombre}", nombre=nombre, estatus=Rol.Estatus.ACTIVO,
+            clave_departamento=clave_departamento,
+        )
+        UsuarioRol.objects.create(usuario=user, rol=rol, empresa=self.empresa)
+        return user
+
+    def test_1849_ultimo_costo_sigue_la_regla_de_importes_de_la_oc(self):
+        """El último costo es el ``precio`` de un renglón de OC: sin la regla de la OC sale
+        ``null`` (con su moneda) y ``puede_ver_importes: false``; el proveedor habitual no
+        es un importe y se queda."""
+        material = self._material("Hilo 1849")
+        self._comprado(material, self.usd, "3.25")
+        casos = (
+            (self._con_rol("almacen", "WMS"), (None, None, False)),
+            (self._con_rol("comprador", "COMPRAS"), (3.25, "USD", True)),
+            (self.usuario, (3.25, "USD", True)),  # admin de empresa
+        )
+        for user, esperado in casos:
+            with self.subTest(user=user.email):
+                client = APIClient()
+                client.force_authenticate(user=user)
+                resp = client.get(self.URL)
+                self.assertEqual(resp.status_code, 200, resp.content)
+                fila = {f["material"]: f for f in resp.json()}[material.pk]
+                self.assertEqual((fila["ultimo_costo"], fila["ultimo_costo_moneda"], fila["puede_ver_importes"]), esperado)
+                self.assertEqual(fila["proveedor_habitual"], {"id": self.proveedor.pk, "nombre": self.proveedor.nombre})
+
+    def test_1849_la_regla_no_suma_consultas_por_material(self):
+        client = APIClient()
+        client.force_authenticate(user=self._con_rol("almacen2", "WMS"))
+        self._comprado(self._material("N1"), self.usd, "1.00")
+        with CaptureQueriesContext(connection) as uno:
+            self.assertEqual(client.get(self.URL).status_code, 200)
+        for i in range(3):
+            self._comprado(self._material(f"N{i + 2}"), self.mxn, "2.00")
+        with CaptureQueriesContext(connection) as cuatro:
+            resp = client.get(self.URL)
+        self.assertEqual(len(resp.json()), 4)
+        self.assertTrue(all(f["ultimo_costo"] is None for f in resp.json()))
         self.assertEqual(len(cuatro.captured_queries), len(uno.captured_queries))
 
 
@@ -10321,6 +10835,9 @@ class ComprasAltaIdempotenteTests(TestCase):
 
         self.assertEqual(repetido.status_code, 201, repetido.content)
         self.assertEqual(repetido.json()["orden_compra"]["id"], primero.json()["orden_compra"]["id"])
+        # #1882: nace sin precios ni almacén y la respuesta (también la repetida) ya lo dice.
+        for resp in (primero, repetido):
+            self.assertEqual(resp.json()["orden_compra"]["faltantes_autorizar"], ["precio", "almacen"])
         self.assertEqual(OrdenCompra.objects.filter(empresa=self.empresa).count(), 1)
         # Sin clave el reintento ya no duplicaba (la necesidad dejó de estar pendiente), pero
         # respondía un 400 que no dice si la primera se aplicó.
@@ -10367,6 +10884,193 @@ class ComprasAltaIdempotenteTests(TestCase):
         resp = self._post(RECEPCION_ONBOARDING_URL, self._body_recepcion(oc, detalle), clave)
         self.assertEqual(resp.status_code, 200, resp.content)
         self.assertEqual(Recepcion.objects.filter(orden_compra=oc).count(), 1)
+
+    # --- eliminar OC (``DELETE ordenes/{id}/``, #1850) ------------------------------
+
+    def _oc_borrador(self, folio):
+        return OrdenCompra.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, proveedor=self.proveedor, moneda=self.moneda,
+            usuario=self.usuario, fecha_oc=timezone.now().date(), almacen=self.almacen,
+            estatus=OrdenCompra.EstatusOrdenCompra.BORRADOR, folio=folio,
+        )
+
+    def _eliminar(self, oc_id, clave=None):
+        headers = {} if clave is None else {"Idempotency-Key": str(clave)}
+        return self.api.delete(f"{ORDENES_URL}{oc_id}/", headers=headers)
+
+    def test_eliminar_oc_reintento_con_la_misma_clave_responde_204(self):
+        """Sin la clave, el reintento tras una respuesta perdida es un 404 que no dice si la
+        baja se aplicó; con ella, el mismo 204 sin otra auditoría."""
+        oc = self._oc_borrador("OC-IDEM-B1")
+        clave = uuid.uuid4()
+        self.assertEqual(self._eliminar(oc.pk, clave).status_code, 204)
+        eventos = AuditoriaEvento.objects.filter(empresa=self.empresa).count()
+
+        repetido = self._eliminar(oc.pk, clave)
+
+        self.assertEqual(repetido.status_code, 204, repetido.content)
+        self.assertEqual(repetido.content, b"")
+        self.assertEqual(AuditoriaEvento.objects.filter(empresa=self.empresa).count(), eventos)
+        self.assertFalse(OrdenCompra.objects.get(pk=oc.pk).activo)
+        sin_clave = self._eliminar(oc.pk)
+        self.assertEqual((sin_clave.status_code, sin_clave.json()), (404, {"detail": "Orden de compra no encontrada."}))
+
+    def test_eliminar_oc_misma_clave_en_otra_orden_es_400(self):
+        """La clave queda ligada a la OC de la URL: sobre otra es otro envío y no la borra."""
+        primera, segunda = self._oc_borrador("OC-IDEM-B2"), self._oc_borrador("OC-IDEM-B3")
+        clave = uuid.uuid4()
+        self.assertEqual(self._eliminar(primera.pk, clave).status_code, 204)
+
+        resp = self._eliminar(segunda.pk, clave)
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"idempotency_key": [
+            "Esta orden de compra ya se registró con otros datos. Revisa el listado antes de registrar otra."]})
+        self.assertEqual(resp["X-Error-Code"], "idempotency_mismatch")
+        self.assertTrue(OrdenCompra.objects.get(pk=segunda.pk).activo)
+
+    def test_eliminar_oc_rechazada_no_aparta_la_clave(self):
+        """Ni el 400 que se lanza ni el 404 que la baja responde sin lanzar apartan la clave:
+        la misma sirve cuando la baja procede."""
+        from finanzas.models import ClaveIdempotencia
+
+        oc = self._oc_borrador("OC-IDEM-B4")
+        OrdenCompra.objects.filter(pk=oc.pk).update(estatus=OrdenCompra.EstatusOrdenCompra.AUTORIZADA)
+        clave = uuid.uuid4()
+        self.assertEqual(self._eliminar(oc.pk, clave).status_code, 400)
+        inexistente = self._eliminar(oc.pk + 1000, uuid.uuid4())
+        self.assertEqual(
+            (inexistente.status_code, inexistente.json()), (404, {"detail": "Orden de compra no encontrada."})
+        )
+        self.assertFalse(ClaveIdempotencia.objects.filter(empresa=self.empresa).exists())
+
+        OrdenCompra.objects.filter(pk=oc.pk).update(estatus=OrdenCompra.EstatusOrdenCompra.BORRADOR)
+        self.assertEqual(self._eliminar(oc.pk, clave).status_code, 204)
+        self.assertFalse(OrdenCompra.objects.get(pk=oc.pk).activo)
+
+
+class CalidadInspeccionIdempotenteTests(TestCase):
+    """#1850: ``Idempotency-Key`` en ``POST calidad-inspecciones/onboarding/``. Sin la clave,
+    el reintento tras una respuesta perdida respondía 400 "La recepción no está en espera de
+    calidad", que no dice si la primera se aplicó. Con ella, la misma respuesta (200)
+    sin otra inspección ni otra entrada al inventario. Fixture de
+    ``CalidadReversaMovimientoPropioTests`` (recepción en calidad de 10 piezas)."""
+
+    CALIDAD_URL = CalidadReversaMovimientoPropioTests.CALIDAD_URL
+    TRAMPA = CalidadReversaMovimientoPropioTests.TRAMPA
+
+    @classmethod
+    def setUpTestData(cls):
+        CalidadReversaMovimientoPropioTests.setUpTestData.__func__(cls)
+
+    def setUp(self):
+        CalidadReversaMovimientoPropioTests.setUp(self)
+        self.api = APIClient()
+        self.api.force_authenticate(self.admin)
+
+    def _body(self, aprobada=6):
+        rechazada = 10 - aprobada
+        return {
+            "recepcion": self.recepcion.pk, "inspector": self.inspectores["a"].pk, "detalle": [{
+                "recepcion_detalle": self.renglon.pk, "cantidad_aprobada": str(aprobada),
+                "cantidad_rechazada": str(rechazada), "resultado": "rechazo" if rechazada else "liberado",
+            }],
+        }
+
+    def _post(self, body, clave=None):
+        headers = {} if clave is None else {"Idempotency-Key": str(clave)}
+        return self.api.post(f"{self.CALIDAD_URL}onboarding/", body, format="json", headers=headers)
+
+    def _escrito(self):
+        return (
+            CalidadInspeccion.objects.count(), MovimientoInventario.objects.count(),
+            AuditoriaEvento.objects.filter(empresa=self.a["empresa"]).count(),
+            sorted(Existencia.objects.values_list("pk", "cantidad")),
+        )
+
+    def test_reintento_con_la_misma_clave_responde_la_misma_inspeccion(self):
+        for aprobada in (6, 0):  # con ENTRADA (y su evento) y sin ninguna
+            with self.subTest(aprobada=aprobada):
+                CalidadInspeccion.objects.filter(recepcion=self.recepcion).delete()
+                Recepcion.objects.filter(pk=self.recepcion.pk).update(estatus=Recepcion.EstatusRecepcion.EN_CALIDAD)
+                clave = uuid.uuid4()
+                primero = self._post(self._body(aprobada), clave)
+                self.assertEqual(primero.status_code, 200, primero.content)
+                antes = self._escrito()
+
+                repetido = self._post(self._body(aprobada), clave)
+
+                self.assertEqual(repetido.status_code, 200, repetido.content)
+                self.assertEqual(repetido.json(), primero.json())
+                self.assertEqual(primero.json()["movimiento_id"] is None, aprobada == 0)
+                self.assertEqual(primero.json()["movimiento_inventario_id"] is None, aprobada == 0)
+                self.assertEqual(self._escrito(), antes)
+
+    def test_sin_clave_el_reintento_sigue_siendo_400(self):
+        self.assertEqual(self._post(self._body()).status_code, 200)
+
+        resp = self._post(self._body())
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"estatus": "La recepción no está en espera de calidad."})
+
+    def test_misma_clave_con_otro_body_es_400_y_no_escribe(self):
+        clave = uuid.uuid4()
+        self.assertEqual(self._post(self._body(6), clave).status_code, 200)
+        antes = self._escrito()
+
+        resp = self._post(self._body(5), clave)
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"idempotency_key": [
+            "Esta inspección ya se registró con otros datos. Revisa el listado antes de registrar otra."]})
+        self.assertEqual(resp["X-Error-Code"], "idempotency_mismatch")
+        self.assertEqual(self._escrito(), antes)
+
+    def test_la_repeticion_responde_el_estado_actual(self):
+        """Revertida después del alta: el reintento responde la inspección anulada, no otra."""
+        clave = uuid.uuid4()
+        primero = self._post(self._body(6), clave)
+        inspeccion = CalidadInspeccion.objects.get(pk=primero.json()["calidad_inspeccion"]["id"])
+        revertir = self.api.post(
+            f"{self.CALIDAD_URL}{inspeccion.pk}/revertir/", {"motivo": "Liberada por error"}, format="json",
+        )
+        self.assertEqual(revertir.status_code, 200, revertir.content)
+
+        repetido = self._post(self._body(6), clave)
+
+        self.assertEqual(repetido.status_code, 200, repetido.content)
+        self.assertEqual(repetido.json()["calidad_inspeccion"]["id"], inspeccion.pk)
+        self.assertEqual(repetido.json()["calidad_inspeccion"]["estado"], CalidadInspeccion.ESTADO_ANULADA)
+        self.assertEqual(repetido.json()["movimiento_id"], primero.json()["movimiento_id"])
+        self.assertEqual(CalidadInspeccion.objects.filter(recepcion=self.recepcion).count(), 1)
+
+    def test_rechazada_no_aparta_la_clave(self):
+        clave = uuid.uuid4()
+        malo = self._body(6)
+        malo["detalle"][0]["cantidad_rechazada"] = "5"  # 11 de 10 recibidas
+        self.assertEqual(self._post(malo, clave).status_code, 400)
+
+        resp = self._post(self._body(6), clave)
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(CalidadInspeccion.objects.filter(recepcion=self.recepcion).count(), 1)
+
+    def test_la_clave_no_salta_el_permiso(self):
+        """Sin ``C-`` de recepciones: 403 antes de reservar la clave."""
+        from finanzas.models import ClaveIdempotencia
+
+        sin_permiso = Usuario.objects.create(
+            username="sinperm@1850.test", email="sinperm@1850.test", empresa=self.a["empresa"],
+            sucursal_default=self.a["sucursal"],
+        )
+        api = APIClient()
+        api.force_authenticate(sin_permiso)
+        resp = api.post(
+            f"{self.CALIDAD_URL}onboarding/", self._body(), format="json", headers={"Idempotency-Key": str(uuid.uuid4())}
+        )
+        self.assertEqual(resp.status_code, 403, resp.content)
+        self.assertFalse(ClaveIdempotencia.objects.exists())
 
 
 class CalidadTotalesYRechazoParcialTests(TestCase):

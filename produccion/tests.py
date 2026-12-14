@@ -9624,9 +9624,10 @@ class ConsultasAltaYPatchOrdenServicioTests(TestCase):
         ),
     }
 
-    #: modo de alta → (ruta relativa a la orden, status del contrato).
+    #: modo de alta → (ruta relativa a la orden, status del contrato). El POST a la
+    #: colección responde 201 como el de ``onboarding/`` (#1875).
     ALTAS = {
-        "create": ("", 200),
+        "create": ("", 201),
         "onboarding": ("onboarding/", 201),
         "onboarding-completo": ("onboarding/", 201),
     }
@@ -13859,6 +13860,38 @@ class OnboardingPedidoYCatalogosEC1097Tests(TestCase):
                     self.assertEqual(set(catalogos["preview"]), {clave})
             with self.subTest(url=url, caso="folio"):
                 self.assertIsNotNone(self._onb(self.admin, url, vista="catalogos")["preview"][clave])
+
+    def test_1874_error_inesperado_del_folio_es_null_y_queda_en_el_log(self):
+        """#1874: un error inesperado al calcular el folio no tumba el GET (``null``, como
+        antes) pero ya no se traga: queda en el log con su traza. El rango agotado sigue
+        siendo ``null`` sin error."""
+        from nucleo.models import SerieFolio
+
+        for url, clave, *_ in self.ORDENES:
+            with self.subTest(url=url, caso="error"):
+                with mock.patch.object(SerieFolio, "get_siguiente_folio", side_effect=RuntimeError("serie rota")), \
+                        self.assertLogs("produccion.api.views", level="ERROR") as logs:
+                    self.assertEqual(self._onb(self.admin, url, vista="catalogos"), {"preview": {clave: None}})
+                (registro,) = logs.records
+                self.assertIsInstance(registro.exc_info[1], RuntimeError)
+                self.assertIn(str(self.mty.pk), registro.getMessage())
+            with self.subTest(url=url, caso="rango agotado"):
+                agotado = ValueError("Rango de folios agotado")
+                with mock.patch.object(SerieFolio, "get_siguiente_folio", side_effect=agotado), \
+                        self.assertNoLogs("produccion.api.views", level="ERROR"):
+                    self.assertEqual(self._onb(self.admin, url, vista="catalogos"), {"preview": {clave: None}})
+
+    def test_1875_create_responde_201_como_onboarding(self):
+        """#1875: el ``POST`` a la colección (create) y el de ``onboarding/`` son la misma
+        alta (mismo serializer y service): los dos responden 201 con las mismas claves."""
+        for url, *_ in self.ORDENES:
+            coleccion = url.removesuffix("onboarding/")
+            with self.subTest(url=coleccion):
+                por_create = self._cli(self.admin).post(self.BASE + coleccion, {"pedido": self._ok().pk}, format="json")
+                por_onboarding = self._cli(self.admin).post(self.BASE + url, {"pedido": self._ok().pk}, format="json")
+                self.assertEqual(por_create.status_code, 201, por_create.content[:300])
+                self.assertEqual(por_onboarding.status_code, 201, por_onboarding.content[:300])
+                self.assertEqual(set(por_create.json()), set(por_onboarding.json()))
 
     def test_vista_catalogos_con_pedido_responde_400(self):
         ok = self._ok()

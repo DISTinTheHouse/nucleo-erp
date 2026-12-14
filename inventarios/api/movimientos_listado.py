@@ -72,7 +72,7 @@ def movimientos_visibles(user):
 CAMPOS_ORIGEN = {nombre: ruta.removeprefix(origen_mod.M) for nombre, ruta in origen_mod.CAMPOS_ORIGEN.items()}
 CAMPOS_FOLIO = tuple(CAMPOS_ORIGEN[c] for c in (
     "pedido_folio", "recepcion_folio", "transferencia_folio", "tr_picking_folio",
-    "despacho_picking_folio", "op_folio", "factura_folio",
+    "despacho_picking_folio", "op_folio", "factura_folio", "devprov_folio", "devprov_cancelada_folio",
 ))
 
 CAMPO_USUARIO_NOMBRE = "sql_usuario_nombre"

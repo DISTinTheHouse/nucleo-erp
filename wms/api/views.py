@@ -317,8 +317,13 @@ class PickingViewSet(
     queryset = Picking.objects.all()
     serializer_class = PickingSerializer
     pagination_class = PaginacionOpcionalLimitOffset
-    idempotencia_endpoint = "wms.pickings"
     idempotencia_documento = "surtido"
+
+    @property
+    def idempotencia_endpoint(self):
+        # El alta (``create`` y ``onboarding/``) conserva su clave de siempre; ``trasladar/``
+        # lleva la suya (#1850).
+        return "wms.pickings.trasladar" if self.action == "trasladar" else "wms.pickings"
     # Sin ``OrderingFilter`` de DRF: sin lista blanca aceptaba cualquier campo del
     # serializer, sin desempate, y ``prioridad`` salía alfabética (ALTA, BAJA, MEDIA).
     # ``SearchFilter`` sólo en el listado (``BusquedaPickingsFilter``).
@@ -545,12 +550,18 @@ class PickingViewSet(
 
         return self.alta_idempotente(request, lambda: self._alta(request))
 
+    @extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY])
     @action(detail=True, methods=["post"], url_path="trasladar", url_name="trasladar")
     def trasladar(self, request, pk=None):
-        """Mueve el picking a otro almacén (p. ej. de bordados a EMBARQUE)."""
+        """Mueve el picking a otro almacén (p. ej. de bordados a EMBARQUE). #1850: con
+        ``Idempotency-Key``, el reintento tras una respuesta perdida responde el surtido ya
+        trasladado (200, su estado actual) sin otra TR."""
         picking = self.get_object()  # otra empresa: 404 antes que 403
         if not request.user.tiene_permiso("C-WMS-PICKING"):  # mueve inventario (#695)
             raise PermissionDenied("No tienes permiso para trasladar pickings.")
+        return self.alta_idempotente(request, lambda: self._trasladar(request, picking))
+
+    def _trasladar(self, request, picking):
         serializer = PickingTrasladoSerializer(data=request.data, context={"request": request})
         serializer.is_valid(raise_exception=True)
         picking = PickingService.trasladar(
@@ -580,6 +591,8 @@ class PickingViewSet(
         return Response(PickingCanceladoSerializer(picking).data)
 
     def respuesta_repetida(self, instancia):
+        if self.action == "trasladar":  # lo que responde ``trasladar/``
+            return PickingSerializer(instancia).data
         # ``ordenes_trabajo_generadas`` siempre es ``[]`` (las OT van por Producción).
         return {**PickingSerializer(instancia).data, "ordenes_trabajo_generadas": []}
 
@@ -784,7 +797,9 @@ class PackingViewSet(
     parameters=[*despachos_listado.PARAMETROS_OPENAPI],
     responses=respuesta_listado_paginable("Despachos", DespachoSerializer, DespachoListSerializer),
 ))
-class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet):
+class DespachoViewSet(
+    _AltaWmsIdempotenteMixin, _ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet,
+):
     """EC-986: ``?limit=&offset=`` pagina (sin ``limit``, la lista completa como antes) y
     ``?vista=lista`` regresa filas ligeras; no dependen uno del otro. Búsqueda, orden y
     filtros en servidor, y ``filtros/`` con sus opciones
@@ -803,6 +818,11 @@ class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveMo
     queryset = Despacho.objects.all()
     serializer_class = DespachoSerializer
     pagination_class = PaginacionOpcionalLimitOffset
+    # #1850: ``Idempotency-Key`` en el alta (``create`` y ``POST onboarding/``), como surtido,
+    # embarque y traspaso. El despacho no tiene empresa propia: cuelga de su packing.
+    idempotencia_endpoint = "wms.despachos"
+    idempotencia_documento = "despacho"
+    idempotencia_campo_empresa = "packing__empresa_id"
     # Sin el ``OrderingFilter`` de DRF: sin lista blanca aceptaba relaciones inversas
     # (``despacho_detalle``) y repetía filas.
     filter_backends = [
@@ -906,6 +926,7 @@ class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveMo
         return Response(despachos_listado.catalogos_filtros(self.get_queryset()))
 
     @extend_schema(methods=["GET"], parameters=[_parametro_vista_detalle("packing", "`packings` (`choferes` se queda)")])
+    @extend_schema(methods=["POST"], parameters=[PARAMETRO_IDEMPOTENCY_KEY])
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
         _exigir_codigo(request, CODIGO_WMS_ENVIO_ALTA)
@@ -920,17 +941,21 @@ class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveMo
             )
             return Response(payload)
 
+        return self.alta_idempotente(request, lambda: self._alta(request))
+
+    def respuesta_repetida(self, instancia):
+        return DespachoSerializer(instancia).data
+
+    def _alta(self, request):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         despacho_instance = DespachoService.handle_store(serializer.validated_data, request.user)
         return Response(DespachoSerializer(self._releer(despacho_instance)).data, status=status.HTTP_201_CREATED)
 
+    @extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY])
     def create(self, request):
         _exigir_codigo(request, CODIGO_WMS_ENVIO_ALTA)
-        serializer = self.get_serializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        despacho_instance = DespachoService.handle_store(serializer.validated_data, request.user)
-        return Response(DespachoSerializer(self._releer(despacho_instance)).data, status=status.HTTP_201_CREATED)
+        return self.alta_idempotente(request, lambda: self._alta(request))
 
     @action(detail=True, methods=["post"], url_path="cancelar", url_name="cancelar")
     def cancelar(self, request, pk=None):
