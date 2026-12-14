@@ -144,9 +144,14 @@ class PickingService:
         limite_pedidos=None,
         vista_detalle=False,
         programacion_destino=None,
+        vista_catalogos=False,
     ):
         """``vista_detalle`` (``?vista=detalle``, EC-987) con ``pedido_id``: sólo el
         paso 2, sin los catálogos del paso 1. Sin pedido no cambia nada.
+
+        ``vista_catalogos`` (``?vista=catalogos``, EC-1097): el paso 1 sin ``pedidos`` ni
+        ``pedidos_truncado`` (los pide ``onboarding/pedidos/``); lo demás igual. Con
+        ``pedido_id`` es 400: no hay pedidos que acotar.
 
         ``programacion_destino`` BORDADO/REFLEJANTE/CORTE_MANGA: ``picking_detalle``
         trae sólo las tallas que llevan ese servicio; EMBARQUE/APARTADO, todas."""
@@ -155,14 +160,19 @@ class PickingService:
             raise error_de_parametro("programacion_destino", "Destino inexistente.")
         pedido_id = parse_pk_estricto(pedido_id, "pedido")
         solo_detalle = vista_detalle and pedido_id is not None
-        limite_pedidos = min(
+        if vista_catalogos and pedido_id is not None:
+            raise error_de_parametro(
+                "vista", "`catalogos` no trae pedidos: no se combina con `pedido` (usa `vista=detalle`).",
+            )
+        # Sin lista (``vista=catalogos``) ``pedidos_limit`` no tiene efecto: no se valida.
+        limite_pedidos = LIMITE_PEDIDOS if vista_catalogos else min(
             parse_pk_estricto(limite_pedidos, "pedidos_limit") or LIMITE_PEDIDOS, LIMITE_PEDIDOS_MAX
         )
         almacen_origen_id = parse_pk_estricto(almacen_origen_id, "almacen_origen")
         almacen_destino_id = parse_pk_estricto(almacen_destino_id, "almacen_destino")
         empresa = getattr(user, "empresa", None)
         if empresa is None:
-            return armar_payload_vacio(con_catalogos=not solo_detalle)
+            return armar_payload_vacio(con_catalogos=not solo_detalle, con_pedidos=not vista_catalogos)
 
         es_staff = getattr(user, "is_superuser", False) or getattr(
             user, "is_admin_empresa", False
@@ -175,7 +185,8 @@ class PickingService:
             catalogos, almacenes_por_sucursal = {}, {}
         else:
             catalogos, almacenes_por_sucursal = cargar_catalogos(
-                user, empresa, es_staff, sucursal_ids, pedido_qs, almacenes_qs, limite_pedidos
+                user, empresa, es_staff, sucursal_ids, pedido_qs, almacenes_qs, limite_pedidos,
+                con_pedidos=not vista_catalogos,
             )
 
         almacen_origen = (

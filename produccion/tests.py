@@ -4861,8 +4861,8 @@ class OrdenProduccionPedidoOpcionalTests(TestCase):
         self.assertEqual(resp.status_code, 200, resp.data)
 
 
-#: Código de lectura de cada ``onboarding`` (#1133): ``codigos_lectura`` va por
-#: acción, así que su POST también pide el ``R-`` de la sección.
+#: Código de lectura de cada ``onboarding`` (#1133): lo pide sólo su GET; la POST pide
+#: sólo el ``C-`` (EC-1097). Las pruebas lo conceden para poder leer el onboarding.
 CODIGO_ONBOARDING = {
     "/api/v1/produccion/orden-bordado/onboarding/": "R-PRODUCCION-OB",
     "/api/v1/produccion/orden-reflejante/onboarding/": "R-PRODUCCION-OR",
@@ -13749,3 +13749,206 @@ class OnboardingPedidosSelectorTests(TestCase):
                 (n_lista, c_lista), (n_ids, _) = antes[url]
                 self.assertEqual(consultas(url), (n_lista, c_lista + 5))
                 self.assertEqual(consultas(url, ids=",".join(str(p.pk) for p in muchos))[0], n_ids)
+
+
+class OnboardingPedidoYCatalogosEC1097Tests(TestCase):
+    """EC-1097: GET de ``onboarding/`` de OB, OR y OCM con ``?pedido=`` (la lista acotada
+    a ese pedido, ``[]`` si no es elegible o no se ve), ``?vista=detalle`` (sin
+    ``operadores`` ni ``preview``) y ``?vista=catalogos`` (sólo ``preview``). La POST pide
+    sólo el código ``C-``. Fixture de ``OnboardingReglasTests``."""
+
+    BASE = OnboardingReglasTests.BASE
+    #: (url, clave del folio en ``preview``, código de alta, código de lectura). El de
+    #: lectura va al final: ``setUpTestData`` se lo concede a ``self.normal``.
+    ORDENES = (
+        ("orden-bordado/onboarding/", "folio_ob_sugerido", "C-PRODUCCION-OB", "R-PRODUCCION-OB"),
+        ("orden-reflejante/onboarding/", "folio_or_sugerido", "C-PRODUCCION-OR", "R-PRODUCCION-OR"),
+        ("orden-corte-manga/onboarding/", "folio_ocm_sugerido", "C-PRODUCCION-CM", "R-PRODUCCION-CM"),
+    )
+    setUpTestData = classmethod(OnboardingReglasTests.setUpTestData.__func__)
+    _pedido = OnboardingReglasTests._pedido
+    _cli = OnboardingReglasTests._cli
+    _post = OnboardingReglasTests._post
+    _ok = OnboardingPedidosSelectorTests._ok
+    _cubierto = OnboardingPedidosSelectorTests._cubierto
+
+    def _onb(self, user, url, **params):
+        resp = self._cli(user).get(self.BASE + url, params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    def _fila(self, user, url, pedido):
+        return next(p for p in self._onb(user, url)["pedidos"] if p["id"] == pedido.pk)
+
+    def _usuario(self, nombre, claves, sucursal=None):
+        user = Usuario.objects.create(
+            username=f"ec1097-{nombre}", email=f"ec1097-{nombre}@x.test", empresa=self.empresa,
+            sucursal_default=sucursal or self.mty,
+        )
+        if claves:
+            _conceder_permisos(user, self.empresa, claves)
+        return user
+
+    # --- ?pedido= ------------------------------------------------------------------------
+
+    def test_pedido_elegible_es_la_misma_fila_que_la_lista(self):
+        ok, otro = self._ok(), self._ok()
+        for url, *_ in self.ORDENES:
+            for user in (self.admin, self.normal):
+                with self.subTest(url=url, user=user.username):
+                    completa = self._onb(user, url)
+                    self.assertIn(otro.pk, [p["id"] for p in completa["pedidos"]])
+                    uno = self._onb(user, url, pedido=ok.pk)
+                    self.assertEqual(uno["pedidos"], [self._fila(user, url, ok)])
+                    self.assertEqual(uno["pedidos"][0]["detalles"], self._fila(user, url, ok)["detalles"])
+                    self.assertEqual((uno["operadores"], uno["preview"]), (completa["operadores"], completa["preview"]))
+
+    def test_no_elegible_inexistente_o_fuera_de_alcance_es_lista_vacia(self):
+        for url, *_ in self.ORDENES:
+            with self.subTest(url=url):
+                casos = {
+                    "cubierto": self._cubierto(url),
+                    "retenido": self._ok(retenido=True),
+                    "sin programar": self._ok(programacion_conf={}),
+                    "inactivo": self._ok(activo=False),
+                    "otra empresa": self._ok(self.suc_b),
+                }
+                inexistente = Pedido.objects.order_by("-pk").values_list("pk", flat=True).first() + 1000
+                for caso, pedido in (*casos.items(), ("inexistente", None)):
+                    with self.subTest(caso=caso):
+                        datos = self._onb(self.admin, url, pedido=pedido.pk if pedido else inexistente)
+                        self.assertEqual(datos["pedidos"], [])
+                        self.assertEqual(set(datos), {"pedidos", "operadores", "preview"})
+                # Otra sucursal: el admin lo ve; el usuario de MTY, no.
+                en_slt = self._ok(self.slt)
+                self.assertEqual([p["id"] for p in self._onb(self.admin, url, pedido=en_slt.pk)["pedidos"]], [en_slt.pk])
+                self.assertEqual(self._onb(self.normal, url, pedido=en_slt.pk)["pedidos"], [])
+                # Otra empresa activa: el superusuario de B no ve el de A.
+                ok = self._ok()
+                self.assertEqual(self._onb(self.root_b, url, pedido=ok.pk)["pedidos"], [])
+                Pedido.objects.filter(pk__in=[en_slt.pk, ok.pk]).update(activo=False)
+
+    def test_id_malformado_responde_400(self):
+        for url, *_ in self.ORDENES:
+            for valor in ("x", "0", "-3", "1.5"):
+                with self.subTest(url=url, valor=valor):
+                    resp = self._cli(self.admin).get(self.BASE + url, {"pedido": valor})
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertIn("pedido", resp.json())
+
+    def test_vista_detalle_sin_operadores_ni_preview(self):
+        ok = self._ok()
+        for url, *_ in self.ORDENES:
+            with self.subTest(url=url):
+                self.assertEqual(self._onb(self.admin, url, pedido=ok.pk, vista="detalle"), {"pedidos": [self._fila(self.admin, url, ok)]})
+                retenido = self._ok(retenido=True)
+                self.assertEqual(self._onb(self.admin, url, pedido=retenido.pk, vista="detalle"), {"pedidos": []})
+                # Sin ``pedido``, ``detalle`` no cambia nada (como Surtido).
+                self.assertEqual(self._onb(self.admin, url, vista="detalle"), self._onb(self.admin, url))
+
+    # --- ?vista=catalogos ----------------------------------------------------------------
+
+    def test_vista_catalogos_solo_preview(self):
+        self._ok()
+        for url, clave, *_ in self.ORDENES:
+            for user in (self.admin, self.root, self.normal, self.root_b):
+                with self.subTest(url=url, user=user.username):
+                    completa = self._onb(user, url)
+                    catalogos = self._onb(user, url, vista="catalogos")
+                    self.assertEqual(catalogos, {"preview": completa["preview"]})
+                    self.assertEqual(set(catalogos["preview"]), {clave})
+            with self.subTest(url=url, caso="folio"):
+                self.assertIsNotNone(self._onb(self.admin, url, vista="catalogos")["preview"][clave])
+
+    def test_vista_catalogos_con_pedido_responde_400(self):
+        ok = self._ok()
+        for url, *_ in self.ORDENES:
+            for pedido in (ok.pk, "x"):
+                with self.subTest(url=url, pedido=pedido):
+                    resp = self._cli(self.admin).get(self.BASE + url, {"vista": "catalogos", "pedido": pedido})
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    # Un id malformado se rechaza antes por su propia clave.
+                    self.assertIn("pedido" if pedido == "x" else "vista", resp.json())
+
+    def test_vacio_sin_empresa_o_sin_sucursales(self):
+        ok = self._ok()
+        sin_empresa = Usuario.objects.create(username="ec1097-sin-empresa", email="ec1097-sin-empresa@x.test")
+        _conceder_permisos_sin_empresa(sin_empresa, [c for *_, c in self.ORDENES])
+        sin_sucursales = self._usuario("sin-suc", [c for *_, c in self.ORDENES])
+        Usuario.objects.filter(pk=sin_sucursales.pk).update(sucursal_default=None)
+        sin_sucursales.refresh_from_db()
+        for url, clave, *_ in self.ORDENES:
+            for user in (sin_empresa, sin_sucursales):
+                with self.subTest(url=url, user=user.username):
+                    self.assertEqual(self._onb(user, url), {"pedidos": [], "operadores": [], "preview": {clave: None}})
+                    self.assertEqual(self._onb(user, url, vista="catalogos"), {"preview": {clave: None}})
+                    self.assertEqual(self._onb(user, url, pedido=ok.pk), {"pedidos": [], "operadores": [], "preview": {clave: None}})
+                    self.assertEqual(self._onb(user, url, pedido=ok.pk, vista="detalle"), {"pedidos": []})
+
+    # --- respuesta por defecto -----------------------------------------------------------
+
+    def test_sin_parametros_la_respuesta_de_siempre(self):
+        """Mismas claves, todos los operadores activos de la empresa (sin tope ni
+        sucursal) y otro valor de ``vista`` no cambia nada."""
+        self._ok()
+        activos = set(Usuario.objects.filter(empresa=self.empresa, is_active=True).values_list("pk", flat=True))
+        for url, clave, *_ in self.ORDENES:
+            with self.subTest(url=url):
+                completa = self._onb(self.normal, url)
+                self.assertEqual(set(completa), {"pedidos", "operadores", "preview"})
+                self.assertEqual(set(completa["preview"]), {clave})
+                self.assertEqual({o["id"] for o in completa["operadores"]}, activos)
+                for vista in ("lista", "CATALOGOS", "x", ""):
+                    self.assertEqual(self._onb(self.normal, url, vista=vista), completa)
+
+    # --- permisos ------------------------------------------------------------------------
+
+    def test_post_pide_solo_el_codigo_de_alta(self):
+        for url, _, alta, lectura in self.ORDENES:
+            solo_alta = self._usuario(f"alta-{alta}", [alta])
+            solo_lectura = self._usuario(f"lectura-{lectura}", [lectura])
+            nada = self._usuario(f"nada-{alta}", [])
+            ok = self._ok()
+            for user, get_esperado, post_esperado in (
+                (solo_alta, 403, 400),  # la POST llega a la validación (cuerpo vacío)
+                (solo_lectura, 200, 403),
+                (nada, 403, 403),
+                (self.admin, 200, 400),
+            ):
+                with self.subTest(url=url, user=user.username):
+                    cli = self._cli(user)
+                    self.assertEqual(cli.get(self.BASE + url).status_code, get_esperado)
+                    # Sin el ``R-``, 403 antes de leer los parámetros.
+                    self.assertEqual(cli.get(self.BASE + url, {"pedido": "x"}).status_code, 403 if get_esperado == 403 else 400)
+                    self.assertEqual(cli.get(self.BASE + url, {"vista": "catalogos"}).status_code, get_esperado)
+                    resp = cli.post(self.BASE + url, {}, format="json")
+                    self.assertEqual(resp.status_code, post_esperado, resp.content)
+                    if post_esperado == 400:
+                        self.assertIn("pedido", resp.json())
+            # Con sólo el ``C-``, la POST crea la orden como ``create``.
+            resp = self._cli(solo_alta).post(self.BASE + url, {"pedido": ok.pk}, format="json")
+            self.assertEqual(resp.status_code, 201, resp.content)
+
+    # --- consultas -----------------------------------------------------------------------
+
+    def test_consultas_no_crecen_con_los_pedidos(self):
+        def consultas(url, **params):
+            cli = self._cli(Usuario.objects.get(pk=self.normal.pk))
+            with CaptureQueriesContext(connection) as ctx:
+                resp = cli.get(self.BASE + url, params)
+            self.assertEqual(resp.status_code, 200, resp.content)
+            return len(ctx)
+
+        elegido = self._ok()
+        antes = {
+            url: (consultas(url, pedido=elegido.pk), consultas(url, pedido=elegido.pk, vista="detalle"),
+                  consultas(url, vista="catalogos"))
+            for url, *_ in self.ORDENES
+        }
+        for _ in range(6):
+            self._ok()
+        for url, *_ in self.ORDENES:
+            with self.subTest(url=url):
+                despues = (consultas(url, pedido=elegido.pk), consultas(url, pedido=elegido.pk, vista="detalle"),
+                           consultas(url, vista="catalogos"))
+                self.assertEqual(despues, antes[url])
