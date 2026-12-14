@@ -6,7 +6,7 @@ home_region      = null # la tenancy solo tiene Monterrey
 compartment_ocid = "ocid1.compartment.oc1..xxxxx" # LAZZAR-ERP:PROD
 
 ssh_public_keys      = "ssh-ed25519 AAAA... tu@equipo"
-bastion_client_cidrs = ["203.0.113.10/32"]
+bastion_client_cidrs = ["203.0.113.10/32"] # la IP fija de la oficina, la misma que DEV; solo /32
 
 # Ubuntu 24.04 para A1 (Cloud Shell):
 # oci compute image list --compartment-id <PROD> --operating-system "Canonical Ubuntu" \

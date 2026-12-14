@@ -53,7 +53,7 @@ Con tu OK, fuera de este stack (no lo toca Terraform de PROD):
 | Variable | Valor |
 |---|---|
 | `ssh_public_keys` | tu llave pública (una por línea) |
-| `bastion_client_cidrs` | tu IP pública `/32` |
+| `bastion_client_cidrs` | `["<IP fija de la oficina>/32"]`, la misma que DEV. Solo `/32`: un rango o `0.0.0.0/0` hace fallar el plan |
 | `app_image_id` | salida del comando de arriba |
 | `api_hostname` / `web_hostname` | propuesta: `api.portal-lazzar.com` / `erp.portal-lazzar.com` (pendiente de tu OK; no toca DNS) |
 | `alert_emails` | correos de alarmas |
@@ -79,7 +79,7 @@ Con tu OK, fuera de este stack (no lo toca Terraform de PROD):
 | Secretos | Ninguna contraseña en el plan: `pg-erp-prod-admin` se genera en Vault |
 | Respaldos | `erp-prod-backups` con `retention_rules` `respaldos-inmutables` de 35 días, sin `time_rule_locked`; salida `backups_retention_lock_time` = null |
 | Avisos | Regla `erp-prod-acciones-destructivas` y suscripción `erp-prod-avisos-oracle` al tópico de alertas |
-| Red | NSG db solo desde NSG app; SSH a las VMs solo desde la subred ops |
+| Red | NSG db solo desde NSG app; SSH a las VMs solo desde la subred ops; Bastion con `client_cidr_block_allow_list` = solo la IP fija `/32` |
 
 ## 4. Lo que el plan no puede comprobar (se valida en el primer apply)
 

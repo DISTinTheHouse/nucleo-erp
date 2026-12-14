@@ -37,8 +37,13 @@ variable "ssh_public_keys" {
 }
 
 variable "bastion_client_cidrs" {
-  description = "IPs públicas (/32) desde las que se abren sesiones del Bastion."
+  description = "IP pública fija de la oficina en /32 (la misma que DEV), p. ej. [\"203.0.113.10/32\"]. Solo IPs sueltas: ni rangos ni 0.0.0.0/0."
   type        = list(string)
+
+  validation {
+    condition     = length(var.bastion_client_cidrs) > 0 && alltrue([for c in var.bastion_client_cidrs : can(cidrnetmask(c)) && endswith(c, "/32")])
+    error_message = "bastion_client_cidrs acepta solo IPs fijas en /32, p. ej. [\"203.0.113.10/32\"]. Nada de rangos ni 0.0.0.0/0: el Bastion es la única entrada a las VMs."
+  }
 }
 
 variable "app_image_id" {
