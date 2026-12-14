@@ -19,7 +19,7 @@ Ninguna aplica filtros de UI (``?q=``, ``estatus``, ``mis_pedidos``), anotacione
 orden: eso sigue siendo responsabilidad del ViewSet.
 """
 
-from django.db.models import OuterRef, Subquery
+from django.db.models import OuterRef, Q, Subquery
 
 from ventas.models import TIPO_PEDIDO_ERROR, TIPO_PEDIDO_MUESTRA, Cotizacion, Oportunidad, Pedido
 
@@ -32,6 +32,13 @@ def _ve_toda_la_empresa(user):
 def pedidos_base():
     """Filas existentes de ``ventas.Pedido``: excluye las borradas (soft delete)."""
     return Pedido.objects.filter(activo=True)
+
+
+def pedidos_leibles_q():
+    """``Q`` de ``pedidos_base`` más los cancelados: un cancelado queda ``activo=False``
+    pero se sigue leyendo por id (#1118, detalle de ``PedidoViewSet``). Lo usan ese
+    detalle y ``?ids=`` de los ``onboarding/pedidos/`` (EC-1096)."""
+    return Q(activo=True) | Q(estatus=Pedido.ESTATUS_CANCELADO)
 
 
 def pedidos_venta_real(qs):

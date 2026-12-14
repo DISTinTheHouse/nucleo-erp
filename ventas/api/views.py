@@ -98,6 +98,7 @@ from ventas.scope import (
     alcance_cotizaciones,
     cotizaciones_base,
     pedidos_base,
+    pedidos_leibles_q,
     pedidos_visibles,
 )
 from ventas.utils.helpers import (
@@ -3504,7 +3505,7 @@ class PedidoViewSet(viewsets.ModelViewSet):
         # todas las empresas).
         base = super().get_queryset()
         if self._incluye_cancelados():  # #1118
-            base = Pedido.objects.filter(Q(activo=True) | Q(estatus=Pedido.ESTATUS_CANCELADO))
+            base = Pedido.objects.filter(pedidos_leibles_q())
         qs = pedidos_visibles(base, user)
         # ``?mis_pedidos=true``: sólo los pedidos que nacieron de una cotización
         # creada por el usuario autenticado. El vendedor no vive en ``Pedido``,

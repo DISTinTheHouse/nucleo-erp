@@ -13500,3 +13500,252 @@ class TallasEnOrdenCanonicoProduccionTests(TestCase):
         self.assertEqual(fria, caliente)
         self.assertEqual([d["variante_produccion_sku"] for d in datos["orden_produccion_detalle"]],
                          [f"MP-ORD-{n}" for n in self.CANONICO])
+
+
+class OnboardingPedidosSelectorTests(TestCase):
+    """EC-1096: ``onboarding/pedidos/`` de OB, OR y OCM. Los pedidos de la lista ``pedidos``
+    del onboarding (elegibilidad en SQL), con ``q``, ``limit``/``offset`` e ``ids`` y la
+    fila ligera; el ``onboarding/`` no cambia. Fixture de ``OnboardingReglasTests``."""
+
+    BASE = OnboardingReglasTests.BASE
+    #: (url del onboarding, flag de la talla, modelo del renglón de la orden, código de lectura)
+    ORDENES = (
+        ("orden-bordado/onboarding/", "lleva_bordado", OrdenBordadoDetalle, "R-PRODUCCION-OB"),
+        ("orden-reflejante/onboarding/", "lleva_reflejante", OrdenReflejanteDetalle, "R-PRODUCCION-OR"),
+        ("orden-corte-manga/onboarding/", "lleva_corte_manga", OrdenCorteMangaDetalle, "R-PRODUCCION-CM"),
+    )
+    setUpTestData = classmethod(OnboardingReglasTests.setUpTestData.__func__)
+    _pedido = OnboardingReglasTests._pedido
+    _cli = OnboardingReglasTests._cli
+    _post = OnboardingReglasTests._post
+
+    def _sel(self, user, url, **params):
+        resp = self._cli(user).get(self.BASE + url + "pedidos/", params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    def _ids(self, user, url, **params):
+        return [p["id"] for p in self._sel(user, url, **params)["results"]]
+
+    def _onb(self, user, url, **params):
+        resp = self._cli(user).get(self.BASE + url, params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    def _ok(self, sucursal=None, folio=None, **campos):
+        """Pedido elegible (5 piezas, programado a los tres destinos); ``campos`` sin ``save()``."""
+        pedido, _ = self._pedido(sucursal or self.mty, [(self.talla_ch, 5)])
+        Pedido.objects.filter(pk=pedido.pk).update(folio=folio or f"P-{pedido.pk}", **campos)
+        return pedido
+
+    def _cubierto(self, url):
+        """Pedido con una orden viva por todo lo programado: disponible 0."""
+        pedido = self._ok()
+        self.assertEqual(self._post(url, pedido).status_code, 201)
+        return pedido
+
+    def test_mismo_conjunto_y_saldo_que_el_onboarding(self):
+        """Paridad de la elegibilidad en SQL con la de ``_payload_pedidos_onboarding``,
+        caso por caso. ``detalles`` sale del onboarding; lo demás de la fila coincide."""
+        for url, flag, detalle_model, _ in self.ORDENES:
+            with self.subTest(url=url):
+                ok = self._ok()
+                parcial, (ch, g) = self._pedido(self.mty, [(self.talla_ch, 5), (self.talla_g, 20)], programado=10)
+                self.assertEqual(self._post(url, parcial, [{"pedido_detalle_talla_id": ch.pk, "cantidad": 5}]).status_code, 201)
+                retenido = self._ok(retenido=True)
+                sin_programar = self._ok(programacion_conf={})
+                inactivo = self._ok(activo=False)
+                cubierto = self._cubierto(url)
+                # Programado de más: disponible 45, pero ninguna línea con pendiente.
+                de_mas, _ = self._pedido(self.mty, [(self.talla_ch, 5)], programado=50)
+                self.assertEqual(self._post(url, de_mas).status_code, 201)
+                # Lo asignado sin talla drena la línea del mismo detalle (``pendientes_por_linea``).
+                sin_talla, _ = self._pedido(self.mty, [(self.talla_ch, 5)], programado=10)
+                self.assertEqual(self._post(url, sin_talla).status_code, 201)
+                detalle_model.objects.filter(pedido_detalle__pedido=sin_talla).update(talla=None)
+                # Sólo una muestra sin SKU: nada que ofrecer.
+                muestra, _ = self._pedido(self.mty, [(self.talla_g, 5)])
+                PedidoDetalle.objects.filter(pedido=muestra).update(producto_nombre_externo="Muestra 1096", producto=None)
+                # La talla marcada tiene cantidad 0.
+                en_cero, _ = self._pedido(self.mty, [(self.talla_ch, 0)], programado=5)
+
+                creados = {p.pk for p in (ok, parcial, retenido, sin_programar, inactivo, cubierto, de_mas, sin_talla,
+                                          muestra, en_cero)}
+                onboarding = {p["id"]: p for p in self._onb(self.admin, url)["pedidos"] if p["id"] in creados}
+                pagina = self._sel(self.admin, url)
+                selector = {p["id"]: p for p in pagina["results"] if p["id"] in creados}
+                self.assertEqual(set(onboarding), {ok.pk, parcial.pk})
+                self.assertEqual(set(selector), set(onboarding))
+                for pk, fila in selector.items():
+                    self.assertNotIn("detalles", fila)
+                    self.assertTrue(fila["elegible"])
+                    esperado = {k: v for k, v in onboarding[pk].items() if k != "detalles"}
+                    self.assertEqual({k: v for k, v in fila.items() if k != "elegible"}, esperado)
+                self.assertEqual(selector[parcial.pk]["disponible_programado"], 5.0)
+                self.assertEqual(selector[parcial.pk]["programado"]["asignado"], 5.0)
+                Pedido.objects.filter(pk__in=creados).update(activo=False)
+
+    def test_onboarding_ignora_los_parametros_nuevos(self):
+        for url, *_ in self.ORDENES:
+            with self.subTest(url=url):
+                self._ok(folio="P-IGN-1")
+                self.assertEqual(self._onb(self.admin, url), self._onb(self.admin, url, q="zzz", limit=1, offset=3, ids="1"))
+
+    def test_q_por_folio_y_cliente(self):
+        a = self._ok(folio="OB-ALFA-1096")
+        b = self._ok()
+        Cliente.objects.filter(pk=b.cliente_id).update(nombre="Textiles Beta 1096")
+        c = self._ok(cliente_razon_social="Gamma Uniformes SA de CV")
+        d = self._ok(cliente_rfc="DEL800101AB1")
+        e = self._ok(cliente_nombre="Epsilon Foto 1096")
+        no_elegible = self._ok(folio="OB-ALFA-RET", retenido=True)
+        for url, *_ in self.ORDENES:
+            for q, esperados in (
+                ("alfa-1096", [a.pk]), ("ALFA", [a.pk]), ("beta 1096", [b.pk]), ("gamma uni", [c.pk]),
+                ("del8001", [d.pk]), ("epsilon foto", [e.pk]), ("no-existe-1096", []),
+            ):
+                with self.subTest(url=url, q=q):
+                    pagina = self._sel(self.admin, url, q=q)
+                    self.assertEqual([p["id"] for p in pagina["results"]], esperados)
+                    self.assertEqual(pagina["count"], len(esperados))
+        self.assertNotIn(no_elegible.pk, self._ids(self.admin, self.ORDENES[0][0], q="alfa"))
+
+    def test_paginacion_count_y_orden_del_onboarding(self):
+        p1, p2, p3 = self._ok(), self._ok(), self._ok()
+        for url, *_ in self.ORDENES:
+            with self.subTest(url=url):
+                pagina = self._sel(self.admin, url, limit=2)
+                self.assertEqual(pagina["count"], 3)
+                self.assertEqual([p["id"] for p in pagina["results"]], [p3.pk, p2.pk])
+                self.assertIsNotNone(pagina["next"])
+                self.assertIsNone(pagina["previous"])
+                pagina = self._sel(self.admin, url, limit=2, offset=2)
+                self.assertEqual([p["id"] for p in pagina["results"]], [p1.pk])
+                self.assertIsNone(pagina["next"])
+                # Sin ``limit``: 50 por página, en el orden del onboarding.
+                self.assertEqual(self._ids(self.admin, url), [p["id"] for p in self._onb(self.admin, url)["pedidos"]])
+                resp = self._cli(self.admin).get(self.BASE + url + "pedidos/", {"limit": "x"})
+                self.assertEqual(resp.status_code, 400, resp.content)
+
+    def test_ids_resuelve_lo_elegido_sin_q_con_su_saldo_y_dentro_del_alcance(self):
+        for url, *_ in self.ORDENES:
+            with self.subTest(url=url):
+                ok = self._ok()
+                cubierto = self._cubierto(url)  # más reciente que ``ok``
+                sin_programar = self._ok(programacion_conf={})
+                en_slt = self._ok(self.slt)
+                otra_empresa = self._ok(self.suc_b)
+                ids = ",".join(str(p.pk) for p in (cubierto, otra_empresa, ok, sin_programar, en_slt))
+                pagina = self._sel(self.admin, url, ids=ids, q="no-coincide")
+                filas = {p["id"]: p for p in pagina["results"]}
+                # Elegibles primero (desempate del onboarding: el más reciente), luego los demás.
+                self.assertEqual([p["id"] for p in pagina["results"]], [en_slt.pk, ok.pk, sin_programar.pk, cubierto.pk])
+                self.assertEqual(pagina["count"], 4)
+                self.assertNotIn(otra_empresa.pk, filas)
+                self.assertFalse(filas[cubierto.pk]["elegible"])
+                self.assertEqual(filas[cubierto.pk]["disponible_programado"], 0.0)
+                self.assertEqual(filas[cubierto.pk]["programado"]["asignado"], filas[cubierto.pk]["programado"]["cantidad"])
+                self.assertEqual((filas[sin_programar.pk]["programado"], filas[sin_programar.pk]["elegible"]), (None, False))
+                self.assertTrue(filas[ok.pk]["elegible"])
+                # Usuario de MTY: el pedido de SLT queda fuera de su alcance aunque lo pida.
+                self.assertEqual(
+                    set(self._ids(self.normal, url, ids=ids)), {ok.pk, cubierto.pk, sin_programar.pk},
+                )
+                Pedido.objects.filter(pk__in=[ok.pk, en_slt.pk]).update(activo=False)
+
+    def test_ids_sin_dados_de_baja_salvo_cancelados(self):
+        """Con la regla de lectura de Ventas (#1118, ``pedidos_leibles_q``): un pedido
+        dado de baja no sale por ``ids``; uno cancelado (también ``activo=False``) sí, no
+        elegible."""
+        ok = self._ok()
+        de_baja = self._ok(activo=False)
+        cancelado = self._ok(activo=False, estatus=Pedido.ESTATUS_CANCELADO)
+        ids = ",".join(str(p.pk) for p in (ok, de_baja, cancelado))
+        for url, *_ in self.ORDENES:
+            with self.subTest(url=url):
+                filas = {p["id"]: p["elegible"] for p in self._sel(self.admin, url, ids=ids)["results"]}
+                self.assertEqual(filas, {ok.pk: True, cancelado.pk: False})
+
+    def test_paridad_con_cantidades_fraccionarias(self):
+        """Dos líneas con residuos de 6e-10 (≤ EPS cada una, 1.2e-9 juntas): la regla es
+        por línea, así que ni el onboarding ni el selector ofrecen el pedido. El
+        disponible de lo programado (1.2e-9 > EPS) no lo rescata."""
+        for url, _flag, detalle_model, _ in self.ORDENES:
+            with self.subTest(url=url):
+                pedido, _ = self._pedido(self.mty, [(self.talla_ch, 1), (self.talla_g, 1)], programado=2)
+                self.assertEqual(self._post(url, pedido).status_code, 201)
+                renglones = detalle_model.objects.filter(pedido_detalle__pedido=pedido)
+                self.assertEqual(renglones.count(), 2)
+                renglones.update(cantidad=1 - 6e-10)
+                self.assertNotIn(pedido.pk, {p["id"] for p in self._onb(self.admin, url)["pedidos"]})
+                self.assertNotIn(pedido.pk, self._ids(self.admin, url))
+                self.assertEqual(self._sel(self.admin, url, ids=str(pedido.pk))["results"][0]["elegible"], False)
+                # Con un residuo mayor a EPS en una línea, los dos lo ofrecen.
+                renglones.filter(talla=self.talla_g).update(cantidad=1 - 2e-9)
+                self.assertIn(pedido.pk, {p["id"] for p in self._onb(self.admin, url)["pedidos"]})
+                self.assertIn(pedido.pk, self._ids(self.admin, url))
+                Pedido.objects.filter(pk=pedido.pk).update(activo=False)
+
+    def test_vacio_sin_empresa_o_sin_sucursales(self):
+        pedido = self._ok()
+        sin_empresa = Usuario.objects.create(username="sel-sin-empresa", email="sel-sin-empresa@x.test")
+        _conceder_permisos_sin_empresa(sin_empresa, [c for *_, c in self.ORDENES])
+        sin_sucursales = Usuario.objects.create(
+            username="sel-sin-suc", email="sel-sin-suc@x.test", empresa=self.empresa,
+        )
+        _conceder_permisos(sin_sucursales, self.empresa, [c for *_, c in self.ORDENES])
+        for url, *_ in self.ORDENES:
+            for user in (sin_empresa, sin_sucursales):
+                for params in ({}, {"ids": str(pedido.pk)}):
+                    with self.subTest(url=url, user=user.username, **params):
+                        pagina = self._sel(user, url, **params)
+                        self.assertEqual((pagina["count"], pagina["results"]), (0, []))
+
+    def test_alcance_por_empresa_y_sucursal(self):
+        en_mty, en_slt, en_b = self._ok(), self._ok(self.slt), self._ok(self.suc_b)
+        todos = {en_mty.pk, en_slt.pk, en_b.pk}
+        for url, *_ in self.ORDENES:
+            for user, esperados in (
+                (self.admin, {en_mty.pk, en_slt.pk}),
+                (self.root, {en_mty.pk, en_slt.pk}),
+                (self.normal, {en_mty.pk}),
+                (self.root_b, {en_b.pk}),
+            ):
+                with self.subTest(url=url, user=user.username):
+                    self.assertEqual(set(self._ids(user, url)) & todos, esperados)
+                    self.assertEqual(set(self._ids(user, url, ids=",".join(map(str, todos)))), esperados)
+
+    def test_permisos_los_del_onboarding(self):
+        solo_ob = Usuario.objects.create(
+            username="sel-ob", email="sel-ob@x.test", empresa=self.empresa, sucursal_default=self.mty,
+        )
+        _conceder_permisos(solo_ob, self.empresa, ["R-PRODUCCION-OB"])
+        sin_codigos = Usuario.objects.create(
+            username="sel-nada", email="sel-nada@x.test", empresa=self.empresa, sucursal_default=self.mty,
+        )
+        for url, *_ in self.ORDENES:
+            for user in (solo_ob, sin_codigos, self.normal, self.admin, self.root):
+                with self.subTest(url=url, user=user.username):
+                    onboarding = self._cli(user).get(self.BASE + url).status_code
+                    selector = self._cli(user).get(self.BASE + url + "pedidos/").status_code
+                    self.assertEqual(selector, onboarding)
+                    esperado = 403 if user is sin_codigos or (user is solo_ob and "bordado" not in url) else 200
+                    self.assertEqual(selector, esperado)
+
+    def test_consultas_no_crecen_con_los_pedidos(self):
+        def consultas(url, **params):
+            cli = self._cli(Usuario.objects.get(pk=self.normal.pk))
+            with CaptureQueriesContext(connection) as ctx:
+                resp = cli.get(self.BASE + url + "pedidos/", params)
+            self.assertEqual(resp.status_code, 200, resp.content)
+            return len(ctx), resp.json()["count"]
+
+        pocos = [self._ok(), self._ok()]
+        antes = {url: (consultas(url), consultas(url, ids=",".join(str(p.pk) for p in pocos))) for url, *_ in self.ORDENES}
+        muchos = pocos + [self._ok() for _ in range(6)]
+        Pedido.objects.filter(pk=muchos[-1].pk).update(retenido=True)
+        for url, *_ in self.ORDENES:
+            with self.subTest(url=url):
+                (n_lista, c_lista), (n_ids, _) = antes[url]
+                self.assertEqual(consultas(url), (n_lista, c_lista + 5))
+                self.assertEqual(consultas(url, ids=",".join(str(p.pk) for p in muchos))[0], n_ids)

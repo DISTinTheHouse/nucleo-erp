@@ -490,6 +490,22 @@ class PickingViewSet(
         _exigir_codigo(request, CODIGO_WMS_PACKING_ALTA)
         return selectores.pickings(self)
 
+    @extend_schema(
+        summary="Pedidos por surtir del onboarding, para el selector (paginado)",
+        description=(
+            "Los pedidos de la lista `pedidos` de `onboarding/` (mismo alcance, elegibilidad, "
+            "permiso `C-WMS-PICKING` y orden), sin su tope de 50 y con búsqueda en servidor "
+            "(EC-1096). Mismo contrato que los `selector/`: `q`, `limit`/`offset` e `ids`."
+        ),
+        parameters=[*selectores.selector_pedidos.PARAMETROS_OPENAPI],
+        responses=selectores.PaginaPedidosPorSurtirSerializer,
+        filters=False,
+    )
+    @action(detail=False, methods=["get"], url_path="onboarding/pedidos", url_name="onboarding-pedidos")
+    def onboarding_pedidos(self, request):
+        _exigir_codigo(request, CODIGO_WMS_PICKING_ALTA)
+        return selectores.pedidos_por_surtir(request)
+
     @extend_schema(methods=["GET"], parameters=[
         _parametro_vista_detalle("pedido", "los catálogos del paso 1"),
         OpenApiParameter("programacion_destino", OpenApiTypes.STR, enum=Picking.ProgramacionDestino.values, description=(

@@ -6,6 +6,9 @@ búsqueda en servidor. Mismo contrato que los selectores de catálogo (EC-886): 
 Alcance y exclusiones salen de ``PackingService.pickings_candidatos`` y
 ``DespachoService.packings_candidatos``, las mismas del onboarding. A diferencia de
 EC-886, ``ids`` no las salta: un documento que ya no es candidato no sale.
+
+EC-1096: ``pickings/onboarding/pedidos/``, los pedidos del onboarding de picking con
+el contrato de ``ventas/api/selector_pedidos.py`` (ahí ``ids`` sí salta la elegibilidad).
 """
 
 from django.db.models import Q
@@ -14,8 +17,14 @@ from drf_spectacular.utils import OpenApiParameter
 from rest_framework import serializers
 
 from nucleo.selectores import PARAM_Q, ids_param, q_param, respuesta_selector
+from ventas.api import selector_pedidos
+from ventas.models import Pedido
 from wms.services.despacho_service import DespachoService
 from wms.services.packing_service import PackingService, movido_a_destino_q
+from wms.services.picking_pipeline.catalogs import (
+    pedidos_en_alcance, programaciones_de, surtido_por_destino_de_pedidos,
+)
+from wms.services.picking_pipeline.pendientes import pedidos_por_surtir_q
 
 PARAMETROS_OPENAPI = (
     PARAM_Q,
@@ -99,3 +108,55 @@ def pickings(view):
 def packings(view):
     candidatos = DespachoService.packings_candidatos(view.request.user)
     return _responder(view, candidatos, _buscar_packing, PackingCandidatoSerializer)
+
+
+# --- EC-1096: pedidos de ``pickings/onboarding/`` --------------------------------------
+
+
+class ProgramacionPedidoOnboardingSerializer(serializers.Serializer):
+    destino = serializers.CharField(allow_null=True)
+    # El valor del JSON tal cual: entero o con decimales (``5.0``).
+    cantidad = serializers.FloatField(allow_null=True)
+    comentarios = serializers.CharField(allow_blank=True)
+    surtido = serializers.FloatField()
+    pendiente = serializers.FloatField()
+
+
+class FilaPedidoPorSurtirSerializer(selector_pedidos.FilaPedidoBaseSerializer):
+    """Fila de ``pickings/onboarding/pedidos/``: la de ``pedidos`` del onboarding sin el
+    ``almacen_sugerido`` de cada programación (lo trae el paso 2, ``?pedido=``)."""
+
+    programaciones = ProgramacionPedidoOnboardingSerializer(many=True, help_text=(
+        "Parcialidades programadas: `surtido` (en pickings no cancelados a ese destino) y "
+        "`pendiente` por surtir, como en el onboarding."
+    ))
+
+
+PaginaPedidosPorSurtirSerializer = selector_pedidos.pagina_serializer(
+    "PaginaPedidosOnboardingPicking", FilaPedidoPorSurtirSerializer,
+)
+
+
+def _filas_por_surtir(pedidos):
+    # Surtido por programación de la página: una consulta agrupada, como el onboarding.
+    surtido = surtido_por_destino_de_pedidos([p.pk for p in pedidos])
+    return [
+        {**selector_pedidos.fila_base(p), "programaciones": programaciones_de(p, surtido=surtido[p.pk])}
+        for p in pedidos
+    ]
+
+
+def pedidos_por_surtir(request):
+    """``pickings/onboarding/pedidos/`` (EC-1096): alcance de ``pedidos_en_alcance`` y
+    elegibilidad ``pedidos_por_surtir_q``, las de ``PickingService.onboarding_payload``;
+    mismo orden (``-id``) y sin su tope de 50."""
+    user = request.user
+    empresa = getattr(user, "empresa", None)
+    if empresa is None:
+        alcance = Pedido.objects.none()
+    else:
+        es_staff = getattr(user, "is_superuser", False) or getattr(user, "is_admin_empresa", False)
+        alcance = pedidos_en_alcance(empresa, es_staff, user.sucursales_permitidas())
+    return selector_pedidos.responder(
+        request, alcance.select_related("cliente", "sucursal"), pedidos_por_surtir_q(), ("-id",), _filas_por_surtir,
+    )

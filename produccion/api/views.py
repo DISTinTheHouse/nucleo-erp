@@ -140,6 +140,7 @@ from produccion.services.orden_produccion_service import OrdenProduccionService
 from produccion.services import estatus_op_service
 from produccion.services.recalculo_consumo_service import RecalculoConsumoTelaService
 from produccion.services.orden_corte_manga_service import OrdenCorteMangaService
+from produccion.api import onboarding_pedidos as pedidos_onboarding
 
 
 def _tallas_ot_prefetch(flag, con_variante=False):
@@ -1892,7 +1893,7 @@ class OrdenBordadoViewSet(_ListadoOrdenServicioMixin, ListadoPaginableMixin, _Es
     queryset = OrdenesBordado.objects.filter()
     serializer_class = OrdenBordadoSerializer
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
-    codigos_lectura = _lectura(CODIGOS_PRODUCCION_OB, "onboarding", "resumen")
+    codigos_lectura = _lectura(CODIGOS_PRODUCCION_OB, "onboarding", "onboarding_pedidos", "resumen")
     permiso_editar = "E-PRODUCCION-OB"
     permiso_borrar = "D-PRODUCCION-OB"
     campo_estatus = "estatus_bordado"
@@ -2157,6 +2158,25 @@ class OrdenBordadoViewSet(_ListadoOrdenServicioMixin, ListadoPaginableMixin, _Es
         return Response(
             _respuesta_alta(orden_bordado, OrdenBordadoDetalle, OrdenBordadoSerializer, "bordado_config", OrdenBordadoService._tallas_bordado_qs),
             status=status.HTTP_200_OK,
+        )
+
+    @extend_schema(
+        summary="Pedidos del onboarding, para el selector (paginado)",
+        description=(
+            "Los pedidos de la lista `pedidos` de `onboarding/` (mismo alcance, elegibilidad, "
+            "permisos y orden), sin `detalles` y con búsqueda en servidor (EC-1096). "
+            "Mismo contrato que los `selector/`: `q`, `limit`/`offset` e `ids`."
+        ),
+        parameters=[*pedidos_onboarding.selector_pedidos.PARAMETROS_OPENAPI],
+        responses=pedidos_onboarding.PaginaPedidosOrdenSerializer,
+        filters=False,
+    )
+    @action(detail=False, methods=["get"], url_path="onboarding/pedidos", url_name="onboarding-pedidos")
+    def onboarding_pedidos(self, request):
+        user = request.user
+        empresa = getattr(user, "empresa", None)
+        return pedidos_onboarding.responder(
+            request, pedidos_onboarding.BORDADO, empresa, _sucursales_onboarding(user) if empresa else None,
         )
 
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
@@ -2442,7 +2462,7 @@ class OrdenReflejanteViewSet(
     http_method_names = ['get', 'post', 'patch', 'delete']
     serializer_class = OrdenReflejanteSerializer
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
-    codigos_lectura = _lectura(CODIGOS_PRODUCCION_OR, "onboarding", "resumen")
+    codigos_lectura = _lectura(CODIGOS_PRODUCCION_OR, "onboarding", "onboarding_pedidos", "resumen")
     permiso_editar = "E-PRODUCCION-OR"
     permiso_borrar = "D-PRODUCCION-OR"
     campo_estatus = "estatus_reflejante"
@@ -2639,6 +2659,25 @@ class OrdenReflejanteViewSet(
             "cancelado_por": orden.cancelado_por_id,
             "cancelado_por_nombre": nombre_cancelado_por(orden),
         })
+
+    @extend_schema(
+        summary="Pedidos del onboarding, para el selector (paginado)",
+        description=(
+            "Los pedidos de la lista `pedidos` de `onboarding/` (mismo alcance, elegibilidad, "
+            "permisos y orden), sin `detalles` y con búsqueda en servidor (EC-1096). "
+            "Mismo contrato que los `selector/`: `q`, `limit`/`offset` e `ids`."
+        ),
+        parameters=[*pedidos_onboarding.selector_pedidos.PARAMETROS_OPENAPI],
+        responses=pedidos_onboarding.PaginaPedidosOrdenSerializer,
+        filters=False,
+    )
+    @action(detail=False, methods=["get"], url_path="onboarding/pedidos", url_name="onboarding-pedidos")
+    def onboarding_pedidos(self, request):
+        user = request.user
+        empresa = getattr(user, "empresa", None)
+        return pedidos_onboarding.responder(
+            request, pedidos_onboarding.REFLEJANTE, empresa, _sucursales_onboarding(user) if empresa else None,
+        )
 
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
@@ -2909,7 +2948,7 @@ class OrdenesCorteMangaViewSet(
     http_method_names = ['get', 'post', 'patch', 'delete']
     serializer_class = OrdenesCorteMangaSerializer
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
-    codigos_lectura = _lectura(CODIGOS_PRODUCCION_CM, "onboarding", "resumen")
+    codigos_lectura = _lectura(CODIGOS_PRODUCCION_CM, "onboarding", "onboarding_pedidos", "resumen")
     permiso_editar = "E-PRODUCCION-CM"
     permiso_borrar = "D-PRODUCCION-CM"
     campo_estatus = "estatus_corte"
@@ -3058,6 +3097,25 @@ class OrdenesCorteMangaViewSet(
             "cancelado_por": orden.cancelado_por_id,
             "cancelado_por_nombre": nombre_cancelado_por(orden),
         })
+
+    @extend_schema(
+        summary="Pedidos del onboarding, para el selector (paginado)",
+        description=(
+            "Los pedidos de la lista `pedidos` de `onboarding/` (mismo alcance, elegibilidad, "
+            "permisos y orden), sin `detalles` y con búsqueda en servidor (EC-1096). "
+            "Mismo contrato que los `selector/`: `q`, `limit`/`offset` e `ids`."
+        ),
+        parameters=[*pedidos_onboarding.selector_pedidos.PARAMETROS_OPENAPI],
+        responses=pedidos_onboarding.PaginaPedidosOrdenSerializer,
+        filters=False,
+    )
+    @action(detail=False, methods=["get"], url_path="onboarding/pedidos", url_name="onboarding-pedidos")
+    def onboarding_pedidos(self, request):
+        user = request.user
+        empresa = getattr(user, "empresa", None)
+        return pedidos_onboarding.responder(
+            request, pedidos_onboarding.CORTE_MANGA, empresa, _sucursales_onboarding(user) if empresa else None,
+        )
 
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
