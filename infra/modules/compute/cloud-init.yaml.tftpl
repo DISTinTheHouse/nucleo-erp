@@ -14,8 +14,27 @@ packages:
   - build-essential
   - libpq-dev
   - postgresql-client-common
+  - certbot
 
 write_files:
+  # ---------- iptables: abrir un puerto antes del REJECT de la imagen ----------
+  - path: /usr/local/sbin/erp-abrir-puerto
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      # Uso: erp-abrir-puerto <puerto>. Inserta el ACCEPT justo antes del
+      # primer REJECT de INPUT (o al final si no hay) y guarda las reglas.
+      set -eu
+      puerto="$1"
+      iptables -C INPUT -m state --state NEW -p tcp --dport "$puerto" -j ACCEPT 2>/dev/null && exit 0
+      pos="$(iptables -L INPUT --line-numbers | awk '/REJECT/ {print $1; exit}')"
+      if [ -n "$pos" ]; then
+          iptables -I INPUT "$pos" -m state --state NEW -p tcp --dport "$puerto" -j ACCEPT
+      else
+          iptables -A INPUT -m state --state NEW -p tcp --dport "$puerto" -j ACCEPT
+      fi
+      netfilter-persistent save
+
   # ---------- Nginx: un server por host ----------
   - path: /etc/nginx/sites-available/erp
     content: |
@@ -48,6 +67,8 @@ write_files:
           listen ${app_port};
           server_name ${api_hostname};
           client_max_body_size 25m;
+          # Validación de Let's Encrypt (certbot --webroot).
+          location /.well-known/acme-challenge/ { root /var/www/letsencrypt; }
 
           location /static/ {
               alias /srv/erp/nucleo-erp/staticfiles/;
@@ -71,6 +92,8 @@ write_files:
           listen ${app_port};
           server_name ${web_hostname};
           client_max_body_size 25m;
+          # Validación de Let's Encrypt (certbot --webroot).
+          location /.well-known/acme-challenge/ { root /var/www/letsencrypt; }
 
           location /_next/static/ {
               proxy_pass http://erp_web;
@@ -158,14 +181,15 @@ write_files:
         IdentitiesOnly yes
 
 runcmd:
-  - mkdir -p /srv/erp
+  - mkdir -p /srv/erp /var/www/letsencrypt
   - chown ubuntu:ubuntu /srv/erp
   # Fija la llave de GitHub para que el primer clone no pregunte.
   - sudo -u ubuntu sh -c 'ssh-keyscan -t ed25519 github.com >> /home/ubuntu/.ssh/known_hosts'
   # Las imágenes de Ubuntu de OCI rechazan por iptables todo menos SSH,
   # aunque la NSG lo permita: se abre el puerto de Nginx antes del REJECT.
-  - iptables -I INPUT 6 -m state --state NEW -p tcp --dport ${app_port} -j ACCEPT
-  - netfilter-persistent save
+  # La posición se calcula: con un número fijo la regla puede quedar después
+  # del REJECT y no aplicarse nunca (pasó en DEV el 2026-12-11).
+  - /usr/local/sbin/erp-abrir-puerto ${app_port}
   # lazzar-erp exige Node 24.x (engines + engine-strict en .npmrc).
   - curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
   - apt-get install -y nodejs

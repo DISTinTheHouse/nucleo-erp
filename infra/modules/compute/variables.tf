@@ -69,7 +69,7 @@ variable "app_port" {
 }
 
 variable "api_hostname" {
-  description = "Host público del API (Django), p. ej. api-dev.<dominio>. Nginx enruta por nombre de host."
+  description = "Host público del API (Django), p. ej. dev-api.portal-lazzar.com. Nginx enruta por nombre de host."
   type        = string
 }
 

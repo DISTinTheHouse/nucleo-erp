@@ -51,7 +51,7 @@ variable "db_admin_password" {
 }
 
 variable "api_hostname" {
-  description = "Host del API (Django). DEV: api-dev.<dominio>."
+  description = "Host del API (Django). DEV: dev-api.portal-lazzar.com."
   type        = string
 }
 

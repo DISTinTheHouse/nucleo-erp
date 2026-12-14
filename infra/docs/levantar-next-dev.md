@@ -19,8 +19,8 @@ de auth vive en el dominio del backend, `NEXT_PUBLIC_API_URL` es una URL
 absoluta y Django valida el `Origin` contra `FRONTEND_ORIGINS`. Por eso Nginx
 separa por **nombre de host**, igual que hoy en Vercel:
 
-- `api-dev.<dominio>` → Django (todo)
-- `dev.<dominio>` → Next (todo)
+- `dev-api.portal-lazzar.com` → Django (todo)
+- `dev.portal-lazzar.com` → Next (todo)
 
 Ambos registros DNS apuntan a la IP pública del LB.
 
@@ -59,9 +59,9 @@ correr `npm run build`. Next carga `.env.production.local` en `next build` y
 `/srv/erp/lazzar-erp/.env.production.local`:
 
 ```dotenv
-NEXTAUTH_URL=https://dev.<dominio>
+NEXTAUTH_URL=https://dev.portal-lazzar.com
 NEXTAUTH_SECRET=<openssl rand -base64 32>
-NEXT_PUBLIC_API_URL=https://api-dev.<dominio>/api/v1
+NEXT_PUBLIC_API_URL=https://dev-api.portal-lazzar.com/api/v1
 
 # Servidor de arte de bordado (hasta migrar a Object Storage)
 NEXT_PUBLIC_NGROK_BASE_URL=https://<subdominio>.ngrok-free.dev
@@ -151,7 +151,7 @@ server {
 # API (Django): todo el host.
 server {
     listen 80;
-    server_name api-dev.<dominio>;
+    server_name dev-api.portal-lazzar.com;
 
     client_max_body_size 25m;
 
@@ -176,7 +176,7 @@ server {
 # Web (Next): todo el host.
 server {
     listen 80;
-    server_name dev.<dominio>;
+    server_name dev.portal-lazzar.com;
 
     client_max_body_size 25m;
 
@@ -204,10 +204,10 @@ server {
 sudo ln -sf /etc/nginx/sites-available/erp /etc/nginx/sites-enabled/erp
 sudo rm -f /etc/nginx/sites-enabled/default
 sudo nginx -t && sudo systemctl reload nginx
-curl -s -H "Host: api-dev.<dominio>" http://127.0.0.1/healthz/
+curl -s -H "Host: dev-api.portal-lazzar.com" http://127.0.0.1/healthz/
 ```
 
-`ALLOWED_HOSTS` del `.env` de Django debe incluir `api-dev.<dominio>` y
+`ALLOWED_HOSTS` del `.env` de Django debe incluir `dev-api.portal-lazzar.com` y
 `localhost` (el health check entra con `Host: localhost`).
 
 ## 7. Lo que falta para que el login funcione
@@ -215,7 +215,7 @@ curl -s -H "Host: api-dev.<dominio>" http://127.0.0.1/healthz/
 1. **Dominio + certificado** en el LB (listener 443). Sin HTTPS el navegador
    descarta las cookies `SameSite=None` del backend.
 2. **Origen del front en Django:** en el `.env` de nucleo-erp agrega
-   `FRONTEND_ORIGINS_EXTRA=https://dev.<dominio>` y reinicia `erp-api`. Suma
+   `FRONTEND_ORIGINS_EXTRA=https://dev.portal-lazzar.com` y reinicia `erp-api`. Suma
    ese origen a CORS, CSRF y la validación de `Origin` de las escrituras por
    cookie. Solo acepta orígenes `https://` exactos (sin comodín, ruta ni
    barra final); un valor inválido detiene el arranque.

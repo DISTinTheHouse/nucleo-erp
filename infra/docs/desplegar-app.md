@@ -72,9 +72,9 @@ Lo que cambia por ambiente:
 | Variable | DEV | PROD |
 |---|---|---|
 | `ENVIRONMENT` | `development` | `production` (activa redirect HTTPS, HSTS y cookies `Secure`) |
-| `ALLOWED_HOSTS` | `localhost,api-dev.<dominio>` | `localhost,<api_hostname>` |
+| `ALLOWED_HOSTS` | `localhost,dev-api.portal-lazzar.com` | `localhost,<api_hostname>` |
 | Base | `USE_REMOTE_DB=False` + `LOCAL_POSTGRES_*` | `USE_REMOTE_DB=True` + `DATABASE_URL=postgres://erp_app:<pass>@<db_private_ip>:5432/erp` (Django fuerza SSL) |
-| `FRONTEND_ORIGINS_EXTRA` | `https://dev.<dominio>` | `https://<web_hostname>` |
+| `FRONTEND_ORIGINS_EXTRA` | `https://dev.portal-lazzar.com` | `https://<web_hostname>` |
 | `FACTURAMA_BASE_URL` | sandbox | producción |
 | `FIELD_ENCRYPTION_KEYS` | la de producción si restauras su dump | la de producción |
 

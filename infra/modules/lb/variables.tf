@@ -38,7 +38,7 @@ variable "bandwidth_mbps" {
 }
 
 variable "certificate_ids" {
-  description = "OCIDs de certificados del servicio OCI Certificates para el listener 443. Vacío = solo HTTP (útil en DEV antes de tener dominio)."
+  description = "OCIDs de certificados del servicio OCI Certificates para el listener 443. La llave debe ser RSA: el cipher suite por defecto del LB no acepta ECDSA (handshake failure). Vacío = solo HTTP (útil en DEV antes de tener dominio)."
   type        = list(string)
   default     = []
 }
