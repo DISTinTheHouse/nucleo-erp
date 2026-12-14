@@ -74,6 +74,24 @@ variable "pg_replication_lag_mb" {
   default = 64
 }
 
+variable "enable_destructive_events" {
+  description = "Correo al borrar el DB system o un bucket, o al programar el borrado del Vault o de una llave."
+  type        = bool
+  default     = true
+}
+
+variable "enable_oracle_announcements" {
+  description = "Suscribe el tópico de alertas a los avisos de Oracle (incidentes y mantenimientos)."
+  type        = bool
+  default     = true
+}
+
+variable "time_zone" {
+  description = "Zona horaria de los avisos de Oracle (formato IANA)."
+  type        = string
+  default     = "America/Mexico_City"
+}
+
 variable "freeform_tags" {
   type    = map(string)
   default = {}

@@ -83,11 +83,38 @@ resource "oci_objectstorage_bucket" "backups" {
   name           = local.backups_bucket
   access_type    = "NoPublicAccess"
   storage_tier   = "Standard"
-  versioning     = "Disabled"
-  freeform_tags  = var.freeform_tags
+  # Las reglas de retención no se pueden poner en un bucket con versionado.
+  versioning    = "Disabled"
+  freeform_tags = var.freeform_tags
+
+  # Respaldos inmutables (WORM): nadie, ni un administrador, puede borrar ni
+  # sobrescribir un objeto antes de backups_immutable_days días desde que se
+  # subió. Sin bloqueo, un administrador todavía puede quitar la regla;
+  # con backups_retention_lock_time queda bloqueada para siempre (OCI espera
+  # 14 días antes de bloquearla; después solo se puede alargar).
+  dynamic "retention_rules" {
+    for_each = var.backups_immutable_days > 0 ? [1] : []
+    content {
+      display_name = "respaldos-inmutables"
+      duration {
+        time_amount = var.backups_immutable_days
+        time_unit   = "DAYS"
+      }
+      time_rule_locked = var.backups_retention_lock_time
+    }
+  }
 
   lifecycle {
     prevent_destroy = true
+
+    precondition {
+      condition     = var.backups_immutable_days <= var.backups_retention_days
+      error_message = "backups_immutable_days no puede pasar de backups_retention_days: el ciclo de vida no puede borrar objetos protegidos."
+    }
+    precondition {
+      condition     = var.backups_retention_lock_time == null || var.backups_immutable_days > 0
+      error_message = "backups_retention_lock_time necesita una regla de inmutabilidad (backups_immutable_days > 0)."
+    }
   }
 }
 

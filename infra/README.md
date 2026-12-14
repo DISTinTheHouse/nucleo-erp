@@ -18,7 +18,6 @@ infra/
 │   ├── observability/    alertas por correo, logs del LB y alarmas (PROD)
 │   ├── waf/              WAF en el LB: límite en /api/auth/ y reglas OWASP (PROD)
 │   ├── runner/           VM de despliegue en la subred ops (PROD)
-│   ├── dr-storage/       buckets destino en la región de recuperación (PROD, opcional)
 │   └── erp-environment/  compone todo lo anterior = un ambiente
 ├── envs/
 │   ├── global/           una vez por tenancy (región home): usa modules/iam
@@ -55,7 +54,8 @@ Internet ──443/80──▶ [nsg-lb] LB flexible (subred pública 10.x.1.0/24
 SSH: OCI Bastion (endpoint privado en la subred app) → VM :22
 ```
 
-PROD (HA aprobada el 14 dic 2026; Monterrey tiene 1 AD y 3 fault domains):
+PROD (HA aprobada el 14 dic 2026; solo Monterrey, que tiene 1 AD y 3 fault
+domains; nada en otra región):
 
 ```
 Internet ──443/80──▶ WAF + LB (IP reservada, 10–100 Mbps)
@@ -65,13 +65,16 @@ Internet ──443/80──▶ WAF + LB (IP reservada, 10–100 Mbps)
 VMs ──:5432──▶ PostgreSQL 17, 2 nodos en FDs distintos, failover automático
 Subred ops 10.1.4.0/24: runner de despliegue (FD-3) y endpoint del Bastion
 VMs ──instance principal──▶ Vault (secretos erp-prod-app-*), erp-prod-files, erp-prod-backups
+erp-prod-backups: dumps inmutables 35 días (WORM); alertas por correo si se borra
+la base o un bucket, o se programa el borrado del Vault; avisos de Oracle
 ```
 
 - Las security lists quedan sin reglas (incluida la por defecto, que OCI crea
   con SSH 22 abierto a internet). Todo el tráfico lo deciden las NSG, y cada
   salto solo acepta a la NSG anterior, no a un CIDR.
 - La base no tiene ruta a internet (solo Service Gateway).
-- La región es variable (`region`); DEV está en `mx-monterrey-1` (un solo AD).
+- DEV está en `mx-monterrey-1` (un solo AD). PROD solo acepta
+  `mx-monterrey-1` (`region` y `home_region` lo validan).
 - Nginx separa por host: `api_hostname` → Django, `web_hostname` → Next
   (Django y Next comparten `/` y `/api/auth/*`, no caben en un mismo host).
 - DEV: PostgreSQL 17 dentro de la VM. PROD: OCI Database with PostgreSQL.
@@ -108,7 +111,7 @@ cualquier apply: [docs/plan-prod-resource-manager.md](docs/plan-prod-resource-ma
 
 ## Antes del primer apply
 
-- **Costo de PROD:** ≈ USD 329/mes de lista (dic 2026), 72 % en los 2 nodos
+- **Costo de PROD:** ≈ USD 328/mes de lista (dic 2026), 72 % en los 2 nodos
   de PostgreSQL (1 OCPU / 16 GB c/u). Rebasa el presupuesto de 1,600 MXN/mes:
   súbelo antes de crear PROD. DEV no crea base gestionada
   (`enable_database = false`: usa PostgreSQL 17 en la VM).
@@ -126,6 +129,9 @@ cualquier apply: [docs/plan-prod-resource-manager.md](docs/plan-prod-resource-ma
   state: solo DEV.
 - **Buckets, Vault, llave, secreto e IP del LB:** tienen `prevent_destroy`;
   `terraform destroy` falla a propósito.
+- **Respaldos inmutables:** `erp-prod-backups` lleva una regla de retención
+  de 35 días sin bloqueo. Bloquearla (`backups_retention_lock_time`) es
+  irreversible: solo con aprobación.
 
 ## Después del apply
 
@@ -137,6 +143,6 @@ arranque. Lo que lleva secretos queda fuera de Terraform a propósito.
 `terraform fmt -check` y `terraform validate` pasan en `envs/global`,
 `envs/dev` y `envs/prod` con Terraform 1.5.7 y `oracle/oci` 9.15.0. Sin
 credenciales de OCI, el plan se simuló con proveedores falsos
-(`terraform test` con `mock_provider`, Terraform 1.9): PROD 80 recursos a
-crear (85 con DR), 0 cambios, 0 destrucciones. No se ha corrido `plan`
-contra la tenancy.
+(`terraform test` con `mock_provider`, Terraform 1.9): PROD 82 recursos a
+crear, 0 cambios, 0 destrucciones; otra región se rechaza. No se ha corrido
+`plan` contra la tenancy.

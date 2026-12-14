@@ -61,24 +61,6 @@ variable "pitr_restore_days" {
   default     = null
 }
 
-variable "backup_copy_regions" {
-  description = "Regiones a las que se copia cada backup, p. ej. [\"mx-queretaro-1\"]. La tenancy debe estar suscrita a ellas. Vacío = sin copia."
-  type        = list(string)
-  default     = []
-}
-
-variable "backup_copy_retention_days" {
-  description = "Días que se guardan las copias en la otra región."
-  type        = number
-  default     = 14
-}
-
-variable "backup_copy_compartment_id" {
-  description = "Compartment de las copias. null = el mismo del DB system."
-  type        = string
-  default     = null
-}
-
 variable "admin_username" {
   type    = string
   default = "erpadmin"

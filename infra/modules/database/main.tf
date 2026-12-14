@@ -86,16 +86,6 @@ resource "oci_psql_db_system" "this" {
       kind           = "DAILY"
       backup_start   = var.backup_start
       retention_days = var.backup_retention_days
-
-      # Copia de cada backup a otra región (recuperación ante desastre).
-      dynamic "copy_policy" {
-        for_each = length(var.backup_copy_regions) > 0 ? [1] : []
-        content {
-          compartment_id   = coalesce(var.backup_copy_compartment_id, var.compartment_id)
-          regions          = var.backup_copy_regions
-          retention_period = var.backup_copy_retention_days
-        }
-      }
     }
 
     # Point-in-time recovery: restaurar a cualquier momento de la ventana,

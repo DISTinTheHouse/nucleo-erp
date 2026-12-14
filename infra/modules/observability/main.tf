@@ -152,3 +152,57 @@ resource "oci_monitoring_alarm" "this" {
   is_enabled            = true
   freeform_tags         = var.freeform_tags
 }
+
+# ---------- Acciones destructivas ----------
+#
+# Correo inmediato si alguien borra el DB system, un bucket, o programa el
+# borrado del Vault o de una llave. Son acciones que la recuperación dentro
+# de Monterrey no siempre puede revertir; el aviso da tiempo de cancelar
+# (un Vault o una llave se pueden recuperar durante su periodo de espera).
+
+resource "oci_events_rule" "destructive" {
+  count = var.enable_destructive_events ? 1 : 0
+
+  compartment_id = var.compartment_id
+  display_name   = "${local.name}-acciones-destructivas"
+  description    = "Borrado del DB system o de un bucket, o borrado programado del Vault o de una llave"
+  is_enabled     = true
+  freeform_tags  = var.freeform_tags
+
+  # Mismo formato que el ejemplo del provider ("data": {} incluido).
+  condition = jsonencode({
+    eventType = [
+      "com.oraclecloud.postgresql.deletedbsystem.begin",
+      "com.oraclecloud.objectstorage.deletebucket",
+      "com.oraclecloud.keymanagementservice.schedulevaultdeletion.begin",
+      "com.oraclecloud.keymanagementservice.schedulekeydeletion.begin",
+    ]
+    data = {}
+  })
+
+  actions {
+    action {
+      action_type = "ONS"
+      is_enabled  = true
+      topic_id    = oci_ons_notification_topic.alerts.id
+      description = "Correo a los suscriptores de alertas"
+    }
+  }
+}
+
+# ---------- Avisos de Oracle ----------
+#
+# Incidentes, mantenimientos y cambios que Oracle publica para la tenancy
+# (solo Monterrey está suscrita). Con una sola región es la forma de saber
+# pronto que el problema es de OCI y no del ERP.
+
+resource "oci_announcements_service_announcement_subscription" "oracle" {
+  count = var.enable_oracle_announcements ? 1 : 0
+
+  compartment_id      = var.compartment_id
+  display_name        = "${local.name}-avisos-oracle"
+  description         = "Avisos de Oracle (incidentes y mantenimientos) al tópico de alertas"
+  ons_topic_id        = oci_ons_notification_topic.alerts.id
+  preferred_time_zone = var.time_zone
+  freeform_tags       = var.freeform_tags
+}

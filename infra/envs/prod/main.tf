@@ -1,7 +1,11 @@
 # PROD: alta disponibilidad aprobada el 14 dic 2026 (2 VMs + PostgreSQL de
 # 2 nodos). Misma topología que DEV en 10.1.0.0/16, más subred ops, Vault,
-# WAF, alarmas y un runner de despliegue aislado. Monterrey tiene un solo AD:
-# la redundancia es por fault domain.
+# WAF, alarmas y un runner de despliegue aislado.
+#
+# Solo Monterrey (decisión definitiva del 14 dic 2026): ningún recurso en
+# otra región. Monterrey tiene un solo AD, así que la redundancia es por
+# fault domain, y la recuperación usa backups, PITR y respaldos inmutables
+# dentro de la misma región.
 #
 # Nada de esto se aplica sin revisar y aprobar el plan completo
 # (docs/plan-prod-resource-manager.md).
@@ -9,7 +13,6 @@
 locals {
   files_bucket   = "erp-prod-files"
   backups_bucket = "erp-prod-backups"
-  dr             = var.dr_region != null
 
   tags = {
     proyecto   = "erp-lazzar"
@@ -53,16 +56,14 @@ module "erp" {
   # automático, almacenamiento por AD (nodos en fault domains distintos),
   # backups diarios y PITR de 35 días. La contraseña del admin la genera
   # Vault (módulo security) salvo que pases un secreto existente.
-  enable_database               = true
-  db_shape                      = "PostgreSQL.VM.Standard.E5.Flex"
-  db_ocpu_count                 = 1
-  db_memory_gbs                 = 16
-  db_instance_count             = 2
-  db_admin_password_secret_id   = var.db_admin_password_secret_id
-  db_backup_retention_days      = 35
-  db_pitr_restore_days          = 35
-  db_backup_copy_regions        = local.dr ? [var.dr_region] : []
-  db_backup_copy_retention_days = 14
+  enable_database             = true
+  db_shape                    = "PostgreSQL.VM.Standard.E5.Flex"
+  db_ocpu_count               = 1
+  db_memory_gbs               = 16
+  db_instance_count           = 2
+  db_admin_password_secret_id = var.db_admin_password_secret_id
+  db_backup_retention_days    = 35
+  db_pitr_restore_days        = 35
 
   # LB 10–100 Mbps con IP reservada, protección contra borrado y un backend
   # set por app (bs-api, bs-web) más bs-acme para certbot en la VM 1.
@@ -79,6 +80,11 @@ module "erp" {
   create_storage_service_user       = false
   noncurrent_version_retention_days = 90
   create_backups_bucket             = true
+
+  # Respaldos inmutables 35 días (lo mismo que se guardan). El bloqueo
+  # permanente queda para después, con tu OK: es irreversible.
+  backups_immutable_days      = 35
+  backups_retention_lock_time = var.backups_retention_lock_time
 
   enable_security             = true
   enable_observability        = true

@@ -52,7 +52,3 @@ output "backups_bucket_name" {
 output "alerts_topic_id" {
   value = module.erp.alerts_topic_id
 }
-
-output "dr_buckets" {
-  value = try(module.dr_storage[0].bucket_names, {})
-}

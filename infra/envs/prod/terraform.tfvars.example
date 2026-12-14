@@ -2,7 +2,7 @@
 # valores se capturan en el formulario del stack. Ningún secreto va aquí.
 tenancy_ocid     = "ocid1.tenancy.oc1..xxxxx"
 region           = "mx-monterrey-1"
-home_region      = null # pon la región home si es distinta
+home_region      = null # la tenancy solo tiene Monterrey
 compartment_ocid = "ocid1.compartment.oc1..xxxxx" # LAZZAR-ERP:PROD
 
 ssh_public_keys      = "ssh-ed25519 AAAA... tu@equipo"
@@ -24,4 +24,6 @@ alert_emails = ["<correo>"]
 waf_mode                    = "deteccion"
 waf_protection_capabilities = []
 
-dr_region = null # "mx-queretaro-1" solo después de suscribir la tenancy
+# Bloqueo permanente de los respaldos inmutables: irreversible, solo con
+# aprobación. Fecha al menos 14 días adelante, p. ej. "2027-02-01T00:00:00Z".
+backups_retention_lock_time = null

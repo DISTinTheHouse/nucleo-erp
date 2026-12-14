@@ -6,14 +6,24 @@ variable "tenancy_ocid" {
 }
 
 variable "region" {
-  description = "Región del ambiente: mx-monterrey-1."
+  description = "Región del ambiente. PROD vive solo en mx-monterrey-1."
   type        = string
+
+  validation {
+    condition     = var.region == "mx-monterrey-1"
+    error_message = "PROD vive solo en Monterrey (mx-monterrey-1): decisión definitiva del 14 dic 2026."
+  }
 }
 
 variable "home_region" {
-  description = "Región home de la tenancy, si es distinta de region."
+  description = "Región home de la tenancy. La única suscrita es Monterrey, así que es la misma: déjala en null."
   type        = string
   default     = null
+
+  validation {
+    condition     = var.home_region == null || var.home_region == "mx-monterrey-1"
+    error_message = "La tenancy solo tiene Monterrey (mx-monterrey-1); no se usa otra región."
+  }
 }
 
 variable "compartment_ocid" {
@@ -88,8 +98,13 @@ variable "waf_protection_capabilities" {
   default = []
 }
 
-variable "dr_region" {
-  description = "Región de recuperación (mx-queretaro-1) para copias de backups y réplica de buckets. null = sin DR. Requiere suscribir la tenancy, que no se puede deshacer."
+variable "backups_retention_lock_time" {
+  description = "Fecha RFC 3339 en que la regla de inmutabilidad de erp-prod-backups se bloquea para siempre (ni un administrador ni Oracle la pueden quitar). Irreversible: solo con aprobación. OCI espera 14 días antes de bloquear. null = sin bloqueo."
   type        = string
   default     = null
+
+  validation {
+    condition     = var.backups_retention_lock_time == null || can(formatdate("YYYY", var.backups_retention_lock_time))
+    error_message = "Usa una fecha RFC 3339, p. ej. 2027-02-01T00:00:00Z."
+  }
 }

@@ -151,17 +151,6 @@ variable "db_pitr_restore_days" {
   default = null
 }
 
-variable "db_backup_copy_regions" {
-  description = "Regiones donde se copia cada backup (recuperación ante desastre)."
-  type        = list(string)
-  default     = []
-}
-
-variable "db_backup_copy_retention_days" {
-  type    = number
-  default = 14
-}
-
 variable "db_admin_password_secret_id" {
   type    = string
   default = null
@@ -236,6 +225,18 @@ variable "create_backups_bucket" {
   description = "Bucket erp-<env>-backups para los pg_dump lógicos."
   type        = bool
   default     = false
+}
+
+variable "backups_immutable_days" {
+  description = "Días que cada respaldo queda inmutable en erp-<env>-backups. 0 = sin regla."
+  type        = number
+  default     = 0
+}
+
+variable "backups_retention_lock_time" {
+  description = "Fecha RFC 3339 en que la regla de inmutabilidad se bloquea para siempre. null = sin bloqueo."
+  type        = string
+  default     = null
 }
 
 # ---------- seguridad, monitoreo, WAF y runner (PROD) ----------

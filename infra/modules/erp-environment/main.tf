@@ -90,21 +90,19 @@ module "database" {
   source = "../database"
   count  = var.enable_database ? 1 : 0
 
-  compartment_id             = var.compartment_ocid
-  env                        = var.env
-  subnet_id                  = module.network.db_subnet_id
-  nsg_ids                    = [module.nsg.db_nsg_id]
-  shape                      = var.db_shape
-  ocpu_count                 = var.db_ocpu_count
-  memory_gbs                 = var.db_memory_gbs
-  instance_count             = var.db_instance_count
-  admin_password_secret_id   = local.db_admin_secret_id
-  admin_password             = var.db_admin_password
-  backup_retention_days      = var.db_backup_retention_days
-  pitr_restore_days          = var.db_pitr_restore_days
-  backup_copy_regions        = var.db_backup_copy_regions
-  backup_copy_retention_days = var.db_backup_copy_retention_days
-  freeform_tags              = local.tags
+  compartment_id           = var.compartment_ocid
+  env                      = var.env
+  subnet_id                = module.network.db_subnet_id
+  nsg_ids                  = [module.nsg.db_nsg_id]
+  shape                    = var.db_shape
+  ocpu_count               = var.db_ocpu_count
+  memory_gbs               = var.db_memory_gbs
+  instance_count           = var.db_instance_count
+  admin_password_secret_id = local.db_admin_secret_id
+  admin_password           = var.db_admin_password
+  backup_retention_days    = var.db_backup_retention_days
+  pitr_restore_days        = var.db_pitr_restore_days
+  freeform_tags            = local.tags
 }
 
 module "storage" {
@@ -124,6 +122,8 @@ module "storage" {
   identity_domain_name              = var.identity_domain_name
   noncurrent_version_retention_days = var.noncurrent_version_retention_days
   create_backups_bucket             = var.create_backups_bucket
+  backups_immutable_days            = var.backups_immutable_days
+  backups_retention_lock_time       = var.backups_retention_lock_time
   freeform_tags                     = local.tags
 }
 
