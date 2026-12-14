@@ -141,6 +141,12 @@ def _vista_detalle(request):
     return request.query_params.get("vista") == "detalle"
 
 
+def _vista_catalogos(request):
+    """``?vista=catalogos`` del onboarding de picking (EC-1097): el paso 1 sin la lista
+    ``pedidos``, que el front pide paginada a ``onboarding/pedidos/``."""
+    return request.query_params.get("vista") == "catalogos"
+
+
 def _parametro_vista_detalle(param, quita):
     return OpenApiParameter("vista", OpenApiTypes.STR, enum=["detalle"], description=(
         f"`detalle`, con `{param}`: la respuesta no trae {quita}. Sin `{param}` o con otro valor no cambia nada."
@@ -507,7 +513,11 @@ class PickingViewSet(
         return selectores.pedidos_por_surtir(request)
 
     @extend_schema(methods=["GET"], parameters=[
-        _parametro_vista_detalle("pedido", "los catálogos del paso 1"),
+        OpenApiParameter("vista", OpenApiTypes.STR, enum=["detalle", "catalogos"], description=(
+            "`detalle`, con `pedido`: la respuesta no trae los catálogos del paso 1. "
+            "`catalogos`, sin `pedido`: sin `pedidos` ni `pedidos_truncado` (el resto igual); "
+            "con `pedido` es 400. Otro valor, o `detalle` sin `pedido`, no cambia nada."
+        )),
         OpenApiParameter("programacion_destino", OpenApiTypes.STR, enum=Picking.ProgramacionDestino.values, description=(
             "BORDADO, REFLEJANTE o CORTE_MANGA: `picking_detalle` trae sólo las tallas que llevan ese "
             "servicio. EMBARQUE, APARTADO o sin el parámetro: todas."
@@ -528,6 +538,7 @@ class PickingViewSet(
                 almacen_destino_id=almacen_destino_id,
                 limite_pedidos=request.query_params.get("pedidos_limit"),
                 vista_detalle=_vista_detalle(request),
+                vista_catalogos=_vista_catalogos(request),
                 programacion_destino=request.query_params.get("programacion_destino"),
             )
             return Response(payload)

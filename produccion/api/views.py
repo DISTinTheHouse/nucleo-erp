@@ -1,3 +1,5 @@
+from dataclasses import dataclass
+
 from django.db.models.functions import JSONObject
 from django.contrib.postgres.expressions import ArraySubquery
 import math
@@ -48,8 +50,9 @@ from nucleo.permisos import (
     CODIGOS_PRODUCCION_OP,
     CODIGOS_PRODUCCION_OR,
     LecturaPorCodigo,
+    permisos_de_la_peticion,
 )
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import SAFE_METHODS, IsAuthenticated
 from produccion.services.common import EPS_CANTIDAD, config_como_dict, pendientes_por_linea
 from produccion.scope import (
     ordenes_bordado_base,
@@ -141,6 +144,7 @@ from produccion.services import estatus_op_service
 from produccion.services.recalculo_consumo_service import RecalculoConsumoTelaService
 from produccion.services.orden_corte_manga_service import OrdenCorteMangaService
 from produccion.api import onboarding_pedidos as pedidos_onboarding
+from wms.services.picking_pipeline.context import parse_pk_estricto
 
 
 def _tallas_ot_prefetch(flag, con_variante=False):
@@ -411,6 +415,184 @@ def _payload_pedidos_onboarding(pedidos_qs, config_attr, cantidades_asignadas_fn
             "disponible_programado": programado["disponible"] if programado else None,
         })
     return pedidos_payload
+
+
+# --- EC-1097: GET de ``onboarding/`` de OB, OR y OCM ------------------------------------
+
+#: ``vista`` del GET de onboarding (EC-1097). ``detalle`` con ``pedido``: sólo ``pedidos``
+#: (el paso 2); ``catalogos`` sin ``pedido``: sólo ``preview`` (el paso 1, que elige el
+#: pedido en ``onboarding/pedidos/``). Otro valor, o ``detalle`` sin ``pedido``, no cambia
+#: nada, como ``?vista=`` de los onboardings de WMS (EC-987).
+VISTA_ONBOARDING_DETALLE = "detalle"
+VISTA_ONBOARDING_CATALOGOS = "catalogos"
+
+
+@dataclass(frozen=True)
+class _OnboardingOrden:
+    """Lo que distingue el GET de onboarding de OB, OR y OCM: flag de la talla, campo de
+    configuración, destino programado, servicio que cuenta lo ya asignado, folio de la
+    vista previa y las opciones de ``_payload_pedidos_onboarding`` de cada uno."""
+
+    codigos_lectura: tuple
+    flag: str
+    config_attr: str
+    destino: str
+    servicio: type
+    clave_preview: str
+    funcion_preview: str
+    opciones: dict
+
+
+_ONBOARDING_OB = _OnboardingOrden(
+    CODIGOS_PRODUCCION_OB, "lleva_bordado", "bordado_config", "BORDADO", OrdenBordadoService,
+    "folio_ob_sugerido", "preview_ob_folio", {"incluir_sku": True},
+)
+_ONBOARDING_OR = _OnboardingOrden(
+    CODIGOS_PRODUCCION_OR, "lleva_reflejante", "reflejante_config", "REFLEJANTE", OrdenReflejanteService,
+    "folio_or_sugerido", "preview_or_folio",
+    {
+        # Sólo reflejante: su config es un ARREGLO, así que los cuatro campos derivados
+        # (``posicion_sugerida``/``ubicaciones``/``foto``/``notas``) salen vacíos y sin
+        # esto la línea no llevaría NINGÚN dato de reflejante. Bordado y corte de manga
+        # tienen config con forma de objeto y ya lo publican por esa vía.
+        "incluir_config_crudo": True,
+        # Muestras como en Bordado (EC-964): sin SKU no se ofrecen; con SKU salen con
+        # ``sku`` y ``producto_nombre_externo``. Sin existencias: no se usan aquí y
+        # costarían una query más.
+        "incluir_sku": True, "incluir_existencias": False, "incluir_nombre_externo": True,
+    },
+)
+_ONBOARDING_OCM = _OnboardingOrden(
+    CODIGOS_PRODUCCION_CM, "lleva_corte_manga", "corte_manga_config", "CORTE_MANGA", OrdenCorteMangaService,
+    "folio_ocm_sugerido", "preview_ocm_folio",
+    # Como Reflejante (EC-964), sin el config crudo.
+    {"incluir_sku": True, "incluir_existencias": False, "incluir_nombre_externo": True},
+)
+
+
+def _vista_onboarding_orden(request):
+    """``(pedido_id, vista)`` del GET de onboarding de OB, OR y OCM (EC-1097).
+
+    ``pedido`` no numérico o ``<= 0``: 400 con su clave (``parse_pk_estricto``, como
+    Surtido). ``vista=catalogos`` con ``pedido``: 400, porque piden cosas opuestas.
+    ``vista`` es ``None`` cuando no cambia la respuesta."""
+    pedido_id = parse_pk_estricto(request.query_params.get("pedido"), "pedido")
+    vista = request.query_params.get("vista")
+    if vista == VISTA_ONBOARDING_CATALOGOS and pedido_id is not None:
+        raise error_de_parametro(
+            "vista", "`catalogos` no trae pedidos: no se combina con `pedido` (usa `vista=detalle`).",
+        )
+    if vista == VISTA_ONBOARDING_CATALOGOS or (vista == VISTA_ONBOARDING_DETALLE and pedido_id is not None):
+        return pedido_id, vista
+    return pedido_id, None
+
+
+def _preview_folio_onboarding(user, empresa, funcion):
+    """Folio siguiente con la sucursal por omisión del usuario, sólo si es de la empresa
+    activa (#1039); ``None`` si no se puede calcular."""
+    sucursal_default = getattr(user, "sucursal_default", None)
+    if sucursal_default is None or sucursal_default.empresa_id != empresa.pk:
+        return None
+    try:
+        from produccion.utils import folios
+
+        return getattr(folios, funcion)(empresa.pk, sucursal_default.pk)
+    except Exception:
+        return None
+
+
+def _onboarding_orden_get(request, tipo):
+    """GET de ``onboarding/`` de OB, OR y OCM: ``pedidos`` (con ``detalles`` por talla),
+    ``operadores`` y ``preview``. Pide el código ``R-`` aquí y no en ``codigos_lectura``,
+    que es por acción: ahí también lo exigía a la POST de alta (EC-1097).
+
+    - Sin parámetros: la respuesta de siempre.
+    - ``?pedido=``: ``pedidos`` acotada a ese pedido, ``[]`` si no existe, está fuera de
+      alcance o ya no es elegible (la elegibilidad no cambia; como
+      ``recepciones/onboarding/?orden_compra_id=``, #1578). Con ``vista=detalle``, sin
+      ``operadores`` ni ``preview``.
+    - ``?vista=catalogos``: sólo ``preview``; los pedidos se eligen en
+      ``onboarding/pedidos/`` y ``operadores`` no lo usa el alta (``usuario_asignado`` es
+      siempre quien la crea).
+    """
+    if not any(c in permisos_de_la_peticion(request) for c in tipo.codigos_lectura):
+        raise PermissionDenied(LecturaPorCodigo.message)
+    pedido_id, vista = _vista_onboarding_orden(request)
+    con_pedidos = vista != VISTA_ONBOARDING_CATALOGOS
+    con_operadores = vista is None
+    con_preview = vista != VISTA_ONBOARDING_DETALLE
+
+    def respuesta(pedidos=(), operadores=(), preview=None):
+        payload = {}
+        if con_pedidos:
+            payload["pedidos"] = list(pedidos)
+        if con_operadores:
+            payload["operadores"] = list(operadores)
+        if con_preview:
+            payload["preview"] = {tipo.clave_preview: preview}
+        return Response(payload)
+
+    user = request.user
+    empresa = getattr(user, "empresa", None)
+    if empresa is None:
+        return respuesta()
+    sucursal_ids = _sucursales_onboarding(user)
+    if sucursal_ids is not None and not sucursal_ids:
+        return respuesta()
+
+    pedidos_payload = ()
+    if con_pedidos:
+        pedidos_qs = (
+            Pedido.objects.filter(
+                empresa=empresa,
+                activo=True,
+                **({} if sucursal_ids is None else {"sucursal_id__in": sucursal_ids}),
+                **({} if pedido_id is None else {"pk": pedido_id}),
+            )
+            .filter(_con_talla_que(tipo.flag))
+            .select_related("cliente", "sucursal")
+            .prefetch_related(
+                "detalles",
+                _tallas_ot_prefetch(tipo.flag, con_variante=True),
+                "detalles__producto",
+                "detalles__color",
+            )
+            .order_by("-created_at", "-id")
+        )
+        pedidos_payload = _payload_pedidos_onboarding(
+            pedidos_qs,
+            tipo.config_attr,
+            tipo.servicio.cantidades_asignadas_por_pedidos,
+            destino_programacion=tipo.destino,
+            sucursal_ids_existencias=sucursal_ids,
+            **tipo.opciones,
+        )
+
+    operadores = ()
+    if con_operadores:
+        operadores = [
+            {"id": u.id, "nombre": nombre_para_mostrar_usuario(u)}
+            for u in Usuario.objects.filter(empresa=empresa, is_active=True).order_by(
+                "first_name", "last_name", "email",
+            )
+        ]
+    preview = _preview_folio_onboarding(user, empresa, tipo.funcion_preview) if con_preview else None
+    return respuesta(pedidos_payload, operadores, preview)
+
+
+def _onboarding_orden_schema(clave_preview):
+    """OpenAPI del GET de ``onboarding/`` de OB, OR y OCM (EC-1097)."""
+    return extend_schema(methods=["GET"], parameters=[
+        OpenApiParameter("pedido", OpenApiTypes.INT, description=(
+            "Sólo ese pedido: `pedidos` trae su fila completa (con `detalles`) o `[]` si no "
+            "existe, está fuera de tu alcance o ya no es elegible. Id no numérico o <= 0: 400."
+        )),
+        OpenApiParameter("vista", OpenApiTypes.STR, enum=[VISTA_ONBOARDING_DETALLE, VISTA_ONBOARDING_CATALOGOS], description=(
+            f"`detalle`, con `pedido`: sin `operadores` ni `preview`. `catalogos`, sin `pedido`: "
+            f"sólo `preview` (`{clave_preview}`); con `pedido` es 400. Otro valor, o `detalle` "
+            "sin `pedido`, no cambia nada."
+        )),
+    ])
 
 
 def _con_detalles_prefetcheados(orden, detalle_model):
@@ -1893,7 +2075,10 @@ class OrdenBordadoViewSet(_ListadoOrdenServicioMixin, ListadoPaginableMixin, _Es
     queryset = OrdenesBordado.objects.filter()
     serializer_class = OrdenBordadoSerializer
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
-    codigos_lectura = _lectura(CODIGOS_PRODUCCION_OB, "onboarding", "onboarding_pedidos", "resumen")
+    # ``onboarding`` pide ``R-PRODUCCION-OB`` sólo en su GET (``_onboarding_orden_get``):
+    # declararlo aquí lo exigía también a la POST de alta, que pide sólo ``C-`` (EC-1097).
+    codigos_lectura = _lectura(CODIGOS_PRODUCCION_OB, "onboarding_pedidos", "resumen")
+    acciones_sin_codigo = ("onboarding",)
     permiso_editar = "E-PRODUCCION-OB"
     permiso_borrar = "D-PRODUCCION-OB"
     campo_estatus = "estatus_bordado"
@@ -2179,6 +2364,7 @@ class OrdenBordadoViewSet(_ListadoOrdenServicioMixin, ListadoPaginableMixin, _Es
             request, pedidos_onboarding.BORDADO, empresa, _sucursales_onboarding(user) if empresa else None,
         )
 
+    @_onboarding_orden_schema("folio_ob_sugerido")
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
         """Onboarding para OrdenBordado (patrón WMS picking/packing/despacho).
@@ -2193,67 +2379,8 @@ class OrdenBordadoViewSet(_ListadoOrdenServicioMixin, ListadoPaginableMixin, _Es
         Body opcional `detalles_override[]` permite que el usuario elija
         por cada línea qué cantidad incluir en la OB (en vez del 100%).
         """
-        if request.method == "GET":
-            user = request.user
-            empresa = getattr(user, "empresa", None)
-            empty = {"pedidos": [], "operadores": [], "preview": {"folio_ob_sugerido": None}}
-            if empresa is None:
-                return Response(empty)
-
-            sucursal_ids = _sucursales_onboarding(user)
-            if sucursal_ids is not None and not sucursal_ids:
-                return Response(empty)
-
-            pedidos_qs = (
-                Pedido.objects.filter(
-                    empresa=empresa,
-                    activo=True,
-                    **({} if sucursal_ids is None else {"sucursal_id__in": sucursal_ids}),
-                )
-                .filter(_con_talla_que("lleva_bordado"))
-                .select_related("cliente", "sucursal")
-                .prefetch_related(
-                    "detalles",
-                    _tallas_ot_prefetch("lleva_bordado", con_variante=True),
-                    "detalles__producto",
-                    "detalles__color",
-                )
-                .order_by("-created_at", "-id")
-            )
-
-            operadores_qs = (
-                Usuario.objects.filter(empresa=empresa, is_active=True)
-                .order_by("first_name", "last_name", "email")
-            )
-
-            preview_folio = None
-            sucursal_default = getattr(user, "sucursal_default", None)
-            # Solo si es de la empresa activa (#1039).
-            if sucursal_default is not None and sucursal_default.empresa_id == empresa.pk:
-                try:
-                    from produccion.utils.folios import preview_ob_folio
-
-                    preview_folio = preview_ob_folio(empresa.pk, sucursal_default.pk)
-                except Exception:
-                    preview_folio = None
-
-            pedidos_payload = _payload_pedidos_onboarding(
-                pedidos_qs,
-                "bordado_config",
-                OrdenBordadoService.cantidades_asignadas_por_pedidos,
-                destino_programacion="BORDADO",
-                incluir_sku=True,
-                sucursal_ids_existencias=sucursal_ids,
-            )
-
-            return Response({
-                "pedidos": pedidos_payload,
-                "operadores": [
-                    {"id": u.id, "nombre": nombre_para_mostrar_usuario(u)}
-                    for u in operadores_qs
-                ],
-                "preview": {"folio_ob_sugerido": preview_folio},
-            })
+        if request.method in SAFE_METHODS:  # HEAD también: es lectura
+            return _onboarding_orden_get(request, _ONBOARDING_OB)
 
         _exigir_codigo(request.user, "C-PRODUCCION-OB", "crear órdenes")  # EC-899
         serializer = self.get_serializer(data=request.data)
@@ -2462,7 +2589,10 @@ class OrdenReflejanteViewSet(
     http_method_names = ['get', 'post', 'patch', 'delete']
     serializer_class = OrdenReflejanteSerializer
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
-    codigos_lectura = _lectura(CODIGOS_PRODUCCION_OR, "onboarding", "onboarding_pedidos", "resumen")
+    # ``onboarding`` pide ``R-PRODUCCION-OR`` sólo en su GET (``_onboarding_orden_get``):
+    # declararlo aquí lo exigía también a la POST de alta, que pide sólo ``C-`` (EC-1097).
+    codigos_lectura = _lectura(CODIGOS_PRODUCCION_OR, "onboarding_pedidos", "resumen")
+    acciones_sin_codigo = ("onboarding",)
     permiso_editar = "E-PRODUCCION-OR"
     permiso_borrar = "D-PRODUCCION-OR"
     campo_estatus = "estatus_reflejante"
@@ -2679,6 +2809,7 @@ class OrdenReflejanteViewSet(
             request, pedidos_onboarding.REFLEJANTE, empresa, _sucursales_onboarding(user) if empresa else None,
         )
 
+    @_onboarding_orden_schema("folio_or_sugerido")
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
         """Onboarding para OrdenReflejante (patrón WMS picking/packing/despacho).
@@ -2693,78 +2824,8 @@ class OrdenReflejanteViewSet(
         Body opcional `detalles_override[]` permite seleccionar líneas
         y cantidades para OR parciales.
         """
-        if request.method == "GET":
-            user = request.user
-            empresa = getattr(user, "empresa", None)
-            empty = {"pedidos": [], "operadores": [], "preview": {"folio_or_sugerido": None}}
-            if empresa is None:
-                return Response(empty)
-
-            sucursal_ids = _sucursales_onboarding(user)
-            if sucursal_ids is not None and not sucursal_ids:
-                return Response(empty)
-
-            pedidos_qs = (
-                Pedido.objects.filter(
-                    empresa=empresa,
-                    activo=True,
-                    **({} if sucursal_ids is None else {"sucursal_id__in": sucursal_ids}),
-                )
-                .filter(_con_talla_que("lleva_reflejante"))
-                .select_related("cliente", "sucursal")
-                .prefetch_related(
-                    "detalles",
-                    _tallas_ot_prefetch("lleva_reflejante", con_variante=True),
-                    "detalles__producto",
-                    "detalles__color",
-                )
-                .order_by("-created_at", "-id")
-            )
-
-            operadores_qs = (
-                Usuario.objects.filter(empresa=empresa, is_active=True)
-                .order_by("first_name", "last_name", "email")
-            )
-
-            preview_folio = None
-            sucursal_default = getattr(user, "sucursal_default", None)
-            # Solo si es de la empresa activa (#1039).
-            if sucursal_default is not None and sucursal_default.empresa_id == empresa.pk:
-                try:
-                    from produccion.utils.folios import preview_or_folio
-
-                    preview_folio = preview_or_folio(empresa.pk, sucursal_default.pk)
-                except Exception:
-                    preview_folio = None
-
-            pedidos_payload = _payload_pedidos_onboarding(
-                pedidos_qs,
-                "reflejante_config",
-                OrdenReflejanteService.cantidades_asignadas_por_pedidos,
-                # Sólo reflejante: su config es un ARREGLO, así que los cuatro
-                # campos derivados (``posicion_sugerida``/``ubicaciones``/
-                # ``foto``/``notas``) salen vacíos y sin esto la línea no
-                # llevaría NINGÚN dato de reflejante. Bordado y corte de manga
-                # tienen config con forma de objeto y ya lo publican por esa
-                # vía, así que no se activa ahí y su respuesta no cambia.
-                incluir_config_crudo=True,
-                destino_programacion="REFLEJANTE",
-                # Muestras como en Bordado (EC-964): sin SKU no se ofrecen; con SKU
-                # salen con ``sku`` y ``producto_nombre_externo``. Sin existencias:
-                # no se usan aquí y costarían una query más.
-                incluir_sku=True,
-                incluir_existencias=False,
-                incluir_nombre_externo=True,
-            )
-
-            return Response({
-                "pedidos": pedidos_payload,
-                "operadores": [
-                    {"id": u.id, "nombre": nombre_para_mostrar_usuario(u)}
-                    for u in operadores_qs
-                ],
-                "preview": {"folio_or_sugerido": preview_folio},
-            })
+        if request.method in SAFE_METHODS:  # HEAD también: es lectura
+            return _onboarding_orden_get(request, _ONBOARDING_OR)
 
         _exigir_codigo(request.user, "C-PRODUCCION-OR", "crear órdenes")  # EC-899
         serializer = self.get_serializer(data=request.data)
@@ -2948,7 +3009,10 @@ class OrdenesCorteMangaViewSet(
     http_method_names = ['get', 'post', 'patch', 'delete']
     serializer_class = OrdenesCorteMangaSerializer
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
-    codigos_lectura = _lectura(CODIGOS_PRODUCCION_CM, "onboarding", "onboarding_pedidos", "resumen")
+    # ``onboarding`` pide ``R-PRODUCCION-CM`` sólo en su GET (``_onboarding_orden_get``):
+    # declararlo aquí lo exigía también a la POST de alta, que pide sólo ``C-`` (EC-1097).
+    codigos_lectura = _lectura(CODIGOS_PRODUCCION_CM, "onboarding_pedidos", "resumen")
+    acciones_sin_codigo = ("onboarding",)
     permiso_editar = "E-PRODUCCION-CM"
     permiso_borrar = "D-PRODUCCION-CM"
     campo_estatus = "estatus_corte"
@@ -3117,6 +3181,7 @@ class OrdenesCorteMangaViewSet(
             request, pedidos_onboarding.CORTE_MANGA, empresa, _sucursales_onboarding(user) if empresa else None,
         )
 
+    @_onboarding_orden_schema("folio_ocm_sugerido")
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
         """Onboarding para OrdenesCorteManga (patrón WMS picking/packing/despacho).
@@ -3131,71 +3196,8 @@ class OrdenesCorteMangaViewSet(
         Body opcional `detalles_override[]` permite seleccionar líneas
         y cantidades para OCM parciales.
         """
-        if request.method == "GET":
-            user = request.user
-            empresa = getattr(user, "empresa", None)
-            empty = {"pedidos": [], "operadores": [], "preview": {"folio_ocm_sugerido": None}}
-            if empresa is None:
-                return Response(empty)
-
-            sucursal_ids = _sucursales_onboarding(user)
-            if sucursal_ids is not None and not sucursal_ids:
-                return Response(empty)
-
-            pedidos_qs = (
-                Pedido.objects.filter(
-                    empresa=empresa,
-                    activo=True,
-                    **({} if sucursal_ids is None else {"sucursal_id__in": sucursal_ids}),
-                )
-                .filter(_con_talla_que("lleva_corte_manga"))
-                .select_related("cliente", "sucursal")
-                .prefetch_related(
-                    "detalles",
-                    _tallas_ot_prefetch("lleva_corte_manga", con_variante=True),
-                    "detalles__producto",
-                    "detalles__color",
-                )
-                .order_by("-created_at", "-id")
-            )
-
-            operadores_qs = (
-                Usuario.objects.filter(empresa=empresa, is_active=True)
-                .order_by("first_name", "last_name", "email")
-            )
-
-            preview_folio = None
-            sucursal_default = getattr(user, "sucursal_default", None)
-            # Solo si es de la empresa activa (#1039).
-            if sucursal_default is not None and sucursal_default.empresa_id == empresa.pk:
-                try:
-                    from produccion.utils.folios import preview_ocm_folio
-
-                    preview_folio = preview_ocm_folio(empresa.pk, sucursal_default.pk)
-                except Exception:
-                    preview_folio = None
-
-            pedidos_payload = _payload_pedidos_onboarding(
-                pedidos_qs,
-                "corte_manga_config",
-                OrdenCorteMangaService.cantidades_asignadas_por_pedidos,
-                destino_programacion="CORTE_MANGA",
-                # Muestras como en Bordado (EC-964): sin SKU no se ofrecen; con SKU
-                # salen con ``sku`` y ``producto_nombre_externo``. Sin existencias:
-                # no se usan aquí y costarían una query más.
-                incluir_sku=True,
-                incluir_existencias=False,
-                incluir_nombre_externo=True,
-            )
-
-            return Response({
-                "pedidos": pedidos_payload,
-                "operadores": [
-                    {"id": u.id, "nombre": nombre_para_mostrar_usuario(u)}
-                    for u in operadores_qs
-                ],
-                "preview": {"folio_ocm_sugerido": preview_folio},
-            })
+        if request.method in SAFE_METHODS:  # HEAD también: es lectura
+            return _onboarding_orden_get(request, _ONBOARDING_OCM)
 
         _exigir_codigo(request.user, "C-PRODUCCION-CM", "crear órdenes")  # EC-899
         serializer = self.get_serializer(data=request.data)

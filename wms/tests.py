@@ -10961,3 +10961,88 @@ class OnboardingPedidosPickingSelectorTests(TestCase):
         muchos = pocos + [self._pedido() for _ in range(6)] + [self._surtir_todo(self._pedido())]
         self.assertEqual(consultas(), lista)
         self.assertEqual(consultas(ids=",".join(str(p.pk) for p in muchos)), por_ids)
+
+
+class VistaCatalogosOnboardingPickingEC1097Tests(_OnboardingsEC987Fixture):
+    """EC-1097: ``pickings/onboarding/?vista=catalogos`` es el paso 1 sin ``pedidos`` ni
+    ``pedidos_truncado`` (los trae paginados ``onboarding/pedidos/``); lo demás, igual que
+    la respuesta de siempre. Con ``pedido`` es 400."""
+
+    URL = "/api/v1/wms/pickings/onboarding/"
+    SIN_PEDIDOS = {"pedidos", "pedidos_truncado"}
+
+    def setUp(self):
+        super().setUp()
+        self.por_surtir = self._pedido_por_surtir("P-1097")
+
+    def test_quita_solo_los_pedidos(self):
+        completa = self._get_ok(self.URL)
+        catalogos = self._get_ok(self.URL, vista="catalogos")
+        self.assertIn(self.por_surtir.pk, [p["id"] for p in completa["pedidos"]])
+        self.assertEqual(set(completa) - set(catalogos), self.SIN_PEDIDOS)
+        self.assertEqual(catalogos, {k: v for k, v in completa.items() if k not in self.SIN_PEDIDOS})
+        self.assertTrue(catalogos["operadores"] and catalogos["almacenes_origen"] and catalogos["almacenes_destino"])
+
+    def test_los_almacenes_pedidos_se_siguen_resolviendo(self):
+        datos = self._get_ok(self.URL, vista="catalogos", almacen_origen=self.origen.pk, almacen_destino=self.destino.pk)
+        self.assertEqual((datos["almacen_origen"]["id"], datos["almacen_destino"]["id"]), (self.origen.pk, self.destino.pk))
+        self.assertNotIn("pedidos", datos)
+
+    def test_con_pedido_responde_400(self):
+        for clave in ("pedido", "pedido_id"):
+            with self.subTest(clave=clave):
+                resp = self.api.get(self.URL, {"vista": "catalogos", clave: self.por_surtir.pk})
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIn("vista", resp.json())
+
+    def test_sin_parametros_no_cambia(self):
+        """Sin ``vista`` u otro valor, la respuesta de siempre (con ``pedidos``)."""
+        completa = self._get_ok(self.URL)
+        for vista in ("CATALOGOS", "x", ""):
+            with self.subTest(vista=vista):
+                self.assertEqual(self._get_ok(self.URL, vista=vista), completa)
+
+    def test_sin_empresa_mismas_claves_sin_pedidos(self):
+        sin_empresa = Usuario.objects.create(username="ec1097-root", email="ec1097-root@x.test", is_superuser=True)
+        vacio = self._get_ok(self.URL, sin_empresa)
+        catalogos = self._get_ok(self.URL, sin_empresa, vista="catalogos")
+        self.assertEqual(catalogos, {k: v for k, v in vacio.items() if k not in self.SIN_PEDIDOS})
+        self.assertTrue(self.SIN_PEDIDOS <= set(vacio))
+
+    def test_alcance_por_empresa_y_sucursal(self):
+        from inventarios.models import Almacen
+
+        otra = Empresa.objects.create(codigo="ec1097-b", razon_social="EC1097 B")
+        suc_b = Sucursal.objects.create(empresa=otra, codigo="B1", nombre="B1")
+        almacen_b = Almacen.objects.create(
+            codigo="PT-B", nombre="PT B", empresa=otra, sucursal=suc_b, permite_salida=True, permite_entrada=True,
+        )
+        admin_b = _usuario_wms(otra, suc_b, "ec1097-admin-b", is_admin_empresa=True)
+        datos = self._get_ok(self.URL, admin_b, vista="catalogos")
+        self.assertEqual([a["id"] for a in datos["almacenes"]], [almacen_b.pk])
+        self.assertEqual([o["id"] for o in datos["operadores"]], [admin_b.pk])
+
+        # Otra sucursal de la misma empresa: un usuario de ahí no ve los almacenes de MTZ.
+        suc_2 = Sucursal.objects.create(empresa=self.empresa, codigo="S2", nombre="S2")
+        almacen_2 = Almacen.objects.create(
+            codigo="PT-2", nombre="PT 2", empresa=self.empresa, sucursal=suc_2, permite_salida=True,
+        )
+        en_s2 = _usuario_wms(self.empresa, suc_2, "ec1097-s2", "C-WMS-PICKING")
+        datos = self._get_ok(self.URL, en_s2, vista="catalogos")
+        self.assertEqual([a["id"] for a in datos["almacenes"]], [almacen_2.pk])
+        self.assertNotIn(self.usuario.pk, [o["id"] for o in datos["operadores"]])
+
+    def test_pedidos_limit_no_se_valida_sin_lista(self):
+        """Con ``vista=catalogos`` ``pedidos_limit`` no tiene efecto: ni ``0`` es 400."""
+        for limite in ("0", "x"):
+            with self.subTest(limite=limite):
+                datos = self._get_ok(self.URL, vista="catalogos", pedidos_limit=limite)
+                self.assertNotIn("pedidos", datos)
+        # Sin ``vista=catalogos`` se sigue validando.
+        self.assertEqual(self.api.get(self.URL, {"pedidos_limit": "0"}).status_code, 400)
+
+    def test_consultas_no_crecen_con_los_pedidos(self):
+        antes = self._consultas(self.URL, vista="catalogos")
+        for n in range(5):
+            self._pedido_por_surtir(f"P-1097-{n}")
+        self.assertEqual(self._consultas(self.URL, vista="catalogos"), antes)
