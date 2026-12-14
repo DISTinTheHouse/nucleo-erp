@@ -46,7 +46,7 @@ from finanzas.services.factura_proveedor_montos import (
 )
 from finanzas.scope import por_sucursal
 from finanzas.api.permisos import permisos_de_la_peticion
-from finanzas.services.factura_proveedor_recepcion import error_recepcion_no_facturable
+from finanzas.services.factura_proveedor_recepcion import error_folio_repetido, error_recepcion_no_facturable
 from finanzas.services.factura_proveedor_responsable import responsable_de_factura_proveedor
 from finanzas.services.factura_service import FacturaService
 from finanzas.services.factura_vendedor import vendedor_anotado
@@ -1248,8 +1248,53 @@ class FacturaProveedorSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombre
                     raise ValidationError({"recepcion": "Recepción no corresponde a la OC."})
         self._validar_recepcion_facturable(attrs)
         self._validar_sucursal_del_documento(attrs)
+        self._validar_proveedor_y_moneda_de_la_oc(attrs)
+        self._validar_folio_en_la_recepcion(attrs)
         self._validar_montos_contra_lineas(attrs)
         return attrs
+
+    def _validar_proveedor_y_moneda_de_la_oc(self, attrs):
+        """Proveedor y moneda son los de la OC, como ya los siembra el front: una factura en
+        MXN sobre una OC en USD (o de otro proveedor) dejaba la CxP en otra moneda que sus
+        precios. Al editar, solo el campo que cambia (los dos si cambia la OC); reenviar lo
+        guardado no es una edición."""
+        if not {"oc", "proveedor", "moneda"} & attrs.keys():
+            return
+        inst = self.instance
+        oc = attrs["oc"] if "oc" in attrs else getattr(inst, "oc", None)
+        if oc is None:
+            return
+        cambia_oc = inst is None or oc.pk != inst.oc_id
+        for campo, nombre in (("proveedor", "el proveedor"), ("moneda", "la moneda")):
+            if campo in attrs:
+                valor = attrs[campo]
+                if not cambia_oc and getattr(valor, "pk", None) == getattr(inst, f"{campo}_id"):
+                    continue  # reenvío del valor guardado: no es una edición
+            elif cambia_oc:
+                valor = getattr(inst, campo, None)
+            else:
+                continue
+            esperado = getattr(oc, f"{campo}_id", None)
+            if valor is not None and esperado is not None and valor.pk != esperado:
+                raise ValidationError({campo: f"Debe ser {nombre} de la orden de compra."})
+
+    def _validar_folio_en_la_recepcion(self, attrs):
+        """Al editar: el folio no se repite entre las facturas vivas de la recepción. En el
+        alta lo revisa ``perform_create`` con la recepción bloqueada. Solo si cambia el folio
+        o la recepción, y solo en una factura viva (una cancelada no ocupa folio)."""
+        inst = self.instance
+        if inst is None or inst.estatus == FacturaProveedor.FacturaProveedorStatus.CANCELADA or not inst.activo:
+            return
+        folio = attrs["folio"] if "folio" in attrs else inst.folio
+        recepcion = attrs["recepcion"] if "recepcion" in attrs else inst.recepcion
+        if recepcion is None:
+            return
+        mismo_folio = (folio or "").strip().upper() == (inst.folio or "").strip().upper()
+        if mismo_folio and recepcion.pk == inst.recepcion_id:
+            return
+        error = error_folio_repetido(recepcion.pk, folio, excluir_pk=inst.pk)
+        if error:
+            raise ValidationError({"folio": error})
 
     def _validar_recepcion_facturable(self, attrs):
         """#1659: ni una recepción cancelada ni una que Calidad revisó sin aprobar nada.

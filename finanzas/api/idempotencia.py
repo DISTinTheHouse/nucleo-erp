@@ -7,7 +7,9 @@ captura), el reintento devuelve el documento ya creado en lugar de crear otro.
 Lo usan ``CobroViewSet`` y ``PagoViewSet`` (las bases compartidas de finanzas no lo
 llevan) y, desde el hotfix de WMS, las altas de surtido (picking), embarque (packing) y
 traspaso (TR manual): un timeout del front duplicaba el PICK y su TR. Esas vistas no
-crean con ``super().create`` y llaman ``alta_idempotente`` con su propia alta.
+crean con ``super().create`` y llaman ``alta_idempotente`` con su propia alta. Desde la
+verificación de Compras (11 dic 2026) también las facturas de proveedor y, con
+``AltaIdempotenteBase`` (sin ``create``), las altas de OC y de recepción de Compras.
 """
 
 import hashlib
@@ -137,10 +139,10 @@ class CodigoDeErrorEnEncabezadoMixin:
         return response
 
 
-class AltaIdempotenteMixin:
-    """``create`` con ``Idempotency-Key`` opcional.
+class AltaIdempotenteBase:
+    """``alta_idempotente(request, alta)``: un alta con ``Idempotency-Key`` opcional.
 
-    - Sin encabezado: el ``create`` de siempre.
+    - Sin encabezado: el alta de siempre.
     - Primera vez: reserva la clave y crea el documento en la misma transacción; si
       el alta falla, la reserva se revierte con ella y la clave queda libre.
     - Misma clave y mismo body: no crea nada y responde el documento ya creado, con
@@ -182,9 +184,10 @@ class AltaIdempotenteMixin:
         sobrescriben las vistas cuyo alta responde con un serializer de lectura."""
         return self.get_serializer(instancia).data
 
-    def create(self, request, *args, **kwargs):
-        crear = super().create
-        return self.alta_idempotente(request, lambda: crear(request, *args, **kwargs))
+    def objeto_id_de_respuesta(self, response):
+        """``id`` del documento creado en la respuesta del alta. Lo sobrescriben las altas
+        que lo anidan (``{"recepcion": {...}, "detalle": [...]}``)."""
+        return response.data["id"]
 
     def alta_idempotente(self, request, alta):
         """El cuerpo de ``create``. ``alta``: función sin argumentos que crea el
@@ -212,7 +215,7 @@ class AltaIdempotenteMixin:
                 # El ROLLBACK TO SAVEPOINT ya devolvió ``lock_timeout`` a su valor.
                 return self._repetir_alta(ClaveIdempotencia.objects.get(**filtro), huella)
             response = alta()
-            registro.objeto_id = response.data["id"]
+            registro.objeto_id = self.objeto_id_de_respuesta(response)
             registro.status_code = response.status_code
             registro.save(update_fields=["objeto_id", "status_code"])
         return response
@@ -239,3 +242,13 @@ class AltaIdempotenteMixin:
         data = self.respuesta_repetida(instancia)
         encabezados = self.get_success_headers(data) if hasattr(self, "get_success_headers") else None
         return Response(data, status=registro.status_code, headers=encabezados)
+
+
+class AltaIdempotenteMixin(AltaIdempotenteBase):
+    """``create`` con ``Idempotency-Key`` opcional (ver ``AltaIdempotenteBase``). Solo en
+    vistas con ``create``: el router publica ``POST`` a la colección de toda vista que lo
+    tenga, así que una de solo lectura usa la base y llama ``alta_idempotente``."""
+
+    def create(self, request, *args, **kwargs):
+        crear = super().create
+        return self.alta_idempotente(request, lambda: crear(request, *args, **kwargs))

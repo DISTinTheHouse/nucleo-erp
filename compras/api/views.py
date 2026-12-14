@@ -1,6 +1,6 @@
 import logging
 from nucleo.motivo import exigir_largo_motivo
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from types import SimpleNamespace
 
 from django.db import IntegrityError, transaction
@@ -42,6 +42,8 @@ from compras.models import (
     RecepcionRFIDEncuadre,
     RecepcionRFIDLectura,
 )
+from finanzas.api.idempotencia import AltaIdempotenteBase, CodigoDeErrorEnEncabezadoMixin, PARAMETRO_IDEMPOTENCY_KEY
+from finanzas.api.views import ConcurrencyConflictsAs409Mixin
 from finanzas.models import FacturaProveedor
 from compras.services.kpi_criterios import (
     MONEY,
@@ -356,7 +358,40 @@ def _liberar_saldo_necesidades(oc):
     return nuevas
 
 
-class OrdenCompraViewSet(viewsets.ReadOnlyModelViewSet):
+class _AltaComprasIdempotenteMixin(ConcurrencyConflictsAs409Mixin, CodigoDeErrorEnEncabezadoMixin, AltaIdempotenteBase):
+    """``Idempotency-Key`` (opcional) en las altas de Compras que crean documento con folio
+    (verificación de Compras, 11 dic 2026; #1850). Un timeout del front con reintento creaba
+    otra recepción (RC-00086/RC-00087) u otro encabezado de OC (1346/1347): con la misma clave
+    y el mismo body, el reintento responde el documento ya creado (su estado actual, con el
+    status del alta) sin otro folio ni movimientos. Sin el encabezado, el alta de siempre.
+
+    Es el mecanismo de finanzas y WMS (EC-1031, ``finanzas/api/idempotencia``): misma tabla,
+    mismos errores y códigos ``X-Error-Code``, 409 reintentable si otra petición con la misma
+    clave sigue en curso. Usa la base sin ``create``: estas vistas son de solo lectura y sus
+    altas son acciones. La clave es por acción (``compras.<prefijo>.<acción>``) y
+    ``documento_en_respuesta`` es la llave que anida al documento creado en la respuesta."""
+
+    idempotencia_prefijo = None
+    documento_en_respuesta = None
+    idempotencia_femenino = True  # "la orden de compra", "la recepción"
+
+    @property
+    def idempotencia_endpoint(self):
+        return f"compras.{self.idempotencia_prefijo}.{self.action}"
+
+    def objeto_id_de_respuesta(self, response):
+        return response.data[self.documento_en_respuesta]["id"]
+
+    def visibles_para_repetir(self):
+        # En las acciones de alta el queryset es sólo el alcance: los filtros del listado
+        # aplican únicamente a ``list``.
+        return self.get_queryset()
+
+
+class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelViewSet):
+    idempotencia_prefijo = "ordenes"
+    idempotencia_documento = "orden de compra"
+    documento_en_respuesta = "orden_compra"
     queryset = OrdenCompra.objects.filter(activo=True)
     serializer_class = OrdenCompraSerializer
     filter_backends = [
@@ -822,11 +857,56 @@ class OrdenCompraViewSet(viewsets.ReadOnlyModelViewSet):
         OC al costo en pesos del inventario que se recibe."""
         if "tipo_cambio" in header:
             oc.tipo_cambio = header.get("tipo_cambio")
-        codigo = Moneda.objects.filter(pk=oc.moneda_id).values_list("codigo_iso", flat=True).first() if oc.moneda_id else None
-        if (codigo or "MXN").upper() == "MXN":
+        if OrdenCompraViewSet._exigir_tipo_cambio(oc) == "MXN":
             oc.tipo_cambio = None
-        elif not oc.tipo_cambio:
+
+    @staticmethod
+    def _exigir_tipo_cambio(oc, codigo=None):
+        """400 en ``tipo_cambio`` si la OC está en otra moneda que MXN y no lo tiene; regresa
+        el código de su moneda. Lo usan la captura (#809) y ``aceptar`` (#1853), que pasa
+        ``codigo`` ya leído con la OC para no consultarlo otra vez."""
+        if codigo is None and oc.moneda_id:
+            codigo = Moneda.objects.filter(pk=oc.moneda_id).values_list("codigo_iso", flat=True).first()
+        if (codigo or "MXN").upper() == "MXN":
+            return "MXN"
+        if not oc.tipo_cambio:
             raise ValidationError({"tipo_cambio": f"La orden está en {codigo}: captura el tipo de cambio (pesos por {codigo})."})
+        return codigo.upper()
+
+    @staticmethod
+    def _contar_renglones_para_autorizar(oc):
+        """Renglones y cuántos van sin precio, en una sola consulta: reemplaza al ``exists()``
+        de renglones de ``aceptar`` (mismo lugar y mismo error si no hay ninguno)."""
+        renglones = OrdenCompraDetalle.objects.filter(orden_compra=oc).aggregate(
+            total=Count("id"), sin_precio=Count("id", filter=Q(precio__lte=0)),
+        )
+        if not renglones["total"]:
+            raise ValidationError({"detalle": "Agrega al menos un producto antes de aceptar."})
+        return renglones["sin_precio"]
+
+    @classmethod
+    def _validar_requisitos_para_autorizar(cls, oc, sin_precio):
+        """Lo que el front ya exige al capturar la OC, ahora también al autorizarla: precio
+        mayor a 0 en cada renglón, almacén destino (EC-796) y, en moneda extranjera, tipo de
+        cambio (verificación de Compras, 11 dic: OC-00025-2026 se autorizó con precios en $0
+        y sin almacén; #1853). Por la API, una OC vieja o una creada desde necesidades
+        llegaba sin ellos y la mercancía entraba al inventario sin costo. Va antes de asignar
+        folio. Sin consultas en el caso bueno: ``sin_precio`` viene del conteo de renglones y
+        la moneda llega con la OC bloqueada (``select_related``)."""
+        if sin_precio:
+            # Solo en el error: los nombres de los primeros renglones sin precio.
+            nombres = ", ".join(
+                desc or nombre
+                for desc, nombre in OrdenCompraDetalle.objects.filter(orden_compra=oc, precio__lte=0)
+                .order_by("id").values_list("descripcion", "producto__nombre")[:5]
+            )
+            raise ValidationError({"detalle": (
+                "Captura el precio (mayor a 0) de todos los productos antes de autorizar: "
+                f"{nombres}{', …' if sin_precio > 5 else ''}."
+            )})
+        if not oc.almacen_id:
+            raise ValidationError({"almacen": "Asigna el almacén destino antes de autorizar la orden."})
+        cls._exigir_tipo_cambio(oc, codigo=oc.moneda.codigo_iso if oc.moneda_id else None)
 
     def _validar_encabezado_empresa(self, empresa, sucursal_id=None, proveedor_id=None, moneda_id=None):
         # Aislamiento multi-tenant, para TODOS (superusuario incluido): lo que
@@ -1146,15 +1226,25 @@ class OrdenCompraViewSet(viewsets.ReadOnlyModelViewSet):
             },
         }
 
+    @extend_schema(methods=["POST"], parameters=[PARAMETRO_IDEMPOTENCY_KEY])
     @action(detail=False, methods=["get", "post"], url_path="onboarding")
     def onboarding(self, request):
-        user = request.user
-        empresa = getattr(user, "empresa", None)
-
         if request.method.lower() == "get":
             return Response(self.handle_get_onboarding(request))
 
         _exigir_permiso_oc(request, PERMISO_CREAR_OC)
+        # Encabezado y renglones van en el mismo POST y en una sola transacción: con
+        # ``Idempotency-Key``, el reintento tras un timeout responde la OC ya creada.
+        return self.alta_idempotente(request, lambda: self._alta_onboarding(request))
+
+    def respuesta_repetida(self, instancia):
+        if self.action == "desde_necesidades":
+            return self._respuesta_desde_necesidades(instancia).data
+        return self._respuesta_oc(instancia).data
+
+    def _alta_onboarding(self, request):
+        user = request.user
+        empresa = getattr(user, "empresa", None)
         raw = request.data or {}
         serializer = OrdenCompraOnboardingSerializer(data=raw)
         serializer.is_valid(raise_exception=True)
@@ -1289,6 +1379,7 @@ class OrdenCompraViewSet(viewsets.ReadOnlyModelViewSet):
 
         return self._respuesta_oc(oc)
 
+    @extend_schema(methods=["POST"], parameters=[PARAMETRO_IDEMPOTENCY_KEY])
     @action(detail=False, methods=["post"], url_path="desde-necesidades")
     def desde_necesidades(self, request):
         """Una OC consolidada (Borrador) desde necesidades de compra pendientes:
@@ -1296,9 +1387,16 @@ class OrdenCompraViewSet(viewsets.ReadOnlyModelViewSet):
         al mínimo/múltiplo de compra del material si lo tiene."""
         from compras.api.necesidades import crear_oc_desde_necesidades
         _exigir_permiso_oc(request, PERMISO_CREAR_OC)
-        oc = crear_oc_desde_necesidades(
-            request.user, request.data.get("proveedor"), request.data.get("necesidades"),
-        )
+
+        def alta():
+            oc = crear_oc_desde_necesidades(  # atómica
+                request.user, request.data.get("proveedor"), request.data.get("necesidades"),
+            )
+            return self._respuesta_desde_necesidades(oc)
+
+        return self.alta_idempotente(request, alta)
+
+    def _respuesta_desde_necesidades(self, oc):
         return Response(
             {"orden_compra": OrdenCompraSerializer(self._oc_para_respuesta(oc.pk)).data},
             status=status.HTTP_201_CREATED,
@@ -1326,7 +1424,11 @@ class OrdenCompraViewSet(viewsets.ReadOnlyModelViewSet):
             # Estatus y renglones se validan con la fila bloqueada y releída: leídos
             # antes del lock, una cancelación o edición concurrente pasaba el guard
             # y la aceptación la sobrescribía (p. ej. revivía una OC CANCELADA).
-            oc = OrdenCompra.objects.select_for_update().filter(pk=oc.pk, activo=True).first()
+            # La moneda viene en la misma consulta (``tipo_cambio``, #1853); solo se bloquea la OC.
+            oc = (
+                OrdenCompra.objects.select_for_update(of=("self",)).select_related("moneda")
+                .filter(pk=oc.pk, activo=True).first()
+            )
             if oc is None:
                 raise NotFound("Orden de compra no encontrada.")
             if oc.estatus not in self.ESTATUS_ACEPTABLES:
@@ -1334,13 +1436,13 @@ class OrdenCompraViewSet(viewsets.ReadOnlyModelViewSet):
             # Antes de la primera escritura (folio y ``oc.save()``).
             self._validar_encabezado_empresa(oc.empresa, proveedor_id=body_proveedor_id)
 
-            if not OrdenCompraDetalle.objects.filter(orden_compra=oc).exists():
-                raise ValidationError({"detalle": "Agrega al menos un producto antes de aceptar."})
+            sin_precio = self._contar_renglones_para_autorizar(oc)
 
             if body_proveedor_id:
                 oc.proveedor_id = body_proveedor_id
             if not oc.proveedor_id:
                 raise ValidationError({"proveedor": "Proveedor es requerido para aceptar."})
+            self._validar_requisitos_para_autorizar(oc, sin_precio)
             if not oc.folio:
                 self._asignar_folio_oc(oc, oc.empresa)
             oc.estatus = OrdenCompra.EstatusOrdenCompra.AUTORIZADA
@@ -1843,7 +1945,10 @@ def _guardar_facturas_referencia(recepcion, header):
 @extend_schema_view(list=extend_schema(
     parameters=[*PARAMETROS_LISTADO_RECEPCIONES, *recepciones_listado.PARAMETROS_OPENAPI],
 ))
-class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
+class RecepcionViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelViewSet):
+    idempotencia_prefijo = "recepciones"
+    idempotencia_documento = "recepción"
+    documento_en_respuesta = "recepcion"
     queryset = Recepcion.objects.all().select_related(
         "orden_compra",
         "op",
@@ -2787,10 +2892,9 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
         }
 
     @extend_schema(methods=["GET"], parameters=[PARAM_VISTA_ONBOARDING, *PARAMS_ORDEN_ONBOARDING])
+    @extend_schema(methods=["POST"], parameters=[PARAMETRO_IDEMPOTENCY_KEY])
     @action(detail=False, methods=["get", "post"], url_path="onboarding")
     def onboarding(self, request):
-        user = request.user
-        empresa = getattr(user, "empresa", None)
         # Mismos códigos que el front (#1295): R- para leer el alta, C- para recibir
         # (OC/OP/SM y cerrar la SM). Superusuario y admin pasan sin consultar; la
         # resolución queda en caché de la petición (``_sm_pendientes`` la reutiliza).
@@ -2801,6 +2905,20 @@ class RecepcionViewSet(viewsets.ReadOnlyModelViewSet):
         if request.method.lower() == "get":
             return Response(self.handle_get_onboarding(request))
 
+        # Con ``Idempotency-Key``, el reintento tras un timeout responde la recepción ya
+        # creada en lugar de recibir otra vez lo pendiente (RC-00086/RC-00087).
+        return self.alta_idempotente(request, lambda: self._alta_onboarding(request))
+
+    def respuesta_repetida(self, instancia):
+        detalles = RecepcionDetalle.objects.filter(recepcion=instancia).order_by("id")
+        return {
+            "recepcion": RecepcionSerializer(instancia).data,
+            "detalle": RecepcionDetalleSerializer(detalles, many=True).data,
+        }
+
+    def _alta_onboarding(self, request):
+        user = request.user
+        empresa = getattr(user, "empresa", None)
         try:
             serializer = RecepcionOnboardingSerializer(data=request.data or {})
             serializer.is_valid(raise_exception=True)
@@ -3938,6 +4056,16 @@ class CalidadInspeccionViewSet(viewsets.ReadOnlyModelViewSet):
                     raise ValidationError(
                         {"detalle": f"El renglón {renglon.pk} inspecciona más de lo recibido."}
                     )
+                # Tampoco menos: la recepción se cierra aquí y no admite otra inspección, así
+                # que lo no inspeccionado no entraba al inventario ni quedaba para devolver
+                # (verificación de Compras, 11 dic: RC-00083 cerró 2 de 3 piezas). Calidad
+                # guarda 2 decimales: con más, lo recibido se compara truncado a 2.
+                esperado = renglon.cantidad_recibida.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+                if total < esperado:
+                    raise ValidationError({"detalle": (
+                        f"El renglón {renglon.pk} inspecciona menos de lo recibido: aprobada + "
+                        f"rechazada deben sumar {esperado.normalize():f}."
+                    )})
 
             inspeccion = CalidadInspeccion.objects.create(
                 recepcion=recepcion,

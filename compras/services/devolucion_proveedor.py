@@ -79,9 +79,15 @@ def _costo_oc(detalles_recepcion):
 
 
 def renglones_devolvibles():
-    """Renglones ``rechazo``/``cuarentena`` de inspecciones no anuladas, con
-    ``cantidad_pendiente`` anotada: la rechazada (o inspeccionada − aprobada) menos
-    lo ya devuelto en devoluciones aplicadas, nunca negativa.
+    """Renglones ``rechazo``/``cuarentena`` de inspecciones no anuladas, y los de cualquier
+    otro resultado con piezas rechazadas, con ``cantidad_pendiente`` anotada: la rechazada
+    (o inspeccionada − aprobada) menos lo ya devuelto en devoluciones aplicadas, nunca
+    negativa.
+
+    Un renglón ``liberado`` o en concesión con ``cantidad_rechazada`` (aprobar 5 y rechazar
+    1 del mismo SKU, como lo captura el front) también deja esas piezas fuera del inventario
+    (calidad solo abona lo aprobado) y ya cuentan como pendientes de la OC: antes no se
+    podían devolver (verificación de Compras, 11 dic 2026).
 
     Única regla de "pendiente de devolver" (EC-973): la usan ``pendientes`` (y por
     él el POST), la bandera ``tiene_devolucion_pendiente`` de la inspección y el
@@ -103,7 +109,7 @@ def renglones_devolvibles():
         output_field=decimal,
     )
     return (
-        CalidadInspeccionDetalle.objects.filter(resultado__in=RESULTADOS_DEVOLVIBLES)
+        CalidadInspeccionDetalle.objects.filter(Q(resultado__in=RESULTADOS_DEVOLVIBLES) | Q(cantidad_rechazada__gt=0))
         .filter(Q(calidad_inspeccion__recepcion__proveedor_id__isnull=False)
                 | Q(calidad_inspeccion__recepcion__orden_compra_id__isnull=False))
         .exclude(calidad_inspeccion__estado=CalidadInspeccion.ESTADO_ANULADA)

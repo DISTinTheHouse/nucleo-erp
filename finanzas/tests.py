@@ -4415,6 +4415,9 @@ class AccountsPayableOriginationAndGuardsTests(FinanzasBase):
         url = f"{FACTURAS_PROVEEDOR_URL}{factura.pk}/"
 
         otra_moneda = Moneda.objects.create(codigo_iso="USD", nombre="Dolar")
+        # Proveedor y moneda siguen siendo los de la OC (verificación de Compras, 11 dic):
+        # se corrige la OC y la factura la sigue; sin CxP, nada la retiene.
+        OrdenCompra.objects.filter(pk=factura.oc_id).update(proveedor=other_proveedor, moneda=otra_moneda)
 
         for data in (
             {"total": "999.00"},
@@ -17793,3 +17796,328 @@ class ColorEnOnboardingPiezasTests(FinanzasBase):
             resp = client.get(ONBOARDING_URL, params)
         self.assertEqual(len(resp.data["tallas"]), 4)
         self.assertEqual(len(cuatro.captured_queries), len(una.captured_queries))
+
+
+class FacturaProveedorTopeRecibidoYDuplicadosTests(FinanzasBase):
+    """Verificación de Compras (11 dic 2026): ``POST facturas-proveedor/`` aceptaba 20 piezas
+    sobre una recepción de 15 ya facturada (CxP 751), un folio repetido en la misma
+    recepción, una factura MXN sobre una OC en USD y, tras un timeout, otra factura y otra
+    CxP (754/755). Ahora: cada partida de recepción se factura hasta lo recibido sumando las
+    facturas vivas (el borrador cuenta, la cancelada libera), el folio no se repite entre las
+    facturas vivas de la recepción, proveedor y moneda son los de la OC y ``Idempotency-Key``
+    responde la factura ya creada."""
+
+    def setUp(self):
+        (
+            self.proveedor, self.producto, self.oc, self.oc_detalle, self.recepcion, self.recepcion_detalle, _,
+        ) = self._crear_oc_recepcion_y_factura_proveedor(self.a["empresa"], self.a["sucursal"], self.a["usuario"])
+        self.client_api = self._client(self.a["usuario"])  # recibida: 10
+
+    def _linea(self, cantidad="10", **extra):
+        linea = {
+            "oc_detalle": self.oc_detalle.pk, "recepcion_detalle": self.recepcion_detalle.pk,
+            "producto": self.producto.pk, "cantidad": cantidad, "precio_unitario": "50.00",
+        }
+        linea.update(extra)
+        return linea
+
+    def _payload(self, lineas=None, **extra):
+        payload = {
+            "sucursal": self.a["sucursal"].pk, "proveedor": self.proveedor.pk, "oc": self.oc.pk,
+            "recepcion": self.recepcion.pk, "moneda": self.moneda.pk,
+            "factura_proveedor_detalles": lineas if lineas is not None else [self._linea()],
+        }
+        payload.update(extra)
+        return payload
+
+    def _post(self, payload=None, **headers):
+        return self.client_api.post(FACTURAS_PROVEEDOR_URL, payload or self._payload(), format="json", headers=headers)
+
+    def _cancelar(self, factura_id):
+        resp = self.client_api.post(
+            f"{FACTURAS_PROVEEDOR_URL}{factura_id}/cancelar/", {"motivo": MOTIVO_PRUEBA}, format="json"
+        )
+        self.assertEqual(resp.status_code, 200, resp.data)
+
+    def _error_cantidad(self, resp, indice=0):
+        self.assertEqual(resp.status_code, 400, resp.data)
+        return resp.json()["factura_proveedor_detalles"][str(indice)]["cantidad"][0]
+
+    def _facturas(self):
+        return FacturaProveedor.objects.filter(recepcion=self.recepcion).exclude(factura_proveedor_detalles=None)
+
+    def test_no_factura_mas_de_lo_recibido(self):
+        resp = self._post(self._payload([self._linea("11")]))
+        self.assertEqual(self._error_cantidad(resp), "No puede exceder lo recibido (10).")
+        self.assertFalse(self._facturas().exists())
+
+    def test_descuenta_lo_ya_facturado_y_no_duplica_la_cxp(self):
+        registrada = FacturaProveedor.FacturaProveedorStatus.REGISTRADA.value
+        resp = self._post(self._payload([self._linea("6")], estatus=registrada, folio="F-1"))
+        self.assertEqual(resp.status_code, 201, resp.data)
+
+        resp = self._post(self._payload([self._linea("5")], estatus=registrada, folio="F-2"))
+        self.assertEqual(
+            self._error_cantidad(resp), "Solo quedan 4 por facturar (recibido 10, ya facturado 6)."
+        )
+        resp = self._post(self._payload([self._linea("4")], estatus=registrada, folio="F-2"))
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual(self._facturas().count(), 2)
+        self.assertEqual(CuentaPorPagar.objects.filter(factura_proveedor__recepcion=self.recepcion).count(), 2)
+
+        # La partida ya está facturada completa: un reintento sin clave tampoco pasa.
+        resp = self._post(self._payload([self._linea("4")], estatus=registrada, folio="F-3"))
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(CuentaPorPagar.objects.filter(factura_proveedor__recepcion=self.recepcion).count(), 2)
+
+    def test_el_borrador_cuenta_y_la_cancelada_libera(self):
+        resp = self._post()
+        self.assertEqual((resp.status_code, resp.data["estatus"]), (201, "Borrador"), resp.data)
+        self.assertEqual(self._post(self._payload([self._linea("1")])).status_code, 400)
+
+        self._cancelar(resp.data["id"])
+        self.assertEqual(self._post().status_code, 201)
+
+    def test_dos_renglones_de_la_misma_partida_se_suman(self):
+        resp = self._post(self._payload([self._linea("6"), self._linea("5")]))
+        self.assertEqual(self._error_cantidad(resp, 1), (
+            "Solo quedan 4 por facturar (recibido 10, ya facturado 0, en otros renglones de esta factura 6)."
+        ))
+        self.assertNotIn("0", resp.json()["factura_proveedor_detalles"])
+        self.assertFalse(self._facturas().exists())
+
+    def test_cantidad_cero_o_negativa(self):
+        for cantidad in ("0", "-1"):
+            with self.subTest(cantidad=cantidad):
+                resp = self._post(self._payload([self._linea(cantidad)]))
+                self.assertEqual(self._error_cantidad(resp), "La cantidad debe ser mayor a 0.")
+        self.assertFalse(self._facturas().exists())
+
+    def test_folio_repetido_en_la_recepcion(self):
+        resp = self._post(self._payload([self._linea("2")], folio="A-100"))
+        self.assertEqual(resp.status_code, 201, resp.data)
+
+        resp = self._post(self._payload([self._linea("2")], folio="a-100"))
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(resp.data["folio"], ["La recepción ya tiene una factura vigente con el folio a-100."])
+        self.assertEqual(self._facturas().count(), 1)
+
+        # Sin folio no hay con qué comparar; una cancelada libera el suyo.
+        self.assertEqual(self._post(self._payload([self._linea("2")])).status_code, 201)
+        cancelada = FacturaProveedor.objects.get(folio="A-100").pk
+        self._cancelar(cancelada)
+        resp = self._post(self._payload([self._linea("2")], folio="A-100"))
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertNotEqual(resp.data["id"], cancelada)
+
+    def test_el_mismo_folio_en_otra_recepcion_se_acepta(self):
+        # Un mismo CFDI puede amparar dos entregas: una factura por recepción.
+        self.assertEqual(self._post(self._payload([self._linea("2")], folio="CFDI-9")).status_code, 201)
+        otra = Recepcion.objects.create(
+            orden_compra=self.oc, empresa=self.a["empresa"], sucursal=self.a["sucursal"], proveedor=self.proveedor,
+            almacen=self.recepcion.almacen, usuario=self.a["usuario"], folio="REC-OTRA", fecha_recepcion=timezone.now(),
+        )
+        otra_partida = RecepcionDetalle.objects.create(
+            recepcion=otra, orden_compra_detalle=self.oc_detalle, producto=self.producto, cantidad_recibida=3,
+        )
+        resp = self._post(self._payload(
+            [self._linea("3", recepcion_detalle=otra_partida.pk)], recepcion=otra.pk, folio="CFDI-9",
+        ))
+        self.assertEqual(resp.status_code, 201, resp.data)
+
+    def test_editar_a_un_folio_repetido(self):
+        uno = self._post(self._payload([self._linea("2")], folio="X-1")).data["id"]
+        dos = self._post(self._payload([self._linea("2")], folio="X-2")).data["id"]
+
+        resp = self.client_api.patch(f"{FACTURAS_PROVEEDOR_URL}{dos}/", {"folio": "X-1"}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertIn("folio", resp.data)
+        for factura, folio in ((dos, "X-2"), (uno, "x-1")):  # reenviar el suyo no es repetir
+            resp = self.client_api.patch(f"{FACTURAS_PROVEEDOR_URL}{factura}/", {"folio": folio}, format="json")
+            self.assertEqual(resp.status_code, 200, resp.data)
+
+    def test_proveedor_y_moneda_de_la_oc(self):
+        usd = Moneda.objects.create(codigo_iso="USD", nombre="Dolar")
+        otro_proveedor, _, _, _, _, _, _ = self._crear_oc_recepcion_y_factura_proveedor(
+            self.a["empresa"], self.a["sucursal"], self.a["usuario"],
+        )
+        for campo, valor, mensaje in (
+            ("moneda", usd.pk, "Debe ser la moneda de la orden de compra."),
+            ("proveedor", otro_proveedor.pk, "Debe ser el proveedor de la orden de compra."),
+        ):
+            with self.subTest(campo=campo):
+                resp = self._post(self._payload([self._linea("2")], **{campo: valor}))
+                self.assertEqual(resp.status_code, 400, resp.data)
+                self.assertEqual(resp.data[campo], [mensaje])
+        self.assertFalse(self._facturas().exists())
+
+        factura = self._post(self._payload([self._linea("2")])).data["id"]
+        resp = self.client_api.patch(f"{FACTURAS_PROVEEDOR_URL}{factura}/", {"moneda": usd.pk}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.data)
+        resp = self.client_api.patch(f"{FACTURAS_PROVEEDOR_URL}{factura}/", {"moneda": self.moneda.pk}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+
+    def test_idempotency_key_reintento_responde_la_misma_factura(self):
+        clave = str(uuid.uuid4())
+        payload = self._payload(estatus=FacturaProveedor.FacturaProveedorStatus.REGISTRADA.value, folio="T-1")
+        primera = self._post(payload, **{"Idempotency-Key": clave})
+        self.assertEqual(primera.status_code, 201, primera.data)
+
+        repetida = self._post(payload, **{"Idempotency-Key": clave})
+        self.assertEqual(repetida.status_code, 201, repetida.data)
+        self.assertEqual(repetida.data["id"], primera.data["id"])
+        self.assertEqual(repetida.data["factura_proveedor_detalles"], primera.data["factura_proveedor_detalles"])
+        self.assertEqual(self._facturas().count(), 1)
+        self.assertEqual(CuentaPorPagar.objects.filter(factura_proveedor__recepcion=self.recepcion).count(), 1)
+
+        otro_body = self._post({**payload, "folio": "T-2"}, **{"Idempotency-Key": clave})
+        self.assertEqual(otro_body.status_code, 400, otro_body.data)
+        self.assertEqual(otro_body["X-Error-Code"], "idempotency_mismatch")
+        self.assertEqual(self._post(payload, **{"Idempotency-Key": "no-es-uuid"})["X-Error-Code"],
+                         "idempotency_key_invalid")
+        self.assertEqual(self._facturas().count(), 1)
+
+    def test_el_tope_no_suma_consultas_por_renglon(self):
+        from finanzas.services.factura_proveedor_recepcion import validar_alta_contra_recepcion
+
+        otra = RecepcionDetalle.objects.create(
+            recepcion=self.recepcion, orden_compra_detalle=self.oc_detalle, producto=self.producto,
+            cantidad_recibida=5,
+        )
+
+        def consultas(partidas):
+            lineas = [{"recepcion_detalle": p, "cantidad": Decimal("1")} for p in partidas]
+            with transaction.atomic(), CaptureQueriesContext(connection) as ctx:
+                validar_alta_contra_recepcion(self.recepcion, "F-1", lineas)
+            return len(ctx.captured_queries)
+
+        self.assertEqual(consultas([self.recepcion_detalle]), consultas([self.recepcion_detalle, otra, otra]))
+
+
+class FacturaProveedorAltaConcurrenteTests(TransactionTestCase):
+    """Dos sesiones dan de alta a la vez la factura de la misma recepción (verificación de
+    Compras, 11 dic: las dos respondían 201). Dos conexiones a Postgres, un hilo cada una:
+    ``A`` se detiene dentro de su alta con la recepción bloqueada y sin confirmar; llega
+    ``B``. Todas las esperas tienen tope y ``A`` se suelta siempre en ``finally``."""
+
+    serialized_rollback = True
+    ESPERA = 10
+    PAUSA = 0.6
+
+    def _fixture_teardown(self):
+        super()._fixture_teardown()
+        for alias in self._databases_names(include_mirrors=False):
+            contenido = getattr(connections[alias], "_test_serialized_contents", None)
+            if contenido:
+                connections[alias].creation.deserialize_db_from_string(contenido)
+
+    def setUp(self):
+        super().setUp()
+        from inventarios.models import Almacen
+
+        self.moneda = Moneda.objects.create(codigo_iso="MXN", nombre="Peso")
+        self.empresa = Empresa.objects.create(codigo="fp-conc", razon_social="FP Concurrencia SA")
+        self.sucursal = Sucursal.objects.create(empresa=self.empresa, codigo="MTY", nombre="MTY")
+        self.usuario = Usuario.objects.create(
+            username="fp-conc@test.mx", email="fp-conc@test.mx", empresa=self.empresa,
+            sucursal_default=self.sucursal, is_admin_empresa=True,
+        )
+        proveedor = Proveedor.objects.create(
+            empresa=self.empresa, nombre="Proveedor", moneda=self.moneda, codigo="PRV-CONC",
+            razon_social="Proveedor SA", telefono="8100000000", contacto_principal="Contacto", rfc="XAXX010101000",
+            email="proveedor@test.mx",
+            sat_regimen_fiscal=SatRegimenFiscal.objects.create(codigo="601", descripcion="General de Ley"),
+            sat_forma_pago=SatFormaPago.objects.create(codigo="03", descripcion="Transferencia"),
+            sat_metodo_pago=SatMetodoPago.objects.create(codigo="PUE", descripcion="Pago en una sola exhibición"),
+        )
+        producto = Producto.objects.create(empresa=self.empresa, nombre="Insumo", tipo=_tipo_producto())
+        oc = OrdenCompra.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, proveedor=proveedor, moneda=self.moneda,
+            usuario=self.usuario, fecha_oc=date.today(),
+        )
+        oc_detalle = OrdenCompraDetalle.objects.create(
+            orden_compra=oc, producto=producto, sucursal=self.sucursal, cantidad=15, precio=Decimal("10.00"),
+        )
+        almacen = Almacen.objects.create(empresa=self.empresa, sucursal=self.sucursal, codigo="A-FP", nombre="Almacén")
+        self.recepcion = Recepcion.objects.create(
+            orden_compra=oc, empresa=self.empresa, sucursal=self.sucursal, proveedor=proveedor, almacen=almacen,
+            usuario=self.usuario, folio="RC-CONC", fecha_recepcion=timezone.now(),
+        )
+        partida = RecepcionDetalle.objects.create(
+            recepcion=self.recepcion, orden_compra_detalle=oc_detalle, producto=producto, cantidad_recibida=15,
+        )
+        self.body = {
+            "sucursal": self.sucursal.pk, "proveedor": proveedor.pk, "oc": oc.pk, "recepcion": self.recepcion.pk,
+            "moneda": self.moneda.pk, "estatus": FacturaProveedor.FacturaProveedorStatus.REGISTRADA.value,
+            "factura_proveedor_detalles": [{
+                "oc_detalle": oc_detalle.pk, "recepcion_detalle": partida.pk, "producto": producto.pk,
+                "cantidad": "15", "precio_unitario": "10.00",
+            }],
+        }
+
+    def _en_hilo(self, nombre, resultados, clave, folio):
+        def correr():
+            try:
+                api = APIClient()
+                api.force_authenticate(self.usuario)
+                headers = {"Idempotency-Key": clave} if clave else {}
+                resultados[nombre] = api.post(
+                    FACTURAS_PROVEEDOR_URL, {**self.body, "folio": folio}, format="json", headers=headers,
+                )
+                resultados[f"{nombre}_fin"] = time.perf_counter()
+            finally:
+                connection.close()
+
+        hilo = threading.Thread(target=correr, name=nombre, daemon=True)
+        hilo.start()
+        return hilo
+
+    def _carrera(self, clave_a=None, clave_b=None, folio_b="F-B"):
+        """``B`` manda otro folio por omisión: si falla, es por la cantidad, no por el folio."""
+        original = finanzas_views.validar_alta_contra_recepcion
+        dentro, soltar, momentos, resultados = threading.Event(), threading.Event(), {}, {}
+
+        def envuelto(*args, **kwargs):
+            original(*args, **kwargs)
+            if threading.current_thread().name == "A":
+                dentro.set()
+                soltar.wait(self.ESPERA)
+                momentos["liberado"] = time.perf_counter()
+
+        with patch.object(finanzas_views, "validar_alta_contra_recepcion", envuelto):
+            a = self._en_hilo("A", resultados, clave_a, "F-A")
+            b = None
+            try:
+                self.assertTrue(dentro.wait(self.ESPERA), "A no llegó a su alta.")
+                b = self._en_hilo("B", resultados, clave_b, folio_b)
+                time.sleep(self.PAUSA)  # B ya espera el candado de la recepción o la reserva de la clave
+            finally:
+                soltar.set()
+                a.join(self.ESPERA)
+                if b is not None:
+                    b.join(self.ESPERA)
+        self.assertFalse(a.is_alive() or (b is not None and b.is_alive()), "Un hilo no terminó.")
+        return resultados, momentos
+
+    def test_dos_sesiones_sin_clave_no_facturan_dos_veces(self):
+        resultados, momentos = self._carrera()
+
+        a, b = resultados["A"], resultados["B"]
+        self.assertEqual((a.status_code, b.status_code), (201, 400), (a.content, b.content))
+        self.assertEqual(
+            b.json()["factura_proveedor_detalles"]["0"]["cantidad"],
+            ["Solo quedan 0 por facturar (recibido 15, ya facturado 15)."],
+        )
+        self.assertGreater(resultados["B_fin"], momentos["liberado"])  # B esperó el candado de A
+        self.assertEqual(FacturaProveedor.objects.filter(recepcion=self.recepcion).count(), 1)
+        self.assertEqual(CuentaPorPagar.objects.filter(factura_proveedor__recepcion=self.recepcion).count(), 1)
+
+    def test_misma_clave_al_mismo_tiempo_una_sola_factura(self):
+        clave = str(uuid.uuid4())
+        resultados, _ = self._carrera(clave, clave, folio_b="F-A")  # el mismo body que A
+
+        a, b = resultados["A"], resultados["B"]
+        self.assertEqual((a.status_code, b.status_code), (201, 201), (a.content, b.content))
+        self.assertEqual(b.json()["id"], a.json()["id"])
+        self.assertEqual(FacturaProveedor.objects.filter(recepcion=self.recepcion).count(), 1)
+        self.assertEqual(CuentaPorPagar.objects.filter(factura_proveedor__recepcion=self.recepcion).count(), 1)
