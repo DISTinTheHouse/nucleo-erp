@@ -14,6 +14,35 @@ variable "nsg_ids" {
   type = list(string)
 }
 
+variable "instance_count" {
+  description = "Número de VMs app. DEV 1; PROD 2 detrás del LB."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.instance_count >= 1
+    error_message = "instance_count debe ser 1 o más."
+  }
+}
+
+variable "fault_domains" {
+  description = "Fault domains en orden (VM 1 → primero, VM 2 → segundo...). Vacío = lo elige OCI. Monterrey tiene 1 AD y 3 FDs."
+  type        = list(string)
+  default     = []
+}
+
+variable "bastion_subnet_id" {
+  description = "Subred donde el Bastion abre su endpoint privado. null = la subred de la VM (DEV). PROD: subred ops."
+  type        = string
+  default     = null
+}
+
+variable "trusted_proxy_cidr" {
+  description = "CIDR del LB (subred pública). Nginx toma la IP real del cliente de X-Forwarded-For solo si la petición viene de ahí. null = sin real_ip."
+  type        = string
+  default     = null
+}
+
 variable "availability_domain_index" {
   description = "Índice del AD (0 = primero). Las regiones de México tienen un solo AD."
   type        = number

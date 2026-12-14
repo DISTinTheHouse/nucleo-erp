@@ -10,3 +10,8 @@ output "primary_endpoint_ip" {
 output "admin_username" {
   value = var.admin_username
 }
+
+output "shape" {
+  description = "Shape sin el prefijo PostgreSQL."
+  value       = trimprefix(oci_psql_db_system.this.shape, "PostgreSQL.")
+}

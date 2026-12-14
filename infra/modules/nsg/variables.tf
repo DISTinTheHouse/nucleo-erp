@@ -39,6 +39,18 @@ variable "oracle_services_cidr" {
   type        = string
 }
 
+variable "ops_subnet_cidr" {
+  description = "Subred ops (runner de despliegue y endpoint del Bastion). null = sin NSG ops, como DEV."
+  type        = string
+  default     = null
+}
+
+variable "ops_egress_tcp_ports" {
+  description = "Salida a internet del runner por el NAT: GitHub, npm, pip y paquetes."
+  type        = list(number)
+  default     = [80, 443]
+}
+
 variable "db_port" {
   type    = number
   default = 5432

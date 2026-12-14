@@ -27,6 +27,12 @@ variable "db_subnet_cidr" {
   type        = string
 }
 
+variable "ops_subnet_cidr" {
+  description = "Subred privada de operaciones (runner de despliegue y endpoint del Bastion). null = sin subred ops, como DEV."
+  type        = string
+  default     = null
+}
+
 variable "dns_label" {
   description = "Etiqueta DNS de la VCN (alfanumérica, máx. 15). Por defecto erp<env>."
   type        = string

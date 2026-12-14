@@ -2,6 +2,10 @@ output "bucket_name" {
   value = oci_objectstorage_bucket.files.name
 }
 
+output "backups_bucket_name" {
+  value = try(oci_objectstorage_bucket.backups[0].name, null)
+}
+
 output "namespace" {
   value = data.oci_objectstorage_namespace.this.namespace
 }

@@ -21,26 +21,62 @@ variable "db_version" {
 }
 
 variable "shape" {
-  description = "Shape del nodo. Lista vigente: `oci psql shape-summary list-shapes --compartment-id ...`."
+  description = "Shape del nodo, con el prefijo PostgreSQL. que devuelve `oci psql shape-summary list-shapes`. Sin prefijo el provider lo lee con él y el plan marca un cambio en cada corrida."
   type        = string
-  default     = "VM.Standard.E5.Flex"
+  default     = "PostgreSQL.VM.Standard.E5.Flex"
 }
 
 variable "ocpu_count" {
-  description = "OCPU del nodo. 2 OCPU / 32 GB es la configuración publicada más chica al diseñar (~USD 273/mes)."
+  description = "OCPU por nodo. Mínimo del shape E5: 1 OCPU / 16 GB (≈ USD 119 al mes por nodo, lista dic 2026)."
   type        = number
-  default     = 2
+  default     = 1
 }
 
 variable "memory_gbs" {
   type    = number
-  default = 32
+  default = 16
 }
 
 variable "instance_count" {
-  description = "Nodos. 1 = sin réplica (decisión 2026-11). Subirlo agrega réplicas de lectura."
+  description = "Nodos. 1 = sin alta disponibilidad (RTO < 20 min). 2 = primario + réplica con failover automático (RTO < 2 min, RPO 0)."
   type        = number
   default     = 1
+}
+
+variable "storage_regionally_durable" {
+  description = "false = almacenamiento por AD: en una región de 1 AD los nodos quedan en fault domains distintos. true = almacenamiento regional (nodos en ADs distintos, solo en regiones con varios AD)."
+  type        = bool
+  default     = false
+}
+
+variable "availability_domain_index" {
+  description = "AD del almacenamiento cuando no es regional. Monterrey tiene uno solo (índice 0)."
+  type        = number
+  default     = 0
+}
+
+variable "pitr_restore_days" {
+  description = "Días de point-in-time recovery. null = sin política explícita."
+  type        = number
+  default     = null
+}
+
+variable "backup_copy_regions" {
+  description = "Regiones a las que se copia cada backup, p. ej. [\"mx-queretaro-1\"]. La tenancy debe estar suscrita a ellas. Vacío = sin copia."
+  type        = list(string)
+  default     = []
+}
+
+variable "backup_copy_retention_days" {
+  description = "Días que se guardan las copias en la otra región."
+  type        = number
+  default     = 14
+}
+
+variable "backup_copy_compartment_id" {
+  description = "Compartment de las copias. null = el mismo del DB system."
+  type        = string
+  default     = null
 }
 
 variable "admin_username" {

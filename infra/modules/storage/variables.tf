@@ -27,6 +27,29 @@ variable "noncurrent_version_retention_days" {
   default     = 90
 }
 
+variable "create_backups_bucket" {
+  description = "Crea erp-<env>-backups para los pg_dump lógicos (PROD)."
+  type        = bool
+  default     = false
+}
+
+variable "backups_retention_days" {
+  description = "Días que se guardan los respaldos lógicos, salvo los mensuales."
+  type        = number
+  default     = 35
+}
+
+variable "monthly_backups_prefix" {
+  description = "Prefijo de los respaldos mensuales, que se guardan más tiempo."
+  type        = string
+  default     = "mensual/"
+}
+
+variable "monthly_backups_retention_days" {
+  type    = number
+  default = 365
+}
+
 variable "create_service_user" {
   description = "Crea usuario + grupo + política de servicio para que Django use la API S3 compatible. Las Customer Secret Keys se generan a mano (no quedan en el state)."
   type        = bool

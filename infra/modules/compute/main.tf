@@ -1,8 +1,10 @@
-# Una VM Ampere A1 privada (sin IP pública) con Nginx + gunicorn + Next
+# VMs Ampere A1 privadas (sin IP pública) con Nginx + gunicorn + Next
 # standalone + worker bajo systemd. SSH (usuario ubuntu) solo a través de OCI Bastion.
+# DEV: 1 VM. PROD: 2 VMs, cada una en su fault domain (Monterrey tiene un solo AD).
 
 locals {
-  name = "erp-${var.env}"
+  name  = "erp-${var.env}"
+  multi = var.instance_count > 1
 }
 
 data "oci_identity_availability_domains" "ads" {
@@ -19,11 +21,15 @@ data "oci_core_images" "latest" {
 }
 
 resource "oci_core_instance" "app" {
+  count = var.instance_count
+
   compartment_id      = var.compartment_id
   availability_domain = data.oci_identity_availability_domains.ads.availability_domains[var.availability_domain_index].name
-  display_name        = "vm-erp-app-${var.env}"
-  shape               = var.shape
-  freeform_tags       = var.freeform_tags
+  # Con una sola VM los nombres no cambian (DEV). Con varias: -1, -2...
+  display_name  = local.multi ? "vm-erp-app-${var.env}-${count.index + 1}" : "vm-erp-app-${var.env}"
+  fault_domain  = length(var.fault_domains) > 0 ? var.fault_domains[count.index % length(var.fault_domains)] : null
+  shape         = var.shape
+  freeform_tags = var.freeform_tags
 
   shape_config {
     ocpus         = var.ocpus
@@ -40,7 +46,7 @@ resource "oci_core_instance" "app" {
     subnet_id        = var.subnet_id
     nsg_ids          = var.nsg_ids
     assign_public_ip = false
-    hostname_label   = "erp-app-${var.env}"
+    hostname_label   = local.multi ? "erp-app-${var.env}-${count.index + 1}" : "erp-app-${var.env}"
   }
 
   agent_config {
@@ -58,6 +64,10 @@ resource "oci_core_instance" "app" {
       web_hostname           = var.web_hostname
       install_local_postgres = var.install_local_postgres
       gunicorn_workers       = coalesce(var.gunicorn_workers, max(1, 2 * var.ocpus - 1))
+      trusted_proxy_cidr     = var.trusted_proxy_cidr == null ? "" : var.trusted_proxy_cidr
+      # Con real_ip, $remote_addr ya es la IP del cliente: Django recibe solo
+      # esa y no lo que el cliente haya escrito en X-Forwarded-For.
+      forwarded_for = var.trusted_proxy_cidr == null ? "$proxy_add_x_forwarded_for" : "$remote_addr"
     }))
   }
 
@@ -73,13 +83,19 @@ resource "oci_core_instance" "app" {
   }
 }
 
+# Antes de admitir varias VMs el recurso no tenía count.
+moved {
+  from = oci_core_instance.app
+  to   = oci_core_instance.app[0]
+}
+
 resource "oci_bastion_bastion" "this" {
   count = var.enable_bastion ? 1 : 0
 
   compartment_id               = var.compartment_id
   bastion_type                 = "STANDARD"
   name                         = "bastion${replace(local.name, "-", "")}"
-  target_subnet_id             = var.subnet_id
+  target_subnet_id             = coalesce(var.bastion_subnet_id, var.subnet_id)
   client_cidr_block_allow_list = var.bastion_client_cidrs
   max_session_ttl_in_seconds   = 10800
   freeform_tags                = var.freeform_tags
