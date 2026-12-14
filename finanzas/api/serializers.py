@@ -159,6 +159,13 @@ class CancelacionFacturaInputSerializer(CancelacionInputSerializer):
     )
 
 
+class CancelacionNotaCreditoInputSerializer(CancelacionInputSerializer):
+    motivo_sat = serializers.ChoiceField(
+        choices=MotivoCancelacionSat.choices, required=False,
+        help_text="Motivo ante el SAT (02/03). Obligatorio si la nota tiene CFDI de egreso vigente.",
+    )
+
+
 class CancelacionRepInputSerializer(CancelacionInputSerializer):
     motivo_sat = serializers.ChoiceField(
         choices=MotivoCancelacionSat.choices, help_text="Motivo ante el SAT (02/03).",
@@ -1130,7 +1137,7 @@ class PolizaSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin, Cre
 
     def get_cuadre_correcto(self, obj):
         cargos, abonos = self._sumas(obj)
-        return abs(cargos - abonos) <= Decimal("0.01")
+        return cargos == abonos  # al centavo, como ``contabilizar/`` (auditoría 14 dic 2026)
 
     def validate(self, attrs):
         req = self.context.get("request")
@@ -1894,7 +1901,13 @@ class NotaCreditoSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin
     class Meta:
         model = NotaCredito
         fields = "__all__"
-        read_only_fields = ("cfdi_uuid", "facturama_id", "cfdi_fecha_timbrado", "cfdi_pendiente")
+        # El estado fiscal solo lo escriben el timbrado, la conciliación y la cancelación ante
+        # el SAT (auditoría 14 dic 2026).
+        read_only_fields = (
+            "cfdi_uuid", "facturama_id", "cfdi_fecha_timbrado", "cfdi_pendiente", "cfdi_pendiente_desde",
+            "cfdi_cancelado", "cfdi_cancelacion_solicitada", "cfdi_cancelacion_motivo",
+            "cfdi_cancelacion_en_curso_desde",
+        )
 
     def validate(self, attrs):
         req = self.context.get("request")

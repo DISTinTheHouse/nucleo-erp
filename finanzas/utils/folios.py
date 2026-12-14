@@ -1,4 +1,5 @@
 from django.db import transaction
+from django.db.models import Q
 from django.core.exceptions import ValidationError
 from nucleo.models import SerieFolio
 
@@ -6,6 +7,17 @@ from nucleo.models import SerieFolio
 TIPOS_DOCUMENTO_FACTURA = ["Factura", "FACTURA", "Facturas", "FAC"]
 TIPOS_DOCUMENTO_POLIZA = ["Poliza", "POLIZA", "Polizas", "POL"]
 TIPOS_DOCUMENTO_COBRO = ["COBROS", "Cobro", "Cobros"]
+# Solo tipos que dicen "nota de crédito" sin ambigüedad (auditoría 14 dic 2026): una serie
+# cuyo tipo es otro (aunque su serie sea "C", o su tipo "NC") no se usa para notas. Se compara
+# sin mayúsculas, no sin acentos: por eso van las dos formas, y las mayúsculas con acento (el
+# front las guarda así) porque ``UPPER`` de PostgreSQL no convierte acentos con locale C.
+TIPOS_DOCUMENTO_NOTA_CREDITO = [
+    "Nota de Crédito", "Nota de Credito", "Notas de Crédito", "Notas de Credito",
+    "NOTA DE CRÉDITO", "NOTAS DE CRÉDITO",
+    "NOTA_CREDITO", "NOTAS_CREDITO", "Nota Credito", "NotaCredito",
+]
+# Folios ocupados que se saltan seguidos antes de rendirse, como en pólizas y WMS.
+MAX_FOLIOS_OCUPADOS_NOTA_CREDITO = 1000
 
 
 @transaction.atomic
@@ -113,4 +125,42 @@ def generate_cobro_folio(empresa_id, sucursal_id):
         return None
     return SerieFolio.consumir_siguiente_folio(
         empresa_id, sucursal_id, TIPOS_DOCUMENTO_COBRO, descripcion_documento="Cobro"
+    )
+
+
+@transaction.atomic
+def generate_nota_credito_folio(empresa_id, sucursal_id, ocupado):
+    """Folio de una nota de crédito de la serie de notas de la sucursal (``TIPOS_DOCUMENTO_NOTA_CREDITO``),
+    o ``None`` si la sucursal no tiene esa serie: entonces la nota se queda con el folio que traiga
+    (o sin folio), como antes.
+
+    ``ocupado(folio)`` dice si otra nota de la empresa ya lo tiene (un folio capturado a mano) y se
+    salta, como en ``generate_poliza_folio``. La serie queda bloqueada hasta el fin de la
+    transacción de la emisión: dos emisiones de la sucursal no eligen el mismo folio.
+    """
+    # Una sola consulta: ``SerieFolio.resolve`` hace una por tipo y aquí son diez, en cada
+    # emisión sin folio (también cuando la sucursal no tiene serie de notas).
+    tipos = Q()
+    for tipo in TIPOS_DOCUMENTO_NOTA_CREDITO:
+        tipos |= Q(tipo_documento__iexact=tipo)
+    serie = (
+        SerieFolio.objects.select_for_update()
+        .filter(tipos, empresa=empresa_id, sucursal=sucursal_id, activo=True)
+        .order_by("id_serie_folio")
+        .first()
+    )
+    if serie is None:
+        return None
+    for _ in range(MAX_FOLIOS_OCUPADOS_NOTA_CREDITO):
+        try:
+            folio, consecutivo, anio = serie.get_siguiente_folio()
+        except ValueError as e:
+            raise ValidationError(str(e))
+        serie.folio_actual = consecutivo
+        serie.ultimo_anio = anio
+        if not ocupado(folio):
+            serie.save(update_fields=["folio_actual", "ultimo_anio", "updated_at"])
+            return folio
+    raise ValidationError(
+        "La serie de notas de crédito choca con folios ya usados; ajusta su folio actual."
     )

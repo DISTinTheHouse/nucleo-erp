@@ -19,7 +19,7 @@ Sobre las pólizas. Base: `/api/v1/finanzas/reportes-contables/`. Todos son `GET
 `cuenta` es obligatoria y debe ser de la empresa. Trae `cuenta` (con `naturaleza`), `saldo_inicial`, `total_cargos`, `total_abonos`, `saldo_final` y `movimientos` con `saldo` en cada uno.
 
 ## Balanza
-`cuadre_correcto` es `true` si todo lo contabilizado hasta `fecha_fin` tiene cargos iguales a abonos.
+`cuadre_correcto` es `true` si todo lo contabilizado hasta `fecha_fin` tiene cargos iguales a abonos, al centavo (auditoría 14 dic 2026: antes toleraba 0.01 y POL-000008, descuadrada por un centavo, salía como cuadrada). `python manage.py diagnosticar_finanzas` lista las pólizas descuadradas.
 
 ## Naturaleza de la cuenta
 Activo, Gasto y Costo son **deudoras** (saldo = cargos - abonos). Pasivo, Capital e Ingreso son **acreedoras** (saldo = abonos - cargos).

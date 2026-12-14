@@ -1,6 +1,9 @@
 from decimal import Decimal
 
-from django.db import transaction
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import connection, transaction
+from django.db.models import Q
+from django.utils import timezone
 
 from finanzas.exceptions import ErrorDeNegocio
 from finanzas.services.nota_credito_poliza_service import NotaCreditoPolizaService
@@ -9,9 +12,80 @@ from finanzas.models import (
     Factura,
     NotaCredito,
 )
+from finanzas.utils.folios import generate_nota_credito_folio
+
+# Espacio del candado consultivo de los folios de nota de crédito (auditoría 14 dic 2026); el
+# de WMS es 1245. La llave es empresa + folio: solo se forman las altas con el mismo folio.
+CANDADO_FOLIO_NOTA_CREDITO = 1890
+
+
+def _tomar_folio(empresa_id, folio):
+    """Candado del folio en la empresa hasta el fin de la transacción. Reentrante: la misma
+    transacción puede pedirlo otra vez (alta y emisión de la misma nota)."""
+    if connection.vendor != "postgresql":
+        return
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT pg_advisory_xact_lock(%s, hashtext(%s))",
+            [CANDADO_FOLIO_NOTA_CREDITO, f"{empresa_id}:{folio.upper()}"],
+        )
+
+
+def _folio_ocupado(empresa_id, folio, excluir_pk=None):
+    """Otra nota de la empresa tiene ``folio`` (sin distinguir mayúsculas) y no está cancelada, o
+    tiene CFDI: el folio de un CFDI, aun cancelado, no se reutiliza. Una cancelada que nunca se
+    timbró (p. ej. la que Facturama rechazó) lo libera para volver a capturarla."""
+    qs = NotaCredito.objects.filter(factura__empresa_id=empresa_id, folio__iexact=folio).filter(
+        ~Q(estatus=NotaCredito.Estatus.CANCELADA) | Q(cfdi_uuid__isnull=False)
+    )
+    if excluir_pk is not None:
+        qs = qs.exclude(pk=excluir_pk)
+    return qs.exists()
 
 
 class NotaCreditoService:
+    @staticmethod
+    def reservar_folio(empresa_id, folio, *, excluir_pk=None):
+        """400 si ``folio`` ya lo tiene otra nota de la empresa (``_folio_ocupado``).
+
+        Antes el folio era texto libre sin validar: dos altas iguales en paralelo dejaban dos
+        notas con el mismo folio (auditoría 14 dic 2026). Se valida con el candado del folio
+        tomado hasta el fin de la transacción del alta: la segunda espera a la primera y la ve.
+        Sin folio no hace nada. Debe llamarse dentro de una transacción.
+        """
+        folio = (folio or "").strip()
+        if not folio:
+            return
+        _tomar_folio(empresa_id, folio)
+        if _folio_ocupado(empresa_id, folio, excluir_pk):
+            raise ErrorDeNegocio({"folio": f"Ya existe una nota de crédito con el folio {folio}."})
+
+    @staticmethod
+    def asignar_folio(nota):
+        """Al emitir, dentro de su transacción: una nota con folio lo revalida; una sin folio toma
+        el siguiente de la serie de notas de crédito de la sucursal de su factura, si la tiene
+        (``generate_nota_credito_folio``). Sin serie se queda sin folio, como antes.
+
+        El folio se asigna al emitir y no en Borrador, como el del cobro (#644): un borrador
+        eliminado no deja huecos en la serie. Va antes de armar el CFDI, que lo lleva."""
+        factura = nota.factura
+        folio = (nota.folio or "").strip()
+        if folio:
+            NotaCreditoService.reservar_folio(factura.empresa_id, folio, excluir_pk=nota.pk)
+            return
+
+        def ocupado(candidato):
+            _tomar_folio(factura.empresa_id, candidato)
+            return _folio_ocupado(factura.empresa_id, candidato, nota.pk)
+
+        try:
+            folio = generate_nota_credito_folio(factura.empresa_id, factura.sucursal_id, ocupado)
+        except DjangoValidationError as exc:
+            raise ErrorDeNegocio({"folio": exc.messages})
+        if folio:
+            nota.folio = folio
+            NotaCredito.objects.filter(pk=nota.pk).update(folio=folio, updated_at=timezone.now())
+
     @staticmethod
     def _validar_cxc(cxc, total_nc):
         if cxc is None:
@@ -76,10 +150,11 @@ class NotaCreditoService:
 
     @staticmethod
     def _devolver_saldo(nota):
-        """Regresa a la CxC lo que la nota Emitida le acreditó."""
+        """Regresa a la CxC lo que la nota Emitida le acreditó. Una CxC cancelada (su factura ya
+        se canceló) no se reabre, como al cancelar un cobro (#574, #603)."""
         cxc = CuentaPorCobrar.objects.select_for_update().filter(factura=nota.factura).first()
         total_nc = Decimal(str(nota.total or 0))
-        if cxc is None or total_nc <= 0:
+        if cxc is None or total_nc <= 0 or cxc.estatus == CuentaPorCobrar.EstatusCxC.CANCELADA:
             return
         cxc.saldo = (Decimal(str(cxc.saldo or 0)) + total_nc).quantize(Decimal("0.01"))
         if cxc.saldo >= Decimal(str(cxc.total or 0)) - Decimal("0.01"):
@@ -104,7 +179,9 @@ class NotaCreditoService:
     @staticmethod
     @transaction.atomic
     def cancelar_nota_credito(nota: NotaCredito, usuario=None):
-        """Inverso de ``aplicar_nota_credito``: devuelve a la CxC lo acreditado.
+        """Inverso de ``aplicar_nota_credito``: devuelve a la CxC lo acreditado. Regresa
+        ``False`` si la nota ya estaba cancelada (otra petición se adelantó) y ``True`` si la
+        canceló esta llamada.
 
         Cancelar sólo revertía el estatus de la nota, así que el saldo de la CxC
         quedaba rebajado para siempre. Mismo patrón que
@@ -125,14 +202,16 @@ class NotaCreditoService:
         # que se guarda y se serializa en la respuesta.
         nota.refresh_from_db()
         if nota.estatus == NotaCredito.Estatus.CANCELADA:
-            return
-        # El ERP no cancela CFDI de egreso: cancelar aquí dejaría el CFDI vigente ante el SAT (#612).
+            return False
+        # Con el CFDI de egreso vigente no se cancela solo en el ERP (#612): ``cancelar/`` lo cancela
+        # antes ante el SAT y llega aquí con ``cfdi_cancelado`` (auditoría 14 dic 2026).
         if nota.cfdi_pendiente:  # #904
             from finanzas.services.factura_timbrado_service import PENDIENTE_CFDI  # import circular
             raise ErrorDeNegocio({"cfdi": PENDIENTE_CFDI})
-        if nota.cfdi_uuid:
+        if nota.cfdi_uuid and not nota.cfdi_cancelado:
             raise ErrorDeNegocio({"cfdi": (
-                "La nota tiene CFDI de egreso timbrado; cancélalo en Facturama antes de cancelarla aquí."
+                "La nota tiene su CFDI de egreso vigente ante el SAT: se cancela primero ante el SAT "
+                "(indica el motivo SAT 02 o 03)."
             )})
         # Sólo se revierte lo que realmente se aplicó: una nota en Borrador
         # nunca tocó la CxC.
@@ -143,3 +222,4 @@ class NotaCreditoService:
         nota.save()
         if era_emitida:
             NotaCreditoPolizaService.cancelar(nota, usuario)
+        return True

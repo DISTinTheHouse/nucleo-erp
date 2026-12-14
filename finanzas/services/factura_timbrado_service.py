@@ -4,6 +4,7 @@ Acción aparte de ``emitir``: no toca CxC, póliza ni estatus de la factura.
 """
 
 import base64
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
@@ -14,7 +15,8 @@ from django.core.exceptions import ValidationError
 from django.core.mail import EmailMessage
 from django.conf import settings
 from django.core.validators import validate_email
-from django.db import transaction
+from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
@@ -25,6 +27,8 @@ from finanzas.services.facturama.acceso import empresa_usa_facturama
 from finanzas.services.facturama.cfdi_payload import _receptor, construir_payload_cfdi, construir_payload_nota_credito, construir_payload_rep
 from finanzas.services.facturama.exceptions import FacturamaAPIException
 from finanzas.services.facturama.service import FacturamaService
+
+logger = logging.getLogger(__name__)
 
 
 def _mensaje(exc):
@@ -58,6 +62,39 @@ def _sello(respuesta):
     return sello.get("Uuid"), respuesta.get("Id"), timezone.make_aware(fecha) if timezone.is_naive(fecha) else fecha
 
 
+# Dónde guarda el ERP el UUID de cada CFDI que timbra (el REP cancelado conserva el suyo aparte).
+_UUIDS_DEL_ERP = (
+    (Factura, ("cfdi_uuid",), "la factura"),
+    (NotaCredito, ("cfdi_uuid",), "la nota de crédito"),
+    (Cobro, ("rep_uuid", "rep_cancelado_uuid"), "el REP del cobro"),
+)
+MSG_UUID_DE_OTRO = (
+    "Facturama devolvió el {nombre} que ya tiene {dueno} (UUID {uuid}): este documento es un "
+    "duplicado de aquel y no quedó timbrado."
+)
+
+
+def _dueno_del_uuid(uuid, modelo, pk):
+    """El documento del ERP, distinto de ``modelo``/``pk``, que ya tiene ``uuid`` (texto para el
+    usuario), o ``None``.
+
+    Facturama responde con el CFDI ya emitido cuando recibe el mismo comprobante otra vez: dos
+    altas iguales en paralelo (auditoría del 14 dic 2026) recibían el mismo UUID. Ese CFDI es
+    del primero que lo guardó; el segundo documento no tiene CFDI propio.
+    """
+    for otro, campos, nombre in _UUIDS_DEL_ERP:
+        filtro = Q()
+        for campo in campos:
+            filtro |= Q(**{campo: uuid})
+        qs = otro.objects.filter(filtro)
+        if otro is modelo:
+            qs = qs.exclude(pk=pk)
+        fila = qs.values_list("pk", "folio").first()
+        if fila:
+            return f"{nombre} {fila[1] or fila[0]}"
+    return None
+
+
 def _timbrar(modelo, pk, preparar, campos, clave, nombre):
     """Timbra con reserva previa: ``pendiente`` se confirma ANTES de llamar a Facturama (#601, #600).
 
@@ -69,6 +106,12 @@ def _timbrar(modelo, pk, preparar, campos, clave, nombre):
     ``campos`` = (uuid, facturama_id, fecha, pendiente). 4xx: Facturama rechazó, no hay CFDI,
     se libera la reserva y se puede reintentar. Timeout, red, 5xx o 2xx sin UUID: pudo
     timbrarse, así que sigue ``pendiente`` (#544).
+
+    Un UUID que ya es de otro documento del ERP (``_dueno_del_uuid``) no se guarda: Facturama
+    devolvió el CFDI de ese otro documento, así que éste no quedó timbrado y la reserva se
+    libera como en un rechazo. Antes el ``UPDATE`` chocaba con el índice único, respondía 500 y
+    la reserva quedaba puesta. Si otra petición guarda el mismo UUID entre la consulta y el
+    ``UPDATE``, el índice único decide y se resuelve igual.
     """
     f_uuid, f_id, f_fecha, f_pendiente = campos
     with transaction.atomic():
@@ -90,20 +133,36 @@ def _timbrar(modelo, pk, preparar, campos, clave, nombre):
     else:
         detalle = "respondió sin UUID"
     uuid, facturama_id, fecha = _sello(respuesta)
+    duplicado = None
     with transaction.atomic():
         obj = modelo.objects.select_for_update(of=("self",)).get(pk=pk)
-        if uuid:
+        duplicado = _dueno_del_uuid(uuid, modelo, pk) if uuid else None
+        if uuid and not duplicado:
             setattr(obj, f_uuid, uuid)
             setattr(obj, f_fecha, fecha)
             setattr(obj, f_pendiente, False)
-        elif rechazo:
-            setattr(obj, f_pendiente, False)
-        setattr(obj, f_id, facturama_id)
-        obj.save(update_fields=[*campos, "updated_at"])
+            setattr(obj, f_id, facturama_id)
+            try:
+                with transaction.atomic():
+                    obj.save(update_fields=[*campos, "updated_at"])
+            except IntegrityError:
+                # Otra petición guardó el mismo UUID después de la consulta. El savepoint
+                # deshizo solo este UPDATE; la fila sigue bloqueada.
+                duplicado = _dueno_del_uuid(uuid, modelo, pk) or "otro documento"
+                obj = modelo.objects.get(pk=pk)
+        if not uuid or duplicado:
+            if rechazo or duplicado:
+                setattr(obj, f_pendiente, False)
+            # El id de Facturama del CFDI ajeno tampoco es de este documento.
+            setattr(obj, f_id, None if duplicado else facturama_id)
+            obj.save(update_fields=[*campos, "updated_at"])
+    if duplicado:
+        return obj, ErrorDeNegocio({clave: MSG_UUID_DE_OTRO.format(nombre=nombre, dueno=duplicado, uuid=uuid)})
     if uuid:
         return obj, None
+    # Texto para el usuario (auditoría 14 dic 2026): el del REP mandaba a desmarcar un campo en el admin.
     siguiente = "usa conciliar-cfdi/ para traer el timbre o liberarlo" if clave == "cfdi" else (
-        f"revísalo en Facturama y, si no existe, desmarca '{f_pendiente}' en el admin"
+        "revisa en Facturama si existe y, si no, pide a un administrador que libere el timbrado pendiente"
     )
     return obj, rechazo or ErrorDeNegocio({clave: (
         f"Facturama no confirmó el {nombre} ({detalle}). Pudo generarse: {siguiente} antes de reintentar."
@@ -174,7 +233,8 @@ class _CancelacionSat:
     no hay nada que cancelar. ``al_cancelar(obj)`` aplica un ``canceled`` del SAT.
     ``ya_cancelado(obj, facturama_id)``: otra petición ya guardó la cancelación de ese CFDI.
     ``campos``: lo que guarda el resultado. ``campo_nota``: dónde va la nota interna
-    (``None``: no admite).
+    (``None``: no admite). ``relacionados``: lo que ``preparar`` lee de la fila bloqueada (la
+    nota de crédito no tiene empresa propia: es la de su factura).
     """
     modelo: type
     prefijo: str
@@ -186,6 +246,7 @@ class _CancelacionSat:
     al_cancelar: Callable
     ya_cancelado: Callable
     campo_nota: str | None = None
+    relacionados: tuple = ("empresa",)
 
     def campo(self, sufijo):
         return f"{self.prefijo}_{sufijo}"
@@ -217,7 +278,7 @@ def _cancelar_ante_sat(cfg, pk, motivo_sat, nota=""):
     """
     f_solicitada, f_motivo, f_desde = cfg.campo("solicitada"), cfg.campo("motivo"), cfg.campo("en_curso_desde")
     with transaction.atomic():
-        obj = cfg.modelo.objects.select_for_update(of=("self",)).select_related("empresa").get(pk=pk)
+        obj = cfg.modelo.objects.select_for_update(of=("self",)).select_related(*cfg.relacionados).get(pk=pk)
         facturama_id = cfg.preparar(obj)
         if facturama_id is None:
             return obj, None
@@ -302,11 +363,84 @@ MSG_CANCELACION_EN_CURSO = (
 )
 
 
+def _folio_o_id(doc, prefijo):
+    return doc.folio or f"{prefijo} #{doc.pk}"
+
+
+def exigir_sin_relacionados_vigentes(factura):
+    """400 si la factura tiene documentos vigentes que dependen de ella (auditoría 14 dic 2026,
+    caso F-00119: se canceló con el cobro COB-00034 aplicado y su REP vigente).
+
+    - REP timbrado, por timbrar sin confirmar o con la cancelación esperando al receptor: cita
+      la factura en ``DoctoRelacionado`` y el SAT no cancela un CFDI con relacionados vigentes.
+    - Cobro aplicado: dejaría la CxC cancelada con el dinero cobrado sin documento.
+    - Nota de crédito emitida, o con su CFDI de egreso vigente o sin confirmar (relación 01).
+
+    El orden que se pide es el del SAT: REP, luego cobro (regresa el saldo a la CxC y genera su
+    contrapóliza; ``cancelar_cobro`` exige el REP cancelado, #577), notas de crédito y al final la
+    factura. El ERP no decide qué pasa con lo cobrado (devolverlo, aplicarlo a la factura que la
+    sustituya o dejarlo como anticipo del cliente): no lo convierte en saldo a favor.
+
+    Se llama sin bloqueo al entrar a ``cancelar/`` y con la factura bloqueada antes de reservar la
+    cancelación ante el SAT y antes de cancelar en el ERP: aplicar un cobro bloquea también la
+    fila de la factura (``select_related("factura")`` en ``aplicar_cobro``) y, con la reserva o la
+    cancelación guardadas, ``motivo_no_cobrable`` ya no admite cobros nuevos.
+    """
+    cobros = list(
+        Cobro.objects.filter(cobro_detalles__cxc__factura_id=factura.pk)
+        .filter(
+            Q(estatus=Cobro.Estatus.APLICADO, activo=True)
+            | Q(rep_uuid__isnull=False) | Q(rep_pendiente=True)
+        )
+        .distinct().order_by("id")
+        .only("id", "folio", "estatus", "activo", "rep_uuid", "rep_pendiente", "rep_cancelacion_solicitada")
+    )
+    notas = list(
+        NotaCredito.objects.filter(factura_id=factura.pk)
+        .filter(Q(estatus=NotaCredito.Estatus.EMITIDA) | NotaCredito.Q_CFDI_VIGENTE)
+        .order_by("id").only("id", "folio")
+    )
+    if not cobros and not notas:
+        return
+    pasos = []
+    rep_sin_confirmar = [_folio_o_id(c, "cobro") for c in cobros if c.rep_pendiente and not c.rep_uuid]
+    rep_vigente = [
+        f"{_folio_o_id(c, 'cobro')} (UUID {c.rep_uuid}"
+        + (", cancelación esperando al receptor)" if c.rep_cancelacion_solicitada else ")")
+        for c in cobros if c.rep_uuid
+    ]
+    if rep_sin_confirmar:
+        pasos.append(
+            "confirma el REP con timbrado sin confirmar de " + ", ".join(rep_sin_confirmar)
+            + " (conciliar con Facturama)"
+        )
+    if rep_vigente:
+        pasos.append("cancela ante el SAT el REP de " + ", ".join(rep_vigente) + " con «Cancelar REP» en el cobro")
+    aplicados = [_folio_o_id(c, "cobro") for c in cobros if c.estatus == Cobro.Estatus.APLICADO and c.activo]
+    if aplicados:
+        pasos.append(
+            "cancela los cobros " + ", ".join(aplicados)
+            + " (su importe regresa a la cuenta por cobrar y se genera su contrapóliza)"
+        )
+    if notas:
+        pasos.append(
+            "cancela las notas de crédito " + ", ".join(_folio_o_id(n, "nota") for n in notas)
+            + " (también su CFDI de egreso ante el SAT)"
+        )
+    lista = " ".join(f"{i}) {paso}." for i, paso in enumerate(pasos, start=1))
+    raise ErrorDeNegocio({"estatus": (
+        f"La factura tiene documentos vigentes que dependen de ella; antes de cancelarla: {lista} "
+        "Después cancela la factura. El ERP no convierte lo cobrado en saldo a favor del cliente."
+    )})
+
+
 def _preparar_cancelacion_cfdi(f):
     """Nada que cancelar solo si el CFDI ya está cancelado o la factura nunca se timbró. Con
-    CFDI pero sin id de Facturama no se puede: marcarla hecha la dejaría vigente ante el SAT."""
+    CFDI pero sin id de Facturama no se puede: marcarla hecha la dejaría vigente ante el SAT.
+    Con documentos vigentes que la citan tampoco (``exigir_sin_relacionados_vigentes``)."""
     if f.cfdi_cancelado or not (f.cfdi_uuid or f.facturama_id):
         return None
+    exigir_sin_relacionados_vigentes(f)
     _exigir_empresa_duena(f.empresa, "cfdi")  # #564
     if not f.facturama_id:
         raise ErrorDeNegocio({"cfdi": (
@@ -334,6 +468,24 @@ def _al_cancelar_rep(c):
     c.rep_pendiente = False
 
 
+def _preparar_cancelacion_nota(n):
+    """Como la de la factura (``_preparar_cancelacion_cfdi``). Un timbrado sin confirmar se concilia
+    primero: el CFDI pudo existir y no se sabe su id."""
+    if n.cfdi_cancelado:
+        return None
+    if n.cfdi_pendiente:
+        raise ErrorDeNegocio({"cfdi": PENDIENTE_CFDI})
+    if not n.cfdi_uuid:
+        return None
+    _exigir_empresa_duena(n.factura.empresa, "cfdi")
+    if not n.facturama_id:
+        raise ErrorDeNegocio({"cfdi": (
+            f"La nota tiene CFDI (UUID {n.cfdi_uuid}) pero no su id de Facturama: no se puede "
+            "cancelar desde aquí. Revísalo en Facturama."
+        )})
+    return n.facturama_id
+
+
 CANCELACION_CFDI = _CancelacionSat(
     modelo=Factura, prefijo="cfdi_cancelacion", nombre="CFDI", clave="cfdi", clave_incierto="cfdi",
     campos=CAMPOS_CFDI_CANCELACION, preparar=_preparar_cancelacion_cfdi, al_cancelar=_al_cancelar_cfdi,
@@ -349,10 +501,24 @@ CANCELACION_REP = _CancelacionSat(
     # #1399: el motivo de ``cancelar-rep/`` queda en el cobro, como el del CFDI de la factura.
     campo_nota="observaciones",
 )
+# Auditoría 14 dic 2026: el CFDI de egreso de una nota de crédito se cancela igual que el de la
+# factura; antes ``cancelar/`` de una nota timbrada respondía 400 y había que ir a Facturama.
+CANCELACION_NC = _CancelacionSat(
+    modelo=NotaCredito, prefijo="cfdi_cancelacion", nombre="CFDI de egreso", clave="cfdi", clave_incierto="cfdi",
+    campos=CAMPOS_CFDI_CANCELACION, preparar=_preparar_cancelacion_nota, al_cancelar=_al_cancelar_cfdi,
+    ya_cancelado=lambda n, facturama_id: n.cfdi_cancelado,
+    campo_nota="observaciones", relacionados=("factura__empresa",),
+)
 # Facturama documenta ``pending``; ``requested`` es el valor que el ERP ya manejaba (#630).
 CANCELACION_PENDIENTE = ("pending", "requested")
 MSG_CANCELACION_PENDIENTE = "El receptor debe aceptar la cancelación ante el SAT; vuelve a cancelar cuando la acepte."
-PENDIENTE = "Hay un timbrado sin confirmar: revísalo en Facturama y desmarca '{}' en el admin."
+# Lo ve el usuario cuando otra sesión timbra el REP del mismo cobro, o cuando un timbrado anterior
+# quedó sin respuesta de Facturama (auditoría 14 dic 2026: decía «desmarca 'rep_pendiente' en el admin»).
+PENDIENTE_REP = (
+    "El REP de este cobro tiene un timbrado en curso o sin confirmar (otra sesión pudo enviarlo). Espera "
+    "un minuto y recarga; si sigue igual, revisa en Facturama si el REP existe y pide a un administrador "
+    "que libere el timbrado pendiente. No lo vuelvas a timbrar mientras tanto."
+)
 PENDIENTE_CFDI = "Hay un timbrado sin confirmar: usa conciliar-cfdi/ para traer el timbre de Facturama o liberarlo."
 MOTIVOS_SAT_TEXTO = " o ".join(f"{m.value} ({m.label})" for m in MotivoCancelacionSat)
 # Páginas de ``GET /cfdi`` (10 por página) que se revisan al buscar un timbre sin confirmar.
@@ -489,7 +655,7 @@ class FacturaTimbradoService:
             if c.rep_uuid:
                 raise ErrorDeNegocio({"rep": f"El cobro ya tiene REP (UUID {c.rep_uuid})."})
             if c.rep_pendiente:
-                raise ErrorDeNegocio({"rep": PENDIENTE.format("rep_pendiente")})
+                raise ErrorDeNegocio({"rep": PENDIENTE_REP})
             if not c.activo or c.estatus != Cobro.Estatus.APLICADO:
                 raise ErrorDeNegocio({"rep": "Solo se timbra el REP de un cobro activo y aplicado."})
             return construir_payload_rep(c)
@@ -528,7 +694,13 @@ class FacturaTimbradoService:
         try:
             correo.send()
         except (SMTPException, OSError) as exc:
-            raise ErrorDeNegocio({"email": f"No se pudo enviar el correo: {exc}"})
+            # El detalle técnico va al log, no al usuario (auditoría 14 dic 2026: se mostraba
+            # «[Errno 111] Connection refused»).
+            logger.warning("No se pudo enviar por correo el CFDI de la factura %s: %r", factura.pk, exc)
+            raise ErrorDeNegocio({"email": (
+                "No se pudo enviar el correo: el servidor de correo no respondió. El CFDI no cambió; "
+                "intenta más tarde o avisa a sistemas."
+            )})
         return email
 
     @staticmethod
@@ -588,16 +760,25 @@ class FacturaTimbradoService:
         if desde and desde > _limite_en_curso():
             raise ErrorDeNegocio({"cfdi": "El timbrado es muy reciente; espera un minuto y vuelve a conciliar."})
         encontrado = _buscar_cfdi(actual, "E" if es_nota else "I", factura)
+        nombre = "CFDI de egreso" if es_nota else "CFDI"
         with transaction.atomic():
             bloqueado = modelo.objects.select_for_update(of=("self",)).get(pk=obj.pk)
             if not bloqueado.cfdi_pendiente:
                 raise ErrorDeNegocio({"cfdi": "Otra operación ya resolvió el timbrado; recarga."})
-            if encontrado:
+            # El CFDI que Facturama tiene puede ser el de otro documento del ERP (auditoría 14 dic
+            # 2026: dos notas iguales recibieron el mismo UUID). No se le asigna también a éste:
+            # éste no quedó timbrado y se libera su reserva, igual que si no existiera.
+            duplicado = _dueno_del_uuid(encontrado[0], modelo, obj.pk) if encontrado else None
+            if encontrado and not duplicado:
                 bloqueado.cfdi_uuid, bloqueado.facturama_id, bloqueado.cfdi_fecha_timbrado = encontrado
+            elif duplicado:
+                bloqueado.facturama_id = None  # el id de Facturama era el de ese otro CFDI
             bloqueado.cfdi_pendiente = False
             bloqueado.cfdi_pendiente_desde = None
             bloqueado.save(update_fields=[*CAMPOS_CFDI, "cfdi_pendiente_desde", "updated_at"])
         _copiar(bloqueado, obj, CAMPOS_CFDI)
+        if duplicado:
+            return "liberado", MSG_UUID_DE_OTRO.format(nombre=nombre, dueno=duplicado, uuid=encontrado[0])
         if not encontrado:
             return "liberado", None
         aviso = None
@@ -607,7 +788,7 @@ class FacturaTimbradoService:
             # Texto para el usuario final, sin nombres de endpoints (EC-760).
             if es_nota:
                 aviso = ("La nota de crédito está cancelada, pero su CFDI sigue vigente ante el SAT. "
-                         "Pide a contabilidad que lo cancele en Facturama.")
+                         "Vuelve a cancelar la nota de crédito para cancelarlo también ante el SAT.")
             elif not bloqueado.activo:
                 aviso = ("La factura fue eliminada, pero su CFDI sigue vigente ante el SAT. "
                          "Pide a contabilidad que lo cancele en Facturama.")
@@ -632,3 +813,16 @@ class FacturaTimbradoService:
         obj, error = _cancelar_ante_sat(CANCELACION_CFDI, factura.pk, motivo_sat, nota)
         _copiar(obj, factura, (*CANCELACION_CFDI.campos, "observaciones"))
         return error
+
+    @staticmethod
+    def cancelar_cfdi_nota(nota, motivo_sat=None, texto=""):
+        """Cancela ante el SAT el CFDI de egreso de una nota de crédito (motivo 02/03) con reserva
+        previa y Facturama fuera de toda transacción, como el de la factura
+        (``_cancelar_ante_sat``). Levanta si no quedó cancelado: ``cancelacion_pendiente`` si
+        falta que el receptor acepte, ``cfdi`` si Facturama no respondió (el reintento reenvía el
+        mismo motivo) o si el SAT la rechazó. Un CFDI ya cancelado no llama a nadie. No toca la
+        CxC ni la póliza: eso lo hace la cancelación de la nota en el ERP, solo con ``canceled``."""
+        obj, error = _cancelar_ante_sat(CANCELACION_NC, nota.pk, motivo_sat, texto)
+        _copiar(obj, nota, (*CANCELACION_NC.campos, "observaciones"))
+        if error:
+            raise error

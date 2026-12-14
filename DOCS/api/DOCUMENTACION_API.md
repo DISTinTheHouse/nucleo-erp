@@ -4151,6 +4151,16 @@ POST /api/v1/finanzas/parametros-contabilidad/
 `fecha_inicio_contabilizacion` es opcional y evita que editar un documento viejo genere un
 asiento retroactivo: solo se contabiliza lo fechado de ese día en adelante.
 
+**No se enciende sin plan de cuentas (auditoría 14 dic 2026).** Encenderla (`POST` con `true` o
+`PATCH` de `false` a `true`) exige una cuenta activa y de movimientos para cada concepto que usa
+el motor: Clientes, Ingresos por ventas, IVA trasladado, Devoluciones y rebajas sobre ventas,
+Proveedores, Compras / inventario, IVA acreditable y las dos contrapartidas de movimientos
+bancarios; además `Bancos` o una cuenta contable en cada cuenta bancaria activa y, si hay cuentas
+bancarias en otra moneda, Utilidad y Pérdida cambiaria. Si falta algo →
+`400 {"contabilizacion_automatica": "No se puede encender la contabilización automática: faltan cuentas para …"}`
+con todo lo que falta. Apagarla o mover la fecha siempre se puede. `GET configuraciones-contables/estado/`
+trae `faltan_para_encender` (lista de textos; vacía si se puede encender) para mostrarlo antes.
+
 Una vez creada la fila, se prende y apaga con `PATCH`. Apagarla detiene la generación al
 instante; las pólizas ya creadas se quedan.
 
@@ -4272,6 +4282,7 @@ Cada CxC trae `factura_cfdi_cancelado`, `factura_cfdi_cancelacion_solicitada`, `
   - `idempotency_conflict`: `409 {"detail": "El cobro registrado con este envío ya fue eliminado."}` (o pago). Se registró y luego se eliminó: definitivo.
   - `idempotency_key_invalid`: `400 {"idempotency_key": [...]}`, la clave no es un UUID.
   - `idempotency_mismatch`: `400 {"idempotency_key": [...]}`, la clave ya se usó con otro body.
+  - `registro_duplicado` (auditoría 14 dic 2026): `409 ["Otra operación registró este mismo dato al mismo tiempo. Recarga y revisa antes de volver a intentar."]`. Un índice único rechazó la segunda de dos escrituras simultáneas (antes salía `500` en HTML). **No reintentar a ciegas**: recargar el documento y revisar.
   - Los demás errores (validación, permisos, `404`) no lo traen.
 - Una CxP/CxC repetida en las líneas responde el mismo texto al validar el cuerpo y al aplicar un Borrador, en `pago_detalles`/`cobro_detalles` y en lista: `["La CxC de la factura F-1 aparece más de una vez en el cobro."]`; con varias, «La CxC de la factura F-1 y la CxC de la factura F-2 aparecen más de una vez en el cobro.».
 
@@ -4410,6 +4421,7 @@ No mandes `pago` dentro de `pago_detalles`: mismo caso.
 
 - `poliza` no va en el renglón: es read-only.
 - El cuadre (cargos == abonos) no se valida al crear, solo en `contabilizar`/`validar-cuadre`. Puedes crear una póliza descuadrada en Borrador.
+- **Al centavo (auditoría 14 dic 2026):** `contabilizar/` y `validar-cuadre/` ya no toleran 0.01 de diferencia (POL-000008 se contabilizó con 99.99 contra 100.00). `cuadre_correcto` de la póliza y de la balanza también es exacto.
 - Cada renglón puede referenciar `factura`, `factura_proveedor`, `pago`, `cobro`, `movimiento_bancario` — se valida misma empresa, no coherencia de negocio.
 
 #### Nota de crédito
@@ -4434,7 +4446,7 @@ No mandes `pago` dentro de `pago_detalles`: mismo caso.
 - **Factura válida:** activa (`activo: true`), no cancelada ni en cancelación, con CxC no cancelada y saldo suficiente. Si no → `400` con `factura` o `total`.
 - **Importes (#1537, #1618, #1619, #1620):**
   - `subtotal`, `impuestos` y `total` no pueden ser negativos → `400 {"<campo>": ["No puede ser negativo."]}`. Para emitir, `total` mayor a 0 → `400 {"total": ["El total debe ser mayor a 0 para emitir la nota."]}`; un Borrador en 0 sí se guarda.
-  - `subtotal + impuestos` debe dar `total` (±0.01) → si no, `400 {"non_field_errors": ["subtotal (X) + impuestos (Y) debe ser igual a total (Z)."]}`. Es una regla entre los tres campos: sale en `non_field_errors` (antes en `total`, aunque el campo mal capturado fuera otro). `timbrar/` responde lo mismo para una nota vieja que no cuadra.
+  - `subtotal + impuestos` debe dar `total` (±0.01) → si no, `400 {"non_field_errors": ["subtotal (X) + impuestos (Y) debe ser igual a total (Z)."]}`. Con ese centavo de diferencia la póliza cuadra igual: Devoluciones se queda con el redondeo (total - impuestos). Es una regla entre los tres campos: sale en `non_field_errors` (antes en `total`, aunque el campo mal capturado fuera otro). `timbrar/` responde lo mismo para una nota vieja que no cuadra.
   - Se validan al crear, al emitir (alta `Emitida` o paso de `Borrador` a `Emitida`) o cuando la petición cambia alguno de los tres. Reenviar los mismos importes o solo `estatus` no revalida: una nota anterior a la regla que no cuadra sigue admitiendo `observaciones`. En una nota `Emitida` los importes no se editan (`400` en el campo, #615).
 
 **Emitir** (`POST` con `estatus: "Emitida"`, o `PATCH {"estatus": "Emitida"}` sobre un Borrador). En la empresa de Facturama además timbra el CFDI de egreso. Cómo manejar la respuesta en Next.js:
@@ -4451,7 +4463,7 @@ No mandes `pago` dentro de `pago_detalles`: mismo caso.
 - Regla simple: **si el 400 trae `nota_credito`, la nota existe** con `id` (número) y `estatus`; refresca esa nota en lugar de crear otra. Si no lo trae, no se guardó nada.
 - La configuración contable se valida antes de timbrar, así que un error de cuentas nunca deja una nota timbrada sin póliza.
 - Volver a mandar `{"estatus": "Emitida"}` sobre una nota que ya está `Emitida` responde `200` sin hacer nada (no aplica dos veces). Para saber si el CFDI quedó, lee `cfdi_uuid` y `cfdi_pendiente` de la respuesta, no el código HTTP.
-- **Cancelar:** `POST /notas-credito/{id}/cancelar/` devuelve el importe a la CxC y genera la contrapóliza. Se rechaza si la nota está timbrada o con `cfdi_pendiente` (con `cfdi_pendiente`, primero `conciliar-cfdi/`).
+- **Cancelar (auditoría 14 dic 2026):** `POST /notas-credito/{id}/cancelar/` con `{"motivo", "motivo_sat"}`. Una nota timbrada cancela **primero su CFDI de egreso ante el SAT** (Facturama) y solo con el SAT confirmado (`canceled`) se cancela en el ERP: devuelve el importe a la CxC una sola vez y genera la contrapóliza. Ver «Finanzas - Notas de crédito: reintentos y cancelación ante el SAT».
 
 #### Factura de proveedor
 
@@ -4673,6 +4685,8 @@ Endpoint directo para registrar una factura manual pendiente de cobro para un cl
 - No es necesario enviar `empresa` ni `sucursal`; el backend las resuelve con el contexto del usuario autenticado.
 - Si el frontend no quiere manejar folios manuales, puede enviar `folio` vacío y el backend lo genera.
 - Este endpoint registra la factura con estatus `Emitida`, la cuenta por cobrar con estatus `Pendiente` y la póliza contable en la misma transacción.
+- **Reintento seguro (#1822):** `Idempotency-Key` opcional (UUID), como en `onboarding/`. Misma clave y mismo body → `201` con `{factura, cuenta_por_cobrar, poliza}` de la primera, en su estado actual, sin otra factura, CxC ni póliza. Mismo manejo de errores que «Compras - Reintentos seguros» (`idempotency_mismatch`, `idempotency_key_invalid`, `409 operacion_concurrente`). `desde-pedido/` también lo acepta: el reintento responde `201` con la factura creada en vez de `400 {"pedido": "no tiene piezas pendientes"}`. Cada alta tiene su propia clave (`finanzas.facturas.registrar-pendiente-cobro`, `finanzas.facturas.desde-pedido`; `onboarding/` conserva `finanzas.facturas`).
+- `total` admite ±0.01 contra `subtotal - descuento + impuestos`; con ese centavo la póliza cuadra igual: el ingreso se queda con el redondeo (total - impuestos).
 - La póliza genera trazabilidad mínima para contabilidad: cargo a cuenta por cobrar, abono a ingreso neto y abono a impuestos cuando aplique.
 
 ### 2) Consultar cuentas por cobrar
@@ -4913,6 +4927,7 @@ Errores (`400`, cada clave trae una **lista** de mensajes):
   - `cancelar/` de una factura o nota con `cfdi_pendiente` responde `400 {"cfdi": "Hay un timbrado sin confirmar: usa conciliar-cfdi/ …"}` (#904).
   - Exige `E-FIN-FACTURAS` (sin él → `403`). En Next.js: mostrar el botón "Conciliar con Facturama" solo cuando `cfdi_pendiente` sea `true`.
 - Cancelar (`POST /facturas/{id}/cancelar/`) de una timbrada cancela primero el CFDI ante el SAT y guarda `cfdi_cancelado`; si no queda `canceled` → `400 {"cfdi": [...]}` y la factura no se toca.
+  - **Documentos relacionados (auditoría 14 dic 2026, caso F-00119):** con cobros aplicados, un REP vigente (o con timbrado o cancelación sin confirmar) o notas de crédito vigentes, responde `400 {"estatus": ["La factura tiene documentos vigentes que dependen de ella; antes de cancelarla: 1) … 2) …"]}` **antes de llamar al SAT**, con los pasos en orden: cancelar el REP ante el SAT («Cancelar REP» del cobro), cancelar los cobros (su importe regresa a la CxC con su contrapóliza), cancelar las notas de crédito (también su CFDI) y al final la factura. El SAT no cancela un CFDI con REP o notas relacionadas vigentes, y el ERP no convierte lo cobrado en saldo a favor (decisión pendiente de contabilidad). Se revisa otra vez con la factura bloqueada, así que un cobro aplicado al mismo tiempo también lo detiene.
   - **Motivo SAT (EC-806):** `motivo_sat` en el body, `"02"` (comprobante emitido con errores sin relación) o `"03"` (no se llevó a cabo la operación). Es obligatorio solo cuando la llamada va a cancelar un CFDI ante el SAT (timbrada y sin `cfdi_cancelado`), sin valor por defecto; faltante → `400 {"motivo_sat": [...]}`. Un valor fuera de esos dos → `400 {"motivo_sat"}` siempre. El 01 (requiere UUID de sustitución) y el 04 (factura global) no se ofrecen: nunca se manda `uuidReplacement`.
   - `motivo` sigue siendo la nota interna opcional (va a `observaciones`, no al SAT). En una factura ya `Cancelada` con CFDI vigente ahora también se guarda, como `"CFDI cancelado ante el SAT: <motivo>"`, cuando el SAT la cancela.
   - El motivo usado queda en `cfdi_cancelacion_motivo` (retrieve y listado). Mientras `cfdi_cancelacion_solicitada` es `true`, o tras un intento sin respuesta de Facturama, el reintento reenvía ese motivo: sin `motivo_sat` se reusa y uno distinto → `400 {"motivo_sat"}`. Una solicitud marcada sin motivo guardado (código previo a EC-806) cuenta como `"02"`. Si el receptor rechaza (`cfdi_cancelacion_solicitada` vuelve a `false`) o Facturama rechaza con 4xx, se puede pedir con otro.
@@ -4923,7 +4938,7 @@ Errores (`400`, cada clave trae una **lista** de mensajes):
 - Cancelar REP: `POST /cobros/{id}/cancelar-rep/` cancela el REP ante el SAT y limpia `rep_uuid`, `rep_facturama_id`, `rep_fecha_timbrado` y `rep_pendiente`, así que se puede volver a timbrar o cancelar el cobro. Body: `{"motivo_sat": "02"|"03"}`, obligatorio y sin default (EC-806; mismas reglas que en facturas: faltante o inválido → `400 {"motivo_sat"}`, y con `rep_cancelacion_solicitada` o tras un intento sin respuesta el reintento reenvía `rep_cancelacion_motivo` y rechaza otro; sin motivo guardado cuenta como `"02"`). Misma reserva que en facturas con `rep_cancelacion_en_curso_desde` (solo lectura): otra cancelación del mismo REP dentro de la ventana → `400 {"rep": "Hay una cancelación del REP ante el SAT en curso; …"}`. Si Facturama rechaza (4xx: libera una reserva nueva; con una heredada de un intento sin respuesta consulta el REP y solo `canceled` lo da por cancelado, igual que en facturas) o el SAT queda en `requested` → `400` (`rep` o `cancelacion_pendiente`); sin respuesta → `400 {"rep_incierto"}` y la reserva se queda. Con `requested` se guardan `rep_cancelacion_solicitada` y `rep_cancelacion_motivo`. Mismo permiso que timbrar-rep, más `CANCELAR-FIN-COBROS` y `motivo` (nota interna obligatoria, máx. 500): con `canceled` queda en `observaciones` como `"REP cancelado ante el SAT: <motivo>"` (#1399).
 - Moneda del cobro (EC-537): `Cobro` trae `moneda` (solo lectura: siempre la de la `cuenta_bancaria`) y `tipo_cambio` (MXN por unidad, decimal de 6). En MXN el servidor lo fija en `1` y se ignora lo que mande el front; en otra moneda `tipo_cambio` es obligatorio (`> 0`) al crear, si no `400 {"tipo_cambio": [...]}`. Saldos, banco y CxC siguen en la moneda de la cuenta (que ya debe coincidir con la de la factura). El REP sale con `Currency` = moneda del cobro y, si no es MXN, `ExchangeRate` = `tipo_cambio`. Folio: `folio` (solo lectura) se asigna **al aplicar** con la serie activa `COBROS` de la sucursal de la primera factura cobrada (ej. `COB-000001`); en Borrador es `null`. Sin serie, aplicar responde `400 {"folio": ["La sucursal X no tiene serie COBROS activa: ..."]}` (#662). El folio es único por empresa: uno repetido responde `400 {"folio": [...]}` (#663). Cobros existentes: `moneda` se rellena con la de su cuenta, `tipo_cambio=1`.
 - Archivos: `GET /facturas/{id}/cfdi/?formato=pdf|xml`; REP: `GET /cobros/{id}/rep/?formato=pdf|xml` (EC-539). Responde `{Content (base64), ContentType}`; sin permiso de Facturama, basta ver el cobro (otra empresa → `404`). Sin REP timbrado o formato inválido → `400 {"rep"|"formato"}`; Facturama caído → `502 {"rep"}`.
-- Enviar CFDI: `POST /facturas/{id}/enviar-cfdi/` (`{"email"}` opcional → `{"enviado_a"}`; errores en `cfdi`/`email`). Con el CFDI cancelado ante el SAT → `400 {"cfdi"}` (EC-531).
+- Enviar CFDI: `POST /facturas/{id}/enviar-cfdi/` (`{"email"}` opcional → `{"enviado_a"}`; errores en `cfdi`/`email`). Con el CFDI cancelado ante el SAT → `400 {"cfdi"}` (EC-531). Si el servidor de correo falla → `400 {"email": ["No se pudo enviar el correo: el servidor de correo no respondió. El CFDI no cambió; …"]}`; el detalle técnico (antes «[Errno 111] Connection refused») va al log.
 - Claves SAT: `python manage.py import_sat_prodserv <xlsx>` y `import_sat_unidades <xlsx>`.
 - Pendiente: facturas (CFDI de ingreso) solo en MXN y notas de crédito (CFDI de egreso); el REP en USD requiere facturas USD ya timbradas.
 
@@ -4948,6 +4963,38 @@ Encontrados en la revisión de seguridad de octubre 2026. El acceso ya se cerró
 6. **El passthrough no cancela CFDIs**, solo descarga el acuse. La cancelación del CFDI va por `POST /facturas/{id}/cancelar/`.
 
 ---
+
+## 🧾 Finanzas - Notas de crédito: reintentos y cancelación ante el SAT
+
+Auditoría de Facturama del 14 dic 2026: dos altas iguales en paralelo dejaban dos notas con el mismo folio, la CxC rebajada dos veces y un `500` en HTML (Facturama regresó el mismo UUID a las dos); y una nota timbrada no se podía cancelar desde el ERP, así que su factura tampoco.
+
+**Alta con `Idempotency-Key`** (`POST /notas-credito/`, opcional, UUID; mismas reglas y códigos `X-Error-Code` que cobros, EC-1031):
+- Misma clave y mismo body → `201` con la nota ya creada en su estado actual: no crea otra ni rebaja la CxC otra vez.
+- El timbrado va después de guardar la clave. Si la primera petición se cortó entre guardar y timbrar, el reintento con la misma clave timbra **esa** nota; si ya tiene `cfdi_uuid` o `cfdi_pendiente`, no vuelve a timbrar (con `cfdi_pendiente`: `conciliar-cfdi/`). **Nunca se vuelve a timbrar a ciegas.**
+- Sin clave, cada `POST` es un alta (lo que la detiene es el folio, abajo).
+
+**Folio:**
+- Un `folio` capturado no puede repetir el de otra nota de la empresa (sin distinguir mayúsculas) que no esté cancelada o que tenga CFDI → `400 {"folio": ["Ya existe una nota de crédito con el folio NC-1."]}`. Dos altas simultáneas con el mismo folio: la segunda espera a la primera y responde ese `400`. Una nota cancelada que nunca se timbró libera su folio.
+- Sin `folio`, al emitir toma el siguiente de la serie de la sucursal de la factura **solo si** esa serie tiene un tipo de documento de nota de crédito (`Nota de Crédito`, `NOTA_CREDITO`, `NotaCredito`…); los folios ya ocupados se saltan. Una serie "C" con otro tipo de documento no se usa. Sin serie, la nota queda sin folio, como antes. Los folios históricos no cambian.
+
+**UUID que ya es de otro documento:** si Facturama regresa un UUID que ya tiene otra factura, nota o REP (le llegó el mismo CFDI dos veces y devolvió el primero), la nota **no** lo guarda y se trata como un rechazo: `400 {"cfdi": ["Facturama devolvió el CFDI de egreso que ya tiene … (UUID …): este documento es un duplicado de aquel y no quedó timbrado."], "nota_credito": {"id", "estatus"}}`. La reserva se libera; la nota de un `POST` queda `Cancelada` (la CxC recupera su importe) y la de un Borrador vuelve a `Borrador` (#723/#724). Antes chocaba con el índice único y respondía `500` en HTML con la reserva puesta. Cualquier otro choque con un índice único de finanzas → `409` con `X-Error-Code: registro_duplicado` (JSON).
+
+**Cancelar** (`POST /notas-credito/{id}/cancelar/`, `{"motivo": "...", "motivo_sat": "02"|"03"}`; permiso `E-FIN-FACTURAS`):
+
+| Nota | Qué pasa |
+|---|---|
+| Sin CFDI (Borrador, o Emitida en una empresa sin Facturama) | Se cancela en el ERP: la CxC recupera el importe una sola vez y se genera la contrapóliza. `motivo_sat` no aplica. |
+| Timbrada | Primero el SAT (Facturama, fuera de toda transacción y con reserva, como la factura). Solo con `canceled` se cancela en el ERP. `motivo_sat` obligatorio, sin default (`400 {"motivo_sat"}`). |
+| SAT en `pending`/`requested` | `400 {"cancelacion_pendiente": ["El receptor debe aceptar la cancelación ante el SAT; vuelve a cancelar cuando la acepte."]}`. La nota sigue `Emitida` y aplicada; `cfdi_cancelacion_solicitada: true`. El reintento reenvía el mismo motivo. |
+| Facturama no responde (timeout, 5xx) | `400 {"cfdi": ["… no se sabe si se canceló. Vuelve a intentar en un minuto con el mismo motivo (NN)."]}`; queda `cfdi_cancelacion_en_curso_desde` y el motivo fijo. Otra cancelación dentro de la ventana → `400 {"cfdi": "Hay una cancelación … en curso"}`. |
+| Facturama rechaza (4xx) | `400 {"cfdi"}`; se libera la reserva y la nota no cambia. |
+| Con `cfdi_pendiente` | `400 {"cfdi"}`: primero `conciliar-cfdi/`. |
+| Ya `Cancelada` con su CFDI vigente (canceladas antes de esta corrección) | Solo cancela el CFDI ante el SAT; no vuelve a mover la CxC ni la póliza. Deja un evento `CANCELAR_CFDI` en auditoría. |
+| Ya cancelada y con CFDI cancelado | `400` (como toda cancelación repetida). |
+
+- Campos nuevos de solo lectura en la nota: `cfdi_cancelado`, `cfdi_cancelacion_solicitada`, `cfdi_cancelacion_motivo`, `cfdi_cancelacion_en_curso_desde`.
+- Dos sesiones cancelando la misma nota: una llama a Facturama y la otra recibe el `400` de cancelación en curso; la CxC se devuelve una sola vez y hay una sola contrapóliza.
+- **Factura con notas:** mientras una nota esté vigente (Emitida, o Cancelada con su CFDI aún vigente o con cancelación pendiente), cancelar la factura responde `400 {"estatus"}` con los pasos (ver «Cancelar» en Facturama).
 
 ## 🚫 Finanzas - Cancelaciones (motivo, permiso y auditoría)
 

@@ -1069,9 +1069,29 @@ class NotaCredito(CancelacionFinanzasMixin, models.Model):
     cfdi_fecha_timbrado = models.DateTimeField(null=True, blank=True)
     cfdi_pendiente = models.BooleanField(default=False)
     cfdi_pendiente_desde = models.DateTimeField(null=True, blank=True)  # #901
+    # Cancelación del CFDI de egreso ante el SAT (auditoría 14 dic 2026), igual que en
+    # ``Factura``: ``cancelar/`` lo cancela con Facturama y solo con ``canceled`` cancela la
+    # nota en el ERP. ``solicitada``: falta que el receptor acepte; ``motivo``: el que fija el
+    # reintento; ``en_curso_desde``: la reserva mientras la llamada a Facturama está en vuelo.
+    # ``db_default``: un INSERT que omite la columna (el código anterior a estos campos, entre la
+    # migración y el deploy) recibe ``false`` en vez de fallar por NOT NULL.
+    cfdi_cancelado = models.BooleanField(default=False, db_default=False)
+    cfdi_cancelacion_solicitada = models.BooleanField(default=False, db_default=False)
+    cfdi_cancelacion_motivo = models.CharField(
+        max_length=2, choices=MotivoCancelacionSat.choices, null=True, blank=True
+    )
+    cfdi_cancelacion_en_curso_desde = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(default=timezone.now, editable=False, null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
 
+    @property
+    def cfdi_vigente(self):
+        """Tiene (o pudo tener, si el timbrado no se confirmó) un CFDI de egreso que el SAT no
+        ha cancelado: su factura no se cancela mientras tanto (``Q_CFDI_VIGENTE`` para filtrar)."""
+        return bool(self.cfdi_uuid or self.cfdi_pendiente) and not self.cfdi_cancelado
+
+    # ``cfdi_vigente`` como filtro.
+    Q_CFDI_VIGENTE = (models.Q(cfdi_uuid__isnull=False) | models.Q(cfdi_pendiente=True)) & models.Q(cfdi_cancelado=False)
 
     # La bitácora (``auditoria/bitacora.py``) acota por empresa/sucursal: las de su factura.
     @property
@@ -1315,9 +1335,12 @@ class ClaveIdempotencia(models.Model):
     el candado entre dos peticiones simultáneas con la misma clave (la segunda espera
     a que la primera confirme o revierta). Se escribe en la misma transacción que el
     documento, así que sólo existe si el alta se confirmó. ``huella`` es el SHA-256
-    del body tal como llegó; ``objeto_id`` es el ``id`` del documento creado (cobro o
-    pago, según ``endpoint``), con el que se rearma la respuesta al repetir.
-    Sin limpieza ni caducidad por ahora.
+    del body tal como llegó; ``objeto_id`` es el ``id`` del documento creado, según
+    ``endpoint``: cobro, pago, factura (``onboarding/``, ``registrar-pendiente-cobro/``,
+    ``desde-pedido/``), factura de proveedor, nota de crédito, surtido, embarque,
+    traspaso, etc.; con él se rearma la respuesta al repetir.
+    Caduca a los 30 días: ``manage.py purgar_claves_idempotencia`` (#1823) borra las
+    vencidas y debe programarse una vez al día.
     """
 
     empresa = models.ForeignKey("nucleo.Empresa", on_delete=models.CASCADE, related_name="+")
