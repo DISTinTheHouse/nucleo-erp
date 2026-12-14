@@ -24,6 +24,10 @@ alert_emails = ["<correo>"]
 waf_mode                    = "deteccion"
 waf_protection_capabilities = []
 
-# Bloqueo permanente de los respaldos inmutables: irreversible, solo con
-# aprobación. Fecha al menos 14 días adelante, p. ej. "2027-02-01T00:00:00Z".
-backups_retention_lock_time = null
+# Bloqueo permanente de los respaldos inmutables: IRREVERSIBLE. Vacío en el
+# primer apply. Se activa después del cutover y de las validaciones, solo con
+# autorización escrita: docs/bloqueo-respaldos-inmutables.md. Dos llaves con
+# la misma fecha, al menos 15 días adelante (p. ej. "2027-03-01T00:00:00Z").
+# Una vez bloqueada, las dos se quedan con esa fecha para siempre.
+backups_retention_lock_time    = null
+backups_retention_lock_confirm = null

@@ -36,10 +36,10 @@ Con tu OK, fuera de este stack (no lo toca Terraform de PROD):
   Allow group 'Default'/'ERP-Devs' to read metrics in compartment LAZZAR-ERP:PROD
   Allow group 'Default'/'ERP-Devs' to read log-content in compartment LAZZAR-ERP:PROD
   ```
-- **Bloqueo de los respaldos inmutables** (irreversible, después del primer
-  apply): `backups_retention_lock_time` con una fecha al menos 14 días
-  adelante. Hasta esa fecha la regla se puede quitar; después ni un
-  administrador ni Oracle pueden quitarla.
+- **Bloqueo de los respaldos inmutables:** no va en este plan. Es
+  irreversible: va después del cutover y de validar respaldos y
+  restauraciones, solo con autorización escrita.
+  Procedimiento: [bloqueo-respaldos-inmutables.md](bloqueo-respaldos-inmutables.md).
 
 ## 2. Crear el stack y correr el plan
 
@@ -60,7 +60,8 @@ Con tu OK, fuera de este stack (no lo toca Terraform de PROD):
 | `lb_certificate_ids` | vacío (el certificado se emite después) |
 | `db_admin_password_secret_id` | vacío: la contraseña la genera Vault |
 | `waf_mode` | `deteccion` |
-| `backups_retention_lock_time` | vacío (sin bloqueo permanente) |
+| `backups_retention_lock_time` | **vacío** (sin bloqueo) |
+| `backups_retention_lock_confirm` | **vacío** (segunda llave del bloqueo) |
 
 6. **Plan** (no *Apply*). Al terminar: *Logs → Download* y compártemelo.
 
@@ -76,7 +77,7 @@ Con tu OK, fuera de este stack (no lo toca Terraform de PROD):
 | VMs | `vm-erp-app-prod-1` en `FAULT-DOMAIN-1`, `-2` en `FAULT-DOMAIN-2`, runner en `FAULT-DOMAIN-3`; `assign_public_ip = false` |
 | LB | IP reservada, `is_delete_protection_enabled = true`, 10–100 Mbps, `bs-api` / `bs-web` / `bs-acme`, política `por_host` |
 | Secretos | Ninguna contraseña en el plan: `pg-erp-prod-admin` se genera en Vault |
-| Respaldos | `erp-prod-backups` con `retention_rules` `respaldos-inmutables` de 35 días, sin `time_rule_locked` |
+| Respaldos | `erp-prod-backups` con `retention_rules` `respaldos-inmutables` de 35 días, sin `time_rule_locked`; salida `backups_retention_lock_time` = null |
 | Avisos | Regla `erp-prod-acciones-destructivas` y suscripción `erp-prod-avisos-oracle` al tópico de alertas |
 | Red | NSG db solo desde NSG app; SSH a las VMs solo desde la subred ops |
 

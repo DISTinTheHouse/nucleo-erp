@@ -25,6 +25,7 @@ infra/
 │   └── prod/             10.1.0.0/16, 2 VMs + PostgreSQL de 2 nodos (HA), subred ops, Vault, WAF, alarmas
 └── docs/
     ├── plan-prod-resource-manager.md  correr y revisar el plan completo de PROD (sin aplicar)
+    ├── bloqueo-respaldos-inmutables.md validaciones y pasos para bloquear los dumps (irreversible)
     ├── importar-dev.md            adoptar lo creado a mano + Resource Manager
     ├── desplegar-app.md           después del apply: llaves, .env, build y arranque (DEV y PROD)
     ├── levantar-django-dev.md     detalle de Django en DEV (plantilla .env completa)
@@ -130,8 +131,11 @@ cualquier apply: [docs/plan-prod-resource-manager.md](docs/plan-prod-resource-ma
 - **Buckets, Vault, llave, secreto e IP del LB:** tienen `prevent_destroy`;
   `terraform destroy` falla a propósito.
 - **Respaldos inmutables:** `erp-prod-backups` lleva una regla de retención
-  de 35 días sin bloqueo. Bloquearla (`backups_retention_lock_time`) es
-  irreversible: solo con aprobación.
+  de 35 días sin bloqueo. Bloquearla es irreversible: va después del cutover
+  y de las validaciones, con autorización escrita y dos llaves
+  (`backups_retention_lock_time` y `backups_retention_lock_confirm`; si no
+  coinciden, el plan falla). Cancelar antes de la fecha es con la CLI, no con
+  Terraform: [docs/bloqueo-respaldos-inmutables.md](docs/bloqueo-respaldos-inmutables.md).
 
 ## Después del apply
 

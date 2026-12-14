@@ -14,6 +14,12 @@ locals {
   files_bucket   = "erp-prod-files"
   backups_bucket = "erp-prod-backups"
 
+  # Resource Manager puede mandar un campo vacío del formulario como "" en
+  # lugar de null: aquí los dos significan "sin valor".
+  db_admin_password_secret_id = var.db_admin_password_secret_id == "" ? null : var.db_admin_password_secret_id
+  lock_time                   = var.backups_retention_lock_time == "" ? null : var.backups_retention_lock_time
+  lock_confirm                = var.backups_retention_lock_confirm == "" ? null : var.backups_retention_lock_confirm
+
   tags = {
     proyecto   = "erp-lazzar"
     ambiente   = "prod"
@@ -61,7 +67,7 @@ module "erp" {
   db_ocpu_count               = 1
   db_memory_gbs               = 16
   db_instance_count           = 2
-  db_admin_password_secret_id = var.db_admin_password_secret_id
+  db_admin_password_secret_id = local.db_admin_password_secret_id
   db_backup_retention_days    = 35
   db_pitr_restore_days        = 35
 
@@ -81,10 +87,12 @@ module "erp" {
   noncurrent_version_retention_days = 90
   create_backups_bucket             = true
 
-  # Respaldos inmutables 35 días (lo mismo que se guardan). El bloqueo
-  # permanente queda para después, con tu OK: es irreversible.
+  # Respaldos inmutables 35 días (lo mismo que se guardan), sin bloqueo. El
+  # bloqueo permanente es irreversible: va después del cutover y de validar
+  # respaldos y restauraciones, solo con autorización explícita
+  # (docs/bloqueo-respaldos-inmutables.md).
   backups_immutable_days      = 35
-  backups_retention_lock_time = var.backups_retention_lock_time
+  backups_retention_lock_time = local.lock_time
 
   enable_security             = true
   enable_observability        = true

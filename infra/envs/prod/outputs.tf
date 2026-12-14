@@ -52,3 +52,15 @@ output "backups_bucket_name" {
 output "alerts_topic_id" {
   value = module.erp.alerts_topic_id
 }
+
+# Segunda llave del bloqueo irreversible: el plan falla si las dos fechas no
+# coinciden, así que un solo campo lleno (o un error de dedo) no bloquea nada.
+output "backups_retention_lock_time" {
+  description = "Fecha en que la regla de erp-prod-backups queda bloqueada para siempre (null = sin bloqueo)."
+  value       = local.lock_time
+
+  precondition {
+    condition     = local.lock_time == local.lock_confirm
+    error_message = "Bloqueo irreversible: backups_retention_lock_confirm debe repetir exactamente la fecha de backups_retention_lock_time, o las dos deben ir vacías. Ver docs/bloqueo-respaldos-inmutables.md."
+  }
+}

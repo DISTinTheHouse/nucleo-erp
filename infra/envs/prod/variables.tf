@@ -16,12 +16,12 @@ variable "region" {
 }
 
 variable "home_region" {
-  description = "Región home de la tenancy. La única suscrita es Monterrey, así que es la misma: déjala en null."
+  description = "Región home de la tenancy. La única suscrita es Monterrey, así que es la misma: déjala vacía."
   type        = string
   default     = null
 
   validation {
-    condition     = var.home_region == null || var.home_region == "mx-monterrey-1"
+    condition     = var.home_region == null || var.home_region == "" || var.home_region == "mx-monterrey-1"
     error_message = "La tenancy solo tiene Monterrey (mx-monterrey-1); no se usa otra región."
   }
 }
@@ -68,7 +68,7 @@ variable "lb_certificate_ids" {
 }
 
 variable "db_admin_password_secret_id" {
-  description = "OCID de un secreto de Vault existente con la contraseña del admin. null = la genera Vault (recomendado)."
+  description = "OCID de un secreto de Vault existente con la contraseña del admin. Vacío = la genera Vault (recomendado)."
   type        = string
   default     = null
 }
@@ -98,13 +98,23 @@ variable "waf_protection_capabilities" {
   default = []
 }
 
+# Bloqueo permanente de la regla de inmutabilidad de erp-prod-backups. Va
+# después del cutover, con las validaciones hechas y con autorización
+# explícita: docs/bloqueo-respaldos-inmutables.md. Son dos llaves: si las dos
+# fechas no coinciden, el plan falla (outputs.tf).
 variable "backups_retention_lock_time" {
-  description = "Fecha RFC 3339 en que la regla de inmutabilidad de erp-prod-backups se bloquea para siempre (ni un administrador ni Oracle la pueden quitar). Irreversible: solo con aprobación. OCI espera 14 días antes de bloquear. null = sin bloqueo."
+  description = "Bloqueo IRREVERSIBLE de erp-prod-backups: fecha RFC 3339 (p. ej. 2027-03-01T00:00:00Z), al menos 15 días adelante. Vacío = sin bloqueo. Solo con autorización escrita: docs/bloqueo-respaldos-inmutables.md."
   type        = string
   default     = null
 
   validation {
-    condition     = var.backups_retention_lock_time == null || can(formatdate("YYYY", var.backups_retention_lock_time))
-    error_message = "Usa una fecha RFC 3339, p. ej. 2027-02-01T00:00:00Z."
+    condition     = var.backups_retention_lock_time == null || var.backups_retention_lock_time == "" || can(formatdate("YYYY", var.backups_retention_lock_time))
+    error_message = "Usa una fecha RFC 3339, p. ej. 2027-03-01T00:00:00Z."
   }
+}
+
+variable "backups_retention_lock_confirm" {
+  description = "Segunda llave del bloqueo: la misma fecha de backups_retention_lock_time, escrita otra vez. Si no coinciden, el plan falla. Vacío = sin bloqueo."
+  type        = string
+  default     = null
 }
