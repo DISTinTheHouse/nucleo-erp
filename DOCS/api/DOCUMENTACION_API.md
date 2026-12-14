@@ -1189,7 +1189,7 @@ Cambios del promedio, el más reciente primero (paginado). Mismo permiso. Otro a
 
 #### Campos nuevos para capturar el costo
 
-- **OC — `tipo_cambio`** (pesos por unidad de la moneda): se manda en el encabezado de `POST/PUT .../ordenes/onboarding/` y se devuelve en la OC. Es **obligatorio si la moneda no es MXN**: si falta → `400 {"tipo_cambio": "La orden está en USD: captura el tipo de cambio (pesos por USD)."}`. En MXN se ignora y queda `null`. Las 3 OC en USD que ya existían piden el tipo de cambio la próxima vez que se editen.
+- **OC — `tipo_cambio`** (pesos por unidad de la moneda): se manda en el encabezado de `POST/PUT .../ordenes/onboarding/` y se devuelve en la OC. Es **obligatorio si la moneda no es MXN**: si falta → `400 {"tipo_cambio": "La orden está en USD: captura el tipo de cambio (pesos por USD)."}`. En MXN se ignora y queda `null`. Las 3 OC en USD que ya existían piden el tipo de cambio la próxima vez que se editen y al autorizarlas (`aceptar/`, #1853).
 - **OP — `costo_maquila_unitario`** (MXN por pieza, `>= 0`, opcional): se captura en `PATCH /api/v1/produccion/orden-produccion/{id}/`. Es el costo de confección, externa con maquilero (`centro_confeccion`) o interna de LAZZAR. Debe estar capturado **antes de recibir** el producto terminado.
 
 ## 🏷️ 9. Catálogo de Productos
@@ -3086,6 +3086,20 @@ Respuesta (`GET` lista/detalle, y `orden_compra` de onboarding/PUT/aceptar) aña
   - Una OC de `PT` todavía acepta renglones solo con `producto` (pendiente de decisión, #792).
 - **Lectura**: cada renglón (`detalles[]` del `GET`, `detalle[]` de onboarding/`PUT`) trae `producto_variante_id`, `producto_variante_sku`, `producto_variante_color`, `producto_variante_talla` (`null` en renglones sin variante). Mismos campos en `busqueda.ordenes_compra[].detalle[]` de `recepciones/onboarding/` y `producto_variante_id`/`producto_variante_sku`/`producto_variante_talla` en `resumen.detalle[]` del encuadre RFID.
 
+### Autorizar una orden de compra (`aceptar/`)
+
+- **Endpoint**: `POST /api/v1/compras/ordenes/{id}/aceptar/`, body opcional `{"proveedor": id}`. Permiso `A-COMPRAS-OC` (`403`). Respuesta `200 {"orden_compra": {...}}` con estatus `AUTORIZADA` (3) y su folio.
+- **Requisitos** (#1853; verificación de Compras, 11 dic 2026: OC-00025-2026 se autorizó con precios en $0 y sin almacén). Se validan con la OC bloqueada, **antes de asignar folio**; con el `400` no se escribe nada (ni la OC ni la serie avanzan). En este orden:
+  1. Estatus aceptable → `400 {"estatus": "La orden ya no puede aceptarse."}`.
+  2. Al menos un renglón → `400 {"detalle": "Agrega al menos un producto antes de aceptar."}`.
+  3. Proveedor → `400 {"proveedor": "Proveedor es requerido para aceptar."}`.
+  4. Precio mayor a 0 en **todos** los renglones → `400 {"detalle": "Captura el precio (mayor a 0) de todos los productos antes de autorizar: Tela azul, Insumo X."}` (la descripción del renglón o el nombre del producto, hasta 5; `, …` si hay más).
+  5. Almacén destino (EC-796) → `400 {"almacen": "Asigna el almacén destino antes de autorizar la orden."}`.
+  6. Moneda distinta de MXN sin `tipo_cambio` → `400 {"tipo_cambio": "La orden está en USD: captura el tipo de cambio (pesos por USD)."}`.
+  7. Serie de folio activa → `400 {"folio": [...]}` (como antes).
+- Una OC creada con `desde-necesidades/` nace en Borrador sin precios ni almacén, y una OC vieja puede no tenerlos: se completan editándola (`PUT` u `onboarding/` con `orden_compra_id`) antes de autorizar.
+- Consultas: las mismas que antes (16, fijas por renglón): el conteo de renglones reemplaza al `exists()` y la moneda llega con la OC bloqueada.
+
 ### Cancelar una orden de compra
 
 Cancelar = la orden al proveedor queda anulada **pero se conserva y sigue visible**. Para borrar una OC capturada por error, ver "Eliminar" abajo.
@@ -3116,6 +3130,19 @@ Cancelar = la orden al proveedor queda anulada **pero se conserva y sigue visibl
 ⚠️ El ViewSet hereda de `ReadOnlyModelViewSet`, pero define su propio `update`/`destroy` → DRF sí enruta `PUT` y `DELETE` igual. No asumas "solo lectura" por el nombre de la clase.
 
 ---
+
+## 🧾 Compras - Reintentos seguros (`Idempotency-Key`)
+
+Verificación de Compras (11 dic 2026; #1850): un timeout del front con reintento creaba otro encabezado de OC (1346/1347), otra recepción (RC-00086/RC-00087) u otra factura de proveedor con otra CxP (754/755). Es el mecanismo de finanzas (EC-1031): misma tabla, mismos errores y códigos `X-Error-Code`.
+
+- **Endpoints**: `POST /api/v1/compras/ordenes/onboarding/` (alta y edición), `POST /api/v1/compras/ordenes/desde-necesidades/`, `POST /api/v1/compras/recepciones/onboarding/` y `POST /api/v1/finanzas/facturas-proveedor/`. Publicados en `/api/docs/`.
+- **Encabezado** `Idempotency-Key: <UUID>`, opcional. Sin él, todo igual que antes: cada `POST` es un alta.
+- **Una clave por intento de captura.** El reintento (timeout, red) manda la **misma clave y el mismo body** (igual valor por valor): responde el documento ya creado, en su estado actual, con el status del alta original (`200` en los `onboarding/`, `201` en `desde-necesidades/` y en la factura), sin otro folio, renglones, movimientos ni CxP.
+- **Misma clave con otro body** → `400 {"idempotency_key": ["Esta orden de compra ya se registró con otros datos. Revisa el listado antes de registrar otra."]}` (o «Esta recepción…», «Esta factura…») con `X-Error-Code: idempotency_mismatch`. **Clave que no es UUID** → `400` con `X-Error-Code: idempotency_key_invalid`. **Otra petición con la misma clave sigue en curso** → `409` con `X-Error-Code: operacion_concurrente`: reintentable con la misma clave. **El documento de esa clave se eliminó** (p. ej. `DELETE ordenes/{id}/`) → `409 {"detail": "La orden de compra registrada con este envío ya fue eliminada."}` con `X-Error-Code: idempotency_conflict`: definitivo, no se recrea.
+- Un alta rechazada (`400` de validación) no aparta la clave: se revierte con el alta.
+- La clave es por empresa activa, usuario y acción: la misma clave en el alta de OC y en la de recepción no choca.
+- **El alta de OC va en un solo `POST`** (encabezado y `detalle`, una sola transacción). Mandar el encabezado y luego los renglones en otro `POST` dejaba encabezados sin renglones cuando el segundo fallaba.
+- `desde-necesidades/` sin clave ya no duplicaba (la necesidad deja de estar pendiente), pero el reintento respondía `400 {"necesidades": "Solo se consolidan necesidades pendientes."}` sin decir si la primera se aplicó; con la clave responde la OC creada.
 
 ## 🧾 Compras - Ruta Crítica de Orden de Compra
 
@@ -3385,9 +3412,9 @@ Ya NO trae `movimiento_id`/`movimiento_inventario_id` — no hubo movimiento de 
 
 - `recepcion` debe existir, ser de tu empresa y estar en `estatus = EN_CALIDAD` (4). Cualquier otro estatus → 400.
 - **Se inspecciona TODO el detalle de la recepción en un solo POST.** No hay inspección parcial por rondas — si faltó un `recepcion_detalle` o mandaste uno de otra recepción, 400. Una recepción ya inspeccionada no admite un segundo POST.
-- Por renglón: `cantidad_aprobada + cantidad_rechazada` debe ser > 0 y no exceder `cantidad_recibida` de ese renglón.
+- Por renglón: `cantidad_aprobada + cantidad_rechazada` debe ser > 0 y **sumar exactamente `cantidad_recibida`** de ese renglón. Más → `400 {"detalle": "El renglón 101 inspecciona más de lo recibido."}`; menos → `400 {"detalle": "El renglón 101 inspecciona menos de lo recibido: aprobada + rechazada deben sumar 3."}` (verificación de Compras, 11 dic 2026: la recepción se cierra con la inspección y lo no inspeccionado no entraba al inventario ni quedaba para devolver). Calidad guarda 2 decimales: con `cantidad_recibida` de más decimales se compara contra lo recibido truncado a 2 (`2.3456` → `2.34`). Nada se escribe con el `400`.
 - `resultado` es una etiqueta descriptiva (`cuarentena`, `liberado`, `concesion_cc`, `concesion lazzar` **— así, con espacio, no es typo tuyo**, `rechazo`); no fuerza nada sobre el split de cantidades, ese lo controlas tú con `cantidad_aprobada`/`cantidad_rechazada`.
-- Solo `cantidad_aprobada` (la que sea, en cualquier renglón) abona `Existencia` y genera `MovimientoInventario`. `cantidad_rechazada` no entra a almacén. Lo rechazado o en cuarentena se puede devolver si la recepción tiene proveedor u OC (ver [Devolución a proveedor](#-compras---devolución-a-proveedor-rechazo--cuarentena-de-calidad)). No hay flujo de scrap.
+- Solo `cantidad_aprobada` (la que sea, en cualquier renglón) abona `Existencia` y genera `MovimientoInventario`. `cantidad_rechazada` no entra a almacén. Lo rechazado o en cuarentena (también la `cantidad_rechazada` de un renglón `liberado` o en concesión, p. ej. 5 aprobadas y 1 rechazada del mismo SKU) se puede devolver si la recepción tiene proveedor u OC (ver [Devolución a proveedor](#-compras---devolución-a-proveedor-rechazo--cuarentena-de-calidad)). No hay flujo de scrap.
 - Al terminar, la `Recepcion` pasa a `estatus = CERRADA` (5) siempre — sea que se aprobó todo, nada, o mixto.
 - `inspector` es un `id` de `hr.Empleado`, **no** el usuario autenticado — `Usuario` y `Empleado` no están ligados en este sistema. El frontend debe traer el selector de inspectores del catálogo de arriba, no asumir el usuario en sesión.
 
@@ -3509,7 +3536,7 @@ Ya NO trae `movimiento_id`/`movimiento_inventario_id` — no hubo movimiento de 
 
 Base: `/api/v1/compras/devoluciones-proveedor/`. Permisos: leer `R-WMS-RECEPCIONES`, crear/cancelar `C-WMS-RECEPCIONES` (`403`). Acotado a la empresa del usuario (otra empresa: `404`).
 
-- `GET .../pendientes/?calidad_inspeccion={id}` → renglones `rechazo`/`cuarentena` `[{calidad_detalle, recepcion_detalle, resultado, producto, producto_nombre, producto_variante_sku, producto_variante_talla, producto_variante_color, cantidad_pendiente}]` (`cantidad_pendiente`: rechazada, o inspeccionada − aprobada, menos lo ya devuelto en devoluciones aplicadas; texto con 4 decimales fijos, como `cantidad` del detalle). SKU/talla/color `null` sin variante (materia prima). Inspección anulada → `[]` y los renglones ya devueltos completos no salen (el POST los rechaza). Inspección de otra empresa o `calidad_inspeccion` no entero → `400 {"calidad_inspeccion"}`.
+- `GET .../pendientes/?calidad_inspeccion={id}` → renglones `rechazo`/`cuarentena` y los de cualquier otro `resultado` (`liberado`, `concesion_cc`, `concesion lazzar`) con `cantidad_rechazada > 0` (verificación de Compras, 11 dic 2026: un rechazo parcial dentro de un renglón liberado no se podía devolver) `[{calidad_detalle, recepcion_detalle, resultado, producto, producto_nombre, producto_variante_sku, producto_variante_talla, producto_variante_color, cantidad_pendiente}]` (`cantidad_pendiente`: rechazada, o inspeccionada − aprobada, menos lo ya devuelto en devoluciones aplicadas; texto con 4 decimales fijos, como `cantidad` del detalle). SKU/talla/color `null` sin variante (materia prima). Inspección anulada → `[]` y los renglones ya devueltos completos no salen (el POST los rechaza). Inspección de otra empresa o `calidad_inspeccion` no entero → `400 {"calidad_inspeccion"}`.
 - **Recepción inactiva (EC-990):** su inspección no se puede devolver. `pendientes/` y el alta responden `400 {"calidad_inspeccion": "Inspección no encontrada."}`, igual que con una de otra empresa. Las devoluciones que ya existían se siguen consultando y cancelando.
 - `POST .../` body `{"calidad_inspeccion": id, "motivo": "...", "detalles": [{"calidad_detalle": id, "cantidad": "1"}]}` (`detalles` opcional = todo lo pendiente) → `201` con el documento. Errores `400`: sin `motivo`, inspección anulada, nada pendiente, cantidad no numérica o no finita (`NaN`, `Infinity`), cantidad mayor a la pendiente. El mensaje de `detalles` nombra el renglón por su artículo, p. ej. `"Playera (SKU PL-01, talla M, color Azul): se pueden devolver hasta 0."` (no por su id).
 - `POST .../{id}/cancelar/` body `{"motivo"}` → `200`; llena `motivo_cancelacion`, `fecha_cancelacion`, `cancelado_por`. Ya cancelada → `400`.
@@ -3896,6 +3923,11 @@ La forma más simple de integrar este módulo es pensar en 4 flujos:
 - **`GET /api/v1/finanzas/facturas-proveedor/{id}/pdf-fusionado/`** — genera un PDF simple de la OC (datos + renglones) y otro de la Recepción, y los junta con el PDF adjunto en un solo archivo (`application/pdf`, `Content-Disposition: inline`), en ese orden: OC → RC → factura. `400` si todavía no se adjuntó el PDF de la factura.
   Factura de maquila (sin OC): la primera página es la SM (folio, origen, maquilero, líneas) y el archivo se llama `SM-RC-Factura-…pdf` (#1233).
 - **`POST /api/v1/finanzas/facturas-proveedor/{id}/ajustar-maquila/`** — factura de maquila de una SM en Borrador (#1242). Nace con una línea por renglón de la SM (lo recibido × precio de maquila, sin impuestos). Body `{"lineas": [{"id", "precio_unitario"?, "descuento"?, "impuesto"?}]}`; no agrega ni quita líneas y recalcula el encabezado. Responde la factura como el `retrieve`. `400` si no es de maquila o no está en Borrador. Las facturas exponen `salida_maquila_folio` y `oc_folio` siempre viene (`null` sin OC); `?salida_maquila=<id>` filtra.
+- **Tope por lo recibido, folio y moneda de `facturas-proveedor`** (verificación de Compras, 11 dic 2026: se facturaron 20 piezas de una recepción de 15 ya facturada, un folio repetido en la misma recepción y una factura MXN de una OC en USD). En el alta, por renglón con `recepcion_detalle`:
+  - `cantidad` mayor a 0 y no más de lo recibido menos lo ya facturado en facturas **vivas** de esa partida (activas y no canceladas: el Borrador cuenta, la cancelada libera); dos renglones de la misma partida en la misma factura se suman. El `400` va por índice: `{"factura_proveedor_detalles": {"1": {"cantidad": ["Solo quedan 4 por facturar (recibido 10, ya facturado 6)."]}}}`; también `"No puede exceder lo recibido (10)."`, `"La cantidad debe ser mayor a 0."` y `"Solo quedan 4 por facturar (recibido 10, ya facturado 0, en otros renglones de esta factura 6)."`.
+  - `folio`: no se repite (sin distinguir mayúsculas) entre las facturas vivas de la misma recepción → `400 {"folio": ["La recepción ya tiene una factura vigente con el folio F-1."]}`, en el alta y al editar el folio o la recepción. El mismo folio en otra recepción se acepta.
+  - `proveedor` y `moneda` deben ser los de la OC → `400 {"proveedor": ["Debe ser el proveedor de la orden de compra."]}` / `{"moneda": ["Debe ser la moneda de la orden de compra."]}`. Al editar se valida solo el que cambia (o los dos si cambia la OC).
+  - Concurrencia: el alta bloquea la recepción, así que dos altas simultáneas sobre la misma partida no la facturan dos veces (la segunda responde el `400` del tope). Reintentos: `Idempotency-Key` (ver «Compras - Reintentos seguros»).
 - **Montos de `facturas-proveedor` (#385)**: el `POST` exige **al menos una línea** en `factura_proveedor_detalles` (`400` si no) y los montos del encabezado (`subtotal`, `descuento`, `impuestos`, `total`) se **derivan de las líneas**: si el body los manda y no cuadran → `400`. Por línea, `subtotal` y `total` que no se manden se calculan (`cantidad × precio_unitario` y `subtotal − descuento + impuesto`); un `total` de línea que no cuadra → `400`. En `PUT`/`PATCH` los montos no se editan (las líneas tampoco) y una factura sin líneas no se puede registrar. El admin aplica lo mismo (mínimo una línea; montos de solo lectura, recalculados al guardar). Las facturas viejas sin líneas no se migran.
 - `list`/`retrieve` de `facturas-proveedor` exponen `tiene_pdf_adjunto` (bool); **no** devuelven el binario (`pdf_adjunto` se excluye del serializer a propósito).
 - Deliberadamente simple: nada de storage en disco ni de servicios externos (Vercel serverless tiene filesystem efímero, y esto se va a Oracle OCI pronto) — el PDF vive como bytes en Postgres igual en cualquier infraestructura.

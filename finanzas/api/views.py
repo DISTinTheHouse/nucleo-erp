@@ -26,6 +26,7 @@ from finanzas.services.facturama.service import FacturamaService
 from finanzas.services.facturama.exceptions import FacturamaAPIException
 from finanzas.services.pdf_fusion_service import fusionar_pdf_factura_proveedor
 from finanzas.services.factura_proveedor_montos import completar_linea, recalcular_encabezado
+from finanzas.services.factura_proveedor_recepcion import validar_alta_contra_recepcion
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import (
     OpenApiParameter, extend_schema, extend_schema_view,
@@ -1949,9 +1950,16 @@ def _vacio_como_nulo(value):
     # ``limit``, página con él (EC-1025).
     responses=respuesta_listado_paginable(
         "FacturasProveedor", FacturaProveedorLecturaSerializer, FacturaProveedorLigeraSerializer),
-))
-class FacturaProveedorViewSet(ListadoLigeroMixin, ListadoPaginableMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
+), create=extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY]))
+class FacturaProveedorViewSet(
+    ListadoLigeroMixin, ListadoPaginableMixin, LecturaConDatosPdfMixin, AltaIdempotenteMixin, FinanzasBaseViewSet
+):
     filtros_id = ("proveedor", "moneda", "oc", "recepcion", "salida_maquila")
+    # ``Idempotency-Key`` opcional en el alta, como facturas, cobros y pagos (EC-1031): el
+    # reintento tras un timeout creaba otra factura y otra CxP (CxP 754/755 del 11 dic).
+    idempotencia_endpoint = "finanzas.facturas_proveedor"
+    idempotencia_documento = "factura"
+    idempotencia_femenino = True
     queryset = FacturaProveedor.objects.all()
     serializer_class = FacturaProveedorSerializer
     serializer_lectura = FacturaProveedorLecturaSerializer
@@ -2044,6 +2052,23 @@ class FacturaProveedorViewSet(ListadoLigeroMixin, ListadoPaginableMixin, Lectura
             qs = qs.filter(recepcion_id=recepcion)
         return _aplicar_ordering(qs, qp, ["-fecha_emision", "-id"])
 
+    def visibles_para_repetir(self):
+        """El alcance de ``GET {id}/`` (la empresa activa), con lo que lee el serializer del alta."""
+        empresa = getattr(self.request.user, "empresa", None)
+        if empresa is None:
+            return FacturaProveedor.objects.none()
+        return (
+            FacturaProveedor.objects.filter(empresa=empresa)
+            .select_related("proveedor", "moneda", "oc", "recepcion", "salida_maquila")
+            .defer("pdf_adjunto")
+            .annotate(_tiene_pdf=Case(
+                When(pdf_adjunto__isnull=False, then=Value(True)), default=Value(False), output_field=BooleanField(),
+            ))
+            .prefetch_related(Prefetch(
+                "factura_proveedor_detalles", queryset=FacturaProveedorDetalle.objects.order_by("pk"),
+            ))
+        )
+
     # Mismo motivo que en ``PolizaViewSet.perform_create``: los renglones se
     # crean tras el ``save()`` del encabezado, y un renglón rechazado dejaba la
     # factura de proveedor huérfana.
@@ -2056,7 +2081,9 @@ class FacturaProveedorViewSet(ListadoLigeroMixin, ListadoPaginableMixin, Lectura
         recep = serializer.validated_data.get("recepcion")
         _validate_fk_empresa(user, recep, "recepcion", empresa)
         detalles_data = serializer.validated_data.pop("factura_proveedor_detalles", [])
-        factura_proveedor = serializer.save(empresa=empresa)
+        oc_id = getattr(oc, "pk", None)
+        recepcion_id = getattr(recep, "pk", None)
+        # El parentesco de cada renglón, antes de guardar nada y antes del tope por partida.
         for detalle_data in detalles_data:
             oc_detalle = detalle_data.get("oc_detalle")
             recepcion_detalle = detalle_data.get("recepcion_detalle")
@@ -2064,14 +2091,20 @@ class FacturaProveedorViewSet(ListadoLigeroMixin, ListadoPaginableMixin, Lectura
             _validate_related_parent_empresa(oc_detalle, "oc_detalle", empresa)
             _validate_related_parent_empresa(recepcion_detalle, "recepcion_detalle", empresa)
             _validate_related_parent_empresa(producto, "producto", empresa)
-            if oc_detalle is not None and oc_detalle.orden_compra_id != factura_proveedor.oc_id:
+            if oc_detalle is not None and oc_detalle.orden_compra_id != oc_id:
                 raise ValidationError({"oc_detalle": ["Detalle de OC no corresponde a la orden de compra de la factura."]})
-            if recepcion_detalle is not None and recepcion_detalle.recepcion_id != factura_proveedor.recepcion_id:
+            if recepcion_detalle is not None and recepcion_detalle.recepcion_id != recepcion_id:
                 raise ValidationError({"recepcion_detalle": ["Detalle de recepción no corresponde a la recepción de la factura."]})
             if producto is not None and oc_detalle is not None and oc_detalle.producto_id != producto.pk:
                 raise ValidationError({"producto": ["Producto no coincide con el detalle de orden de compra."]})
             if producto is not None and recepcion_detalle is not None and recepcion_detalle.producto_id != producto.pk:
                 raise ValidationError({"producto": ["Producto no coincide con el detalle de recepción."]})
+        # Con la recepción bloqueada hasta el fin del alta: ni más de lo recibido por
+        # partida (contando las facturas vivas), ni un folio repetido en la recepción, ni
+        # dos sesiones a la vez sobre la misma mercancía (la segunda ve lo de la primera).
+        validar_alta_contra_recepcion(recep, serializer.validated_data.get("folio"), detalles_data)
+        factura_proveedor = serializer.save(empresa=empresa)
+        for detalle_data in detalles_data:
             FacturaProveedorDetalle.objects.create(
                 factura_proveedor=factura_proveedor,
                 **detalle_data,
