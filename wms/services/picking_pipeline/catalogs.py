@@ -234,13 +234,21 @@ LIMITE_PEDIDOS_MAX = 500
 LIMITE_CATALOGO = 100
 
 
+def pedidos_en_alcance(empresa, es_staff, sucursal_ids):
+    """Pedidos de la empresa activa y, si no es staff, de ``sucursal_ids``, sin la regla
+    de "por surtir": el alcance de ``pedidos_visibles`` y el de ``?ids=`` de
+    ``pickings/onboarding/pedidos/`` (EC-1096)."""
+    pedido_qs = Pedido.objects.filter(empresa=empresa)
+    return pedido_qs if es_staff else pedido_qs.filter(sucursal_id__in=sucursal_ids)
+
+
 def pedidos_visibles(empresa, es_staff, sucursal_ids):
     """Pedidos por surtir del usuario: la lista del onboarding y su ``?pedido=``."""
-    pedido_qs = (
+    return (
+        pedidos_en_alcance(empresa, es_staff, sucursal_ids)
         # Activo, autorizado o en proceso, programado, no retenido y con algo surtible
         # pendiente (#823): misma regla que ``surtido-pedidos/?por_surtir=1`` (EC-988).
         # Va antes del tope, para que el corte cuente solo pedidos surtibles.
-        Pedido.objects.filter(empresa=empresa)
         .filter(pedidos_por_surtir_q())
         # ``empresa`` además de cliente/sucursal: ``armar_header_preview`` lee
         # ``pedido.empresa`` para el preview del folio, y sin esto era una
@@ -248,7 +256,6 @@ def pedidos_visibles(empresa, es_staff, sucursal_ids):
         .select_related("cliente", "sucursal", "empresa")
         .order_by("-id")
     )
-    return pedido_qs if es_staff else pedido_qs.filter(sucursal_id__in=sucursal_ids)
 
 
 def almacenes_visibles(empresa, es_staff, sucursal_ids):

@@ -10724,3 +10724,240 @@ class OnboardingPickingSkuBaseTests(TestCase):
             resp = self._get()
         self.assertEqual(len(resp.json()["picking_detalle"]), 1 + 2 + 5)
         self.assertEqual(len(muchos), len(pocos))
+
+
+class OnboardingPedidosPickingSelectorTests(TestCase):
+    """EC-1096: ``pickings/onboarding/pedidos/``. Los pedidos por surtir del onboarding de
+    picking (``pedidos_por_surtir_q``) sin su tope de 50, con ``q``, ``limit``/``offset``
+    e ``ids`` y la fila ligera; el ``onboarding/`` (tope y ``pedidos_truncado``) no cambia."""
+
+    URL = "/api/v1/wms/pickings/onboarding/pedidos/"
+    ONB = "/api/v1/wms/pickings/onboarding/"
+
+    @classmethod
+    def setUpTestData(cls):
+        from catalogo.models import Talla
+        from inventarios.models import Almacen
+        from nucleo.models import Moneda
+
+        cls.empresa = Empresa.objects.create(codigo="ec1096", razon_social="EC1096 SA")
+        cls.otra = Empresa.objects.create(codigo="ec1096b", razon_social="EC1096 B SA")
+        cls.mty = Sucursal.objects.create(empresa=cls.empresa, codigo="MTY", nombre="Monterrey")
+        cls.slt = Sucursal.objects.create(empresa=cls.empresa, codigo="SLT", nombre="Saltillo")
+        cls.suc_b = Sucursal.objects.create(empresa=cls.otra, codigo="GDL", nombre="Guadalajara")
+        cls.admin = Usuario.objects.create(
+            username="ec1096-admin", email="ec1096-admin@x.test", empresa=cls.empresa, sucursal_default=cls.mty,
+            is_admin_empresa=True,
+        )
+        cls.root_b = Usuario.objects.create(
+            username="ec1096-root-b", email="ec1096-root-b@x.test", empresa=cls.otra, sucursal_default=cls.suc_b,
+            is_superuser=True,
+        )
+        cls.normal = _usuario_wms(cls.empresa, cls.mty, "1096-normal", "C-WMS-PICKING")
+        cls.solo_packing = _usuario_wms(cls.empresa, cls.mty, "1096-packing", "C-WMS-PACKING")
+        cls.moneda = Moneda.objects.create(codigo_iso="MXN", nombre="Peso")
+        cls.talla = Talla.objects.create(nombre="M-1096")
+        cls.productos = {
+            e.pk: Producto.objects.create(tipo=_tipo_producto(), empresa=e, nombre=f"Playera {e.codigo}", codigo=codigo)
+            for e, codigo in ((cls.empresa, "Q1096"), (cls.otra, "Q1097"))
+        }
+        cls.almacen = Almacen.objects.create(
+            empresa=cls.empresa, sucursal=cls.mty, codigo="EMB", nombre="EMBARQUE", permite_entrada=True,
+        )
+
+    def _pedido(self, sucursal=None, folio=None, cantidad=5, muestra=False, **campos):
+        """Pedido autorizado, programado a EMBARQUE, con ``cantidad`` piezas surtibles
+        pendientes; ``campos`` sin pasar por ``save()``."""
+        from terceros.models import Cliente
+        from ventas.models import Pedido, PedidoDetalle, PedidoDetalleTalla
+
+        sucursal = sucursal or self.mty
+        pedido = Pedido.objects.create(
+            empresa=sucursal.empresa, sucursal=sucursal, estatus=3,
+            cliente=Cliente.objects.create(empresa=sucursal.empresa, nombre=f"Cliente {sucursal.codigo}"),
+            moneda=self.moneda, persona_pagos="Pagos", correo_facturas="pagos@x.test", telefono_pagos="8100000000",
+            forma_pago="03", metodo_pago="PUE", uso_cfdi="G03",
+            programacion_conf={"programaciones": [{"destino": "EMBARQUE", "cantidad": cantidad, "comentarios": "c"}]},
+        )
+        detalle = PedidoDetalle.objects.create(
+            pedido=pedido, **({"producto_nombre_externo": "Muestra 1096"} if muestra
+                              else {"producto": self.productos[sucursal.empresa_id]}),
+        )
+        PedidoDetalleTalla.objects.create(pedido_detalle=detalle, talla=self.talla, cantidad=cantidad)
+        Pedido.objects.filter(pk=pedido.pk).update(folio=folio or f"P-{pedido.pk}", **campos)
+        return Pedido.objects.get(pk=pedido.pk)
+
+    def _surtir_todo(self, pedido):
+        """Picking vivo a EMBARQUE por todas las piezas: ya no queda nada por surtir."""
+        from wms.models import Picking, PickingDetalle
+        from ventas.models import PedidoDetalleTalla
+
+        picking = Picking.objects.create(
+            folio=f"PK-{pedido.pk}", empresa=pedido.empresa, sucursal=pedido.sucursal, pedido=pedido,
+            operador=self.admin, usuario=self.admin, almacen=self.almacen, programacion_destino="EMBARQUE",
+        )
+        for talla in PedidoDetalleTalla.objects.filter(pedido_detalle__pedido=pedido):
+            PickingDetalle.objects.create(
+                picking=picking, pedido_detalle=talla.pedido_detalle, pedido_detalle_talla=talla,
+                producto=talla.pedido_detalle.producto, cantidad_solicitada=talla.cantidad,
+                cantidad_asignada=talla.cantidad, cantidad_surtida=talla.cantidad, estado="SURTIDA",
+            )
+        return pedido
+
+    def _sel(self, user=None, **params):
+        resp = _api_de(user or self.admin).get(self.URL, params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    def _ids(self, user=None, **params):
+        return [p["id"] for p in self._sel(user, **params)["results"]]
+
+    def _onb(self, user=None, **params):
+        resp = _api_de(user or self.admin).get(self.ONB, params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    def test_mismo_conjunto_orden_y_saldo_que_el_onboarding(self):
+        ok = self._pedido()
+        parcial = self._pedido(cantidad=8)
+        from wms.models import Picking, PickingDetalle
+        from ventas.models import PedidoDetalleTalla
+
+        talla = PedidoDetalleTalla.objects.get(pedido_detalle__pedido=parcial)
+        picking = Picking.objects.create(
+            folio="PK-PARCIAL", empresa=self.empresa, sucursal=self.mty, pedido=parcial, operador=self.admin,
+            usuario=self.admin, almacen=self.almacen, programacion_destino="EMBARQUE",
+        )
+        PickingDetalle.objects.create(
+            picking=picking, pedido_detalle=talla.pedido_detalle, pedido_detalle_talla=talla,
+            producto=talla.pedido_detalle.producto, cantidad_solicitada=3, cantidad_asignada=3, cantidad_surtida=3,
+            estado="SURTIDA",
+        )
+        no_elegibles = [
+            self._pedido(retenido=True), self._pedido(estatus=1), self._pedido(activo=False),
+            self._pedido(programacion_conf={}), self._surtir_todo(self._pedido()), self._pedido(muestra=True),
+        ]
+        onboarding = self._onb(pedidos_limit=500)["pedidos"]
+        pagina = self._sel()
+        self.assertEqual([p["id"] for p in onboarding], [parcial.pk, ok.pk])
+        self.assertEqual([p["id"] for p in pagina["results"]], [parcial.pk, ok.pk])
+        self.assertEqual(pagina["count"], 2)
+        for viejo, fila in zip(onboarding, pagina["results"]):
+            self.assertTrue(fila.pop("elegible"))
+            viejo["programaciones"] = [
+                {k: v for k, v in x.items() if k != "almacen_sugerido"} for x in viejo["programaciones"]
+            ]
+            self.assertEqual(fila, viejo)
+        self.assertEqual(
+            pagina["results"][0]["programaciones"],
+            [{"destino": "EMBARQUE", "cantidad": 8, "comentarios": "c", "surtido": 3.0, "pendiente": 5.0}],
+        )
+        self.assertFalse(set(self._ids(q="P-")) & {p.pk for p in no_elegibles})
+
+    def test_onboarding_sin_cambios_tope_y_truncado(self):
+        p1, p2, p3 = self._pedido(), self._pedido(), self._pedido()
+        onboarding = self._onb(pedidos_limit=2)
+        self.assertEqual([p["id"] for p in onboarding["pedidos"]], [p3.pk, p2.pk])
+        self.assertTrue(onboarding["pedidos_truncado"])
+        self.assertEqual(self._onb(), self._onb(q="zzz", limit=1, offset=2, ids=str(p1.pk)))
+        self.assertEqual(self._sel(limit=2)["count"], 3)
+
+    def test_q_por_folio_y_cliente(self):
+        from terceros.models import Cliente
+
+        a = self._pedido(folio="PK-ALFA-1096")
+        b = self._pedido()
+        Cliente.objects.filter(pk=b.cliente_id).update(nombre="Textiles Beta 1096")
+        c = self._pedido(cliente_razon_social="Gamma Uniformes SA de CV")
+        d = self._pedido(cliente_rfc="DEL800101AB1")
+        e = self._pedido(cliente_nombre="Epsilon Foto 1096")
+        self._pedido(folio="PK-ALFA-RET", retenido=True)
+        for q, esperados in (
+            ("alfa-1096", [a.pk]), ("alfa", [a.pk]), ("BETA 1096", [b.pk]), ("gamma uni", [c.pk]),
+            ("del8001", [d.pk]), ("epsilon foto", [e.pk]), ("no-existe-1096", []),
+        ):
+            with self.subTest(q=q):
+                pagina = self._sel(q=q)
+                self.assertEqual(([p["id"] for p in pagina["results"]], pagina["count"]), (esperados, len(esperados)))
+
+    def test_paginacion_y_count_sin_el_tope_de_50(self):
+        pedidos = [self._pedido() for _ in range(3)]
+        pagina = self._sel(limit=2)
+        self.assertEqual((pagina["count"], len(pagina["results"])), (3, 2))
+        self.assertEqual([p["id"] for p in pagina["results"]], [pedidos[2].pk, pedidos[1].pk])
+        self.assertIsNotNone(pagina["next"])
+        pagina = self._sel(limit=2, offset=2)
+        self.assertEqual([p["id"] for p in pagina["results"]], [pedidos[0].pk])
+        self.assertIsNone(pagina["next"])
+        self.assertEqual(_api_de(self.admin).get(self.URL, {"offset": "-1"}).status_code, 400)
+
+    def test_ids_resuelve_lo_elegido_sin_q_con_su_saldo_y_dentro_del_alcance(self):
+        ok = self._pedido()
+        surtido = self._surtir_todo(self._pedido())  # más reciente que ``ok``
+        retenido = self._pedido(retenido=True)
+        en_slt = self._pedido(self.slt)
+        otra_empresa = self._pedido(self.suc_b)
+        ids = ",".join(str(p.pk) for p in (surtido, otra_empresa, ok, retenido, en_slt))
+        pagina = self._sel(ids=ids, q="no-coincide")
+        self.assertEqual([p["id"] for p in pagina["results"]], [en_slt.pk, ok.pk, retenido.pk, surtido.pk])
+        filas = {p["id"]: p for p in pagina["results"]}
+        self.assertEqual([filas[p.pk]["elegible"] for p in (en_slt, ok, retenido, surtido)], [True, True, False, False])
+        self.assertEqual(filas[surtido.pk]["programaciones"][0]["pendiente"], 0.0)
+        self.assertEqual(filas[retenido.pk]["programaciones"][0]["pendiente"], 5.0)
+        self.assertEqual(set(self._ids(self.normal, ids=ids)), {ok.pk, retenido.pk, surtido.pk})
+        self.assertEqual(self._ids(self.root_b, ids=ids), [otra_empresa.pk])
+
+    def test_ids_sin_dados_de_baja_salvo_cancelados(self):
+        """Regla de lectura de Ventas (#1118, ``pedidos_leibles_q``): un dado de baja no
+        sale por ``ids``; uno cancelado (también ``activo=False``) sí, no elegible."""
+        from ventas.models import Pedido
+
+        ok = self._pedido()
+        de_baja = self._pedido(activo=False)
+        cancelado = self._pedido(activo=False, estatus=Pedido.ESTATUS_CANCELADO)
+        ids = ",".join(str(p.pk) for p in (ok, de_baja, cancelado))
+        filas = {p["id"]: p["elegible"] for p in self._sel(ids=ids)["results"]}
+        self.assertEqual(filas, {ok.pk: True, cancelado.pk: False})
+
+    def test_vacio_sin_empresa_o_sin_sucursales(self):
+        pedido = self._pedido()
+        for user in (
+            _usuario_wms(None, None, "1096-sin-empresa", "C-WMS-PICKING"),
+            _usuario_wms(self.empresa, None, "1096-sin-suc", "C-WMS-PICKING"),
+        ):
+            for params in ({}, {"ids": str(pedido.pk)}):
+                with self.subTest(user=user.username, **params):
+                    pagina = self._sel(user, **params)
+                    self.assertEqual((pagina["count"], pagina["results"]), (0, []))
+
+    def test_alcance_por_empresa_y_sucursal(self):
+        en_mty, en_slt, en_b = self._pedido(), self._pedido(self.slt), self._pedido(self.suc_b)
+        for user, esperados in (
+            (self.admin, [en_slt.pk, en_mty.pk]), (self.normal, [en_mty.pk]), (self.root_b, [en_b.pk]),
+        ):
+            with self.subTest(user=user.username):
+                self.assertEqual(self._ids(user), esperados)
+                self.assertEqual([p["id"] for p in self._onb(user)["pedidos"]], esperados)
+
+    def test_permisos_los_del_onboarding(self):
+        for user, esperado in ((self.solo_packing, 403), (self.normal, 200), (self.admin, 200)):
+            with self.subTest(user=user.username):
+                self.assertEqual(_api_de(user).get(self.ONB).status_code, esperado)
+                self.assertEqual(_api_de(user).get(self.URL).status_code, esperado)
+
+    def test_consultas_no_crecen_con_los_pedidos(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        def consultas(**params):
+            api = _api_de(Usuario.objects.get(pk=self.normal.pk))
+            with CaptureQueriesContext(connection) as ctx:
+                resp = api.get(self.URL, params)
+            self.assertEqual(resp.status_code, 200, resp.content)
+            return len(ctx)
+
+        pocos = [self._pedido(), self._pedido()]
+        lista, por_ids = consultas(), consultas(ids=",".join(str(p.pk) for p in pocos))
+        muchos = pocos + [self._pedido() for _ in range(6)] + [self._surtir_todo(self._pedido())]
+        self.assertEqual(consultas(), lista)
+        self.assertEqual(consultas(ids=",".join(str(p.pk) for p in muchos)), por_ids)
