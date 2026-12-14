@@ -680,9 +680,108 @@ class RecepcionOnboardingRenglonesTests(TestCase):
                 )
 
     def test_cantidad_minima_representable_se_acepta(self):
+        # 0.0001 es > 0 (EC-894). Desde #1880 una fracción de OC solo pasa como el pendiente
+        # exacto de su renglón: el saldo de 0.0001 lo deja una recepción anterior.
+        self._recepcion_previa_oc("99.9999")
         resp = self._post("oc", [self._renglon("oc", "0.0001")])
         self.assertEqual(resp.status_code, 200, resp.content)
-        self.assertEqual(RecepcionDetalle.objects.get().cantidad_recibida, Decimal("0.0001"))
+        self.assertEqual(
+            RecepcionDetalle.objects.get(recepcion_id=resp.json()["recepcion"]["id"]).cantidad_recibida,
+            Decimal("0.0001"),
+        )
+
+    # --- piezas enteras en la OC (#1880) --------------------------------------------
+
+    MSG_PIEZAS_ENTERAS = "Solo se aceptan piezas enteras."
+
+    def _recepcion_previa_oc(self, cantidad, detalle=None):
+        """Saldo fraccionario heredado: una recepción anterior hecha por ORM, como las que
+        el backend aceptaba antes de #1880 (o lo que deja un rechazo de Calidad)."""
+        detalle = detalle or self.oc_detalle
+        recepcion = Recepcion.objects.create(
+            tipo_origen=Recepcion.TipoOrigen.ORDEN_COMPRA, orden_compra=self.oc, empresa=self.empresa,
+            sucursal=self.sucursal, almacen=self.almacen, usuario=self.usuario,
+            folio=f"RC-1880-{Recepcion.objects.count() + 1}", fecha_recepcion=timezone.now(),
+            estatus=Recepcion.EstatusRecepcion.EN_CALIDAD,
+        )
+        RecepcionDetalle.objects.create(
+            recepcion=recepcion, orden_compra_detalle=detalle, producto=detalle.producto,
+            cantidad_recibida=Decimal(cantidad),
+        )
+
+    def _recibido_en_la_respuesta(self, resp):
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return list(
+            RecepcionDetalle.objects.filter(recepcion_id=resp.json()["recepcion"]["id"])
+            .order_by("id").values_list("orden_compra_detalle_id", "cantidad_recibida")
+        )
+
+    def test_1880_fraccion_en_un_renglon_de_oc_es_400_sin_escrituras(self):
+        # RC-00088: 0.5 sobre un pendiente entero. Mismo mensaje que surtido y empaque.
+        for cantidad in ("0.5", "1.25", "99.9999", 2.5):
+            with self.subTest(cantidad=cantidad):
+                self._assert_400_sin_escrituras(
+                    "oc", [self._renglon("oc", cantidad)],
+                    {"detalle": {"0": {"cantidad_recibida": [self.MSG_PIEZAS_ENTERAS]}}},
+                )
+
+    def test_1880_el_error_va_en_el_renglon_fraccionario(self):
+        self._assert_400_sin_escrituras(
+            "oc", [self._renglon("oc", "10"), self._renglon("oc", "1.5", segundo=True)],
+            {"detalle": {"1": {"cantidad_recibida": [self.MSG_PIEZAS_ENTERAS]}}},
+        )
+
+    def test_1880_piezas_enteras_pasan_con_o_sin_ceros_decimales(self):
+        resp = self._post("oc", [self._renglon("oc", "3.0000"), self._renglon("oc", 2, segundo=True)])
+        self.assertEqual(
+            self._recibido_en_la_respuesta(resp),
+            [(self.oc_detalle.pk, Decimal("3")), (self.oc_detalle_2.pk, Decimal("2"))],
+        )
+
+    def test_1880_el_pendiente_exacto_fraccionario_se_recibe_completo(self):
+        # Lo que mandan "Todo" y "Recibir todo" (EC-900): el pendiente con sus decimales.
+        # Piezas enteras siguen pasando sobre un pendiente fraccionario; otra fracción no, y
+        # el mensaje dice cuál es el pendiente que sí se puede recibir.
+        self._recepcion_previa_oc("89.5")  # pendiente 10.5
+        self._assert_400_sin_escrituras(
+            "oc", [self._renglon("oc", "5.5")],
+            {"detalle": {"0": {"cantidad_recibida": [
+                f"{self.MSG_PIEZAS_ENTERAS} El pendiente fraccionario se recibe completo: 10.5."]}}},
+        )
+        self.assertEqual(
+            self._recibido_en_la_respuesta(self._post("oc", [self._renglon("oc", "10")])),
+            [(self.oc_detalle.pk, Decimal("10"))],
+        )
+        # Queda 0.5: se recibe completo, como lo manda el front ("0.5", sin ceros).
+        self.assertEqual(
+            self._recibido_en_la_respuesta(self._post("oc", [self._renglon("oc", "0.5")])),
+            [(self.oc_detalle.pk, Decimal("0.5"))],
+        )
+        self.assertEqual(
+            self._post("oc", [self._renglon("oc", "1")]).json(),
+            {"detalle": {"0": {"orden_compra_detalle": ["El producto ya fue recibido completamente."]}}},
+        )
+
+    def test_1880_renglon_repetido_cuenta_por_su_suma(self):
+        # Otra ubicación o lote del mismo renglón (#1173): 10 + 0.5 cierra el pendiente de
+        # 10.5; 0.5 + 0.5 suma una pieza, pero en fracciones que no son el pendiente (5).
+        self._recepcion_previa_oc("89.5")
+        self.assertEqual(
+            self._recibido_en_la_respuesta(
+                self._post("oc", [self._renglon("oc", "10"), self._renglon("oc", "0.5")])
+            ),
+            [(self.oc_detalle.pk, Decimal("10")), (self.oc_detalle.pk, Decimal("0.5"))],
+        )
+        self._assert_400_sin_escrituras(
+            "oc", [self._renglon("oc", "0.5", segundo=True), self._renglon("oc", "0.5", segundo=True)],
+            {"detalle": {"0": {"cantidad_recibida": [self.MSG_PIEZAS_ENTERAS]}}},
+        )
+
+    def test_1880_la_op_conserva_su_regla(self):
+        # La regla es de la recepción contra OC; la OP no cambia (ni la SM de OB/OR, con sus
+        # 2 decimales, #1308).
+        resp = self._post("op", [self._renglon("op", "1.5")])
+        self.assertEqual(resp.status_code, 200, resp.content)
 
     # --- excede lo pendiente ------------------------------------------------------
 

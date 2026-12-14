@@ -142,6 +142,7 @@ from compras.services.cancelacion_recepcion import (
 from terceros.models import Proveedor, Transportista
 from wms.services.picking_pipeline.context import parse_pk_estricto
 from wms.services.rfid_scan_service import etiquetas_por_epc, formas_equivalentes_epc, normalizar_epc
+from wms.utils.decimales import MENSAJE_PIEZAS_ENTERAS, es_pieza_entera
 
 logger = logging.getLogger(__name__)
 
@@ -194,6 +195,23 @@ def _error_renglon(idx, subcampo, mensaje):
     junto al renglón. Los errores del campo completo (sin renglones) siguen como lista
     de mensajes; un origen sin nada que recibir va con la llave de su documento (#1640)."""
     return ValidationError({"detalle": {idx: {subcampo: [mensaje]}}})
+
+
+def _exigir_piezas_enteras_oc(acumulado, pendientes, primer_fraccionario):
+    """#1880: la recepción contra OC va en piezas enteras, la misma regla que la captura
+    del front (``topeManualRecepcion``: lo tecleado es entero). La única fracción que pasa
+    es la del renglón que suma exactamente su pendiente: lo que mandan "Todo" y "Recibir
+    todo" para cerrar un saldo fraccionario (de una recepción anterior o de un rechazo de
+    Calidad; EC-900). Un renglón repetido (otra ubicación o lote) cuenta por su suma, como
+    el tope (#1173). La OP y la SM de OB/OR tienen sus propias reglas y no pasan por aquí."""
+    for detalle_id, idx in primer_fraccionario.items():
+        if acumulado[detalle_id] == pendientes[detalle_id]:
+            continue
+        mensaje = MENSAJE_PIEZAS_ENTERAS
+        if not es_pieza_entera(pendientes[detalle_id]):
+            mensaje += f" El pendiente fraccionario se recibe completo: {pendientes[detalle_id].normalize():f}."
+        raise _error_renglon(idx, "cantidad_recibida", mensaje)
+
 
 class OrdenamientoSinMontosFilter(OrdenamientoEstableFilter):
     """``?ordering=`` sin los importes que el usuario no puede ver (#837).
@@ -3064,6 +3082,8 @@ class RecepcionViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelViewS
                         raise _error_detalle({"orden_compra": "La orden de compra no tiene productos para recibir."})
 
                     acumulado = {}  # cantidad ya aceptada en esta petición por renglón de origen
+                    pendientes_oc = {}  # pendiente de cada renglón antes de esta recepción
+                    primer_fraccionario = {}  # renglón de la OC → índice de su primera fracción
                     for idx, item in enumerate(detalle_raw):
                         detalle_id = item.get("orden_compra_detalle")
                         if not detalle_id:
@@ -3106,6 +3126,9 @@ class RecepcionViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelViewS
                             raise _error_renglon(
                                 idx, "cantidad_recibida", "Excede la cantidad pendiente por recibir."
                             )
+                        pendientes_oc[oc_detalle.pk] = pendiente
+                        if not es_pieza_entera(cantidad):
+                            primer_fraccionario.setdefault(oc_detalle.pk, idx)
                         detalle_payload.append(
                             {
                                 "orden_compra_detalle": oc_detalle,
@@ -3119,6 +3142,7 @@ class RecepcionViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelViewS
                                 "indice": idx,
                             }
                         )
+                    _exigir_piezas_enteras_oc(acumulado, pendientes_oc, primer_fraccionario)
                 else:
                     detalles_op = {
                         d.pk: d
