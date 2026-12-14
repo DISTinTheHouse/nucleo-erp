@@ -98,7 +98,8 @@ Para guardar el state fuera de tu máquina usa `backend.tf.example` (bucket
 guarda y bloquea el state. Pasos en [docs/importar-dev.md](docs/importar-dev.md).
 
 PROD fija Terraform `~> 1.5.0` y `oracle/oci ~> 9.15`, y versiona su
-`.terraform.lock.hcl` (9.15.0, hashes de linux, macOS y Windows). DEV y
+`.terraform.lock.hcl` (9.15.0, hashes de linux, macOS y Windows); su
+`backend.tf.example` usa la sintaxis de 1.5 (`endpoint`, `force_path_style`). DEV y
 global todavía no lo versionan; para generarlo:
 `terraform providers lock -platform=linux_amd64 -platform=linux_arm64 -platform=darwin_amd64 -platform=darwin_arm64 -platform=windows_amd64`.
 
