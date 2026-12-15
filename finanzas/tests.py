@@ -19543,6 +19543,98 @@ class PendienteCobroSinSerieTests(MotorPolizasBase):
         self.assertEqual(self.serie.folio_actual, 1)
         self.assertEqual(resp.data["factura"]["serie_folio"], self.serie.pk)
 
+    def test_con_otra_serie_de_facturas_guarda_la_que_consumio(self):
+        otra = SerieFolio.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], tipo_documento="FAC", serie="Z", folio_actual=0,
+        )
+
+        resp = self._pendiente()
+
+        self.assertEqual(resp.status_code, 201, resp.data)
+        factura = Factura.objects.get(pk=resp.data["factura"]["id"])
+        self.serie.refresh_from_db()
+        otra.refresh_from_db()
+        self.assertEqual(factura.serie_folio_id, self.serie.pk)
+        self.assertEqual((self.serie.folio_actual, otra.folio_actual), (1, 0))
+
+    def test_sin_clave_un_fallo_despues_del_folio_no_consume_la_serie(self):
+        antes = self._conteos()
+
+        with patch(
+            "finanzas.api.views.FacturaPolizaService.generar",
+            side_effect=ErrorDeNegocio({"poliza": ["Configuración contable incompleta."]}),
+        ):
+            resp = self._pendiente()
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("poliza", resp.data)
+        self.assertEqual(self._conteos(), antes)
+        self.serie.refresh_from_db()
+        self.assertEqual(self.serie.folio_actual, 0)
+
+    def test_sin_clave_el_pedido_ya_facturado_no_consume_la_serie(self):
+        primera = self._pendiente(pedido=self.a["pedido"].pk)
+        self.assertEqual(primera.status_code, 201, primera.data)
+        self.serie.refresh_from_db()
+        self.assertEqual(self.serie.folio_actual, 1)
+
+        repetida = self._pendiente(pedido=self.a["pedido"].pk)
+
+        self.assertEqual(repetida.status_code, 400, repetida.content)
+        self.assertIn("pedido", repetida.data)
+        self.serie.refresh_from_db()
+        self.assertEqual(self.serie.folio_actual, 1)
+
+    def test_cfdi_y_rep_llevan_la_misma_serie_y_folio_que_las_facturas_por_piezas(self):
+        """Solo documenta la paridad: la factura por monto lleva ``Serie``/``Folio`` en el CFDI y en
+        el ``DoctoRelacionado`` del REP con la misma forma que una de ``_crear_factura``."""
+        import re
+
+        from finanzas.services.facturama import cfdi_payload
+
+        Sucursal.objects.filter(pk=self.a["sucursal"].pk).update(cp="64000")
+        Pedido.objects.filter(pk=self.a["pedido"].pk).update(metodo_pago="PPD")
+        por_piezas = self._client(self.a["usuario"]).post(
+            DESDE_PEDIDO_URL, {"pedido": self.a["pedido"].pk}, format="json"
+        )
+        self.assertEqual(por_piezas.status_code, 201, por_piezas.data)
+        pedido_monto = Pedido.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], cliente=self.a["cliente"],
+            moneda=self.moneda, folio="PED-1115", persona_pagos="Pagos", correo_facturas="a@acme.test",
+            telefono_pagos="8100000000", forma_pago="03", metodo_pago="PPD", uso_cfdi="G03",
+        )
+        por_monto = self._pendiente(pedido=pedido_monto.pk)
+        self.assertEqual(por_monto.status_code, 201, por_monto.data)
+
+        facturas = [Factura.objects.get(pk=por_piezas.data["id"]), Factura.objects.get(pk=por_monto.data["factura"]["id"])]
+        self.assertEqual([f.serie_folio_id for f in facturas], [self.serie.pk, self.serie.pk])
+        self.assertEqual(len({re.sub(r"\d+$", "", f.folio) for f in facturas}), 1)
+
+        with patch.object(cfdi_payload, "_receptor", return_value={}), \
+                patch.object(cfdi_payload, "_conceptos", return_value=[]):
+            cfdis = [cfdi_payload.construir_payload_cfdi(Factura.objects.get(pk=f.pk)) for f in facturas]
+        self.assertEqual([(c["Serie"], c["Folio"]) for c in cfdis], [(self.serie.serie, f.folio) for f in facturas])
+
+        cuenta = self._crear_cuenta_bancaria(self.a["empresa"])
+        cobro = Cobro.objects.create(
+            empresa=self.a["empresa"], cliente=self.a["cliente"], cuenta_bancaria=cuenta,
+            sucursal=self.a["sucursal"], metodo_pago="Transferencia", estatus=Cobro.Estatus.APLICADO,
+            total_cobrado=Decimal("20.00"),
+        )
+        for n, factura in enumerate(facturas):
+            Factura.objects.filter(pk=factura.pk).update(cfdi_uuid=f"UUID-1115-{n}")
+            cxc = CuentaPorCobrar.objects.filter(factura=factura).first() or CuentaPorCobrar.objects.create(
+                empresa=self.a["empresa"], cliente=self.a["cliente"], factura=factura,
+                total=factura.total, saldo=factura.total,
+            )
+            CobroDetalle.objects.create(cobro=cobro, cxc=cxc, importe_aplicado=Decimal("10.00"))
+        with patch.object(cfdi_payload, "_receptor", return_value={}):
+            rep = cfdi_payload.construir_payload_rep(Cobro.objects.get(pk=cobro.pk))
+        documentos = [
+            (d["Serie"], d["Folio"]) for pago in rep["Complemento"]["Payments"] for d in pago["RelatedDocuments"]
+        ]
+        self.assertEqual(sorted(documentos), sorted((self.serie.serie, f.folio) for f in facturas))
+
 
 class FacturasOpenApiTests(TestCase):
     """#1824: el schema ya no anuncia ``POST /facturas/`` (responde 405); las altas que sí existen

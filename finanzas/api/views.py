@@ -1137,17 +1137,6 @@ class FacturaViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, FinanzasBaseVi
         folio = (data.get('folio') or '').strip()
         if folio and Factura.objects.filter(empresa=empresa, folio=folio, activo=True).exists():
             raise ValidationError({'folio': 'Ya existe una factura activa con ese folio.'})
-        serie_folio = None
-        if not folio:
-            # EC-1115: sin serie de facturas activa (o con su rango agotado) el helper lanza la
-            # ``ValidationError`` de Django, que salía como 500. Mismo 400 que ``FacturaService``.
-            try:
-                folio = generate_factura_folio(empresa, sucursal)
-            except DjangoValidationError as exc:
-                raise ErrorDeNegocio({'serie_folio': exc.messages})
-            # La serie guardada es la de la que salió el folio (#341); un folio capturado a mano
-            # no sale de ninguna serie.
-            serie_folio = SerieFolio.resolve(empresa, sucursal, TIPOS_DOCUMENTO_FACTURA)
 
         with transaction.atomic():
             if pedido is not None:
@@ -1170,6 +1159,20 @@ class FacturaViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, FinanzasBaseVi
             fecha_vencimiento = data.get('fecha_vencimiento')
             if fecha_vencimiento is None and cliente.dias_credito:
                 fecha_vencimiento = timezone.localdate() + timedelta(days=cliente.dias_credito)
+
+            # EC-1115: el folio se consume dentro de esta transacción, ya validado el pedido (como
+            # ``_crear_factura``): si algo falla después, el consecutivo se revierte con el alta y la
+            # serie queda bloqueada hasta el final. Sin serie activa (o con su rango agotado), el 400
+            # de las otras altas de factura en vez del 500.
+            serie_folio = None
+            if not folio:
+                try:
+                    folio = generate_factura_folio(empresa, sucursal)
+                except DjangoValidationError as exc:
+                    raise ErrorDeNegocio({'serie_folio': exc.messages})
+                # La serie guardada es la de la que salió el folio (#341), ya bloqueada por el
+                # consumo; un folio capturado a mano no sale de ninguna serie.
+                serie_folio = SerieFolio.resolve(empresa, sucursal, TIPOS_DOCUMENTO_FACTURA)
             factura = Factura.objects.create(
                 empresa=empresa,
                 sucursal=sucursal,
