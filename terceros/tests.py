@@ -2190,6 +2190,77 @@ class ImportarCsfFormatoRealTests(TestCase):
         self.assertEqual(catalogo.buscar("Régimen de las Personas"), (None, csf._Catalogo.NINGUNA))
         self.assertEqual(catalogo.buscar("Régimen General de Ley Personas Morales"), (self.r601, csf._Catalogo.EXACTA))
 
+    def _tabla(self, filas, base=None):
+        """``base`` con la tabla de regímenes cambiada por ``filas`` (texto con el acomodo de pypdf)."""
+        base = base or CSF_REAL_MORAL
+        inicio = base.index("Régimen Fecha Inicio Fecha Fin")
+        fin = base.index("Obligaciones:")
+        return base[:inicio] + filas + base[fin:]
+
+    def _descripciones(self, texto):
+        from terceros import csf
+
+        return [f[0] for f in csf._filas_regimenes(csf._lineas_tabla_regimenes(texto), csf._Catalogo())]
+
+    def test_encabezado_partido_no_se_pega_a_la_fila(self):
+        from terceros import csf
+
+        texto = self._tabla("Régimen Fecha Inicio\nFecha Fin\nRégimen General de Ley Personas Morales 01/01/2001\n")
+        self.assertEqual(self._descripciones(texto), ["Régimen General de Ley Personas Morales"])
+        d = csf.interpretar(texto)
+        self.assertEqual([(r["codigo"], r["fecha_inicio"]) for r in d["regimenes_fiscales"]], [("601", "2001-01-01")])
+        self.assertEqual(d["sat_regimen_fiscal_codigo"], "601")
+
+    def test_fecha_en_la_primera_linea_de_una_descripcion_partida(self):
+        from terceros import csf
+
+        texto = self._tabla(
+            "Régimen Fecha Inicio Fecha Fin\n"
+            "Régimen de las Personas Físicas con Actividades Empresariales y 01/01/2022\n"
+            "Profesionales\n"
+            "Régimen de Sueldos y Salarios e Ingresos Asimilados a Salarios 01/01/2015\n",
+            base=CSF_REAL_FISICA_REGIMENES,
+        )
+        self.assertEqual(self._descripciones(texto), [
+            "Régimen de las Personas Físicas con Actividades Empresariales y Profesionales",
+            "Régimen de Sueldos y Salarios e Ingresos Asimilados a Salarios",
+        ])
+        d = csf.interpretar(texto)
+        self.assertEqual(
+            [(r["codigo"], r["fecha_inicio"]) for r in d["regimenes_fiscales"]], [("612", "2022-01-01"), ("605", "2015-01-01")]
+        )
+
+    def test_continuacion_y_principio_en_el_mismo_hueco(self):
+        from terceros import csf
+
+        # "Profesionales" cierra la fila anterior y "Régimen de Sueldos y Salarios e" abre la siguiente.
+        texto = self._tabla(
+            "Régimen de las Personas Físicas con Actividades Empresariales y 01/01/2022\n"
+            "Profesionales\n"
+            "Régimen de Sueldos y Salarios e\n"
+            "Ingresos Asimilados a Salarios 01/01/2015\n",
+            base=CSF_REAL_FISICA_REGIMENES,
+        )
+        self.assertEqual(self._descripciones(texto), [
+            "Régimen de las Personas Físicas con Actividades Empresariales y Profesionales",
+            "Régimen de Sueldos y Salarios e Ingresos Asimilados a Salarios",
+        ])
+        d = csf.interpretar(texto)
+        self.assertEqual([r["codigo"] for r in d["regimenes_fiscales"]], ["612", "605"])
+
+    def test_fila_con_fecha_invalida_se_descarta(self):
+        from terceros import csf
+
+        texto = self._tabla(
+            "Régimen Fecha Inicio Fecha Fin\n"
+            "Régimen de Incorporación Fiscal 31/02/2014\n"
+            "Régimen General de Ley Personas Morales 01/01/2001\n"
+        )
+        self.assertEqual(self._descripciones(texto), ["Régimen General de Ley Personas Morales"])
+        d = csf.interpretar(texto)
+        self.assertEqual([(r["codigo"], r["descripcion"]) for r in d["regimenes_fiscales"]], [("601", self.r601.descripcion)])
+        self.assertEqual(d["sat_regimen_fiscal_codigo"], "601")
+
     def test_vista_responde_la_lista(self):
         from django.core.files.uploadedfile import SimpleUploadedFile
 

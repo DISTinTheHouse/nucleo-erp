@@ -53,9 +53,10 @@ _LOCALIDAD_SIN_CATALOGO = re.compile(r"OTRA NO ESPECIFICADA", re.I)
 _FIN_TABLA_REGIMENES = re.compile(
     r"Obligaciones:|Actividades Econ[oó]micas:|Sus datos personales|Cadena Original Sello", re.I
 )
-_ENCABEZADO_REGIMENES = re.compile(r"R[eé]gimen\s+Fecha Inicio\s+Fecha Fin$", re.I)
+# Encabezado de la tabla, entero o partido en varias líneas ("Régimen Fecha Inicio" / "Fecha Fin").
+_FRAGMENTO_ENCABEZADO = re.compile(r"(?:REGIMEN|FECHA|INICIO|FIN)(?: (?:REGIMEN|FECHA|INICIO|FIN))*")
 _PREFIJO_REGIMEN = re.compile(r"^REGIMEN(?: DE(?: LAS| LOS)?)? ")
-_FILA_REGIMEN = re.compile(r"^(?P<descripcion>.+?) (?P<inicio>\d{2}/\d{2}/\d{4})(?: (?P<fin>\d{2}/\d{2}/\d{4}))?$")
+_FILA_REGIMEN = re.compile(r"^(?:(?P<descripcion>.*?) )?(?P<inicio>\d{2}/\d{2}/\d{4})(?: (?P<fin>\d{2}/\d{2}/\d{4}))?$")
 
 
 class CsfInvalida(ValueError):
@@ -101,29 +102,29 @@ def _normalizada(descripcion):
     return re.sub(r"\s+", " ", _sin_acentos(descripcion)).strip().upper()
 
 
-def _filas_regimenes(texto):
-    """``(descripción, fecha_inicio, fecha_fin|None)`` de cada fila de la tabla de regímenes.
+def _lineas_tabla_regimenes(texto):
+    """Líneas de la tabla de regímenes: ``("fila", descripción, inicio, fin|None)`` o ``("texto", línea)``.
 
-    pypdf entrega cada fila como ``<descripción> <dd/mm/aaaa> [<dd/mm/aaaa>]``; una
-    descripción larga puede venir partida, y la línea sin fecha se une a la siguiente.
+    Se quitan el encabezado (aunque venga partido) y las filas con una fecha que no
+    existe: no se adivina a qué régimen pertenecen.
     """
     seccion = re.split(r"Reg[ií]menes:", _sin_pie_de_pagina(texto), maxsplit=1, flags=re.I)
     if len(seccion) < 2:
         return []
     cuerpo = _FIN_TABLA_REGIMENES.split(seccion[1], maxsplit=1)[0]
-    filas, pendiente = [], ""
+    lineas = []
     for linea in cuerpo.splitlines():
         linea = re.sub(r"\s+", " ", linea).strip()
-        if not linea or _ENCABEZADO_REGIMENES.match(linea):
+        if not linea or _FRAGMENTO_ENCABEZADO.fullmatch(_normalizada(linea)):
             continue
-        fila = _FILA_REGIMEN.match(f"{pendiente} {linea}".strip())
-        fechas = _fechas(fila) if fila else None
-        if fechas is None:
-            pendiente = f"{pendiente} {linea}".strip()
+        fila = _FILA_REGIMEN.match(linea)
+        if not fila:
+            lineas.append(("texto", linea))
             continue
-        filas.append((fila["descripcion"], *fechas))
-        pendiente = ""
-    return filas
+        fechas = _fechas(fila)
+        if fechas is not None:
+            lineas.append(("fila", fila["descripcion"] or "", *fechas))
+    return lineas
 
 
 def _fechas(fila):
@@ -133,6 +134,51 @@ def _fechas(fila):
     except ValueError:
         return None
     return inicio, fin
+
+
+def _unir(*partes):
+    return " ".join(p for p in partes if p)
+
+
+def _filas_regimenes(lineas, catalogo):
+    """Une las líneas sin fecha a las filas: ``[[descripción, inicio, fin|None], ...]``.
+
+    Una línea sin fecha puede ser el final de la fila anterior (pypdf dejó la fecha en
+    la primera línea) o el principio de la siguiente (la dejó en la última). Para cada
+    grupo de líneas sin fecha entre dos filas se prueba cada corte y gana el que deja
+    más descripciones reconocidas en el catálogo; en empate, la continuación de la
+    anterior. Antes de la primera fila todo es principio de ésta; después de la última,
+    final de ésta.
+    """
+    filas, grupo = [], []
+    for linea in lineas:
+        if linea[0] == "texto":
+            grupo.append(linea[1])
+            continue
+        siguiente = [linea[1], linea[2], linea[3]]
+        if filas:
+            _repartir(grupo, filas[-1], siguiente, catalogo)
+        else:
+            siguiente[0] = _unir(*grupo, siguiente[0])
+        filas.append(siguiente)
+        grupo = []
+    if grupo and filas:
+        filas[-1][0] = _unir(filas[-1][0], *grupo)
+    return filas
+
+
+def _repartir(grupo, previa, siguiente, catalogo):
+    if not grupo:
+        return
+    mejor = None
+    # De más continuación a menos: en empate se queda la primera (continuación de la anterior).
+    for corte in range(len(grupo), -1, -1):
+        anterior = _unir(previa[0], *grupo[:corte])
+        posterior = _unir(*grupo[corte:], siguiente[0])
+        puntos = catalogo.buscar(anterior)[1] + catalogo.buscar(posterior)[1]
+        if mejor is None or puntos > mejor[0]:
+            mejor = (puntos, anterior, posterior)
+    previa[0], siguiente[0] = mejor[1], mejor[2]
 
 
 class _Catalogo:
@@ -173,10 +219,11 @@ def _regimenes(texto):
     Cada uno ``{id, codigo, descripcion, fecha_inicio}``; el que no está en el catálogo
     SAT local va con ``id``/``codigo`` en ``None`` y la descripción de la constancia.
     """
-    vigentes = [(descripcion, inicio) for descripcion, inicio, fin in _filas_regimenes(texto) if fin is None]
-    if not vigentes:
+    lineas = _lineas_tabla_regimenes(texto)
+    if not any(linea[0] == "fila" for linea in lineas):
         return []
     catalogo = _Catalogo()
+    vigentes = [(descripcion, inicio) for descripcion, inicio, fin in _filas_regimenes(lineas, catalogo) if fin is None]
     resultado = []
     for descripcion, inicio in vigentes:
         regimen, _ = catalogo.buscar(descripcion)
