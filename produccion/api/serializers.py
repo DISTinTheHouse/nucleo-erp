@@ -3460,10 +3460,50 @@ class PedidoEspecialDetailSerializer(serializers.ModelSerializer):
         return ordenes_servicio_pedido(obj)
 
 
+@extend_schema_field({
+    "type": "object",
+    "description": "Consumo por talla: llave = `tallas[].id` de la línea, valor = cantidad (2 decimales).",
+    "additionalProperties": {"type": "string", "format": "decimal", "pattern": r"^\d{0,10}(?:\.\d{0,2})?$"},
+})
+class _CantidadPorTallaField(serializers.DictField):
+    """``{"<tallas[].id>": "1.60"}``; lo valida ``validate_cantidad_por_talla``."""
+
+
+class BomDetalleOnboardingSerializer(BomDetalleSerializer):
+    """Renglón de ``variante-onboarding``: el de ``BomDetalleSerializer`` más
+    ``cantidad_por_talla`` opcional, el consumo de cada talla de la línea por el
+    id de su ``PedidoDetalleTalla`` (``tallas[].id`` del detalle del pedido). La
+    talla que no venga usa ``cantidad``; ``0`` quita el material de esa talla.
+    Que cada id sea talla de la línea lo revisa la vista, con la línea bloqueada."""
+
+    cantidad_por_talla = _CantidadPorTallaField(required=False, write_only=True)
+
+    def validate_cantidad_por_talla(self, value):
+        # Mismas reglas que ``cantidad`` (12 dígitos, 2 decimales) y sin negativos.
+        # Todos los errores en la llave del renglón, cada uno con su talla.
+        cantidad = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=0)
+        limpio, errores = {}, []
+        for llave, valor in value.items():
+            try:
+                talla_id = int(llave)
+            except (TypeError, ValueError):
+                talla_id = 0
+            if talla_id <= 0:
+                errores.append(f"«{llave}» no es un id de talla.")
+                continue
+            try:
+                limpio[talla_id] = cantidad.run_validation(valor)
+            except serializers.ValidationError as exc:
+                errores.extend(f"Talla {talla_id}: {msg}" for msg in exc.detail)
+        if errores:
+            raise serializers.ValidationError(errores)
+        return limpio
+
+
 class VarianteProduccionOnboardingSerializer(serializers.Serializer):
     """Input de ``PedidoEspecialViewSet.variante_onboarding``: una línea
     especial + el detalle de materiales que se replica en el BOM de cada
-    talla que se de alta."""
+    talla que se de alta (con ``cantidad_por_talla``, la cantidad de cada talla)."""
     pedido_detalle_id = serializers.IntegerField()
     # Opcional en el contrato; la vista lo exige si la línea no tiene color.
     # ``Color`` es catálogo global (sin empresa). Aquí sólo se resuelve el id:
@@ -3472,7 +3512,7 @@ class VarianteProduccionOnboardingSerializer(serializers.Serializer):
     color = serializers.PrimaryKeyRelatedField(
         queryset=Color.objects.all(), required=False, allow_null=True
     )
-    materia_prima_detalle = BomDetalleSerializer(many=True)
+    materia_prima_detalle = BomDetalleOnboardingSerializer(many=True)
     # También da de alta el producto y sus variantes en el catálogo (con la categoría
     # de la línea), para que tenga existencias y se venda como producto normal.
     alta_catalogo = serializers.BooleanField(required=False, default=False)
