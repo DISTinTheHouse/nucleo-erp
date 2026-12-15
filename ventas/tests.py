@@ -15121,6 +15121,73 @@ class StockDigitalTests(TestCase):
         for extra in ("", "&q=a", "&solo=existencia"):
             self.assertEqual(consultas(f"page_size=1{extra}"), consultas(f"page_size=2{extra}"), extra)
 
+    # --- ``?q=`` por palabras, como buscan los vendedores ---
+
+    def test_q_por_palabras_en_sku_producto_o_color(self):
+        """Cada palabra debe aparecer en el SKU, el nombre de la variante, el del producto o
+        el del color, en cualquier orden: "blusa marino" y "oxford blusa" encuentran aunque
+        ningún campo tenga la frase completa. Un color nunca abre otra empresa."""
+        marino = Color.objects.create(nombre="Azul Marino", codigo="113", codigo_hex="#000080", cod_proscai="MAQ")
+        oxford = Color.objects.create(nombre="Gris Oxford", codigo="114", codigo_hex="#555555", cod_proscai="OXQ")
+        blusa = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=self.empresa, nombre="Blusa Oxford Dama", cod_proscai="D00001",
+        )
+        basica = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=self.empresa, nombre="Blusa Básica", cod_proscai="D00002",
+        )
+
+        def v(prod, color):
+            return ProductoVariante.objects.create(
+                producto=prod, empresa=self.empresa, color=color, talla=self.var_m.talla,
+                sku=f"{prod.cod_proscai}{color.cod_proscai}M", precio_base="100",
+            )
+
+        blusa_marino, blusa_gris = v(blusa, marino), v(blusa, oxford)
+        basica_marino, basica_gris = v(basica, marino), v(basica, oxford)
+        # ``save()`` arma el nombre con producto, color y talla, pero renombrar un producto o
+        # un color no lo actualiza (y una importación puede traer otro): sin él, cada palabra
+        # tiene que caer en el SKU, el producto o el color.
+        ProductoVariante.objects.filter(
+            pk__in=[blusa_marino.pk, blusa_gris.pk, basica_marino.pk, basica_gris.pk],
+        ).update(nombre="")
+
+        def ids(q):
+            return list(self._filas(f"{STOCK_DIGITAL_URL}?page_size=200&q={q}"))
+
+        self.assertEqual(ids("blusa%20marino"), [blusa_marino.pk, basica_marino.pk])
+        self.assertEqual(ids("marino%20blusa"), [blusa_marino.pk, basica_marino.pk])
+        self.assertEqual(ids("%20%20BLUSA%20%20Marino%20"), [blusa_marino.pk, basica_marino.pk])
+        # «oxford» en el producto (Blusa Oxford Dama) o en el color (Gris Oxford).
+        self.assertEqual(ids("oxford%20blusa"), [blusa_marino.pk, blusa_gris.pk, basica_gris.pk])
+        self.assertEqual(ids("blusa%20marino%20dama"), [blusa_marino.pk])
+        self.assertEqual(ids("D00002%20marino"), [basica_marino.pk])  # SKU y color
+        self.assertEqual(ids("blusa%20marino%20xyz"), [])  # todas deben aparecer
+        # Y en el nombre de la variante (que es como se encuentran casi siempre).
+        ProductoVariante.objects.filter(pk=basica_gris.pk).update(nombre="Edición Temporada")
+        self.assertEqual(ids("temporada%20blusa"), [basica_gris.pk])
+        # Una sola palabra también busca en el color; «Negro» también es el color de la
+        # variante de la otra empresa, que no sale.
+        self.assertEqual(ids("negro"), [self.var_m.pk, self.var_l.pk, self.var_xl.pk])
+        # La frase completa sigue funcionando, y con ``agrupar`` cuentan sus productos.
+        self.assertEqual(ids("playera%20sd"), [self.var_m.pk, self.var_l.pk, self.var_xl.pk])
+        self.assertEqual(self._ids(f"{STOCK_DIGITAL_URL}?agrupar=producto&q=marino%20blusa")[0], 2)
+
+    def test_q_por_palabras_limite_y_consultas(self):
+        palabras = [f"p{i}" for i in range(10)]
+        self.assertEqual(self._get(f"{STOCK_DIGITAL_URL}?q={'%20'.join(palabras)}").status_code, 200)
+        self.assertEqual(self._get(f"{STOCK_DIGITAL_URL}?q={'%20'.join(palabras + ['P0', 'p1'])}").status_code, 200)
+        resp = self._get(f"{STOCK_DIGITAL_URL}?q={'%20'.join(palabras + ['p10'])}")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("q", resp.data)
+
+        def consultas(q):
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(self._get(f"{STOCK_DIGITAL_URL}?q={q}").status_code, 200)
+            return len(ctx.captured_queries)
+
+        # Productos y colores de todas las palabras salen en una sola consulta.
+        self.assertEqual(consultas("playera"), consultas("playera%20sd%20negro"))
+
     def test_solo_pasa_los_skus_en_un_solo_parametro(self):
         """``?solo=`` filtra la página con ``id = ANY(arreglo)``, un parámetro, no con
         ``IN (%s, %s, …)``: con miles de SKUs psycopg tardaba más en armar la consulta que la

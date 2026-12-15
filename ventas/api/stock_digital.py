@@ -19,7 +19,9 @@ folio y tipo de la OP/OC). Parámetros:
   ``page_size`` cuentan productos: 20 por omisión, de 1 a 50) y trae todos los SKUs de
   sus productos que pasan los filtros, con la misma fila y el mismo orden; un producto
   nunca queda partido entre dos páginas. Otro valor → 400.
-- ``?q=`` SKU, nombre de la variante o del producto.
+- ``?q=`` por palabras, en cualquier orden: cada una en el SKU, el nombre de la
+  variante, el del producto o el del color ("blusa marino", "oxford blusa"). Hasta
+  ``MAX_PALABRAS`` distintas; más → 400.
 - ``?producto=``, ``?categoria=``, ``?color=``, ``?talla=`` (ids).
 - ``?variantes=1,2,3``: esos SKUs (hasta 200 distintos), aunque estén inactivos.
   Presente y vacío (``?variantes=``) → ninguno, no el catálogo (#1651).
@@ -41,7 +43,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.viewsets import GenericViewSet
 
-from catalogo.models import Producto, ProductoVariante
+from catalogo.models import Color, Producto, ProductoVariante
 from catalogo.tallas import en_orden_de_talla
 from nucleo.kpis import entero_estricto, entero_param, error_de_parametro
 from nucleo.models import Sucursal
@@ -53,6 +55,8 @@ from ventas.services import stock_digital as servicio
 #: Lo que se vende y lo único que piden los pedidos.
 TIPO_PRODUCTO_TERMINADO = "PT"
 MAX_VARIANTES = 200
+#: Palabras distintas de ``?q=``: cada una suma una condición a la consulta.
+MAX_PALABRAS = 10
 #: Filtros por id del listado y su campo.
 FILTROS_ID = (
     ("producto", "producto_id"),
@@ -74,8 +78,8 @@ class _IgualAAlguno(Func):
     output_field = BooleanField()
 
 
-def _id_en(ids):
-    return _IgualAAlguno(F("pk"), Value(ids, output_field=ArrayField(BigIntegerField())))
+def _en(campo, ids):
+    return _IgualAAlguno(F(campo), Value(list(ids), output_field=ArrayField(BigIntegerField())))
 
 
 class _Pagina(PageNumberPagination):
@@ -197,19 +201,45 @@ class StockDigitalViewSet(GenericViewSet):
                 qs = qs.filter(**{campo: valor})
         return qs
 
+    def _palabras(self):
+        """Palabras distintas de ``?q=`` (sin importar mayúsculas), en el orden en que vienen."""
+        palabras = {}
+        for palabra in q_param(self.request).split():
+            palabras.setdefault(palabra.casefold(), palabra)
+        if len(palabras) > MAX_PALABRAS:
+            raise error_de_parametro("q", f"Máximo {MAX_PALABRAS} palabras.")
+        return list(palabras.values())
+
     def _buscar(self, qs, empresa_id):
-        """``?q=``: SKU, nombre de la variante o del producto. Los productos que coinciden
-        van primero (una consulta), así el filtro queda en una sola tabla: PostgreSQL combina
-        los índices trigram de ``UPPER(sku)`` y ``UPPER(nombre)`` (catalogo/0025 y 0038) con
-        el de ``producto_id`` y estima bien cuántas filas salen. Un OR que cruzaba a
+        """``?q=`` por palabras, en cualquier orden: cada palabra debe aparecer en el SKU, el
+        nombre de la variante, el del producto o el del color ("blusa marino", "oxford
+        blusa"). Una frase que antes coincidía completa sigue coincidiendo.
+
+        Los productos (de la empresa) y colores que contienen cada palabra salen antes, en
+        UNA consulta para todas (``UNION ALL``), así el filtro queda en una sola tabla:
+        PostgreSQL combina los índices trigram de ``UPPER(sku)`` y ``UPPER(nombre)``
+        (catalogo/0025 y 0038) con los de ``producto_id`` y ``color_id``. Un OR que cruzaba a
         ``productos`` recorría todo el catálogo (con el oficial, ~53 mil variantes)."""
-        q = q_param(self.request)
-        if not q or not empresa_id:
+        palabras = self._palabras()
+        if not palabras or not empresa_id:
             return qs
-        productos = list(
-            Producto.objects.filter(empresa_id=empresa_id, nombre__icontains=q).values_list("pk", flat=True)
-        )
-        return qs.filter(Q(sku__icontains=q) | Q(nombre__icontains=q) | Q(producto_id__in=productos))
+        partes = [
+            modelo.objects.filter(nombre__icontains=palabra, **filtro).order_by()
+            .annotate(palabra=Value(i), es_color=Value(es_color)).values_list("pk", "palabra", "es_color")
+            for i, palabra in enumerate(palabras)
+            for modelo, filtro, es_color in ((Producto, {"empresa_id": empresa_id}, False), (Color, {}, True))
+        ]
+        productos, colores = [set() for _ in palabras], [set() for _ in palabras]
+        for pk, i, es_color in partes[0].union(*partes[1:], all=True):
+            (colores if es_color else productos)[i].add(pk)
+        condicion = Q()
+        for i, palabra in enumerate(palabras):
+            cumple = Q(sku__icontains=palabra) | Q(nombre__icontains=palabra)
+            for campo, ids in (("producto_id", productos[i]), ("color_id", colores[i])):
+                if ids:
+                    cumple |= _en(campo, ids)
+            condicion &= cumple
+        return qs.filter(condicion)
 
     def _agrupar(self):
         agrupar = (self.request.query_params.get("agrupar") or "").strip().lower()
@@ -247,7 +277,7 @@ class StockDigitalViewSet(GenericViewSet):
             datos = servicio.totales(empresa_id, None, sucursal_id)
             cumple = servicio.FILTROS_SOLO[solo]
             ids = [vid for vid, t in datos.items() if cumple(t)]
-            qs = qs.filter(_id_en(ids)) if ids else qs.none()
+            qs = qs.filter(_en("pk", ids)) if ids else qs.none()
         qs = self._buscar(qs, empresa_id)
         # La página sale de la BD (``COUNT`` + ``LIMIT``/``OFFSET``), con o sin ``solo``:
         # con ``solo`` se traían y ordenaban todos los ids del filtro en cada petición (con
