@@ -1,7 +1,9 @@
 from datetime import timedelta
 from django.utils.dateparse import parse_date
 from decimal import Decimal
-from django.db import OperationalError, transaction
+import logging
+
+from django.db import IntegrityError, OperationalError, transaction
 from django.core.exceptions import FieldDoesNotExist
 from django.db.models import (
     BooleanField, Case, Count, DecimalField, Exists, Max, Min, OuterRef, Prefetch, Q, Subquery, Sum, Value, When,
@@ -36,6 +38,8 @@ from finanzas.services.syncfy.exceptions import SyncfyAPIException
 from finanzas.exceptions import (
     CONCURRENCY_SQLSTATES,
     CONCURRENT_OPERATION_MESSAGE,
+    DUPLICATE_RECORD_MESSAGE,
+    UNIQUE_VIOLATION,
     ConcurrentOperationError,
     ErrorDeNegocio,
     database_error_sqlstate,
@@ -76,6 +80,7 @@ from finanzas.api.serializers import (
     BancoSerializer,
     CancelacionFacturaInputSerializer,
     CancelacionInputSerializer,
+    CancelacionNotaCreditoInputSerializer,
     CancelacionRepInputSerializer,
     CentroCostoSerializer,
     CobroLecturaSerializer,
@@ -132,7 +137,7 @@ from finanzas.services.plan_contable_service import PlanContableService
 from finanzas.services.factura_cancelacion_service import FacturaCancelacionService
 from finanzas.services.factura_inventario_service import FacturaInventarioService
 from finanzas.services.factura_emision_service import FacturaEmisionService
-from finanzas.services.factura_timbrado_service import PENDIENTE_CFDI, FacturaTimbradoService
+from finanzas.services.factura_timbrado_service import PENDIENTE_CFDI, FacturaTimbradoService, timbrado_en_curso
 from finanzas.services.factura_proveedor_responsable import filtrar_por_responsable
 from finanzas.services.factura_vendedor import anotar_vendedor, filtrar_por_vendedor
 from finanzas.services.factura_poliza_service import FacturaPolizaService
@@ -416,6 +421,17 @@ class ConcurrentOperationConflict(APIException):
     default_code = "operacion_concurrente"
 
 
+class RegistroDuplicadoConflict(APIException):
+    """409 de un índice único que rechazó la segunda de dos escrituras simultáneas."""
+
+    status_code = status.HTTP_409_CONFLICT
+    default_detail = DUPLICATE_RECORD_MESSAGE
+    default_code = "registro_duplicado"
+
+
+logger = logging.getLogger(__name__)
+
+
 class ConcurrencyConflictsAs409Mixin:
     """Traduce los choques con otra transacción a 409 en lugar de un 500.
 
@@ -428,6 +444,11 @@ class ConcurrencyConflictsAs409Mixin:
       órdenes opuestos, así que un deadlock residual sigue siendo posible: Postgres
       aborta a una de las transacciones y aquí sale como algo que el cliente puede
       reintentar.
+
+    - Un ``IntegrityError`` con SQLSTATE 23505 (índice único): dos peticiones guardaron
+      el mismo dato a la vez y la segunda chocó (auditoría 14 dic 2026: el UUID repetido de
+      una nota de crédito salía como 500 en HTML). 409 con código ``registro_duplicado``:
+      el cliente recarga antes de reintentar. Queda en el log como advertencia.
 
     Cualquier otro ``DatabaseError`` sigue saliendo como 500. El 409 es el de
     ``hr`` y ``produccion`` (subclase de ``APIException``); el cuerpo es una lista
@@ -442,6 +463,9 @@ class ConcurrencyConflictsAs409Mixin:
             and database_error_sqlstate(exc) in CONCURRENCY_SQLSTATES
         ):
             exc = ConcurrentOperationConflict([CONCURRENT_OPERATION_MESSAGE])
+        elif isinstance(exc, IntegrityError) and database_error_sqlstate(exc) == UNIQUE_VIOLATION:
+            logger.warning("Índice único en %s convertido a 409: %s", type(self).__name__, exc)
+            exc = RegistroDuplicadoConflict([DUPLICATE_RECORD_MESSAGE])
         return super().handle_exception(exc)
 
 
@@ -823,14 +847,21 @@ _PARAM_ACTIVO_FACTURAS = _param_bool_opcional("activo", (
 
 @extend_schema_view(
     list=extend_schema(parameters=[_PARAM_ACTIVO_FACTURAS]),
-    create=extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY]),
+    # #1824: ``POST /facturas/`` responde 405 (el alta va por ``onboarding/``, ``desde-pedido/`` o
+    # ``registrar-pendiente-cobro/``); el schema ya no lo anuncia.
+    create=extend_schema(exclude=True),
 )
 class FacturaViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, FinanzasBaseViewSet):
     filtros_id = ("cliente", "moneda", "pedido")
     # Hotfix go-live (sección 3): ``Idempotency-Key`` opcional en el alta, como cobros y
     # pagos (EC-1031). Una parcialidad repetida por doble clic o por reintento tras un
     # timeout ya no crea otra factura con otro folio: la misma clave responde la original.
-    idempotencia_endpoint = "finanzas.facturas"
+    # #1822: también ``registrar-pendiente-cobro/`` y ``desde-pedido/``, cada una con su propia
+    # clave; ``onboarding/`` conserva la de siempre (como ``wms.pickings``, #1850).
+    _IDEMPOTENCIA_POR_ACCION = {
+        "registrar_pendiente_cobro": "finanzas.facturas.registrar-pendiente-cobro",
+        "desde_pedido": "finanzas.facturas.desde-pedido",
+    }
     idempotencia_documento = "factura"
     idempotencia_femenino = True
     # EC-746. Incluye ``desglose``, que trae la cobranza (CxC) y las notas de crédito
@@ -855,10 +886,54 @@ class FacturaViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, FinanzasBaseVi
             and 'pedido' not in request.query_params
         )
 
+    @property
+    def idempotencia_endpoint(self):
+        return self._IDEMPOTENCIA_POR_ACCION.get(self.action, "finanzas.facturas")
+
     def visibles_para_repetir(self):
         """El alcance de ``GET {id}/`` (empresa y sucursal), sin los filtros del listado."""
         user = self.request.user
         return por_sucursal(_aplicar_scope_empresa(Factura.objects.all(), user, lookup="empresa"), user, "sucursal")
+
+    def objeto_id_de_respuesta(self, response):
+        if self.action == "registrar_pendiente_cobro":  # #1822: ``{factura, cuenta_por_cobrar, poliza}``
+            return response.data["factura"]["id"]
+        return super().objeto_id_de_respuesta(response)
+
+    def respuesta_repetida(self, instancia):
+        # #1822: la repetición responde con la forma de cada alta y el estado actual.
+        if self.action == "registrar_pendiente_cobro":
+            return self._respuesta_pendiente_cobro(
+                instancia,
+                CuentaPorCobrar.objects.filter(factura=instancia).first(),
+                Poliza.objects.filter(
+                    empresa_id=instancia.empresa_id, origen_tipo="Factura", origen_id=instancia.pk,
+                    poliza_reversa_de__isnull=True,
+                ).first(),
+            )
+        if self.action == "desde_pedido":
+            return FacturaSerializer(instancia).data
+        return super().respuesta_repetida(instancia)
+
+    @staticmethod
+    def _respuesta_pendiente_cobro(factura, cxc, poliza):
+        return {
+            'factura': FacturaSerializer(factura).data,
+            'cuenta_por_cobrar': cxc and {
+                'id': cxc.pk,
+                'estatus': cxc.estatus,
+                'saldo': str(cxc.saldo),
+                'referencia': cxc.referencia,
+                'fecha_vencimiento': cxc.fecha_vencimiento,
+            },
+            'poliza': poliza and {
+                'id': poliza.pk,
+                'folio': poliza.folio,
+                'tipo': poliza.tipo,
+                'estatus': poliza.estatus,
+                'detalles': poliza.poliza_detalles.count(),
+            },
+        }
 
     def get_serializer_class(self):
         if self._es_listado():
@@ -994,8 +1069,14 @@ class FacturaViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, FinanzasBaseVi
         # Nunca una sucursal que el usuario no vería después (#753).
         return por_sucursal(Sucursal.objects.filter(empresa=empresa, activo=True), user, "pk").order_by("pk").first()  # #1050: la más antigua
 
+    @extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY])  # #1822
     @action(detail=False, methods=['post'], url_path='registrar-pendiente-cobro')
     def registrar_pendiente_cobro(self, request):
+        # #1822: un reintento tras un timeout sin ``pedido`` ni ``folio`` creaba otra factura con
+        # su CxC y su póliza; con la misma clave responde la original.
+        return self.alta_idempotente(request, lambda: self._registrar_pendiente_cobro(request))
+
+    def _registrar_pendiente_cobro(self, request):
         serializer = FacturaPendienteCobroInputSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
@@ -1104,26 +1185,7 @@ class FacturaViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, FinanzasBaseVi
             )
             poliza = FacturaPolizaService.generar(factura, user)
 
-        return Response(
-            {
-                'factura': FacturaSerializer(factura).data,
-                'cuenta_por_cobrar': {
-                    'id': cxc.pk,
-                    'estatus': cxc.estatus,
-                    'saldo': str(cxc.saldo),
-                    'referencia': cxc.referencia,
-                    'fecha_vencimiento': cxc.fecha_vencimiento,
-                },
-                'poliza': poliza and {
-                    'id': poliza.pk,
-                    'folio': poliza.folio,
-                    'tipo': poliza.tipo,
-                    'estatus': poliza.estatus,
-                    'detalles': poliza.poliza_detalles.count(),
-                },
-            },
-            status=status.HTTP_201_CREATED,
-        )
+        return Response(self._respuesta_pendiente_cobro(factura, cxc, poliza), status=status.HTTP_201_CREATED)
 
     def _acotar_onboarding_a_empresa(self, empresa, validated_data):
         pedido_recibido = validated_data.get('pedido')
@@ -1198,8 +1260,13 @@ class FacturaViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, FinanzasBaseVi
         serializer = self.get_serializer(factura)
         return Response(serializer.data)
 
+    @extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY])  # #1822
     @action(detail=False, methods=['post'], url_path='desde-pedido', url_name='desde-pedido')
     def desde_pedido(self, request):
+        # #1822: el reintento respondía 400 ("no tiene piezas pendientes") en vez de la factura creada.
+        return self.alta_idempotente(request, lambda: self._desde_pedido(request))
+
+    def _desde_pedido(self, request):
         input_serializer = FacturaDesdePedidoInputSerializer(data=request.data)
         input_serializer.is_valid(raise_exception=True)
         pedido_id = input_serializer.validated_data['pedido']
@@ -1608,6 +1675,8 @@ class ConfiguracionContableViewSet(FinanzasBaseViewSet):
             "contabilizacion_automatica": bool(
                 parametros and parametros.contabilizacion_automatica
             ),
+            # Auditoría 14 dic 2026: lo que impide encenderla (vacío si nada).
+            "faltan_para_encender": PlanContableService.faltantes_para_encender(empresa_id),
             "fecha_inicio_contabilizacion": getattr(
                 parametros, "fecha_inicio_contabilizacion", None
             ),
@@ -1646,11 +1715,16 @@ class ParametrosContabilidadViewSet(FinanzasBaseViewSet):
 
     def perform_create(self, serializer):
         empresa = _resolve_empresa(self.request.user, serializer.validated_data, required=True)
+        if serializer.validated_data.get("contabilizacion_automatica"):
+            PlanContableService.exigir_para_encender(getattr(empresa, "pk", empresa))
         serializer.save(empresa=empresa)
 
     def perform_update(self, serializer):
         user = self.request.user
         _exigir_de_la_empresa_del_usuario(user, serializer.instance.empresa_id)
+        # Auditoría 14 dic 2026: solo al encenderla; apagarla o mover la fecha siempre se puede.
+        if serializer.validated_data.get("contabilizacion_automatica") and not serializer.instance.contabilizacion_automatica:
+            PlanContableService.exigir_para_encender(serializer.instance.empresa_id)
         serializer.save()
 
 
@@ -3382,16 +3456,27 @@ class TimbradoNotaCreditoFallido(ValidationError):
         self.detail["nota_credito"] = {"id": nota.pk, "estatus": nota.estatus}
 
 
-@extend_schema_view(list=extend_schema(  # #1663
-    parameters=[_param_ligero("`num_partidas` (entero)", "nota_credito_detalles")],
-    responses=respuesta_listado_paginable("NotasCredito", NotaCreditoListSerializer, NotaCreditoLigeraSerializer),
-))
-class NotaCreditoViewSet(ListadoLigeroMixin, ListadoPaginableMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
+@extend_schema_view(
+    list=extend_schema(  # #1663
+        parameters=[_param_ligero("`num_partidas` (entero)", "nota_credito_detalles")],
+        responses=respuesta_listado_paginable("NotasCredito", NotaCreditoListSerializer, NotaCreditoLigeraSerializer),
+    ),
+    create=extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY]),
+)
+class NotaCreditoViewSet(AltaIdempotenteMixin, ListadoLigeroMixin, ListadoPaginableMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
     filtros_id = ("cliente", "factura")
     queryset = NotaCredito.objects.all()
     serializer_class = NotaCreditoSerializer
     serializer_lectura = NotaCreditoLecturaSerializer
     serializer_ligero = NotaCreditoLigeraSerializer
+    # Auditoría 14 dic 2026: un doble envío o un reintento tras un timeout creaba otra nota y
+    # bajaba la CxC dos veces. ``Idempotency-Key`` opcional, como cobros y facturas (EC-1031).
+    # El timbrado va DESPUÉS de la transacción de la clave (``create``): la reserva
+    # ``cfdi_pendiente`` debe quedar confirmada antes de llamar a Facturama (#601).
+    idempotencia_endpoint = "finanzas.notas-credito"
+    idempotencia_documento = "nota de crédito"
+    idempotencia_femenino = True
+    idempotencia_campo_empresa = "factura__empresa_id"  # la nota no tiene empresa propia
 
     # Crear, editar, borrar, emitir y cancelar mueven la CxC y la póliza (#752).
     mensaje_sin_permiso_escritura = "No tienes permiso para registrar o cancelar notas de crédito."
@@ -3453,6 +3538,82 @@ class NotaCreditoViewSet(ListadoLigeroMixin, ListadoPaginableMixin, LecturaConDa
             qs = qs.filter(motivo__icontains=motivo)
         return _aplicar_ordering(qs, qp, ["-fecha_emision", "-id"])
 
+    def visibles_para_repetir(self):
+        """El alcance de ``GET {id}/`` (empresa y sucursal de su factura), sin los filtros del listado."""
+        user = self.request.user
+        empresa = getattr(user, "empresa", None)
+        if empresa is None:
+            return NotaCredito.objects.none()
+        return por_sucursal(NotaCredito.objects.filter(factura__empresa=empresa), user, "factura__sucursal")
+
+    def respuesta_repetida(self, instancia):
+        # Lo que el alta original dejó pendiente (timbre o póliza) se termina al salir de la
+        # transacción de la clave, en ``create``.
+        self._nota_por_completar = instancia
+        return super().respuesta_repetida(instancia)
+
+    def create(self, request, *args, **kwargs):
+        self._nota_por_completar = None
+        response = super().create(request, *args, **kwargs)
+        nota = self._nota_por_completar
+        if nota is not None and response.status_code < 400:
+            self._completar_emision(nota, request.user)
+            response.data = NotaCreditoSerializer(nota, context=self.get_serializer_context()).data
+        return response
+
+    def _completar_emision(self, nota, user):
+        """Lo que la emisión hace fuera de la transacción del alta: timbrar y generar la póliza.
+
+        Lo llama el alta y también su repetición con la misma ``Idempotency-Key``. Si el alta se
+        interrumpió después de aplicar la nota (proceso caído, timeout de la plataforma), el
+        reintento termina ESA nota, sin crear otra ni volver a descontar la CxC, y sin timbrar a
+        ciegas: la reserva ``cfdi_pendiente`` se confirma antes de llamar a Facturama, así que
+        una nota Emitida sin CFDI y sin reserva nunca llegó a Facturama.
+
+        - Sin CFDI ni reserva: se timbra (``_timbrar_al_emitir``). Sin Facturama en la empresa
+          no hay nada que hacer: la póliza se generó al aplicarla.
+        - Con CFDI o con reserva: no se vuelve a timbrar; falta, si acaso, la póliza (el motor
+          regresa la existente). La reserva se resuelve con ``conciliar-cfdi/``. Si la reserva es
+          de la petición original y Facturama todavía puede contestarle, responde la nota como
+          está, sin póliza: la original la genera o deshace la emisión (``_generar_poliza``).
+        - Cancelada o Borrador: nada.
+        """
+        nota.refresh_from_db()
+        if nota.estatus != NotaCredito.Estatus.EMITIDA:
+            return
+        if not (nota.cfdi_uuid or nota.cfdi_pendiente):
+            if self._exigir_permiso_timbrar(nota.factura, user):
+                self._timbrar_al_emitir(nota, user, desde_borrador=False)
+            return
+        try:
+            self._generar_poliza(nota, user, reserva_propia=False)
+        except ErrorDeNegocio as exc:
+            raise TimbradoNotaCreditoFallido(exc, nota)
+
+    @staticmethod
+    def _generar_poliza(nota, user, reserva_propia):
+        """Póliza de una nota Emitida con CFDI o con reserva (#749), con la fila de la nota bloqueada.
+
+        Cancelar la nota o regresarla a Borrador también la bloquean primero: si se adelantaron,
+        aquí ya no se genera nada; si no, esperan y la contrapóliza encuentra esta póliza. Sin el
+        bloqueo, la póliza de un reintento podía confirmarse después de la cancelación y quedar
+        sin contrapóliza.
+
+        ``reserva_propia``: la reserva ``cfdi_pendiente`` es de esta petición y su llamada a
+        Facturama ya terminó. Si no, mientras Facturama todavía pueda contestarle a la petición
+        que reservó (``timbrado_en_curso``) no se genera: esa petición genera la póliza con el
+        timbre o, con un rechazo, cancela la nota o la regresa a Borrador sin póliza (#723).
+        """
+        with transaction.atomic():
+            actual = NotaCredito.objects.select_for_update(of=("self",)).select_related(
+                "factura", "cliente",
+            ).get(pk=nota.pk)
+            if actual.estatus != NotaCredito.Estatus.EMITIDA or not (actual.cfdi_uuid or actual.cfdi_pendiente):
+                return None
+            if not reserva_propia and timbrado_en_curso(actual):
+                return None
+            return NotaCreditoPolizaService.generar(actual, user)
+
     def perform_create(self, serializer):
         user = self.request.user
         factura = serializer.validated_data.get("factura")
@@ -3475,15 +3636,18 @@ class NotaCreditoViewSet(ListadoLigeroMixin, ListadoPaginableMixin, LecturaConDa
         self._validar_importes(serializer.validated_data, None, emite)
         timbra = emite and self._exigir_permiso_timbrar(factura, user)
         # Emitida: se guarda y aplica con la CxC bloqueada (valida saldo) y SOLO después se timbra,
-        # con la reserva ``cfdi_pendiente`` de ``timbrar/`` (#613).
+        # con la reserva ``cfdi_pendiente`` de ``timbrar/`` (#613). El timbre lo hace ``create``
+        # al salir de esta transacción y de la de ``Idempotency-Key``.
         with transaction.atomic():
+            # Dos altas con el mismo folio se forman en su candado: la segunda ve a la primera.
+            NotaCreditoService.reservar_folio(factura.empresa_id, serializer.validated_data.get("folio"))
             nota = serializer.save()
             for detalle_data in detalles_data:
                 NotaCreditoDetalle.objects.create(nota_credito=nota, **detalle_data)
             if emite:
                 self._aplicar(nota, user, timbra)
         if timbra:
-            self._timbrar_al_emitir(nota, user, desde_borrador=False)
+            self._nota_por_completar = nota
 
     @staticmethod
     def _validar_importes(datos, nota, emite):
@@ -3511,7 +3675,9 @@ class NotaCreditoViewSet(ListadoLigeroMixin, ListadoPaginableMixin, LecturaConDa
     def _aplicar(nota, user, timbra):
         """Aplica a la CxC. Si se va a timbrar, valida el CFDI y la póliza aquí, dentro de la
         transacción: si falta un dato fiscal o contable no se guarda nada (#722, #749). La
-        póliza se genera después del timbre."""
+        póliza se genera después del timbre. El folio (de la serie de notas de crédito si no
+        trae) se fija antes: lo llevan el CFDI y la póliza."""
+        NotaCreditoService.asignar_folio(nota)
         NotaCreditoService.aplicar_nota_credito(nota, user, poliza=not timbra)
         if timbra:
             FacturaTimbradoService.preparar_nota(nota)
@@ -3527,9 +3693,15 @@ class NotaCreditoViewSet(ListadoLigeroMixin, ListadoPaginableMixin, LecturaConDa
           ``preparar`` falla (#751): se decide con la nota releída, igual que un rechazo.
         - Con CFDI o con timbrado sin confirmar, se genera la póliza; si aun así falla,
           el 400 lo dice junto con la nota (#749).
+        - Otra petición timbró o reservó primero (el reintento con la misma ``Idempotency-Key``
+          llegó a la vez): ``preparar`` falla sin reservar. Esa petición decide; ésta responde la
+          nota como está, sin error, y la póliza solo si Facturama ya no le puede contestar a la
+          otra (``_generar_poliza``).
         """
+        reserva_propia = False
         try:
             error = FacturaTimbradoService._timbrar_nota(nota)
+            reserva_propia = True  # ``preparar`` pasó: esta petición reservó y Facturama ya contestó
         except ErrorDeNegocio as exc:
             error = exc
         nota.refresh_from_db()
@@ -3541,8 +3713,10 @@ class NotaCreditoViewSet(ListadoLigeroMixin, ListadoPaginableMixin, LecturaConDa
                 NotaCreditoService.cancelar_nota_credito(nota, user)
             nota.refresh_from_db()
         elif con_cfdi:
+            if not reserva_propia and nota.estatus == NotaCredito.Estatus.EMITIDA:
+                error = None
             try:
-                NotaCreditoPolizaService.generar(nota, user)
+                NotaCreditoViewSet._generar_poliza(nota, user, reserva_propia)
             except ErrorDeNegocio as exc:
                 error = error or exc
         if error:
@@ -3605,6 +3779,11 @@ class NotaCreditoViewSet(ListadoLigeroMixin, ListadoPaginableMixin, LecturaConDa
         else:
             # Borrador: en una Emitida los importes ya no cambian (#615).
             self._validar_importes(serializer.validated_data, serializer.instance, emite)
+            folio = serializer.validated_data.get("folio")
+            if "folio" in serializer.validated_data and (folio or "").strip() != (serializer.instance.folio or "").strip():
+                NotaCreditoService.reservar_folio(
+                    serializer.instance.factura.empresa_id, folio, excluir_pk=serializer.instance.pk,
+                )
         nota = serializer.save()
         if emite:
             self._aplicar(nota, user, timbra)
@@ -3629,20 +3808,45 @@ class NotaCreditoViewSet(ListadoLigeroMixin, ListadoPaginableMixin, LecturaConDa
         canc.auditar_baja(bloqueada, self.request)
         bloqueada.delete()
 
-    @extend_schema(request=CancelacionInputSerializer, responses=NotaCreditoSerializer)  # #1399
+    @extend_schema(request=CancelacionNotaCreditoInputSerializer, responses=NotaCreditoSerializer)  # #1399
     @action(detail=True, methods=["post"], url_path="cancelar")
     def cancelar(self, request, pk=None):
+        """Cancela la nota y devuelve su importe a la CxC, una sola vez, con su contrapóliza.
+
+        Con CFDI de egreso vigente (auditoría 14 dic 2026) primero se cancela ante el SAT con
+        Facturama (``motivo_sat`` 02/03, fuera de toda transacción, como la factura) y solo con
+        ``canceled`` se cancela en el ERP. Si falta que el receptor acepte
+        (``cancelacion_pendiente``), Facturama no respondió o el SAT la rechazó: 400 y la nota
+        sigue Emitida y aplicada; el reintento reenvía el mismo motivo. Si el SAT ya la canceló
+        y la parte del ERP falló, el reintento no vuelve a llamar a Facturama.
+        """
         nota = self.get_object()
         if not request.user.tiene_permiso(PERMISO_CANCELAR_FACTURA):
             raise PermissionDenied("No tienes permiso para cancelar notas de crédito.")
-        canc.exigir_no_cancelado(nota)
         motivo = canc.motivo_requerido(request)
+        motivo_sat = request.data.get("motivo_sat") if hasattr(request.data, "get") else None
+        if nota.estatus == NotaCredito.Estatus.CANCELADA and nota.cfdi_uuid and not nota.cfdi_cancelado:
+            # Cancelada en el ERP con su CFDI vigente (antes de esta corrección, o conciliada
+            # después de cancelarla, #902): solo falta el SAT. No reescribe el rastro de la
+            # cancelación en el ERP; deja quién, cuándo y por qué, como en la factura (#567).
+            FacturaTimbradoService.cancelar_cfdi_nota(nota, motivo_sat, texto=f"CFDI cancelado ante el SAT: {motivo}")
+            canc.auditar_evento(nota, request, "CANCELAR_CFDI", {
+                "cfdi_uuid": nota.cfdi_uuid, "motivo_sat": nota.cfdi_cancelacion_motivo, "motivo": motivo,
+            })
+            return Response(NotaCreditoSerializer(nota).data)
+        canc.exigir_no_cancelado(nota)
+        if nota.cfdi_uuid and not nota.cfdi_cancelado:
+            FacturaTimbradoService.cancelar_cfdi_nota(nota, motivo_sat)
         antes = nota.estatus
         try:
             with transaction.atomic():
-                NotaCreditoService.cancelar_nota_credito(nota, request.user)
+                cancelada = NotaCreditoService.cancelar_nota_credito(nota, request.user)
                 nota.refresh_from_db()
-                canc.registrar_cancelacion(nota, request, motivo, antes)
+                if cancelada:  # otra petición pudo cancelarla antes del lock: no se reescribe su rastro
+                    canc.registrar_cancelacion(nota, request, motivo, antes, {
+                        "motivo_sat": nota.cfdi_cancelacion_motivo if nota.cfdi_cancelado else None,
+                        "cfdi_uuid": nota.cfdi_uuid,
+                    })
         except NotaCredito.DoesNotExist:
             # Borrada entre get_object() y el lock del servicio.
             raise NotFound("La nota de crédito ya no existe.")
@@ -3656,7 +3860,31 @@ class NotaCreditoViewSet(ListadoLigeroMixin, ListadoPaginableMixin, LecturaConDa
             raise PermissionDenied("No tienes permiso para timbrar notas de crédito.")
         # #1537, #1620: notas guardadas antes de validar el desglose y el signo.
         validar_importes_nota_credito(nota.subtotal, nota.impuestos, nota.total, emite=True)
-        FacturaTimbradoService.timbrar_nota_credito(nota)
+        # Una emisión interrumpida antes del timbre (proceso caído) dejó la nota aplicada y sin
+        # póliza: lo contable se valida antes de timbrar y la póliza se genera con el CFDI o con
+        # la reserva, como al emitir (#749). El motor regresa la existente si ya la tiene.
+        sin_poliza = (
+            nota.estatus == NotaCredito.Estatus.EMITIDA
+            and PlanContableService.contabilizacion_activa(
+                nota.factura.empresa_id, fecha=nota.fecha_emision or timezone.localdate()
+            )
+            and not NotaCreditoPolizaService.existe(nota)
+        )
+        if sin_poliza:
+            # Primero lo fiscal y luego lo contable, como al emitir (``_aplicar``).
+            FacturaTimbradoService.preparar_nota(nota)
+            NotaCreditoPolizaService.validar(nota)
+        try:
+            FacturaTimbradoService.timbrar_nota_credito(nota)
+            error = None
+        except ErrorDeNegocio as exc:  # con timeout puede quedar la reserva: también lleva póliza
+            error = exc
+        # ``nota`` solo trae CFDI o reserva si esta petición reservó (``_timbrar`` los copia al
+        # terminar); si ``preparar`` falló porque otra ya reservó, sigue sin ellos.
+        if sin_poliza and (nota.cfdi_uuid or nota.cfdi_pendiente):
+            self._generar_poliza(nota, request.user, reserva_propia=True)
+        if error:
+            raise error
         return Response(NotaCreditoSerializer(nota).data)
 
     @action(detail=True, methods=["post"], url_path="conciliar-cfdi", url_name="conciliar-cfdi")
@@ -3664,6 +3892,17 @@ class NotaCreditoViewSet(ListadoLigeroMixin, ListadoPaginableMixin, LecturaConDa
         """Resuelve un ``cfdi_pendiente`` contra Facturama: trae el timbre o libera la reserva."""
         nota = self.get_object()  # otra empresa -> 404
         resultado, aviso = FacturaTimbradoService.conciliar_cfdi(nota)
+        if resultado == "timbrado":
+            # La emisión que reservó se interrumpió esperando a Facturama, antes de su póliza
+            # (#749): con el timbre ya guardado, la póliza se genera aquí. Si falla, el timbre
+            # se queda y el aviso lo dice; la nota cancelada no lleva póliza.
+            try:
+                self._generar_poliza(nota, request.user, reserva_propia=True)
+            except ErrorDeNegocio as exc:
+                aviso = aviso or (
+                    "El CFDI quedó guardado, pero no se pudo generar la póliza de la nota: "
+                    + " ".join(exc.messages) + " Pide a contabilidad que revise la configuración contable."
+                )
         return Response({"resultado": resultado, "aviso": aviso, "nota_credito": NotaCreditoSerializer(nota).data})
 
 

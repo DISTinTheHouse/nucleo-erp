@@ -60,8 +60,9 @@ def mensaje(plantilla, documento, femenino=False):
 ENCABEZADO_CODIGO_ERROR = "X-Error-Code"
 CODIGO_CLAVE_INVALIDA = "idempotency_key_invalid"  # 400: la clave no es un UUID
 CODIGO_OTRO_BODY = "idempotency_mismatch"  # 400: la clave ya se usó con otro body
-# 409: ``ConcurrentOperationConflict`` (reintentable) y ``DocumentoIdempotenteYaNoExiste``.
-CODIGOS_409 = ("operacion_concurrente", "idempotency_conflict")
+# 409: ``ConcurrentOperationConflict`` (reintentable), ``DocumentoIdempotenteYaNoExiste`` y
+# ``RegistroDuplicadoConflict`` (índice único: recargar antes de reintentar).
+CODIGOS_409 = ("operacion_concurrente", "idempotency_conflict", "registro_duplicado")
 
 PARAMETRO_IDEMPOTENCY_KEY = OpenApiParameter(
     ENCABEZADO, OpenApiTypes.UUID, OpenApiParameter.HEADER, required=False,
