@@ -100,6 +100,11 @@ resource "oci_psql_db_system" "this" {
   }
 
   lifecycle {
+    # Es la base del ERP: un plan que la destruya o la reemplace (un atributo que
+    # OCI no cambia en sitio, un refactor que mueva el recurso) falla en lugar de
+    # borrarla. Recrearla a propósito exige quitar esta línea en un PR aparte.
+    prevent_destroy = true
+
     # La contraseña solo se usa al crear; rotarla es una operación aparte
     # (consola o `oci psql db-system reset-master-user-password`).
     ignore_changes = [credentials]

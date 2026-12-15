@@ -128,8 +128,9 @@ cualquier apply: [docs/plan-prod-resource-manager.md](docs/plan-prod-resource-ma
   no pasa por Terraform; también acepta un secreto existente
   (`db_admin_password_secret_id`). `db_admin_password` en texto queda en el
   state: solo DEV.
-- **Buckets, Vault, llave, secreto e IP del LB:** tienen `prevent_destroy`;
-  `terraform destroy` falla a propósito.
+- **Base de PostgreSQL, buckets, Vault, llave, secreto e IP del LB:** tienen
+  `prevent_destroy`; `terraform destroy` falla a propósito, igual que un plan
+  que reemplace la base.
 - **Respaldos inmutables:** `erp-prod-backups` lleva una regla de retención
   de 35 días sin bloqueo. Bloquearla es irreversible: va después del cutover
   y de las validaciones, con autorización escrita y dos llaves
