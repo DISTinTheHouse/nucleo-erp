@@ -20264,3 +20264,38 @@ class CobroConFacturaDeOtraEmpresaEC1111Tests(FinanzasBase):
 
         una, tres = consultas(1), consultas(3)
         self.assertEqual(len(a_facturas(una)), len(a_facturas(tres)), a_facturas(tres))
+
+    # -- admin -----------------------------------------------------------------
+
+    def _formset_admin(self, cobro, cxcs):
+        from django.forms import inlineformset_factory
+
+        from finanzas.admin import CobroDetalleFormSet, CobroDetalleInline
+
+        self.assertIs(CobroDetalleInline.formset, CobroDetalleFormSet)
+        FormSet = inlineformset_factory(
+            Cobro, CobroDetalle, formset=CobroDetalleFormSet, fields=("cxc", "importe_aplicado"), extra=0,
+        )
+        prefijo = FormSet.get_default_prefix()
+        datos = {f"{prefijo}-TOTAL_FORMS": str(len(cxcs)), f"{prefijo}-INITIAL_FORMS": "0"}
+        for i, cxc in enumerate(cxcs):
+            datos[f"{prefijo}-{i}-cxc"] = str(cxc.pk)
+            datos[f"{prefijo}-{i}-importe_aplicado"] = "10.00"
+        return FormSet(datos, instance=cobro, prefix=prefijo)
+
+    def test_inline_del_admin_rechaza_cxc_o_factura_de_otra_empresa(self):
+        cobro = Cobro.objects.create(
+            empresa=self.a["empresa"], cliente=self.a["cliente"], cuenta_bancaria=self.cuenta,
+            sucursal=self.a["sucursal"], metodo_pago="Transferencia", estatus=Cobro.Estatus.BORRADOR,
+        )
+        self.assertTrue(self._formset_admin(cobro, [self._cxc()]).is_valid())
+        for caso, ajena in (
+            ("factura de otra empresa", self._cxc(factura_ajena=True)),
+            ("CxC de otra empresa", self._cxc(cxc_ajena=True)),
+        ):
+            with self.subTest(caso=caso):
+                formset = self._formset_admin(cobro, [self._cxc(), ajena])
+                self.assertFalse(formset.is_valid())
+                self.assertEqual(formset.forms[0].errors, {})
+                errores = formset.forms[1].errors["cxc"]
+                self.assertEqual(errores, [f"La CxC {ajena.pk} no pertenece a la misma empresa que el cobro."])
