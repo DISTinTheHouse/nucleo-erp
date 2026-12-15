@@ -19940,10 +19940,12 @@ class MetodoPagoDeLaFacturaEC1107Tests(FinanzasBase):
             Pedido.objects.filter(pk=pedido.pk).update(empresa=empresa)
         return pedido
 
-    def _cxc(self, metodo=None, *, pedido_ajeno=False, factura_ajena=False):
+    def _cxc(self, metodo=None, *, pedido_ajeno=False, factura_ajena=False, cxc_ajena=False, cxc_sin_empresa=False):
         """CxC de ``a`` sobre una factura timbrada; ``metodo`` es el de su pedido (``None``:
         sin pedido). ``factura_ajena``: factura y pedido de ``b`` (la regla del pedido pasa;
-        solo cuenta que la factura es de otra empresa que la CxC o el cobro)."""
+        solo cuenta que la factura es de otra empresa que la CxC o el cobro). EC-1111:
+        ``cxc_ajena``: la CxC pasa a ``b`` (factura propia); ``cxc_sin_empresa``: CxC antigua
+        sin empresa, que es la de su factura. Ambos por ``update()``, como un dato viejo."""
         ajeno = pedido_ajeno or factura_ajena
         pedido = None if metodo is None else self._pedido(metodo, self.b["empresa"] if ajeno else None)
         self._n += 1
@@ -19954,10 +19956,14 @@ class MetodoPagoDeLaFacturaEC1107Tests(FinanzasBase):
         )
         if factura_ajena:
             Factura.objects.filter(pk=factura.pk).update(empresa=self.b["empresa"])
-        return CuentaPorCobrar.objects.create(
+        cxc = CuentaPorCobrar.objects.create(
             empresa=self.a["empresa"], cliente=self.a["cliente"], factura=factura,
             total=factura.total, saldo=factura.total,
         )
+        if cxc_ajena or cxc_sin_empresa:
+            CuentaPorCobrar.objects.filter(pk=cxc.pk).update(empresa=self.b["empresa"] if cxc_ajena else None)
+            cxc.refresh_from_db()
+        return cxc
 
     def _cobro(self, *cxcs):
         cobro = Cobro.objects.create(
@@ -20053,6 +20059,11 @@ class MetodoPagoDeLaFacturaEC1107Tests(FinanzasBase):
             "PPD y sin pedido": (self._cobro(self._cxc("PPD"), self._cxc()), False),
             "PPD y pedido de otra empresa": (self._cobro(self._cxc("PPD"), self._cxc("PPD", pedido_ajeno=True)), False),
             "PPD y factura de otra empresa": (self._cobro(self._cxc("PPD"), self._cxc("PPD", factura_ajena=True)), False),
+            # EC-1111: la regla de la línea es la CxC efectiva Y su factura.
+            "PPD y CxC de otra empresa con factura propia": (
+                self._cobro(self._cxc("PPD"), self._cxc("PPD", cxc_ajena=True)), False),
+            "PPD y CxC antigua sin empresa con factura propia": (
+                self._cobro(self._cxc("PPD"), self._cxc("PPD", cxc_sin_empresa=True)), True),
         }
 
     def test_facturas_ppd_en_listado_ligero_y_detalle(self):
@@ -20106,7 +20117,7 @@ class MetodoPagoDeLaFacturaEC1107Tests(FinanzasBase):
     def test_rep_rechaza_factura_de_otra_empresa(self):
         ajena = self._cxc("PPD", factura_ajena=True)
         mensaje = self._mensaje_rep(self._cobro(ajena))
-        self.assertIn(f"La CxC {ajena.pk} tiene una factura de otra empresa.", mensaje)
+        self.assertIn(CuentaPorCobrar.mensaje_otra_empresa(ajena.pk), mensaje)
         # Ningún dato de la otra empresa: ni el folio ni el UUID de su factura.
         self.assertNotIn(ajena.factura.folio, mensaje)
         self.assertNotIn(ajena.factura.cfdi_uuid, mensaje)
@@ -20114,7 +20125,7 @@ class MetodoPagoDeLaFacturaEC1107Tests(FinanzasBase):
     def test_rep_con_factura_de_otra_empresa_y_una_valida_se_rechaza_completo(self):
         propia, ajena = self._cxc("PPD"), self._cxc("PPD", factura_ajena=True)
         mensaje = self._mensaje_rep(self._cobro(propia, ajena))
-        self.assertIn(f"La CxC {ajena.pk} tiene una factura de otra empresa.", mensaje)
+        self.assertIn(CuentaPorCobrar.mensaje_otra_empresa(ajena.pk), mensaje)
         self.assertNotIn(ajena.factura.folio, mensaje)
         self.assertNotIn(f"La factura {propia.factura.folio} ", mensaje)
 
@@ -20139,11 +20150,21 @@ class MetodoPagoDeLaFacturaEC1107Tests(FinanzasBase):
             resp = self.client_a.post(f"{COBROS_URL}{cobro.pk}/timbrar-rep/", {}, format="json")
         self.assertEqual(resp.status_code, 400, resp.data)
         mensaje = str(resp.data["rep"])
-        self.assertIn(f"La CxC {ajena.pk} tiene una factura de otra empresa.", mensaje)
+        self.assertIn(CuentaPorCobrar.mensaje_otra_empresa(ajena.pk), mensaje)
         self.assertNotIn(ajena.factura.folio, mensaje)
         facturama.return_value.create_cfdi_emision.assert_not_called()
         cobro.refresh_from_db()
         self.assertEqual((cobro.rep_pendiente, cobro.rep_uuid), (False, None))
+
+    def test_rep_rechaza_cxc_de_otra_empresa_con_factura_propia(self):
+        propia, ajena = self._cxc("PPD"), self._cxc("PPD", cxc_ajena=True)
+        mensaje = self._mensaje_rep(self._cobro(propia, ajena))
+        self.assertIn(CuentaPorCobrar.mensaje_otra_empresa(ajena.pk), mensaje)
+        self.assertNotIn(f"La factura {ajena.factura.folio} ", mensaje)
+
+    def test_rep_acepta_cxc_antigua_sin_empresa_con_factura_propia(self):
+        payload = self._payload_rep(self._cobro(self._cxc("PPD", cxc_sin_empresa=True)))
+        self.assertEqual(len(payload["Complemento"]["Payments"][0]["RelatedDocuments"]), 1)
 
     def test_rep_y_facturas_ppd_dan_el_mismo_veredicto(self):
         # EC-1111: «factura de otra empresa» incluida; el REP ya revisa la empresa de la factura.

@@ -1778,7 +1778,12 @@ def _facturas_ppd_del_cobro():
     indexado de la línea, sin ``GROUP BY`` ni filas repetidas; la misma regla que
     ``CobroLecturaSerializer.get_facturas_ppd`` sobre las líneas precargadas."""
     lineas = CobroDetalle.objects.filter(cobro_id=OuterRef("pk")).order_by()
-    no_ppd = lineas.exclude(Q(cxc__factura__empresa_id=OuterRef("empresa_id")) & q_factura_ppd("cxc__factura__"))
+    # EC-1111: ``admite_cobro_de_la_empresa`` en consulta: la factura y la CxC efectiva (la
+    # suya o, sin empresa, la de su factura) son de la empresa del cobro.
+    de_la_empresa = Q(cxc__factura__empresa_id=OuterRef("empresa_id")) & (
+        Q(cxc__empresa_id=OuterRef("empresa_id")) | Q(cxc__empresa_id__isnull=True)
+    )
+    no_ppd = lineas.exclude(de_la_empresa & q_factura_ppd("cxc__factura__"))
     return ExpressionWrapper(Q(Exists(lineas)) & ~Q(Exists(no_ppd)), output_field=BooleanField())
 
 

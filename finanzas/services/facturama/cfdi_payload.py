@@ -342,7 +342,7 @@ def construir_payload_rep(cobro):
     lo cobrado antes (por ``fecha_cobro``, ``id``). El IVA se desglosa con la tasa
     de los renglones de la factura.
     """
-    from finanzas.models import CobroDetalle
+    from finanzas.models import CobroDetalle, CuentaPorCobrar
 
     detalles = list(cobro.cobro_detalles.select_related(
         "cxc__factura__pedido__cliente_regimen_fiscal", "cxc__factura__cliente__sat_regimen_fiscal",
@@ -361,10 +361,11 @@ def construir_payload_rep(cobro):
     documentos = []
     for d in detalles:
         f = d.cxc.factura
-        # EC-1111: una factura de otra empresa nunca entra al REP. Se nombra la línea por
-        # su CxC: ni el folio ni otro dato de la otra empresa salen en el mensaje.
-        if f.empresa_id != cobro.empresa_id:
-            errores[f"cxc{d.cxc_id}"] = f"La CxC {d.cxc_id} tiene una factura de otra empresa."
+        # EC-1111: la regla de las líneas del cobro (la CxC efectiva y su factura, de la
+        # empresa del cobro), sin consultas: la factura viene en ``select_related``. Se
+        # nombra la línea por su CxC: ni el folio ni otro dato de la otra empresa.
+        if not d.cxc.admite_cobro_de_la_empresa(cobro.empresa_id):
+            errores[f"cxc{d.cxc_id}"] = CuentaPorCobrar.mensaje_otra_empresa(d.cxc_id)
             continue
         if not f.cfdi_uuid:
             errores[f"f{f.pk}"] = f"La factura {f.folio} no está timbrada."
@@ -401,7 +402,7 @@ def construir_payload_rep(cobro):
 
     # EC-1111: receptor y lugar de expedición sólo con las facturas de la empresa del
     # cobro; una ajena ya rechazó el REP arriba y sus datos no deben llegar al mensaje.
-    propios = [d for d in detalles if d.cxc.factura.empresa_id == cobro.empresa_id]
+    propios = [d for d in detalles if d.cxc.admite_cobro_de_la_empresa(cobro.empresa_id)]
     factura = propios[0].cxc.factura if propios else None
     rfcs = {_texto(receptor_fiscal(pedido_de_la_factura(d.cxc.factura), d.cxc.factura.cliente).rfc).upper() for d in propios}
     if len(rfcs) > 1:  # #582: un REP tiene un solo receptor

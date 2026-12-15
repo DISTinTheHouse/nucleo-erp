@@ -2099,9 +2099,9 @@ class CobroDetalleLecturaSerializer(_FacturaDeLaEmpresaDelDocumentoMixin, CobroD
 
 def _linea_ppd(cobro, linea):
     """EC-1107: la línea es de una factura de la empresa del cobro y su
-    ``factura_metodo_pago`` es PPD (lo que la línea serializada muestra)."""
-    factura = linea.cxc.factura
-    return factura.empresa_id == cobro.empresa_id and _factura_metodo_pago(linea, factura) == "PPD"
+    ``factura_metodo_pago`` es PPD (lo que la línea serializada muestra). EC-1111: la
+    empresa con la regla del REP (``admite_cobro_de_la_empresa``: CxC efectiva y factura)."""
+    return linea.cxc.admite_cobro_de_la_empresa(cobro.empresa_id) and _factura_metodo_pago(linea, linea.cxc.factura) == "PPD"
 
 
 class CobroLecturaSerializer(CobroSerializer):
