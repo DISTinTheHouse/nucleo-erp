@@ -280,15 +280,19 @@ def interpretar(texto):
 
 
 def _recortado(datos):
-    """Cada texto al ``max_length`` de su campo en ``Cliente``, para que el alta no lo rechace."""
+    """Cada texto al ``max_length`` de su campo en ``Cliente``, para que el alta no lo rechace.
+
+    El ``correo`` no se recorta: si no cabe, va vacío.
+    """
     for campo, valor in datos.items():
         if isinstance(valor, str):
             try:
                 limite = Cliente._meta.get_field(campo).max_length
             except FieldDoesNotExist:
                 continue
-            if limite:
-                datos[campo] = valor[:limite]
+            if limite and len(valor) > limite:
+                # Un correo recortado ya no es un correo: mejor vacío que inválido.
+                datos[campo] = "" if campo == "correo" else valor[:limite]
     return datos
 
 

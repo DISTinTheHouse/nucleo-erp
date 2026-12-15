@@ -2109,6 +2109,13 @@ class ImportarCsfFormatoRealTests(TestCase):
         texto = CSF_REAL_FISICA.replace("juan@example.com", "SIN CORREO")
         self.assertEqual(csf.interpretar(texto)["correo"], "")
 
+    def test_correo_que_no_cabe_queda_vacio(self):
+        from terceros import csf
+
+        largo = "a" * 250 + "@example.com"  # 262 > 254 del modelo
+        d = csf.interpretar(CSF_REAL_FISICA.replace("juan@example.com", largo))
+        self.assertEqual(d["correo"], "")
+
     def test_recorta_al_largo_del_modelo(self):
         from terceros import csf
 
