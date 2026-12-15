@@ -1145,6 +1145,8 @@ class FacturaViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, FinanzasBaseVi
                 pedido = pedido_qs_for_update.first()
                 if pedido is None:
                     raise ValidationError({'pedido': 'Pedido no encontrado o sin acceso.'})
+                # Un pedido cancelado no se factura, como en ``desde-pedido/`` (EC-1115).
+                FacturaService._exigir_pedido_vigente(pedido)
                 ya_facturado = (
                     Factura.objects.filter(pedido=pedido, activo=True)
                     .exclude(estatus=Factura.FacturaStatus.CANCELADA)

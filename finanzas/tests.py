@@ -19585,6 +19585,23 @@ class PendienteCobroSinSerieTests(MotorPolizasBase):
         self.serie.refresh_from_db()
         self.assertEqual(self.serie.folio_actual, 1)
 
+    def test_pedido_cancelado_responde_400_sin_consumir_la_serie(self):
+        from finanzas.models import ClaveIdempotencia
+
+        Pedido.objects.filter(pk=self.a["pedido"].pk).update(estatus=Pedido.ESTATUS_CANCELADO)
+        antes = self._conteos()
+        for clave in (None, str(uuid.uuid4())):
+            with self.subTest(clave=clave):
+                resp = self._pendiente(clave, pedido=self.a["pedido"].pk)
+
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(resp.data, {"pedido": ["El pedido está CANCELADO; no se puede facturar."]})
+                self.assertEqual(self._conteos(), antes)
+                self.serie.refresh_from_db()
+                self.assertEqual(self.serie.folio_actual, 0)
+                if clave:
+                    self.assertFalse(ClaveIdempotencia.objects.filter(clave=clave).exists())
+
     def test_cfdi_y_rep_llevan_la_misma_serie_y_folio_que_las_facturas_por_piezas(self):
         """Solo documenta la paridad: la factura por monto lleva ``Serie``/``Folio`` en el CFDI y en
         el ``DoctoRelacionado`` del REP con la misma forma que una de ``_crear_factura``."""
