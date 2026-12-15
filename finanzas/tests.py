@@ -19940,10 +19940,12 @@ class MetodoPagoDeLaFacturaEC1107Tests(FinanzasBase):
             Pedido.objects.filter(pk=pedido.pk).update(empresa=empresa)
         return pedido
 
-    def _cxc(self, metodo=None, *, pedido_ajeno=False, factura_ajena=False):
+    def _cxc(self, metodo=None, *, pedido_ajeno=False, factura_ajena=False, cxc_ajena=False, cxc_sin_empresa=False):
         """CxC de ``a`` sobre una factura timbrada; ``metodo`` es el de su pedido (``None``:
         sin pedido). ``factura_ajena``: factura y pedido de ``b`` (la regla del pedido pasa;
-        solo cuenta que la factura es de otra empresa que la CxC o el cobro)."""
+        solo cuenta que la factura es de otra empresa que la CxC o el cobro). EC-1111:
+        ``cxc_ajena``: la CxC pasa a ``b`` (factura propia); ``cxc_sin_empresa``: CxC antigua
+        sin empresa, que es la de su factura. Ambos por ``update()``, como un dato viejo."""
         ajeno = pedido_ajeno or factura_ajena
         pedido = None if metodo is None else self._pedido(metodo, self.b["empresa"] if ajeno else None)
         self._n += 1
@@ -19954,10 +19956,14 @@ class MetodoPagoDeLaFacturaEC1107Tests(FinanzasBase):
         )
         if factura_ajena:
             Factura.objects.filter(pk=factura.pk).update(empresa=self.b["empresa"])
-        return CuentaPorCobrar.objects.create(
+        cxc = CuentaPorCobrar.objects.create(
             empresa=self.a["empresa"], cliente=self.a["cliente"], factura=factura,
             total=factura.total, saldo=factura.total,
         )
+        if cxc_ajena or cxc_sin_empresa:
+            CuentaPorCobrar.objects.filter(pk=cxc.pk).update(empresa=self.b["empresa"] if cxc_ajena else None)
+            cxc.refresh_from_db()
+        return cxc
 
     def _cobro(self, *cxcs):
         cobro = Cobro.objects.create(
@@ -20053,6 +20059,11 @@ class MetodoPagoDeLaFacturaEC1107Tests(FinanzasBase):
             "PPD y sin pedido": (self._cobro(self._cxc("PPD"), self._cxc()), False),
             "PPD y pedido de otra empresa": (self._cobro(self._cxc("PPD"), self._cxc("PPD", pedido_ajeno=True)), False),
             "PPD y factura de otra empresa": (self._cobro(self._cxc("PPD"), self._cxc("PPD", factura_ajena=True)), False),
+            # EC-1111: la regla de la línea es la CxC efectiva Y su factura.
+            "PPD y CxC de otra empresa con factura propia": (
+                self._cobro(self._cxc("PPD"), self._cxc("PPD", cxc_ajena=True)), False),
+            "PPD y CxC antigua sin empresa con factura propia": (
+                self._cobro(self._cxc("PPD"), self._cxc("PPD", cxc_sin_empresa=True)), True),
         }
 
     def test_facturas_ppd_en_listado_ligero_y_detalle(self):
@@ -20096,12 +20107,304 @@ class MetodoPagoDeLaFacturaEC1107Tests(FinanzasBase):
         ):
             self._payload_rep(self._cobro(cxc))
 
+    # -- EC-1111: factura de otra empresa en el REP ------------------------------
+
+    def _mensaje_rep(self, cobro):
+        with self.assertRaises(ErrorDeNegocio) as ctx:
+            self._payload_rep(cobro)
+        return " ".join(ctx.exception.message_dict["rep"])
+
+    def test_rep_rechaza_factura_de_otra_empresa(self):
+        ajena = self._cxc("PPD", factura_ajena=True)
+        mensaje = self._mensaje_rep(self._cobro(ajena))
+        self.assertIn(CuentaPorCobrar.mensaje_otra_empresa(ajena.pk), mensaje)
+        # Ningún dato de la otra empresa: ni el folio ni el UUID de su factura.
+        self.assertNotIn(ajena.factura.folio, mensaje)
+        self.assertNotIn(ajena.factura.cfdi_uuid, mensaje)
+
+    def test_rep_con_factura_de_otra_empresa_y_una_valida_se_rechaza_completo(self):
+        propia, ajena = self._cxc("PPD"), self._cxc("PPD", factura_ajena=True)
+        mensaje = self._mensaje_rep(self._cobro(propia, ajena))
+        self.assertIn(CuentaPorCobrar.mensaje_otra_empresa(ajena.pk), mensaje)
+        self.assertNotIn(ajena.factura.folio, mensaje)
+        self.assertNotIn(f"La factura {propia.factura.folio} ", mensaje)
+
+    def test_rep_ajeno_no_manda_datos_de_la_otra_empresa_al_receptor(self):
+        # Con la factura ajena en la primera línea, el receptor (y sus mensajes de RFC,
+        # razón social...) se arma con la factura propia, nunca con la de la otra empresa.
+        from finanzas.services.facturama import cfdi_payload
+
+        ajena, propia = self._cxc("PPD", factura_ajena=True), self._cxc("PPD")
+        with patch.object(cfdi_payload, "_receptor", wraps=cfdi_payload._receptor) as receptor:
+            with self.assertRaises(ErrorDeNegocio):
+                cfdi_payload.construir_payload_rep(self._cobro(ajena, propia))
+        self.assertEqual(receptor.call_args.args[0].pk, propia.factura_id)
+
+    def test_timbrar_rep_con_factura_de_otra_empresa_400_sin_llamar_a_facturama(self):
+        propia, ajena = self._cxc("PPD"), self._cxc("PPD", factura_ajena=True)
+        cobro = self._cobro(propia, ajena)
+        svc = "finanzas.services.factura_timbrado_service"
+        with override_settings(FACTURAMA_EMPRESA_CODIGO=self.a["empresa"].codigo), \
+                patch("finanzas.services.facturama.cfdi_payload._receptor", return_value={}), \
+                patch(f"{svc}.FacturamaService") as facturama:
+            resp = self.client_a.post(f"{COBROS_URL}{cobro.pk}/timbrar-rep/", {}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.data)
+        mensaje = str(resp.data["rep"])
+        self.assertIn(CuentaPorCobrar.mensaje_otra_empresa(ajena.pk), mensaje)
+        self.assertNotIn(ajena.factura.folio, mensaje)
+        facturama.return_value.create_cfdi_emision.assert_not_called()
+        cobro.refresh_from_db()
+        self.assertEqual((cobro.rep_pendiente, cobro.rep_uuid), (False, None))
+
+    def test_rep_rechaza_cxc_de_otra_empresa_con_factura_propia(self):
+        propia, ajena = self._cxc("PPD"), self._cxc("PPD", cxc_ajena=True)
+        mensaje = self._mensaje_rep(self._cobro(propia, ajena))
+        self.assertIn(CuentaPorCobrar.mensaje_otra_empresa(ajena.pk), mensaje)
+        self.assertNotIn(f"La factura {ajena.factura.folio} ", mensaje)
+
+    def test_rep_acepta_cxc_antigua_sin_empresa_con_factura_propia(self):
+        payload = self._payload_rep(self._cobro(self._cxc("PPD", cxc_sin_empresa=True)))
+        self.assertEqual(len(payload["Complemento"]["Payments"][0]["RelatedDocuments"]), 1)
+
+    def test_rep_no_cuenta_como_parcialidad_un_cobro_de_otra_empresa(self):
+        """EC-1111: la parcialidad y el saldo anterior salen sólo de cobros previos de la
+        empresa del cobro; uno de otra empresa sobre la misma CxC (dato viejo) no cuenta."""
+        cxc = self._cxc("PPD")
+        hace = timezone.localdate() - timedelta(days=10)
+        ajeno = Cobro.objects.create(
+            empresa=self.b["empresa"], cliente=self.b["cliente"],
+            cuenta_bancaria=self._crear_cuenta_bancaria(self.b["empresa"]), sucursal=self.b["sucursal"],
+            metodo_pago="Transferencia", estatus=Cobro.Estatus.APLICADO, total_cobrado=Decimal("30.00"),
+            fecha_cobro=hace,
+        )
+        CobroDetalle.objects.create(cobro=ajeno, cxc=cxc, importe_aplicado=Decimal("30.00"))
+        previo = self._cobro(cxc)  # control: uno previo de la misma empresa sí cuenta
+        Cobro.objects.filter(pk=previo.pk).update(fecha_cobro=hace + timedelta(days=1))
+
+        documento = self._payload_rep(self._cobro(cxc))["Complemento"]["Payments"][0]["RelatedDocuments"][0]
+
+        self.assertEqual(documento["PartialityNumber"], 2)
+        self.assertEqual(documento["PreviousBalanceAmount"], 106.0)  # 116 - 10 del previo propio
+
     def test_rep_y_facturas_ppd_dan_el_mismo_veredicto(self):
-        # Sin «factura de otra empresa»: la validación del REP no revisa la empresa de la
-        # factura (fuera de EC-1107); ``facturas_ppd`` la trata como cualquier dato ajeno.
+        # EC-1111: «factura de otra empresa» incluida; el REP ya revisa la empresa de la factura.
         casos = self._casos_facturas_ppd()
-        del casos["PPD y factura de otra empresa"]
         for caso, (cobro, esperado) in casos.items():
             with self.subTest(caso=caso):
                 self.assertIs(self._lecturas(cobro)["detalle"]["facturas_ppd"], esperado)
                 self.assertIs(self._rep_se_arma(cobro), esperado)
+
+
+class CobroConFacturaDeOtraEmpresaEC1111Tests(FinanzasBase):
+    """EC-1111: una línea de cobro exige que la CxC (su empresa efectiva) Y su factura sean de
+    la empresa del cobro, al crearlo, al reemplazar sus líneas en Borrador, al aplicarlo y en el
+    inline del admin. El 400 nombra la línea por su CxC, nunca con datos de la otra empresa."""
+
+    def setUp(self):
+        self.a["usuario"].sucursales.add(self.a["sucursal"])
+        self.cuenta = self._crear_cuenta_bancaria(self.a["empresa"])
+        self.su = Usuario.objects.create(
+            username="su-1111@acme.test", email="su-1111@acme.test", empresa=self.a["empresa"], is_superuser=True,
+        )
+        self._n = 0
+
+    def _cxc(self, *, factura_ajena=False, cxc_ajena=False, sucursal_ajena=False):
+        """CxC de ``a`` sobre una factura de ``a`` (sucursal de ``a``). ``factura_ajena``: la
+        factura pasa a ``b`` por ``update()``, como un dato viejo; ``cxc_ajena``: la CxC;
+        ``sucursal_ajena``: la factura también con la sucursal de ``b`` (el dato viejo real)."""
+        self._n += 1
+        factura = Factura.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], cliente=self.a["cliente"],
+            moneda=self.moneda, folio=f"F-1111-{self._n}", total=Decimal("100.00"),
+        )
+        cxc = CuentaPorCobrar.objects.create(
+            empresa=self.a["empresa"], cliente=self.a["cliente"], factura=factura,
+            total=factura.total, saldo=factura.total,
+        )
+        if factura_ajena:
+            cambios = {"sucursal": self.b["sucursal"]} if sucursal_ajena else {}
+            Factura.objects.filter(pk=factura.pk).update(empresa=self.b["empresa"], **cambios)
+        if cxc_ajena:
+            CuentaPorCobrar.objects.filter(pk=cxc.pk).update(empresa=self.b["empresa"])
+        return CuentaPorCobrar.objects.select_related("factura").get(pk=cxc.pk)
+
+    def _cuerpo(self, cxcs, estatus="Aplicado"):
+        return {
+            "cliente": self.a["cliente"].pk, "cuenta_bancaria": self.cuenta.pk, "metodo_pago": "Transferencia",
+            "estatus": estatus, "total_cobrado": str(Decimal("10.00") * len(cxcs)),
+            "cobro_detalles": [{"cxc": c.pk, "importe_aplicado": "10.00"} for c in cxcs],
+        }
+
+    def _assert_rechazo(self, resp, cxc):
+        self.assertEqual(resp.status_code, 400, resp.data)
+        mensaje = str(resp.data["cobro_detalles"])
+        self.assertIn(CuentaPorCobrar.mensaje_otra_empresa(cxc.pk), mensaje)
+        self.assertNotIn(cxc.factura.folio, mensaje)
+
+    def _usuarios(self):
+        return (("usuario", self.a["usuario"]), ("superusuario en su empresa activa", self.su))
+
+    def test_post_rechaza_cxc_con_factura_de_otra_empresa(self):
+        for nombre, user in self._usuarios():
+            for estatus in ("Borrador", "Aplicado"):
+                with self.subTest(user=nombre, estatus=estatus):
+                    ajena = self._cxc(factura_ajena=True)
+                    resp = self._client(user).post(
+                        COBROS_URL, self._cuerpo([self._cxc(), ajena], estatus), format="json",
+                    )
+                    self._assert_rechazo(resp, ajena)
+        self.assertFalse(Cobro.objects.exists())
+
+    def test_patch_en_borrador_rechaza_cxc_con_factura_de_otra_empresa(self):
+        for nombre, user in self._usuarios():
+            with self.subTest(user=nombre):
+                client = self._client(user)
+                propia = self._cxc()
+                creado = client.post(COBROS_URL, self._cuerpo([propia], "Borrador"), format="json")
+                self.assertEqual(creado.status_code, 201, creado.data)
+                ajena = self._cxc(factura_ajena=True)
+                resp = client.patch(
+                    f"{COBROS_URL}{creado.data['id']}/",
+                    {"cobro_detalles": [{"cxc": ajena.pk, "importe_aplicado": "10.00"}]}, format="json",
+                )
+                self._assert_rechazo(resp, ajena)
+                # Nada cambió: la línea original sigue y la ajena no entró.
+                self.assertEqual(
+                    list(CobroDetalle.objects.filter(cobro_id=creado.data["id"]).values_list("cxc_id", flat=True)),
+                    [propia.pk],
+                )
+
+    def test_aplicar_rechaza_linea_con_factura_de_otra_empresa(self):
+        # La línea ajena ya está en el Borrador (dato viejo o admin previo a EC-1111).
+        for nombre, user in self._usuarios():
+            with self.subTest(user=nombre):
+                propia, ajena = self._cxc(), self._cxc(factura_ajena=True)
+                cobro = Cobro.objects.create(
+                    empresa=self.a["empresa"], cliente=self.a["cliente"], cuenta_bancaria=self.cuenta,
+                    sucursal=self.a["sucursal"], metodo_pago="Transferencia", estatus=Cobro.Estatus.BORRADOR,
+                    total_cobrado=Decimal("20.00"),
+                )
+                for cxc in (propia, ajena):
+                    CobroDetalle.objects.create(cobro=cobro, cxc=cxc, importe_aplicado=Decimal("10.00"))
+                resp = self._client(user).patch(f"{COBROS_URL}{cobro.pk}/", {"estatus": "Aplicado"}, format="json")
+                self._assert_rechazo(resp, ajena)
+                cobro.refresh_from_db()
+                propia.refresh_from_db()
+                self.assertEqual((cobro.estatus, propia.saldo), (Cobro.Estatus.BORRADOR, Decimal("100.00")))
+
+    def test_las_lineas_no_agregan_consultas_por_la_factura(self):
+        """La empresa de la factura sale del mismo SELECT de la CxC: ningún SELECT aparte
+        a ``facturas`` por línea, con 1 o con 3 líneas."""
+        def consultas(n):
+            cxcs = [self._cxc() for _ in range(n)]
+            with CaptureQueriesContext(connection) as ctx:
+                resp = self._client(self.a["usuario"]).post(COBROS_URL, self._cuerpo(cxcs, "Borrador"), format="json")
+            self.assertEqual(resp.status_code, 201, resp.data)
+            return [q["sql"] for q in ctx.captured_queries]
+
+        def a_facturas(sqls):
+            return [s for s in sqls if s.startswith("SELECT") and 'FROM "facturas"' in s]
+
+        una, tres = consultas(1), consultas(3)
+        self.assertEqual(len(a_facturas(una)), len(a_facturas(tres)), a_facturas(tres))
+
+    # -- dato viejo realista: factura de B con sucursal de B ---------------------
+
+    def _datos_de_b(self, cxc):
+        """Textos de ``b`` que la respuesta no debe mostrar: folio de la factura, empresa y sucursal."""
+        empresa, sucursal = self.b["empresa"], self.b["sucursal"]
+        return [cxc.factura.folio, sucursal.nombre, empresa.razon_social, empresa.nombre_comercial]
+
+    def _assert_sin_datos_de_b(self, resp, cxc):
+        contenido = resp.content.decode()
+        for dato in self._datos_de_b(cxc):
+            if dato and len(dato) >= 4:  # códigos cortos chocarían con cualquier texto
+                self.assertNotIn(dato, contenido)
+
+    def test_factura_y_sucursal_de_otra_empresa_400_en_post_y_patch(self):
+        """La regla nueva no llega a correr: el 400 sale antes, del alcance de la CxC por
+        sucursal (no admin: «no existe») o de la sucursal de las facturas (superusuario). Se
+        fija ese comportamiento y que no muestre datos de ``b``; no se cambia el orden."""
+        esperado = {"usuario": "cobro_detalles", "superusuario en su empresa activa": "sucursal"}
+        for nombre, user in self._usuarios():
+            client = self._client(user)
+            with self.subTest(user=nombre, via="POST"):
+                ajena = self._cxc(factura_ajena=True, sucursal_ajena=True)
+                resp = client.post(COBROS_URL, self._cuerpo([ajena], "Borrador"), format="json")
+                self.assertEqual(resp.status_code, 400, resp.data)
+                self.assertIn(esperado[nombre], resp.data)
+                self._assert_sin_datos_de_b(resp, ajena)
+            with self.subTest(user=nombre, via="PATCH en Borrador"):
+                propia = self._cxc()
+                creado = client.post(COBROS_URL, self._cuerpo([propia], "Borrador"), format="json")
+                self.assertEqual(creado.status_code, 201, creado.data)
+                ajena = self._cxc(factura_ajena=True, sucursal_ajena=True)
+                resp = client.patch(
+                    f"{COBROS_URL}{creado.data['id']}/",
+                    {"cobro_detalles": [{"cxc": ajena.pk, "importe_aplicado": "10.00"}]}, format="json",
+                )
+                self.assertEqual(resp.status_code, 400, resp.data)
+                self.assertIn(esperado[nombre], resp.data)
+                self._assert_sin_datos_de_b(resp, ajena)
+                self.assertEqual(
+                    list(CobroDetalle.objects.filter(cobro_id=creado.data["id"]).values_list("cxc_id", flat=True)),
+                    [propia.pk],
+                )
+        self.assertFalse(CobroDetalle.objects.filter(cxc__factura__empresa=self.b["empresa"]).exists())
+
+    # -- admin -----------------------------------------------------------------
+
+    def _cobro_borrador(self):
+        return Cobro.objects.create(
+            empresa=self.a["empresa"], cliente=self.a["cliente"], cuenta_bancaria=self.cuenta,
+            sucursal=self.a["sucursal"], metodo_pago="Transferencia", estatus=Cobro.Estatus.BORRADOR,
+        )
+
+    def _formset_admin(self, cobro, cxcs):
+        """El formset del inline real (``get_formset``), con sus campos y su queryset de ``cxc``."""
+        from django.contrib import admin as django_admin
+        from django.test import RequestFactory
+
+        from finanzas.admin import CobroDetalleInline
+
+        request = RequestFactory().post("/")
+        request.user = self.su
+        FormSet = CobroDetalleInline(Cobro, django_admin.site).get_formset(request, cobro)
+        prefijo = FormSet.get_default_prefix()
+        datos = {f"{prefijo}-TOTAL_FORMS": str(len(cxcs)), f"{prefijo}-INITIAL_FORMS": "0"}
+        for i, cxc in enumerate(cxcs):
+            datos[f"{prefijo}-{i}-cxc"] = str(cxc.pk)
+            datos[f"{prefijo}-{i}-importe_aplicado"] = "10.00"
+        return FormSet(datos, instance=cobro, prefix=prefijo)
+
+    def test_inline_del_admin_rechaza_cxc_o_factura_de_otra_empresa(self):
+        cobro = self._cobro_borrador()
+        self.assertTrue(self._formset_admin(cobro, [self._cxc()]).is_valid())
+        for caso, ajena in (
+            ("factura de otra empresa", self._cxc(factura_ajena=True)),
+            ("CxC de otra empresa", self._cxc(cxc_ajena=True)),
+        ):
+            with self.subTest(caso=caso):
+                formset = self._formset_admin(cobro, [self._cxc(), ajena])
+                self.assertFalse(formset.is_valid())
+                self.assertEqual(formset.forms[0].errors, {})
+                errores = formset.forms[1].errors["cxc"]
+                self.assertEqual(errores, [CuentaPorCobrar.mensaje_otra_empresa(ajena.pk)])
+
+    def test_inline_del_admin_no_consulta_facturas_por_linea(self):
+        """La validación lee la factura de cada CxC: viene en el mismo SELECT (``select_related``),
+        así que las consultas no crecen con las líneas y ninguna va aparte a ``facturas``."""
+        cobro = self._cobro_borrador()
+
+        def consultas(n):
+            formset = self._formset_admin(cobro, [self._cxc() for _ in range(n)])
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertTrue(formset.is_valid(), formset.errors)
+            return [q["sql"] for q in ctx.captured_queries]
+
+        una, tres = consultas(1), consultas(3)
+        a_facturas = [s for s in tres if s.startswith("SELECT") and 'FROM "facturas"' in s]
+        self.assertEqual(a_facturas, [])
+        # Por línea, sólo lo del ``ModelChoiceField``: el SELECT de la CxC (con su factura por
+        # JOIN) y el ``SELECT 1`` con que Django valida el FK; sin la corrección eran tres.
+        self.assertEqual(len(tres) - len(una), 2 * 2, tres)

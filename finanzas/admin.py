@@ -240,10 +240,34 @@ class CuentaPorPagarAdmin(admin.ModelAdmin):
     list_select_related = ("empresa", "proveedor", "factura_proveedor")
 
 
+class CobroDetalleFormSet(BaseInlineFormSet):
+    """EC-1111: el admin tampoco liga una CxC de otra empresa (la suya efectiva o la de
+    su factura) al cobro; misma regla que la API (``admite_cobro_de_la_empresa``)."""
+
+    def clean(self):
+        super().clean()
+        empresa_id = self.instance.empresa_id
+        for form in self.forms:
+            datos = getattr(form, "cleaned_data", None) or {}
+            cxc = datos.get("cxc")
+            if cxc is None or datos.get("DELETE") or empresa_id is None:
+                continue  # sin empresa en el cobro ya lo rechaza su propio formulario
+            if not cxc.admite_cobro_de_la_empresa(empresa_id):
+                form.add_error("cxc", CuentaPorCobrar.mensaje_otra_empresa(cxc.pk))
+
+
 class CobroDetalleInline(admin.TabularInline):
     model = CobroDetalle
+    formset = CobroDetalleFormSet
     extra = 0
     autocomplete_fields = ("cxc",)
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        # EC-1111: la factura en el mismo SELECT de cada CxC; la validación del formset la
+        # lee y, sin esto, era una consulta a ``facturas`` por línea.
+        if db_field.name == "cxc":
+            kwargs["queryset"] = CuentaPorCobrar.objects.select_related("factura")
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
 
 
 @admin.register(Cobro)

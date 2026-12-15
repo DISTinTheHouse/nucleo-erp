@@ -671,6 +671,19 @@ class CuentaPorCobrar(models.Model):
         """
         return self.empresa_id or self.factura.empresa_id
 
+    def admite_cobro_de_la_empresa(self, empresa_id):
+        """EC-1111: la CxC entra en un cobro de ``empresa_id`` sólo si ella (efectiva) Y
+        su factura son de esa empresa. Única definición de la regla: la usan las líneas
+        del cobro por API, ``CobroService.aplicar_cobro`` y el inline del admin. Toca
+        ``factura``: quien la use en un bucle debe traerla con ``select_related``."""
+        return self.empresa_efectiva_id == empresa_id and self.factura.empresa_id == empresa_id
+
+    @staticmethod
+    def mensaje_otra_empresa(cxc_id):
+        """El 400 de ``admite_cobro_de_la_empresa`` (EC-1111), el mismo en todos los caminos:
+        nombra la línea por su CxC, nunca con datos (folio, UUID) de la otra empresa."""
+        return f"La CxC {cxc_id} no pertenece a la misma empresa que el cobro."
+
     @staticmethod
     def q_de_la_empresa(empresa):
         """Filtro de las CxC de ``empresa`` (instancia o id), incluidas las antiguas
