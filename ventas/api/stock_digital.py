@@ -12,9 +12,16 @@ empresa); sin empresa no se ve nada. Códigos: ``CODIGOS_STOCK_DIGITAL``.
 Listado (50 por página, ``?page_size=`` entero de 1 a 200; otro valor → 400),
 SKUs activos de producto terminado ordenados por producto, color y talla de chica a
 grande (``_en_orden``, EC-1080), también con ``?variantes=``. ``?page=`` inválido o
-fuera de rango → 404 "Página inválida.":
+fuera de rango → 404 "Página inválida.". Cada fila trae la próxima entrada (fecha,
+folio y tipo de la OP/OC). Parámetros:
 
-- ``?q=`` SKU, nombre de la variante o del producto.
+- ``?agrupar=producto``: la página es de productos, no de SKUs (``count`` y
+  ``page_size`` cuentan productos: 20 por omisión, de 1 a 50) y trae todos los SKUs de
+  sus productos que pasan los filtros, con la misma fila y el mismo orden; un producto
+  nunca queda partido entre dos páginas. Otro valor → 400.
+- ``?q=`` por palabras, en cualquier orden: cada una en el SKU, el nombre de la
+  variante, el del producto o el del color ("blusa marino", "oxford blusa"). Hasta
+  ``MAX_PALABRAS`` distintas; más → 400.
 - ``?producto=``, ``?categoria=``, ``?color=``, ``?talla=`` (ids).
 - ``?variantes=1,2,3``: esos SKUs (hasta 200 distintos), aunque estén inactivos.
   Presente y vacío (``?variantes=``) → ninguno, no el catálogo (#1651).
@@ -28,14 +35,15 @@ almacén, pedidos que la comprometen con su entrega estimada, OP y OC por llegar
 
 Costo: el listado hace las mismas consultas sin importar cuántos SKUs trae.
 """
-from django.db.models import Q
+from django.contrib.postgres.fields import ArrayField
+from django.db.models import BigIntegerField, BooleanField, F, Func, Q, Value
 from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.viewsets import GenericViewSet
 
-from catalogo.models import Producto, ProductoVariante
+from catalogo.models import Color, Producto, ProductoVariante
 from catalogo.tallas import en_orden_de_talla
 from nucleo.kpis import entero_estricto, entero_param, error_de_parametro
 from nucleo.models import Sucursal
@@ -47,6 +55,8 @@ from ventas.services import stock_digital as servicio
 #: Lo que se vende y lo único que piden los pedidos.
 TIPO_PRODUCTO_TERMINADO = "PT"
 MAX_VARIANTES = 200
+#: Palabras distintas de ``?q=``: cada una suma una condición a la consulta.
+MAX_PALABRAS = 10
 #: Filtros por id del listado y su campo.
 FILTROS_ID = (
     ("producto", "producto_id"),
@@ -54,6 +64,22 @@ FILTROS_ID = (
     ("color", "color_id"),
     ("talla", "talla_id"),
 )
+#: Valores de ``?agrupar=``.
+AGRUPAR = ("producto",)
+
+
+class _IgualAAlguno(Func):
+    """``expr = ANY(%s)``: la lista va como UN parámetro (un arreglo), no como
+    ``IN (%s, %s, …)``. Con ``?solo=`` la lista son los SKUs de toda la empresa que
+    cumplen, y psycopg arma la consulta marcador por marcador: con 28 mil SKUs con
+    existencia, ``?solo=existencia`` bajó de ~0.75 a ~0.4 s (local, catálogo sintético)."""
+    arg_joiner = " = ANY("
+    template = "%(expressions)s)"
+    output_field = BooleanField()
+
+
+def _en(campo, ids):
+    return _IgualAAlguno(F(campo), Value(list(ids), output_field=ArrayField(BigIntegerField())))
 
 
 class _Pagina(PageNumberPagination):
@@ -70,6 +96,15 @@ class _Pagina(PageNumberPagination):
         if valor > self.max_page_size:
             raise error_de_parametro(self.page_size_query_param, f"Máximo {self.max_page_size}.")
         return valor
+
+
+class _PaginaDeProductos(_Pagina):
+    """``?agrupar=producto``: ``page_size`` cuenta productos y cada uno trae todos sus SKUs
+    (con el catálogo oficial, ~19 en promedio: ~53 mil SKUs en ~2,800 productos). Medido
+    en local con 55 mil SKUs: 20 productos son ~330 filas en ~0.08 s y 50, ~900 en
+    ~0.13 s; 200 eran ~3,900 filas en ~0.6 s."""
+    page_size = 20
+    max_page_size = 50
 
 
 def _fila(v, totales):
@@ -112,6 +147,14 @@ class StockDigitalViewSet(GenericViewSet):
     pagination_class = _Pagina
     filter_backends = []
     http_method_names = ["get", "head", "options"]
+
+    @property
+    def paginator(self):
+        """Con ``?agrupar=producto`` la página es de productos (``_PaginaDeProductos``)."""
+        if not hasattr(self, "_paginator"):
+            agrupar = self.request is not None and self._agrupar() == "producto"
+            self._paginator = _PaginaDeProductos() if agrupar else self.pagination_class()
+        return self._paginator
 
     def get_queryset(self):
         empresa_id = getattr(self.request.user, "empresa_id", None)
@@ -158,24 +201,70 @@ class StockDigitalViewSet(GenericViewSet):
                 qs = qs.filter(**{campo: valor})
         return qs
 
+    def _palabras(self):
+        """Palabras distintas de ``?q=`` (sin importar mayúsculas), en el orden en que vienen."""
+        palabras = {}
+        for palabra in q_param(self.request).split():
+            palabras.setdefault(palabra.casefold(), palabra)
+        if len(palabras) > MAX_PALABRAS:
+            raise error_de_parametro("q", f"Máximo {MAX_PALABRAS} palabras.")
+        return list(palabras.values())
+
     def _buscar(self, qs, empresa_id):
-        """``?q=``: SKU, nombre de la variante o del producto. Los productos que coinciden
-        van primero (una consulta), así el filtro queda en una sola tabla: PostgreSQL combina
-        los índices trigram de ``UPPER(sku)`` y ``UPPER(nombre)`` (catalogo/0025 y 0038) con
-        el de ``producto_id`` y estima bien cuántas filas salen. Un OR que cruzaba a
+        """``?q=`` por palabras, en cualquier orden: cada palabra debe aparecer en el SKU, el
+        nombre de la variante, el del producto o el del color ("blusa marino", "oxford
+        blusa"). Una frase que antes coincidía completa sigue coincidiendo.
+
+        Los productos (de la empresa) y colores que contienen cada palabra salen antes, en
+        UNA consulta para todas (``UNION ALL``), así el filtro queda en una sola tabla:
+        PostgreSQL combina los índices trigram de ``UPPER(sku)`` y ``UPPER(nombre)``
+        (catalogo/0025 y 0038) con los de ``producto_id`` y ``color_id``. Un OR que cruzaba a
         ``productos`` recorría todo el catálogo (con el oficial, ~53 mil variantes)."""
-        q = q_param(self.request)
-        if not q or not empresa_id:
+        palabras = self._palabras()
+        if not palabras or not empresa_id:
             return qs
-        productos = list(
-            Producto.objects.filter(empresa_id=empresa_id, nombre__icontains=q).values_list("pk", flat=True)
+        partes = [
+            modelo.objects.filter(nombre__icontains=palabra, **filtro).order_by()
+            .annotate(palabra=Value(i), es_color=Value(es_color)).values_list("pk", "palabra", "es_color")
+            for i, palabra in enumerate(palabras)
+            for modelo, filtro, es_color in ((Producto, {"empresa_id": empresa_id}, False), (Color, {}, True))
+        ]
+        productos, colores = [set() for _ in palabras], [set() for _ in palabras]
+        for pk, i, es_color in partes[0].union(*partes[1:], all=True):
+            (colores if es_color else productos)[i].add(pk)
+        condicion = Q()
+        for i, palabra in enumerate(palabras):
+            cumple = Q(sku__icontains=palabra) | Q(nombre__icontains=palabra)
+            for campo, ids in (("producto_id", productos[i]), ("color_id", colores[i])):
+                if ids:
+                    cumple |= _en(campo, ids)
+            condicion &= cumple
+        return qs.filter(condicion)
+
+    def _agrupar(self):
+        agrupar = (self.request.query_params.get("agrupar") or "").strip().lower()
+        if agrupar and agrupar not in AGRUPAR:
+            raise error_de_parametro("agrupar", f"Usa: {', '.join(AGRUPAR)}.")
+        return agrupar
+
+    def _pagina_de_productos(self, qs):
+        """``?agrupar=producto``: la página es de productos, en el orden del listado
+        (``count`` los cuenta: ``COUNT`` + ``LIMIT`` sobre ``productos``, con los SKUs que
+        pasan los filtros en una subconsulta), y trae todos sus SKUs de ``qs``, en el orden
+        de ``_en_orden`` (una consulta más)."""
+        productos = self.paginate_queryset(
+            Producto.objects.filter(pk__in=qs.values("producto_id")).order_by("cod_proscai", "pk")
+            .values_list("pk", flat=True)
         )
-        return qs.filter(Q(sku__icontains=q) | Q(nombre__icontains=q) | Q(producto_id__in=productos))
+        if not productos:
+            return []
+        return list(_en_orden(qs.filter(producto_id__in=productos)).values_list("pk", flat=True))
 
     def list(self, request, *args, **kwargs):
         solo = (request.query_params.get("solo") or "").strip().lower()
         if solo and solo not in servicio.FILTROS_SOLO:
             raise error_de_parametro("solo", f"Usa uno de: {', '.join(servicio.FILTROS_SOLO)}.")
+        agrupar = self._agrupar()
         sucursal_id = self._sucursal()
         empresa_id = request.user.empresa_id
         qs = self._filtrar(self.get_queryset())
@@ -187,11 +276,16 @@ class StockDigitalViewSet(GenericViewSet):
             # Ningún ``solo`` acepta un SKU sin movimientos (``TOTALES_VACIOS``): bastan esos.
             datos = servicio.totales(empresa_id, None, sucursal_id)
             cumple = servicio.FILTROS_SOLO[solo]
-            qs = qs.filter(pk__in=[vid for vid, t in datos.items() if cumple(t)])
+            ids = [vid for vid, t in datos.items() if cumple(t)]
+            qs = qs.filter(_en("pk", ids)) if ids else qs.none()
+        qs = self._buscar(qs, empresa_id)
         # La página sale de la BD (``COUNT`` + ``LIMIT``/``OFFSET``), con o sin ``solo``:
         # con ``solo`` se traían y ordenaban todos los ids del filtro en cada petición (con
         # el catálogo oficial, ~53 mil variantes; #1664).
-        pagina = self.paginate_queryset(_en_orden(self._buscar(qs, empresa_id)).values_list("pk", flat=True))
+        if agrupar:
+            pagina = self._pagina_de_productos(qs)
+        else:
+            pagina = self.paginate_queryset(_en_orden(qs).values_list("pk", flat=True))
         if pagina and not solo:
             datos = servicio.totales(empresa_id, pagina, sucursal_id)
         variantes = ProductoVariante.objects.select_related(
