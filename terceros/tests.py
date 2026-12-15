@@ -2328,7 +2328,13 @@ class ImportarCsfFormatoRealTests(TestCase):
                 d = csf.leer_csf(archivo)
                 self.assertNotRegex(d["razon_social"], r"(?i)r[eé]gimen capital")
                 self.assertRegex(d["correo"], r"^$|^[^@\s]+@[^@\s]+$")
-                self.assertIsNotNone(d["sat_regimen_fiscal_codigo"])
+                self.assertIsInstance(d["sat_regimen_fiscal_codigo"], str)
+                regimenes = d["regimenes_fiscales"]
+                if len(regimenes) == 1 and regimenes[0]["id"] is not None:
+                    esperado = (regimenes[0]["id"], regimenes[0]["codigo"])
+                else:
+                    esperado = (None, "")
+                self.assertEqual((d["sat_regimen_fiscal"], d["sat_regimen_fiscal_codigo"]), esperado)
                 self.assertFalse(re.search(r"(?i)OTRA NO ESPECIFICADA", d["ciudad"]))
 
 
