@@ -4596,6 +4596,11 @@ class PermisoCreditoClienteTests(TestCase):
         cls.finanzas = Usuario.objects.create(username="f@pc.test", email="f@pc.test", empresa=cls.empresa)
         permiso = Permiso.objects.create(clave="E-CRM-CLIENTES-CREDITO", nombre="Crédito de clientes")
         UsuarioPermiso.objects.create(usuario=cls.finanzas, permiso=permiso, tipo=UsuarioPermiso.TIPO_GRANT)
+        # Alta y edición de clientes (#1896): los dos los tienen; el crédito es aparte.
+        for clave in ("C-CRM-CLIENTES", "E-CRM-CLIENTES"):
+            permiso = Permiso.objects.create(clave=clave, nombre=clave)
+            for usuario in (cls.vendedor, cls.finanzas):
+                UsuarioPermiso.objects.create(usuario=usuario, permiso=permiso, tipo=UsuarioPermiso.TIPO_GRANT)
         cls.cliente = Cliente.objects.create(empresa=cls.empresa, nombre="Cliente")
         cls.cliente.vendedores.add(cls.vendedor, cls.finanzas)
 

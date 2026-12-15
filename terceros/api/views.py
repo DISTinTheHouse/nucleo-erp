@@ -43,7 +43,10 @@ from finanzas.services.facturama.client import FacturamaClient
 from finanzas.services.facturama.exceptions import FacturamaAPIException
 from terceros.scope import clientes_base, clientes_con_cartera_visible, clientes_visibles, ve_cartera_de_todos
 import logging
-from nucleo.permisos import CODIGOS_CLIENTES, CODIGOS_PEDIDO_NEUTRO, LecturaPorCodigo, permisos_de_la_peticion
+from nucleo.permisos import (
+    CODIGO_CLIENTES_BORRAR, CODIGO_CLIENTES_CREAR, CODIGO_CLIENTES_EDITAR, CODIGOS_CLIENTES,
+    CODIGOS_PEDIDO_NEUTRO, LecturaPorCodigo, exigir_codigo, permisos_de_la_peticion,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +65,9 @@ class OrdenamientoClientes(OrdenamientoPorColumnas):
 
 class ClienteViewSet(viewsets.ModelViewSet):
     # #1020: lecturas con código R-*; el detalle también desde ``/orders/[id]``.
+    # #1896: alta, edición y baja exigen su código (C-/E-/D-CRM-CLIENTES) al entrar a la
+    # acción, antes de leer el body o de buscar el cliente; ``importar-csf`` prellena el alta
+    # y la edición (EC-1113), así que basta C- o E-.
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
     # Lecturas sin código R-* a propósito; cualquier otra no declarada se niega (#1108).
     acciones_sin_codigo = ("verificar_rfc", "en_facturama")
@@ -226,6 +232,7 @@ class ClienteViewSet(viewsets.ModelViewSet):
 
     @transaction.atomic
     def create(self, request, *args, **kwargs):
+        exigir_codigo(request, CODIGO_CLIENTES_CREAR)
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         self.perform_create(serializer)
@@ -234,9 +241,18 @@ class ClienteViewSet(viewsets.ModelViewSet):
         data["facturama_sincronizado"] = getattr(serializer, "facturama_sincronizado", None)
         return Response(data, status=201, headers=self.get_success_headers(serializer.data))
 
+    def update(self, request, *args, **kwargs):
+        # PUT y PATCH (``partial_update`` llama a ``update``).
+        exigir_codigo(request, CODIGO_CLIENTES_EDITAR)
+        return super().update(request, *args, **kwargs)
+
     @transaction.atomic
     def perform_update(self, serializer):
         facturama.sincronizar(serializer.save())
+
+    def destroy(self, request, *args, **kwargs):
+        exigir_codigo(request, CODIGO_CLIENTES_BORRAR)
+        return super().destroy(request, *args, **kwargs)
 
     @transaction.atomic
     def perform_destroy(self, instance):
@@ -252,6 +268,7 @@ class ClienteViewSet(viewsets.ModelViewSet):
     def importar_csf(self, request):
         """Lee una Constancia de Situación Fiscal (PDF, campo ``archivo``) y devuelve los datos
         para prellenar el alta. No crea ni guarda nada: el alta sigue siendo ``POST /clientes/``."""
+        exigir_codigo(request, CODIGO_CLIENTES_CREAR, CODIGO_CLIENTES_EDITAR)
         archivo = request.FILES.get("archivo")
         if archivo is None:
             raise ValidationError({"archivo": "Adjunta la constancia en PDF."})

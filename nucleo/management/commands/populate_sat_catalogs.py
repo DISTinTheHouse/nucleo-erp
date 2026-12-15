@@ -1,6 +1,32 @@
 from django.core.management.base import BaseCommand
 from nucleo.models import SatRegimenFiscal, SatUsoCfdi, SatMetodoPago, SatFormaPago
 
+# ``c_RegimenFiscal`` de CFDI 4.0 del SAT (Anexo 20), con su aplicación a persona física y
+# moral (#1895, #1897). Descripción oficial en mayúsculas, como el resto del catálogo. La
+# migración ``nucleo.0019_regimenes_fiscales_sat`` agrega y corrige los mismos valores en las
+# BD que ya existen; ``nucleo.tests`` verifica que no se separen.
+REGIMENES_FISCALES = [
+    {'codigo': '601', 'descripcion': 'GENERAL DE LEY PERSONAS MORALES', 'aplica_fisica': False, 'aplica_moral': True},
+    {'codigo': '603', 'descripcion': 'PERSONAS MORALES CON FINES NO LUCRATIVOS', 'aplica_fisica': False, 'aplica_moral': True},
+    {'codigo': '605', 'descripcion': 'SUELDOS Y SALARIOS E INGRESOS ASIMILADOS A SALARIOS', 'aplica_fisica': True, 'aplica_moral': False},
+    {'codigo': '606', 'descripcion': 'ARRENDAMIENTO', 'aplica_fisica': True, 'aplica_moral': False},
+    {'codigo': '607', 'descripcion': 'RÉGIMEN DE ENAJENACIÓN O ADQUISICIÓN DE BIENES', 'aplica_fisica': True, 'aplica_moral': False},
+    {'codigo': '608', 'descripcion': 'DEMÁS INGRESOS', 'aplica_fisica': True, 'aplica_moral': False},
+    {'codigo': '610', 'descripcion': 'RESIDENTES EN EL EXTRANJERO SIN ESTABLECIMIENTO PERMANENTE EN MÉXICO', 'aplica_fisica': True, 'aplica_moral': True},
+    {'codigo': '611', 'descripcion': 'INGRESOS POR DIVIDENDOS (SOCIOS Y ACCIONISTAS)', 'aplica_fisica': True, 'aplica_moral': False},
+    {'codigo': '612', 'descripcion': 'PERSONAS FÍSICAS CON ACTIVIDADES EMPRESARIALES Y PROFESIONALES', 'aplica_fisica': True, 'aplica_moral': False},
+    {'codigo': '614', 'descripcion': 'INGRESOS POR INTERESES', 'aplica_fisica': True, 'aplica_moral': False},
+    {'codigo': '615', 'descripcion': 'RÉGIMEN DE LOS INGRESOS POR OBTENCIÓN DE PREMIOS', 'aplica_fisica': True, 'aplica_moral': False},
+    {'codigo': '616', 'descripcion': 'SIN OBLIGACIONES FISCALES', 'aplica_fisica': True, 'aplica_moral': False},
+    {'codigo': '620', 'descripcion': 'SOCIEDADES COOPERATIVAS DE PRODUCCIÓN QUE OPTAN POR DIFERIR SUS INGRESOS', 'aplica_fisica': False, 'aplica_moral': True},
+    {'codigo': '621', 'descripcion': 'INCORPORACIÓN FISCAL', 'aplica_fisica': True, 'aplica_moral': False},
+    {'codigo': '622', 'descripcion': 'ACTIVIDADES AGRÍCOLAS, GANADERAS, SILVÍCOLAS Y PESQUERAS', 'aplica_fisica': False, 'aplica_moral': True},
+    {'codigo': '623', 'descripcion': 'OPCIONAL PARA GRUPOS DE SOCIEDADES', 'aplica_fisica': False, 'aplica_moral': True},
+    {'codigo': '624', 'descripcion': 'COORDINADOS', 'aplica_fisica': False, 'aplica_moral': True},
+    {'codigo': '625', 'descripcion': 'RÉGIMEN DE LAS ACTIVIDADES EMPRESARIALES CON INGRESOS A TRAVÉS DE PLATAFORMAS TECNOLÓGICAS', 'aplica_fisica': True, 'aplica_moral': False},
+    {'codigo': '626', 'descripcion': 'RÉGIMEN SIMPLIFICADO DE CONFIANZA', 'aplica_fisica': True, 'aplica_moral': True},
+]
+
 class Command(BaseCommand):
     help = 'Pobla los catálogos del SAT con datos iniciales básicos'
 
@@ -8,14 +34,7 @@ class Command(BaseCommand):
         self.stdout.write("Iniciando carga de catálogos SAT...")
 
         # 1. Regímenes Fiscales
-        regimenes = [
-            {'codigo': '601', 'descripcion': 'General de Ley Personas Morales', 'aplica_fisica': False, 'aplica_moral': True},
-            {'codigo': '603', 'descripcion': 'Personas Morales con Fines no Lucrativos', 'aplica_fisica': False, 'aplica_moral': True},
-            {'codigo': '605', 'descripcion': 'Sueldos y Salarios e Ingresos Asimilados a Salarios', 'aplica_fisica': True, 'aplica_moral': False},
-            {'codigo': '606', 'descripcion': 'Arrendamiento', 'aplica_fisica': True, 'aplica_moral': False},
-            {'codigo': '612', 'descripcion': 'Personas Físicas con Actividades Empresariales y Profesionales', 'aplica_fisica': True, 'aplica_moral': False},
-            {'codigo': '626', 'descripcion': 'Régimen Simplificado de Confianza', 'aplica_fisica': True, 'aplica_moral': True},
-        ]
+        regimenes = REGIMENES_FISCALES
         
         for reg in regimenes:
             obj, created = SatRegimenFiscal.objects.get_or_create(

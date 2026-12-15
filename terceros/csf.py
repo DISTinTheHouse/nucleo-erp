@@ -213,11 +213,15 @@ def _clave_regimen(descripcion):
     return _PREFIJO_REGIMEN.sub("", _normalizada(descripcion))
 
 
-def _regimenes(texto):
+def _regimenes(texto, rfc=""):
     """Regímenes vigentes (sin Fecha Fin) en el orden de la constancia.
 
-    Cada uno ``{id, codigo, descripcion, fecha_inicio}``; el que no está en el catálogo
-    SAT local va con ``id``/``codigo`` en ``None`` y la descripción de la constancia.
+    Cada uno ``{id, codigo, descripcion, fecha_inicio}``; el que no se reconoce va con
+    ``id``/``codigo`` en ``None`` y la descripción de la constancia. Se reconoce solo con
+    coincidencia exacta (#1898: una por contención, de una descripción truncada o mal
+    unida, puede ser otro régimen) y si aplica al tipo de persona del RFC (#1897,
+    ``SatRegimenFiscal.aplica_a_rfc``). La contención sigue sirviendo para repartir las
+    descripciones partidas en varias líneas (``_repartir``).
     """
     lineas = _lineas_tabla_regimenes(texto)
     if not any(linea[0] == "fila" for linea in lineas):
@@ -226,7 +230,9 @@ def _regimenes(texto):
     vigentes = [(descripcion, inicio) for descripcion, inicio, fin in _filas_regimenes(lineas, catalogo) if fin is None]
     resultado = []
     for descripcion, inicio in vigentes:
-        regimen, _ = catalogo.buscar(descripcion)
+        regimen, calidad = catalogo.buscar(descripcion)
+        if calidad != catalogo.EXACTA or not regimen.aplica_a_rfc(rfc):
+            regimen = None
         resultado.append({
             "id": regimen.pk if regimen else None,
             "codigo": regimen.codigo if regimen else None,
@@ -254,9 +260,10 @@ def interpretar(texto):
     if localidad and _LOCALIDAD_SIN_CATALOGO.match(localidad):
         localidad = None
     correo = _CORREO.search(v.get("correo", ""))
-    regimenes = _regimenes(texto)
-    # Solo con un único régimen vigente y del catálogo se prellena el régimen; con varios
-    # elige el usuario. Vacío es "" (no null): el alta rechaza un código null.
+    regimenes = _regimenes(texto, rfc)
+    # Solo con un único régimen vigente y reconocido (exacto y del tipo de persona del RFC)
+    # se prellena el régimen; con varios elige el usuario. Vacío es "" (no null): el alta
+    # rechaza un código null.
     regimen = regimenes[0] if len(regimenes) == 1 and regimenes[0]["id"] else None
     return _recortado({
         "rfc": rfc,
