@@ -54,6 +54,7 @@ _FIN_TABLA_REGIMENES = re.compile(
     r"Obligaciones:|Actividades Econ[oó]micas:|Sus datos personales|Cadena Original Sello", re.I
 )
 _ENCABEZADO_REGIMENES = re.compile(r"R[eé]gimen\s+Fecha Inicio\s+Fecha Fin$", re.I)
+_PREFIJO_REGIMEN = re.compile(r"^REGIMEN(?: DE(?: LAS| LOS)?)? ")
 _FILA_REGIMEN = re.compile(r"^(?P<descripcion>.+?) (?P<inicio>\d{2}/\d{2}/\d{4})(?: (?P<fin>\d{2}/\d{2}/\d{4}))?$")
 
 
@@ -134,6 +135,38 @@ def _fechas(fila):
     return inicio, fin
 
 
+class _Catalogo:
+    """Catálogo SAT local (una consulta) para reconocer la descripción de un régimen.
+
+    Las dos partes se comparan sin acentos, en mayúsculas y sin el prefijo
+    "RÉGIMEN (DE (LAS|LOS))": el catálogo dice "PERSONAS MORALES CON FINES NO
+    LUCRATIVOS" y la constancia "Régimen de las Personas Morales con Fines no Lucrativos".
+    """
+
+    EXACTA, CONTENIDA, NINGUNA = 2, 1, 0
+
+    def __init__(self):
+        self._regimenes = {}
+        for regimen in SatRegimenFiscal.objects.filter(activo=True).order_by("codigo"):
+            self._regimenes.setdefault(_clave_regimen(regimen.descripcion), regimen)
+
+    def buscar(self, descripcion):
+        """``(régimen|None, calidad)``: exacta, o contenida (en cualquier sentido) en uno solo."""
+        clave = _clave_regimen(descripcion)
+        if not clave:
+            return None, self.NINGUNA
+        if clave in self._regimenes:
+            return self._regimenes[clave], self.EXACTA
+        contenidos = {r.pk: r for c, r in self._regimenes.items() if clave in c or c in clave}
+        if len(contenidos) == 1:
+            return next(iter(contenidos.values())), self.CONTENIDA
+        return None, self.NINGUNA
+
+
+def _clave_regimen(descripcion):
+    return _PREFIJO_REGIMEN.sub("", _normalizada(descripcion))
+
+
 def _regimenes(texto):
     """Regímenes vigentes (sin Fecha Fin) en el orden de la constancia.
 
@@ -143,12 +176,10 @@ def _regimenes(texto):
     vigentes = [(descripcion, inicio) for descripcion, inicio, fin in _filas_regimenes(texto) if fin is None]
     if not vigentes:
         return []
-    catalogo = {}
-    for regimen in SatRegimenFiscal.objects.filter(activo=True).order_by("codigo"):
-        catalogo.setdefault(_normalizada(regimen.descripcion), regimen)
+    catalogo = _Catalogo()
     resultado = []
     for descripcion, inicio in vigentes:
-        regimen = catalogo.get(_normalizada(descripcion))
+        regimen, _ = catalogo.buscar(descripcion)
         resultado.append({
             "id": regimen.pk if regimen else None,
             "codigo": regimen.codigo if regimen else None,

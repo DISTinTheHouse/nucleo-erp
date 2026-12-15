@@ -2167,6 +2167,29 @@ class ImportarCsfFormatoRealTests(TestCase):
         self.assertEqual([r["id"] for r in d["regimenes_fiscales"]], [None])
         self.assertEqual((d["sat_regimen_fiscal"], d["sat_regimen_fiscal_codigo"]), (None, ""))
 
+    def test_catalogo_sin_prefijo_regimen_coincide(self):
+        from nucleo.models import SatRegimenFiscal
+        from terceros import csf
+
+        # Así está el 603 en el catálogo: sin "RÉGIMEN DE LAS".
+        r603 = SatRegimenFiscal.objects.create(codigo="603", descripcion="PERSONAS MORALES CON FINES NO LUCRATIVOS", aplica_moral=True)
+        texto = CSF_REAL_MORAL.replace(
+            "Régimen General de Ley Personas Morales", "Régimen de las Personas Morales con Fines no Lucrativos"
+        )
+        d = csf.interpretar(texto)
+        self.assertEqual([(r["id"], r["codigo"]) for r in d["regimenes_fiscales"]], [(r603.pk, "603")])
+        self.assertEqual((d["sat_regimen_fiscal"], d["sat_regimen_fiscal_codigo"]), (r603.pk, "603"))
+
+    def test_contenida_solo_si_resuelve_a_uno(self):
+        from terceros import csf
+
+        catalogo = csf._Catalogo()
+        # Contenida en uno solo (612): se acepta.
+        self.assertEqual(catalogo.buscar("Régimen de las Personas Físicas con Actividades Empresariales")[0], self.r612)
+        # "PERSONAS" está en el 601 y en el 612: ambigua, no se acepta.
+        self.assertEqual(catalogo.buscar("Régimen de las Personas"), (None, csf._Catalogo.NINGUNA))
+        self.assertEqual(catalogo.buscar("Régimen General de Ley Personas Morales"), (self.r601, csf._Catalogo.EXACTA))
+
     def test_vista_responde_la_lista(self):
         from django.core.files.uploadedfile import SimpleUploadedFile
 
