@@ -2936,8 +2936,11 @@ class CobroViewSet(ListadoLigeroMixin, ListadoPaginableMixin, AltaIdempotenteMix
             # cazaba con ``estatus="Aplicado"``; en ``Borrador`` no corre.
             cxc = d.get("cxc")
             if cxc is not None:
-                # Las CxC antiguas sin empresa son de la de su factura.
-                if cxc.empresa_efectiva_id != cobro.empresa_id:
+                # Las CxC antiguas sin empresa son de la de su factura. EC-1111: y la
+                # factura también debe ser de la empresa del cobro; el queryset de ``cxc``
+                # (``CobroSerializer.get_fields``) acota sólo por la CxC y ya trae la
+                # factura en ``select_related``: sin consultas extra.
+                if not cxc.admite_cobro_de_la_empresa(cobro.empresa_id):
                     raise ValidationError(
                         {"cobro_detalles": [f"La CxC {cxc.pk} no pertenece a la misma empresa que el cobro."]}
                     )

@@ -20152,3 +20152,115 @@ class MetodoPagoDeLaFacturaEC1107Tests(FinanzasBase):
             with self.subTest(caso=caso):
                 self.assertIs(self._lecturas(cobro)["detalle"]["facturas_ppd"], esperado)
                 self.assertIs(self._rep_se_arma(cobro), esperado)
+
+
+class CobroConFacturaDeOtraEmpresaEC1111Tests(FinanzasBase):
+    """EC-1111: una línea de cobro exige que la CxC (su empresa efectiva) Y su factura sean de
+    la empresa del cobro, al crearlo, al reemplazar sus líneas en Borrador, al aplicarlo y en el
+    inline del admin. El 400 nombra la línea por su CxC, nunca con datos de la otra empresa."""
+
+    def setUp(self):
+        self.a["usuario"].sucursales.add(self.a["sucursal"])
+        self.cuenta = self._crear_cuenta_bancaria(self.a["empresa"])
+        self.su = Usuario.objects.create(
+            username="su-1111@acme.test", email="su-1111@acme.test", empresa=self.a["empresa"], is_superuser=True,
+        )
+        self._n = 0
+
+    def _cxc(self, *, factura_ajena=False, cxc_ajena=False):
+        """CxC de ``a`` sobre una factura de ``a`` (sucursal de ``a``). ``factura_ajena``: la
+        factura pasa a ``b`` por ``update()``, como un dato viejo; ``cxc_ajena``: la CxC."""
+        self._n += 1
+        factura = Factura.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], cliente=self.a["cliente"],
+            moneda=self.moneda, folio=f"F-1111-{self._n}", total=Decimal("100.00"),
+        )
+        cxc = CuentaPorCobrar.objects.create(
+            empresa=self.a["empresa"], cliente=self.a["cliente"], factura=factura,
+            total=factura.total, saldo=factura.total,
+        )
+        if factura_ajena:
+            Factura.objects.filter(pk=factura.pk).update(empresa=self.b["empresa"])
+        if cxc_ajena:
+            CuentaPorCobrar.objects.filter(pk=cxc.pk).update(empresa=self.b["empresa"])
+        return CuentaPorCobrar.objects.select_related("factura").get(pk=cxc.pk)
+
+    def _cuerpo(self, cxcs, estatus="Aplicado"):
+        return {
+            "cliente": self.a["cliente"].pk, "cuenta_bancaria": self.cuenta.pk, "metodo_pago": "Transferencia",
+            "estatus": estatus, "total_cobrado": str(Decimal("10.00") * len(cxcs)),
+            "cobro_detalles": [{"cxc": c.pk, "importe_aplicado": "10.00"} for c in cxcs],
+        }
+
+    def _assert_rechazo(self, resp, cxc):
+        self.assertEqual(resp.status_code, 400, resp.data)
+        mensaje = str(resp.data["cobro_detalles"])
+        self.assertIn(f"La CxC {cxc.pk} no pertenece a la misma empresa que el cobro.", mensaje)
+        self.assertNotIn(cxc.factura.folio, mensaje)
+
+    def _usuarios(self):
+        return (("usuario", self.a["usuario"]), ("superusuario en su empresa activa", self.su))
+
+    def test_post_rechaza_cxc_con_factura_de_otra_empresa(self):
+        for nombre, user in self._usuarios():
+            for estatus in ("Borrador", "Aplicado"):
+                with self.subTest(user=nombre, estatus=estatus):
+                    ajena = self._cxc(factura_ajena=True)
+                    resp = self._client(user).post(
+                        COBROS_URL, self._cuerpo([self._cxc(), ajena], estatus), format="json",
+                    )
+                    self._assert_rechazo(resp, ajena)
+        self.assertFalse(Cobro.objects.exists())
+
+    def test_patch_en_borrador_rechaza_cxc_con_factura_de_otra_empresa(self):
+        for nombre, user in self._usuarios():
+            with self.subTest(user=nombre):
+                client = self._client(user)
+                propia = self._cxc()
+                creado = client.post(COBROS_URL, self._cuerpo([propia], "Borrador"), format="json")
+                self.assertEqual(creado.status_code, 201, creado.data)
+                ajena = self._cxc(factura_ajena=True)
+                resp = client.patch(
+                    f"{COBROS_URL}{creado.data['id']}/",
+                    {"cobro_detalles": [{"cxc": ajena.pk, "importe_aplicado": "10.00"}]}, format="json",
+                )
+                self._assert_rechazo(resp, ajena)
+                # Nada cambió: la línea original sigue y la ajena no entró.
+                self.assertEqual(
+                    list(CobroDetalle.objects.filter(cobro_id=creado.data["id"]).values_list("cxc_id", flat=True)),
+                    [propia.pk],
+                )
+
+    def test_aplicar_rechaza_linea_con_factura_de_otra_empresa(self):
+        # La línea ajena ya está en el Borrador (dato viejo o admin previo a EC-1111).
+        for nombre, user in self._usuarios():
+            with self.subTest(user=nombre):
+                propia, ajena = self._cxc(), self._cxc(factura_ajena=True)
+                cobro = Cobro.objects.create(
+                    empresa=self.a["empresa"], cliente=self.a["cliente"], cuenta_bancaria=self.cuenta,
+                    sucursal=self.a["sucursal"], metodo_pago="Transferencia", estatus=Cobro.Estatus.BORRADOR,
+                    total_cobrado=Decimal("20.00"),
+                )
+                for cxc in (propia, ajena):
+                    CobroDetalle.objects.create(cobro=cobro, cxc=cxc, importe_aplicado=Decimal("10.00"))
+                resp = self._client(user).patch(f"{COBROS_URL}{cobro.pk}/", {"estatus": "Aplicado"}, format="json")
+                self._assert_rechazo(resp, ajena)
+                cobro.refresh_from_db()
+                propia.refresh_from_db()
+                self.assertEqual((cobro.estatus, propia.saldo), (Cobro.Estatus.BORRADOR, Decimal("100.00")))
+
+    def test_las_lineas_no_agregan_consultas_por_la_factura(self):
+        """La empresa de la factura sale del mismo SELECT de la CxC: ningún SELECT aparte
+        a ``facturas`` por línea, con 1 o con 3 líneas."""
+        def consultas(n):
+            cxcs = [self._cxc() for _ in range(n)]
+            with CaptureQueriesContext(connection) as ctx:
+                resp = self._client(self.a["usuario"]).post(COBROS_URL, self._cuerpo(cxcs, "Borrador"), format="json")
+            self.assertEqual(resp.status_code, 201, resp.data)
+            return [q["sql"] for q in ctx.captured_queries]
+
+        def a_facturas(sqls):
+            return [s for s in sqls if s.startswith("SELECT") and 'FROM "facturas"' in s]
+
+        una, tres = consultas(1), consultas(3)
+        self.assertEqual(len(a_facturas(una)), len(a_facturas(tres)), a_facturas(tres))
