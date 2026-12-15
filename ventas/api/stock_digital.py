@@ -18,7 +18,10 @@ folio y tipo de la OP/OC). Parámetros:
 - ``?agrupar=producto``: la página es de productos, no de SKUs (``count`` y
   ``page_size`` cuentan productos: 20 por omisión, de 1 a 50) y trae todos los SKUs de
   sus productos que pasan los filtros, con la misma fila y el mismo orden; un producto
-  nunca queda partido entre dos páginas. Otro valor → 400.
+  nunca queda partido entre dos páginas. Cada fila trae además ``entradas``: las OP y
+  OC que traen piezas de ese SKU (``{tipo, id, folio, fecha_entrega_estimada,
+  pendiente}``, la primera es la próxima entrada), de las mismas consultas. Otro
+  valor → 400.
 - ``?q=`` por palabras, en cualquier orden: cada una en el SKU, el nombre de la
   variante, el del producto o el del color ("blusa marino", "oxford blusa"). Hasta
   ``MAX_PALABRAS`` distintas; más → 400.
@@ -274,7 +277,7 @@ class StockDigitalViewSet(GenericViewSet):
             # 5 consultas, que solo regresan los SKUs con algo, así que no crecen con el
             # catálogo) y la página se queda con los que cumplen y pasan los demás filtros.
             # Ningún ``solo`` acepta un SKU sin movimientos (``TOTALES_VACIOS``): bastan esos.
-            datos = servicio.totales(empresa_id, None, sucursal_id)
+            datos = servicio.totales(empresa_id, None, sucursal_id, con_entradas=bool(agrupar))
             cumple = servicio.FILTROS_SOLO[solo]
             ids = [vid for vid, t in datos.items() if cumple(t)]
             qs = qs.filter(_en("pk", ids)) if ids else qs.none()
@@ -287,13 +290,16 @@ class StockDigitalViewSet(GenericViewSet):
         else:
             pagina = self.paginate_queryset(_en_orden(qs).values_list("pk", flat=True))
         if pagina and not solo:
-            datos = servicio.totales(empresa_id, pagina, sucursal_id)
+            datos = servicio.totales(empresa_id, pagina, sucursal_id, con_entradas=bool(agrupar))
         variantes = ProductoVariante.objects.select_related(
             "producto__categoria_producto", "color", "talla",
         ).in_bulk(pagina) if pagina else {}
-        return self.get_paginated_response([
-            _fila(variantes[i], datos.get(i, servicio.TOTALES_VACIOS)) for i in pagina
-        ])
+        vacios = {**servicio.TOTALES_VACIOS, "entradas": ()} if agrupar else servicio.TOTALES_VACIOS
+        filas = [_fila(variantes[i], datos.get(i, vacios)) for i in pagina]
+        if agrupar:  # solo las de la página: con ``solo``, ``datos`` es de toda la empresa
+            for fila in filas:
+                fila["entradas"] = servicio.lista_de_entradas(fila["entradas"])
+        return self.get_paginated_response(filas)
 
     def retrieve(self, request, *args, **kwargs):
         try:
