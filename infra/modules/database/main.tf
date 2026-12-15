@@ -1,8 +1,18 @@
 # OCI Database with PostgreSQL, gestionada, en la subred db y detrás de la
 # NSG db (solo acepta 5432 desde la NSG app). Sin endpoint público.
+#
+# Alta disponibilidad (PROD): instance_count = 2 con almacenamiento por AD.
+# En una región de un solo AD (Monterrey), OCI pone los nodos en fault
+# domains distintos; failover automático con RTO < 2 min y RPO 0.
+
+data "oci_identity_availability_domains" "ads" {
+  compartment_id = var.compartment_id
+}
 
 locals {
   name = "erp-${var.env}"
+
+  storage_ad = var.storage_regionally_durable ? null : data.oci_identity_availability_domains.ads.availability_domains[var.availability_domain_index].name
 
   config_items = merge(
     length(var.enabled_extensions) > 0 ? { "oci.admin_enabled_extensions" = join(",", var.enabled_extensions) } : {},
@@ -56,7 +66,8 @@ resource "oci_psql_db_system" "this" {
 
   storage_details {
     system_type           = "OCI_OPTIMIZED_STORAGE"
-    is_regionally_durable = true
+    is_regionally_durable = var.storage_regionally_durable
+    availability_domain   = local.storage_ad
   }
 
   credentials {
@@ -76,9 +87,24 @@ resource "oci_psql_db_system" "this" {
       backup_start   = var.backup_start
       retention_days = var.backup_retention_days
     }
+
+    # Point-in-time recovery: restaurar a cualquier momento de la ventana,
+    # siempre a un DB system nuevo.
+    dynamic "pitr_policy" {
+      for_each = var.pitr_restore_days == null ? [] : [var.pitr_restore_days]
+      content {
+        kind         = "STANDARD"
+        restore_days = pitr_policy.value
+      }
+    }
   }
 
   lifecycle {
+    # Es la base del ERP: un plan que la destruya o la reemplace (un atributo que
+    # OCI no cambia en sitio, un refactor que mueva el recurso) falla en lugar de
+    # borrarla. Recrearla a propósito exige quitar esta línea en un PR aparte.
+    prevent_destroy = true
+
     # La contraseña solo se usa al crear; rotarla es una operación aparte
     # (consola o `oci psql db-system reset-master-user-password`).
     ignore_changes = [credentials]
@@ -86,6 +112,11 @@ resource "oci_psql_db_system" "this" {
     precondition {
       condition     = var.admin_password_secret_id != null || var.admin_password != null
       error_message = "Define admin_password_secret_id (Vault, recomendado) o admin_password."
+    }
+
+    precondition {
+      condition     = var.pitr_restore_days == null || var.pitr_restore_days <= var.backup_retention_days
+      error_message = "pitr_restore_days no puede pasar de backup_retention_days."
     }
   }
 }

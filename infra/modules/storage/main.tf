@@ -4,9 +4,17 @@
 # es público. Ver docs/almacenamiento-archivos.md.
 
 locals {
-  bucket = coalesce(var.bucket_name, "erp-${var.env}-files")
-  sa     = "svc-erp-${var.env}-storage"
-  group  = "erp-${var.env}-storage"
+  bucket         = coalesce(var.bucket_name, "erp-${var.env}-files")
+  backups_bucket = "erp-${var.env}-backups"
+  sa             = "svc-erp-${var.env}-storage"
+  group          = "erp-${var.env}-storage"
+
+  # Buckets donde el propio servicio de Object Storage aplica reglas de
+  # ciclo de vida.
+  lifecycle_buckets = concat(
+    var.noncurrent_version_retention_days > 0 ? [local.bucket] : [],
+    var.create_backups_bucket ? [local.backups_bucket] : [],
+  )
 }
 
 data "oci_objectstorage_namespace" "this" {
@@ -30,15 +38,16 @@ resource "oci_objectstorage_bucket" "files" {
 # Las reglas de ciclo de vida las ejecuta el propio servicio de Object
 # Storage, que necesita permiso explícito en el compartment.
 resource "oci_identity_policy" "lifecycle_service" {
-  count    = var.noncurrent_version_retention_days > 0 ? 1 : 0
+  count    = length(local.lifecycle_buckets) > 0 ? 1 : 0
   provider = oci.home
 
   compartment_id = var.compartment_id
   name           = "objectstorage-lifecycle-${var.env}"
-  description    = "Permite al servicio Object Storage aplicar reglas de ciclo de vida en ${local.bucket}"
+  description    = "Permite al servicio Object Storage aplicar reglas de ciclo de vida en ${join(", ", local.lifecycle_buckets)}"
   freeform_tags  = var.freeform_tags
   statements = [
-    "Allow service objectstorage-${var.region} to manage object-family in compartment id ${var.compartment_id} where target.bucket.name='${local.bucket}'",
+    for b in local.lifecycle_buckets :
+    "Allow service objectstorage-${var.region} to manage object-family in compartment id ${var.compartment_id} where target.bucket.name='${b}'"
   ]
 }
 
@@ -54,6 +63,99 @@ resource "oci_objectstorage_object_lifecycle_policy" "files" {
     target      = "previous-object-versions"
     is_enabled  = true
     time_amount = var.noncurrent_version_retention_days
+    time_unit   = "DAYS"
+  }
+
+  depends_on = [oci_identity_policy.lifecycle_service]
+}
+
+# ---------- Bucket de respaldos lógicos (PROD) ----------
+# pg_dump cada hora y antes de cada migración. Las VMs solo crean y leen
+# objetos (política del módulo security): no pueden borrar ni sobrescribir,
+# así que una VM comprometida no borra los respaldos. El ciclo de vida los
+# borra solos: 35 días, salvo mensual/ (12 meses).
+
+resource "oci_objectstorage_bucket" "backups" {
+  count = var.create_backups_bucket ? 1 : 0
+
+  compartment_id = var.compartment_id
+  namespace      = data.oci_objectstorage_namespace.this.namespace
+  name           = local.backups_bucket
+  access_type    = "NoPublicAccess"
+  storage_tier   = "Standard"
+  # Las reglas de retención no se pueden poner en un bucket con versionado.
+  versioning    = "Disabled"
+  freeform_tags = var.freeform_tags
+
+  # Respaldos inmutables (WORM): nadie, ni un administrador, puede borrar ni
+  # sobrescribir un objeto antes de backups_immutable_days días desde que se
+  # subió. Sin bloqueo, un administrador todavía puede quitar la regla;
+  # con backups_retention_lock_time queda bloqueada para siempre (OCI espera
+  # 14 días antes de bloquearla; después solo se puede alargar).
+  dynamic "retention_rules" {
+    for_each = var.backups_immutable_days > 0 ? [1] : []
+    content {
+      display_name = "respaldos-inmutables"
+      duration {
+        time_amount = var.backups_immutable_days
+        time_unit   = "DAYS"
+      }
+      time_rule_locked = var.backups_retention_lock_time
+    }
+  }
+
+  lifecycle {
+    prevent_destroy = true
+
+    precondition {
+      condition     = var.backups_immutable_days <= var.backups_retention_days
+      error_message = "backups_immutable_days no puede pasar de backups_retention_days: el ciclo de vida no puede borrar objetos protegidos."
+    }
+    precondition {
+      condition     = var.backups_retention_lock_time == null || var.backups_immutable_days > 0
+      error_message = "backups_retention_lock_time necesita una regla de inmutabilidad (backups_immutable_days > 0)."
+    }
+  }
+}
+
+resource "oci_objectstorage_object_lifecycle_policy" "backups" {
+  count = var.create_backups_bucket ? 1 : 0
+
+  namespace = data.oci_objectstorage_namespace.this.namespace
+  bucket    = oci_objectstorage_bucket.backups[0].name
+
+  rules {
+    name        = "borrar-respaldos-viejos"
+    action      = "DELETE"
+    target      = "objects"
+    is_enabled  = true
+    time_amount = var.backups_retention_days
+    time_unit   = "DAYS"
+
+    object_name_filter {
+      exclusion_patterns = ["${var.monthly_backups_prefix}*"]
+    }
+  }
+
+  rules {
+    name        = "borrar-mensuales-viejos"
+    action      = "DELETE"
+    target      = "objects"
+    is_enabled  = true
+    time_amount = var.monthly_backups_retention_days
+    time_unit   = "DAYS"
+
+    object_name_filter {
+      inclusion_prefixes = [var.monthly_backups_prefix]
+    }
+  }
+
+  rules {
+    name        = "abortar-cargas-incompletas"
+    action      = "ABORT"
+    target      = "multipart-uploads"
+    is_enabled  = true
+    time_amount = 2
     time_unit   = "DAYS"
   }
 

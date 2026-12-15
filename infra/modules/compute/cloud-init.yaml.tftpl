@@ -48,15 +48,34 @@ write_files:
       upstream erp_api { server 127.0.0.1:8000; keepalive 16; }
       upstream erp_web { server 127.0.0.1:3000; keepalive 16; }
 
-      # Health check del LB (Host = IP) y hosts desconocidos.
+%{ if trusted_proxy_cidr != "" ~}
+      # IP real del cliente. El LB de OCI agrega la IP del cliente al FINAL
+      # de X-Forwarded-For; solo se confía en la subred del LB, así que un
+      # valor inventado por el cliente al inicio del encabezado no cuenta.
+      set_real_ip_from ${trusted_proxy_cidr};
+      real_ip_header X-Forwarded-For;
+      real_ip_recursive on;
+
+%{ endif ~}
+      # Health checks del LB (Host = IP) y hosts desconocidos.
+      # /run/erp/drain: el despliegue lo crea para que el LB saque esta VM de
+      # rotación antes de reiniciar los servicios, y lo borra al terminar.
       server {
           listen ${app_port} default_server;
           server_name _;
           location = /healthz/ {
+              if (-f /run/erp/drain) { return 503; }
               proxy_pass http://erp_api;
               proxy_set_header Host localhost;
               # Con ENVIRONMENT=production Django redirige HTTP a HTTPS; el
               # health check llega por HTTP y espera 200, no 301.
+              proxy_set_header X-Forwarded-Proto https;
+          }
+          # Health check de Next (backend set del front en PROD).
+          location = /webz/ {
+              if (-f /run/erp/drain) { return 503; }
+              proxy_pass http://erp_web/auth/login;
+              proxy_set_header Host ${web_hostname};
               proxy_set_header X-Forwarded-Proto https;
           }
           location / { return 444; }
@@ -81,7 +100,7 @@ write_files:
               proxy_set_header Connection "";
               proxy_set_header Host $host;
               proxy_set_header X-Forwarded-Host $host;
-              proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+              proxy_set_header X-Forwarded-For ${forwarded_for};
               proxy_set_header X-Forwarded-Proto $erp_proto;
               proxy_read_timeout 120s;
           }
@@ -107,11 +126,16 @@ write_files:
               proxy_set_header Connection $http_connection;
               proxy_set_header Host $host;
               proxy_set_header X-Forwarded-Host $host;
-              proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+              proxy_set_header X-Forwarded-For ${forwarded_for};
               proxy_set_header X-Forwarded-Proto $erp_proto;
               proxy_read_timeout 120s;
           }
       }
+
+  # /run se borra en cada arranque: systemd recrea el directorio del drain.
+  - path: /etc/tmpfiles.d/erp.conf
+    content: |
+      d /run/erp 0755 ubuntu ubuntu -
 
   # ---------- systemd ----------
   # ConditionPathExists: los servicios quedan habilitados pero no arrancan
@@ -183,6 +207,7 @@ write_files:
 runcmd:
   - mkdir -p /srv/erp /var/www/letsencrypt
   - chown ubuntu:ubuntu /srv/erp
+  - systemd-tmpfiles --create /etc/tmpfiles.d/erp.conf
   # Fija la llave de GitHub para que el primer clone no pregunte.
   - sudo -u ubuntu sh -c 'ssh-keyscan -t ed25519 github.com >> /home/ubuntu/.ssh/known_hosts'
   # Las imágenes de Ubuntu de OCI rechazan por iptables todo menos SSH,

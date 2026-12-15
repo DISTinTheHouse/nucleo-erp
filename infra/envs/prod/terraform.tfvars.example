@@ -1,21 +1,33 @@
 # Copia a terraform.tfvars (ignorado por git). En Resource Manager estos
-# valores se capturan en el formulario del stack.
+# valores se capturan en el formulario del stack. Ningún secreto va aquí.
 tenancy_ocid     = "ocid1.tenancy.oc1..xxxxx"
 region           = "mx-monterrey-1"
-home_region      = null # pon la región home si es distinta
+home_region      = null # la tenancy solo tiene Monterrey
 compartment_ocid = "ocid1.compartment.oc1..xxxxx" # LAZZAR-ERP:PROD
 
 ssh_public_keys      = "ssh-ed25519 AAAA... tu@equipo"
-bastion_client_cidrs = ["203.0.113.10/32"]
+bastion_client_cidrs = ["203.0.113.10/32"] # la IP fija de la oficina, la misma que DEV; solo /32
 
-storage_service_user_email = "<correo del usuario de servicio>"
+# Ubuntu 24.04 para A1 (Cloud Shell):
+# oci compute image list --compartment-id <PROD> --operating-system "Canonical Ubuntu" \
+#   --operating-system-version "24.04" --shape VM.Standard.A1.Flex \
+#   --sort-by TIMECREATED --sort-order DESC --limit 1 --query 'data[0].id' --raw-output
+app_image_id = "ocid1.image.oc1.mx-monterrey-1.xxxxx"
 
-# Recomendado: contraseña en OCI Vault.
-db_admin_password_secret_id = "<OCID del secreto de Vault>"
-# Sin Vault: define db_admin_password con la variable de entorno
-# TF_VAR_db_admin_password (nunca en este archivo; queda en el state).
+api_hostname = "api.portal-lazzar.com" # propuesta; pendiente de tu OK
+web_hostname = "erp.portal-lazzar.com" # propuesta; pendiente de tu OK
 
-api_hostname = "api.<dominio>"   # por definir
-web_hostname = "erp.<dominio>"   # por definir
+lb_certificate_ids = [] # se agrega después de emitir el certificado
 
-lb_certificate_ids = []
+alert_emails = ["<correo>"]
+
+waf_mode                    = "deteccion"
+waf_protection_capabilities = []
+
+# Bloqueo permanente de los respaldos inmutables: IRREVERSIBLE. Vacío en el
+# primer apply. Se activa después del cutover y de las validaciones, solo con
+# autorización escrita: docs/bloqueo-respaldos-inmutables.md. Dos llaves con
+# la misma fecha, al menos 15 días adelante (p. ej. "2027-03-01T00:00:00Z").
+# Una vez bloqueada, las dos se quedan con esa fecha para siempre.
+backups_retention_lock_time    = null
+backups_retention_lock_confirm = null

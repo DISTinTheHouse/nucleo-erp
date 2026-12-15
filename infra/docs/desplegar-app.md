@@ -16,7 +16,19 @@
   `template1`. PROD: solo el cliente 17 (`psql`, `pg_dump`).
 
 cloud-init corre **solo al crear la VM**. Cambiar la plantilla no toca una
-VM existente; para reconstruirla: `terraform apply -replace=module.erp.module.compute.oci_core_instance.app`.
+VM existente; para reconstruirla: `terraform apply -replace='module.erp.module.compute.oci_core_instance.app[0]'`
+(`app[1]` para la VM 2 de PROD).
+
+En PROD hay 2 VMs detrás del LB y la configuración también trae:
+
+- `real_ip` en Nginx: Django recibe en `X-Forwarded-For` solo la IP real
+  del cliente (el LB la agrega al final; solo se confía en la subred del LB).
+- `/webz/`: health check de Next para el backend set `bs-web`.
+- `/run/erp/drain`: si existe, `/healthz/` y `/webz/` responden 503 y el LB
+  saca la VM de rotación antes de reiniciarla (despliegue VM por VM).
+
+Los pasos de abajo describen DEV. El despliegue de PROD (runner, releases,
+secretos desde Vault) se define en la Fase 5 del diseño.
 
 Lo que lleva secretos queda fuera de Terraform (quedaría en el state):
 deploy keys, `.env` y la contraseña de la base. Pasos:

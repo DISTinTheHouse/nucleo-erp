@@ -183,3 +183,97 @@ resource "oci_core_network_security_group_security_rule" "db_from_app" {
   }
 }
 # Sin reglas de egreso en db: las respuestas a la app salen por ser stateful.
+
+# ---------- OPS (solo PROD) ----------
+# Runner de despliegue: entra solo SSH desde la subred ops (endpoint del
+# Bastion) y sale por SSH a las VMs app, a internet por el NAT y a los
+# servicios de OCI. No tiene ruta ni regla hacia la base.
+
+locals {
+  ops = var.ops_subnet_cidr != null
+}
+
+resource "oci_core_network_security_group" "ops" {
+  count = local.ops ? 1 : 0
+
+  compartment_id = var.compartment_id
+  vcn_id         = var.vcn_id
+  display_name   = "nsg-${local.name}-ops"
+  freeform_tags  = var.freeform_tags
+}
+
+resource "oci_core_network_security_group_security_rule" "ops_ssh_from_bastion" {
+  count = local.ops ? 1 : 0
+
+  network_security_group_id = oci_core_network_security_group.ops[0].id
+  direction                 = "INGRESS"
+  protocol                  = local.tcp
+  source_type               = "CIDR_BLOCK"
+  source                    = var.ops_subnet_cidr
+  stateless                 = false
+  description               = "SSH al runner solo desde el endpoint privado del OCI Bastion"
+
+  tcp_options {
+    destination_port_range {
+      min = 22
+      max = 22
+    }
+  }
+}
+
+resource "oci_core_network_security_group_security_rule" "ops_to_app_ssh" {
+  count = local.ops ? 1 : 0
+
+  network_security_group_id = oci_core_network_security_group.ops[0].id
+  direction                 = "EGRESS"
+  protocol                  = local.tcp
+  destination_type          = "NETWORK_SECURITY_GROUP"
+  destination               = oci_core_network_security_group.app.id
+  stateless                 = false
+  description               = "Runner → VMs app por SSH (despliegue)"
+
+  tcp_options {
+    destination_port_range {
+      min = 22
+      max = 22
+    }
+  }
+}
+
+resource "oci_core_network_security_group_security_rule" "ops_to_internet" {
+  for_each = local.ops ? toset([for p in var.ops_egress_tcp_ports : tostring(p)]) : toset([])
+
+  network_security_group_id = oci_core_network_security_group.ops[0].id
+  direction                 = "EGRESS"
+  protocol                  = local.tcp
+  destination_type          = "CIDR_BLOCK"
+  destination               = "0.0.0.0/0"
+  stateless                 = false
+  description               = "Runner: salida por NAT, TCP ${each.value}"
+
+  tcp_options {
+    destination_port_range {
+      min = tonumber(each.value)
+      max = tonumber(each.value)
+    }
+  }
+}
+
+resource "oci_core_network_security_group_security_rule" "ops_to_oracle_services" {
+  count = local.ops ? 1 : 0
+
+  network_security_group_id = oci_core_network_security_group.ops[0].id
+  direction                 = "EGRESS"
+  protocol                  = local.tcp
+  destination_type          = "SERVICE_CIDR_BLOCK"
+  destination               = var.oracle_services_cidr
+  stateless                 = false
+  description               = "Runner → servicios OCI por el Service Gateway"
+
+  tcp_options {
+    destination_port_range {
+      min = 443
+      max = 443
+    }
+  }
+}

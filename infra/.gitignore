@@ -8,3 +8,6 @@ crash.log
 backend.tf
 # El lock se genera por plataforma; ver README (terraform providers lock).
 .terraform.lock.hcl
+# PROD sí lo versiona: fija oracle/oci 9.15.0 con hashes de linux, macOS y
+# Windows para que Resource Manager y cualquier máquina usen el mismo provider.
+!envs/prod/.terraform.lock.hcl

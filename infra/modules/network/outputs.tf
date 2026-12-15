@@ -14,6 +14,10 @@ output "app_subnet_cidr" {
   value = var.app_subnet_cidr
 }
 
+output "ops_subnet_id" {
+  value = try(oci_core_subnet.ops[0].id, null)
+}
+
 output "db_subnet_id" {
   value = oci_core_subnet.db.id
 }

@@ -151,3 +151,46 @@ resource "oci_core_subnet" "db" {
   prohibit_public_ip_on_vnic = true
   freeform_tags              = var.freeform_tags
 }
+
+# ---------- Subred ops (solo PROD) ----------
+# Runner de despliegue y endpoint privado del Bastion. Sale a internet por el
+# NAT (GitHub, paquetes) igual que app y no recibe nada de internet.
+
+# El endpoint del Bastion no acepta NSG: lo rigen las security lists de su
+# subred. Esta deja salir SSH dentro de la VCN (Bastion → VMs y runner →
+# VMs); quién lo recibe lo decide la NSG de destino.
+resource "oci_core_security_list" "ops" {
+  count = var.ops_subnet_cidr == null ? 0 : 1
+
+  compartment_id = var.compartment_id
+  vcn_id         = oci_core_vcn.this.id
+  display_name   = "sl-${local.name}-ops-ssh-salida"
+  freeform_tags  = var.freeform_tags
+
+  egress_security_rules {
+    destination      = var.vcn_cidr
+    destination_type = "CIDR_BLOCK"
+    protocol         = "6"
+    stateless        = false
+    description      = "SSH del Bastion y del runner hacia la VCN"
+
+    tcp_options {
+      min = 22
+      max = 22
+    }
+  }
+}
+
+resource "oci_core_subnet" "ops" {
+  count = var.ops_subnet_cidr == null ? 0 : 1
+
+  compartment_id             = var.compartment_id
+  vcn_id                     = oci_core_vcn.this.id
+  cidr_block                 = var.ops_subnet_cidr
+  display_name               = "subnet-${local.name}-privada-ops"
+  dns_label                  = "ops"
+  route_table_id             = oci_core_route_table.app.id
+  security_list_ids          = [oci_core_security_list.ops[0].id]
+  prohibit_public_ip_on_vnic = true
+  freeform_tags              = var.freeform_tags
+}

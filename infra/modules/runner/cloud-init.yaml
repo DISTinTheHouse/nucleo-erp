@@ -1,0 +1,23 @@
+#cloud-config
+# Base del runner de despliegue (Ubuntu 24.04 aarch64): herramientas para
+# compilar las dos apps. El runner de GitHub Actions y la llave SSH de
+# despliegue se instalan a mano (llevan secretos de un solo uso).
+package_update: true
+packages:
+  - git
+  - curl
+  - jq
+  - rsync
+  - ca-certificates
+  - build-essential
+  - python3.12-venv
+  - python3.12-dev
+  - libpq-dev
+
+runcmd:
+  # Mismo Node que las VMs app (lazzar-erp exige 24.x).
+  - curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
+  - apt-get install -y nodejs
+  # Usuario sin sudo para el runner de GitHub Actions.
+  - id github-runner || useradd --create-home --shell /bin/bash github-runner
+  - mkdir -p /srv/builds && chown github-runner:github-runner /srv/builds
