@@ -1940,6 +1940,7 @@ class ImportarCsfTests(TestCase):
         ajeno = Cliente.objects.create(empresa=self.empresa, nombre="Acme", rfc="AAA010101AA1")
         ajeno.vendedores.add(otro)
         vendedor = Usuario.objects.create(username="csf-vend", email="csf-vend@example.com", empresa=self.empresa)
+        _otorgar(vendedor, "C-CRM-CLIENTES")  # #1896
         self.api.force_authenticate(user=vendedor)
 
         resp = self._post(b"%PDF-1.4 x")
@@ -2101,6 +2102,10 @@ class ImportarCsfFormatoRealTests(TestCase):
             descripcion="RÉGIMEN DE LAS PERSONAS FÍSICAS CON ACTIVIDADES EMPRESARIALES Y PROFESIONALES",
             aplica_fisica=True,
         )
+        # El 621 está en el catálogo desde #1895 (migración ``nucleo.0019``).
+        self.r621 = SatRegimenFiscal.objects.get_or_create(
+            codigo="621", defaults={"descripcion": "INCORPORACIÓN FISCAL", "aplica_fisica": True},
+        )[0]
 
     def test_moral_sin_regimen_de_capital_en_la_razon_social(self):
         from terceros import csf
@@ -2180,12 +2185,12 @@ class ImportarCsfFormatoRealTests(TestCase):
     def test_fisica_con_varios_regimenes_solo_los_vigentes(self):
         from terceros import csf
 
+        r621 = self.r621
         d = csf.interpretar(CSF_REAL_FISICA_REGIMENES)
         self.assertEqual(d["regimenes_fiscales"], [
             # El de sueldos tiene Fecha Fin: no va. La descripción partida en dos líneas se une.
             {"id": self.r612.pk, "codigo": "612", "descripcion": self.r612.descripcion, "fecha_inicio": "2022-01-01"},
-            # Vigente pero fuera del catálogo local: va con la descripción de la constancia.
-            {"id": None, "codigo": None, "descripcion": "Régimen de Incorporación Fiscal", "fecha_inicio": "2023-02-01"},
+            {"id": r621.pk, "codigo": "621", "descripcion": r621.descripcion, "fecha_inicio": "2023-02-01"},
         ])
         # Con más de uno vigente elige el usuario.
         self.assertEqual((d["sat_regimen_fiscal"], d["sat_regimen_fiscal_codigo"]), (None, ""))
@@ -2305,7 +2310,7 @@ class ImportarCsfFormatoRealTests(TestCase):
         with patch("terceros.csf.extraer_texto", return_value=CSF_REAL_FISICA_REGIMENES):
             resp = api.post("/api/v1/terceros/clientes/importar-csf/", {"archivo": archivo}, format="multipart")
         self.assertEqual(resp.status_code, 200, resp.data)
-        self.assertEqual([r["codigo"] for r in resp.data["datos"]["regimenes_fiscales"]], ["612", None])
+        self.assertEqual([r["codigo"] for r in resp.data["datos"]["regimenes_fiscales"]], ["612", "621"])
         self.assertEqual(resp.data["datos"]["sat_regimen_fiscal_codigo"], "")
         self.assertIsNone(resp.data["cliente_existente_id"])
 
@@ -2409,6 +2414,7 @@ class ClienteEmpresaSucursalTests(TestCase):
 
     def test_sin_empresa_no_crea_cliente_ni_el_superusuario(self):
         sin_empresa = Usuario.objects.create(username="libre@x.test", email="libre@x.test")
+        _otorgar(sin_empresa, "C-CRM-CLIENTES")  # #1896: sin el código sería 403 antes de esto
 
         for user in (sin_empresa, self.root):
             resp = self._api(user).post(self.URL, {"nombre": "Cli"}, format="json")
@@ -3112,3 +3118,375 @@ class ClienteBusquedaContactoYOrdenTelefonoTests(TestCase):
         with CaptureQueriesContext(connection) as por_mostrado:
             self._get(ordering="telefono_mostrado", limit=2)
         self.assertEqual(len(por_mostrado), len(por_telefono))
+
+
+def _otorgar(usuario, *claves):
+    """GRANT de ``claves`` para ``usuario`` en su empresa (#1896)."""
+    from seguridad.models import Permiso, UsuarioPermiso
+
+    for clave in claves:
+        permiso, _ = Permiso.objects.get_or_create(clave=clave, defaults={"nombre": clave})
+        UsuarioPermiso.objects.create(
+            usuario=usuario, permiso=permiso, tipo=UsuarioPermiso.TIPO_GRANT, empresa=usuario.empresa,
+        )
+
+
+@override_settings(FACTURAMA_EMPRESA_CODIGO="")  # nada sale a Facturama
+class ClienteEscrituraExigeCodigo1896Tests(TestCase):
+    """#1896: alta (``C-CRM-CLIENTES``), edición PUT/PATCH (``E-``), baja (``D-``) e
+    ``importar-csf`` (``C-`` o ``E-``) exigen su código en el servidor, antes de leer el
+    body o de buscar el cliente. Superusuario y admin de empresa pasan."""
+
+    URL = "/api/v1/terceros/clientes/"
+
+    def setUp(self):
+        self.empresa = Empresa.objects.create(codigo="crm-1896", razon_social="Crm 1896")
+        self.otra = Empresa.objects.create(codigo="otra-1896", razon_social="Otra 1896")
+        self.cliente = Cliente.objects.create(empresa=self.empresa, nombre="Cliente 1896")
+        self.ajeno = Cliente.objects.create(empresa=self.otra, nombre="Ajeno 1896")
+        self._n = 0
+
+    def _usuario(self, *claves, **campos):
+        self._n += 1
+        user = Usuario.objects.create(
+            username=f"u{self._n}@crm-1896.test", email=f"u{self._n}@crm-1896.test", empresa=self.empresa, **campos,
+        )
+        _otorgar(user, *claves)
+        # Ve todos los clientes de la empresa (no solo los suyos).
+        self.cliente.vendedores.add(user)
+        return user
+
+    def _api(self, user):
+        api = APIClient()
+        api.force_authenticate(user)
+        return api
+
+    def _csf(self, user):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        archivo = SimpleUploadedFile("csf.pdf", b"%PDF-1.4 x", content_type="application/pdf")
+        with patch("terceros.csf.extraer_texto", return_value=CSF_MORAL):
+            return self._api(user).post(f"{self.URL}importar-csf/", {"archivo": archivo}, format="multipart")
+
+    def _acciones(self, cliente=None):
+        """(nombre, código que basta, llamada) de cada escritura."""
+        cliente = cliente or self.cliente
+        detalle = f"{self.URL}{cliente.pk}/"
+        return (
+            ("create", "C-CRM-CLIENTES", lambda api: api.post(self.URL, {"nombre": "Nuevo 1896"}, format="json")),
+            ("update", "E-CRM-CLIENTES", lambda api: api.put(detalle, {"nombre": "Editado 1896"}, format="json")),
+            ("partial_update", "E-CRM-CLIENTES", lambda api: api.patch(detalle, {"nombre": "Editado 1896"}, format="json")),
+            ("destroy", "D-CRM-CLIENTES", lambda api: api.delete(detalle)),
+        )
+
+    def _assert_403(self, resp, *codigos):
+        self.assertEqual(resp.status_code, 403, getattr(resp, "data", resp))
+        for codigo in codigos:
+            self.assertIn(codigo, str(resp.data["detail"]))
+
+    def test_sin_el_codigo_responde_403_y_no_cambia_nada(self):
+        # Con lectura y los otros dos códigos: solo el de la acción cuenta.
+        todos = {"C-CRM-CLIENTES", "E-CRM-CLIENTES", "D-CRM-CLIENTES"}
+        for accion, codigo, llamar in self._acciones():
+            with self.subTest(accion=accion):
+                user = self._usuario("R-CRM-CLIENTES", *(todos - {codigo}))
+                self._assert_403(llamar(self._api(user)), codigo)
+        self.cliente.refresh_from_db()
+        self.assertEqual((self.cliente.nombre, self.cliente.activo), ("Cliente 1896", True))
+        self.assertFalse(Cliente.objects.filter(nombre="Nuevo 1896").exists())
+
+    def test_con_el_codigo_pasa(self):
+        esperado = {"create": 201, "update": 200, "partial_update": 200, "destroy": 204}
+        for accion, codigo, llamar in self._acciones():
+            with self.subTest(accion=accion):
+                Cliente.objects.filter(pk=self.cliente.pk).update(activo=True)
+                resp = llamar(self._api(self._usuario(codigo)))
+                self.assertEqual(resp.status_code, esperado[accion], getattr(resp, "data", resp))
+        self.cliente.refresh_from_db()
+        self.assertFalse(self.cliente.activo)  # la baja es lógica
+
+    def test_superusuario_y_admin_de_empresa_pasan_sin_codigos(self):
+        esperado = {"create": 201, "update": 200, "partial_update": 200, "destroy": 204}
+        for nombre, campos in (("superusuario", {"is_superuser": True}), ("admin de empresa", {"is_admin_empresa": True})):
+            for accion, _, llamar in self._acciones():
+                with self.subTest(user=nombre, accion=accion):
+                    Cliente.objects.filter(pk=self.cliente.pk).update(activo=True)
+                    resp = llamar(self._api(self._usuario(**campos)))
+                    self.assertEqual(resp.status_code, esperado[accion], getattr(resp, "data", resp))
+
+    def test_el_codigo_va_antes_del_body_y_de_buscar_el_cliente(self):
+        user = self._usuario("R-CRM-CLIENTES")
+        api = self._api(user)
+        # Body inválido: 403, no 400.
+        self._assert_403(api.post(self.URL, {"nombre": ""}, format="json"), "C-CRM-CLIENTES")
+        # Cliente de otra empresa o inexistente: 403, no 404 (no delata si existe).
+        for pk in (self.ajeno.pk, 999999999):
+            with self.subTest(pk=pk):
+                self._assert_403(api.patch(f"{self.URL}{pk}/", {"nombre": "x"}, format="json"), "E-CRM-CLIENTES")
+                self._assert_403(api.delete(f"{self.URL}{pk}/"), "D-CRM-CLIENTES")
+        # Con el código, el de otra empresa sigue siendo 404.
+        con_codigo = self._api(self._usuario("E-CRM-CLIENTES", "D-CRM-CLIENTES"))
+        self.assertEqual(con_codigo.patch(f"{self.URL}{self.ajeno.pk}/", {"nombre": "x"}, format="json").status_code, 404)
+        self.assertEqual(con_codigo.delete(f"{self.URL}{self.ajeno.pk}/").status_code, 404)
+        self.ajeno.refresh_from_db()
+        self.assertEqual((self.ajeno.nombre, self.ajeno.activo), ("Ajeno 1896", True))
+
+    def test_importar_csf_basta_alta_o_edicion(self):
+        self._assert_403(self._csf(self._usuario("R-CRM-CLIENTES", "D-CRM-CLIENTES")), "C-CRM-CLIENTES", "E-CRM-CLIENTES")
+        for nombre, user in (
+            ("alta", self._usuario("C-CRM-CLIENTES")),
+            ("edición", self._usuario("E-CRM-CLIENTES")),
+            ("superusuario", self._usuario(is_superuser=True)),
+            ("admin de empresa", self._usuario(is_admin_empresa=True)),
+        ):
+            with self.subTest(user=nombre):
+                resp = self._csf(user)
+                self.assertEqual(resp.status_code, 200, resp.data)
+                self.assertEqual(resp.data["datos"]["rfc"], "AAA010101AA1")
+
+    def test_las_lecturas_no_cambian(self):
+        """Solo las escrituras piden C-/E-/D-: la lectura sigue con su R-* (#1020)."""
+        api = self._api(self._usuario("R-CRM-CLIENTES"))
+        self.assertEqual(api.get(self.URL).status_code, 200)
+        self.assertEqual(api.get(f"{self.URL}{self.cliente.pk}/").status_code, 200)
+        self.assertEqual(api.get(f"{self.URL}verificar-rfc/", {"rfc": "AAA010101AA1"}).status_code, 200)
+
+
+class RegimenFiscalDelRfc1897Tests(TestCase):
+    """#1897: el régimen fiscal del cliente tiene que aplicar al tipo de persona del RFC
+    (13 caracteres: física; 12: moral), con las banderas del catálogo SAT. Solo en el alta
+    o cuando cambia el RFC o el régimen."""
+
+    URL = "/api/v1/terceros/clientes/"
+    MORAL = "URE180429TM6"      # 12
+    FISICA = "PEPJ800101AB6"    # 13
+
+    def setUp(self):
+        from nucleo.models import SatRegimenFiscal
+
+        self.empresa = Empresa.objects.create(codigo="reg-1897", razon_social="Reg 1897")
+        self.user = Usuario.objects.create(
+            username="a@reg-1897.test", email="a@reg-1897.test", empresa=self.empresa, is_admin_empresa=True,
+        )
+        self.api = APIClient()
+        self.api.force_authenticate(self.user)
+
+        def regimen(codigo, fisica, moral):
+            return SatRegimenFiscal.objects.update_or_create(
+                codigo=codigo, defaults={"descripcion": f"R {codigo}", "aplica_fisica": fisica, "aplica_moral": moral},
+            )[0]
+
+        self.r601 = regimen("601", False, True)   # moral
+        self.r612 = regimen("612", True, False)   # física
+        self.r626 = regimen("626", True, True)    # ambas
+        self.sin_banderas = regimen("699", False, False)
+
+    def _alta(self, rfc, **datos):
+        return self.api.post(self.URL, {"nombre": f"Cliente {rfc}", "rfc": rfc, **datos}, format="json")
+
+    def test_alta_rechaza_el_regimen_del_otro_tipo_de_persona(self):
+        casos = (
+            (self.MORAL, self.r612, "El régimen fiscal 612 solo aplica a personas físicas; el RFC es de persona moral (12 caracteres)."),
+            (self.FISICA, self.r601, "El régimen fiscal 601 solo aplica a personas morales; el RFC es de persona física (13 caracteres)."),
+        )
+        for rfc, regimen, mensaje in casos:
+            with self.subTest(rfc=rfc):
+                resp = self._alta(rfc, sat_regimen_fiscal=regimen.pk)
+                self.assertEqual(resp.status_code, 400, resp.data)
+                self.assertEqual(resp.data["sat_regimen_fiscal"], [mensaje])
+                # Por código, el error va en el campo que se mandó.
+                resp = self._alta(rfc, sat_regimen_fiscal_codigo=regimen.codigo)
+                self.assertEqual(resp.status_code, 400, resp.data)
+                self.assertEqual(resp.data["sat_regimen_fiscal_codigo"], [mensaje])
+        self.assertFalse(Cliente.objects.exists())
+
+    def test_alta_acepta_lo_que_aplica_o_no_se_puede_saber(self):
+        casos = (
+            (self.MORAL, self.r601), (self.FISICA, self.r612),
+            (self.MORAL, self.r626), (self.FISICA, self.r626),  # aplica a las dos
+            (self.MORAL, self.sin_banderas),                    # sin banderas: no se sabe
+            ("", self.r612),                                    # sin RFC
+            ("XAXX010101000", self.r612),                       # genérico, de 13: física
+        )
+        for rfc, regimen in casos:
+            with self.subTest(rfc=rfc, regimen=regimen.codigo):
+                Cliente.objects.filter(empresa=self.empresa).update(activo=False)  # sin RFC duplicado
+                resp = self._alta(rfc, sat_regimen_fiscal=regimen.pk)
+                self.assertEqual(resp.status_code, 201, resp.data)
+
+    def test_edicion_solo_revisa_si_cambia_el_rfc_o_el_regimen(self):
+        # Dato viejo: física con un régimen de morales.
+        viejo = Cliente.objects.create(empresa=self.empresa, nombre="Viejo", rfc=self.FISICA, sat_regimen_fiscal=self.r601)
+        url = f"{self.URL}{viejo.pk}/"
+        # Lo demás se sigue editando, también reenviando el mismo RFC y régimen (PUT del front).
+        resp = self.api.patch(url, {"nombre": "Viejo editado"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        resp = self.api.put(url, {"nombre": "Viejo PUT", "rfc": self.FISICA.lower(), "sat_regimen_fiscal": self.r601.pk}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        # Cambiar a otro régimen que tampoco aplica: 400; a uno que aplica: 200.
+        resp = self.api.patch(url, {"sat_regimen_fiscal": self._otro_moral().pk}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertIn("sat_regimen_fiscal", resp.data)
+        self.assertEqual(self.api.patch(url, {"sat_regimen_fiscal": self.r612.pk}, format="json").status_code, 200)
+        # Cambiar el RFC a uno moral con el régimen de físicas que ya tiene: 400.
+        resp = self.api.patch(url, {"rfc": self.MORAL}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertIn("sat_regimen_fiscal", resp.data)
+        viejo.refresh_from_db()
+        self.assertEqual((viejo.rfc, viejo.sat_regimen_fiscal_id), (self.FISICA, self.r612.pk))
+        # RFC y régimen juntos y coherentes: 200.
+        resp = self.api.patch(url, {"rfc": self.MORAL, "sat_regimen_fiscal": self.r601.pk}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+
+    def _otro_moral(self):
+        from nucleo.models import SatRegimenFiscal
+
+        return SatRegimenFiscal.objects.update_or_create(
+            codigo="603", defaults={"descripcion": "R 603", "aplica_fisica": False, "aplica_moral": True},
+        )[0]
+
+    def test_sin_cambio_de_rfc_ni_regimen_no_consulta_el_regimen(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        viejo = Cliente.objects.create(empresa=self.empresa, nombre="Viejo", rfc=self.FISICA, sat_regimen_fiscal=self.r601)
+        with CaptureQueriesContext(connection) as ctx:
+            resp = self.api.patch(f"{self.URL}{viejo.pk}/", {"nombre": "Otro"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertFalse([q for q in ctx.captured_queries if 'FROM "sat_regimen_fiscal"' in q["sql"]])
+
+    def test_aplica_a_rfc(self):
+        from nucleo.models import SatRegimenFiscal
+
+        def r(fisica, moral):
+            return SatRegimenFiscal(codigo="x", aplica_fisica=fisica, aplica_moral=moral)
+
+        casos = (
+            (r(False, True), self.MORAL, True), (r(False, True), self.FISICA, False),
+            (r(True, False), self.MORAL, False), (r(True, False), self.FISICA, True),
+            (r(True, True), self.MORAL, True), (r(True, True), self.FISICA, True),
+            (r(False, False), self.MORAL, True), (r(False, False), self.FISICA, True),
+            (r(True, False), "", True), (r(True, False), None, True), (r(True, False), "ABC", True),
+            (r(False, True), f" {self.FISICA} ", False),
+        )
+        for regimen, rfc, esperado in casos:
+            with self.subTest(fisica=regimen.aplica_fisica, moral=regimen.aplica_moral, rfc=rfc):
+                self.assertIs(regimen.aplica_a_rfc(rfc), esperado)
+
+
+class CsfRegimenSoloExactoYDelTipoDePersona1897y1898Tests(TestCase):
+    """``importar-csf`` reconoce un régimen (id/código, y lo prellena si es el único) solo
+    con coincidencia exacta (#1898) y si aplica al tipo de persona del RFC (#1897). Si no,
+    va como no reconocido: ``id``/``codigo`` en ``None`` y la descripción de la constancia."""
+
+    def setUp(self):
+        from nucleo.models import SatRegimenFiscal
+
+        self.r601 = SatRegimenFiscal.objects.create(
+            codigo="601", descripcion="REGIMEN GENERAL DE LEY PERSONAS MORALES", aplica_moral=True
+        )
+        self.r612 = SatRegimenFiscal.objects.create(
+            codigo="612",
+            descripcion="RÉGIMEN DE LAS PERSONAS FÍSICAS CON ACTIVIDADES EMPRESARIALES Y PROFESIONALES",
+            aplica_fisica=True,
+        )
+
+    def _con_regimen(self, base, descripcion):
+        """``base`` con un solo régimen vigente: ``descripcion``. ``CSF_REAL_FISICA`` no trae
+        tabla de regímenes: se usa la de ``CSF_REAL_FISICA_REGIMENES``."""
+        if base is CSF_REAL_FISICA:
+            base = CSF_REAL_FISICA_REGIMENES
+        inicio = base.index("Régimen Fecha Inicio Fecha Fin")
+        fin = base.index("Obligaciones:")
+        return base[:inicio] + f"Régimen Fecha Inicio Fecha Fin\n{descripcion} 01/01/2022\n" + base[fin:]
+
+    def _no_reconocido(self, d, descripcion):
+        self.assertEqual(d["regimenes_fiscales"], [
+            {"id": None, "codigo": None, "descripcion": descripcion, "fecha_inicio": "2022-01-01"},
+        ])
+        self.assertEqual((d["sat_regimen_fiscal"], d["sat_regimen_fiscal_codigo"]), (None, ""))
+
+    def test_coincidencia_por_contencion_no_reconoce_ni_prellena(self):
+        from terceros import csf
+
+        # Truncada: antes resolvía al 612 por contención y se prellenaba.
+        truncada = "Régimen de las Personas Físicas con Actividades Empresariales"
+        self.assertEqual(csf._Catalogo().buscar(truncada), (self.r612, csf._Catalogo.CONTENIDA))
+        self._no_reconocido(csf.interpretar(self._con_regimen(CSF_REAL_FISICA, truncada)), truncada)
+
+    def test_coincidencia_exacta_reconoce_y_prellena(self):
+        from terceros import csf
+
+        d = csf.interpretar(self._con_regimen(
+            CSF_REAL_FISICA, "Régimen de las Personas Físicas con Actividades Empresariales y Profesionales",
+        ))
+        self.assertEqual([(r["id"], r["codigo"]) for r in d["regimenes_fiscales"]], [(self.r612.pk, "612")])
+        self.assertEqual((d["sat_regimen_fiscal"], d["sat_regimen_fiscal_codigo"]), (self.r612.pk, "612"))
+
+    def test_regimen_de_otro_tipo_de_persona_no_se_reconoce(self):
+        from terceros import csf
+
+        de_moral = "Régimen General de Ley Personas Morales"
+        d = csf.interpretar(self._con_regimen(CSF_REAL_FISICA, de_moral))  # RFC de 13
+        self._no_reconocido(d, de_moral)
+        de_fisica = "Régimen de las Personas Físicas con Actividades Empresariales y Profesionales"
+        d = csf.interpretar(self._con_regimen(CSF_REAL_MORAL, de_fisica))  # RFC de 12
+        self.assertEqual(d["rfc"], "AAA010101AA1")
+        self._no_reconocido(d, de_fisica)
+
+
+@override_settings(FACTURAMA_EMPRESA_CODIGO="fact-1899")
+class ClienteFacturamaDomicilio1899Tests(TestCase):
+    """#1899: el domicilio del cliente en Facturama lleva ``ExteriorNumber``,
+    ``InteriorNumber`` y ``Locality``; los vacíos no se mandan."""
+
+    def _address(self, **campos):
+        from terceros.facturama import _payload
+
+        return _payload(Cliente(rfc="URE180429TM6", **campos))["Address"]
+
+    def test_numeros_exterior_e_interior(self):
+        address = self._address(numero_exterior=" 100 ", numero_interior="2B")
+        self.assertEqual((address["ExteriorNumber"], address["InteriorNumber"]), ("100", "2B"))
+        for vacio in (None, "", "  "):
+            with self.subTest(vacio=vacio):
+                address = self._address(numero_exterior=vacio, numero_interior=vacio)
+                self.assertNotIn("ExteriorNumber", address)
+                self.assertNotIn("InteriorNumber", address)
+
+    def test_localidad_solo_si_el_municipio_va_aparte_y_es_otra(self):
+        casos = (
+            # (delegacion, ciudad) -> (Municipality, Locality)
+            (("ZAPOPAN", "GUADALAJARA"), ("ZAPOPAN", "GUADALAJARA")),
+            (("ZAPOPAN", "zapopan"), ("ZAPOPAN", None)),         # la CSF sin localidad repite el municipio
+            ((None, "GUADALAJARA"), ("GUADALAJARA", None)),      # sin delegación, ciudad es el municipio
+            (("ZAPOPAN", ""), ("ZAPOPAN", None)),
+            ((None, ""), (None, None)),
+        )
+        for (delegacion, ciudad), (municipio, localidad) in casos:
+            with self.subTest(delegacion=delegacion, ciudad=ciudad):
+                address = self._address(delegacion=delegacion, ciudad=ciudad)
+                self.assertEqual((address.get("Municipality"), address.get("Locality")), (municipio, localidad))
+
+    def test_alta_los_manda_a_facturama(self):
+        from nucleo.models import SatRegimenFiscal, SatUsoCfdi
+
+        empresa = Empresa.objects.create(codigo="fact-1899", razon_social="Fact 1899")
+        user = Usuario.objects.create(username="f@f1899.test", email="f@f1899.test", empresa=empresa, is_admin_empresa=True)
+        api = APIClient()
+        api.force_authenticate(user)
+        with patch("terceros.facturama.FacturamaService") as servicio:
+            servicio.return_value.client.post.return_value = {"Id": "abc"}
+            resp = api.post("/api/v1/terceros/clientes/", {
+                "nombre": "Cli", "razon_social": "CLI SA DE CV", "rfc": "URE180429TM6", "correo": "pagos@cli.test",
+                "codigo_postal": "64000", "numero_exterior": "100", "numero_interior": "2",
+                "delegacion": "ZAPOPAN", "ciudad": "GUADALAJARA",
+                "sat_regimen_fiscal": SatRegimenFiscal.objects.create(codigo="698", descripcion="R").pk,
+                "sat_uso_cfdi": SatUsoCfdi.objects.create(codigo="G98", descripcion="U").pk,
+            }, format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        address = servicio.return_value.client.post.call_args.kwargs["json"]["Address"]
+        self.assertEqual(
+            (address["ExteriorNumber"], address["InteriorNumber"], address["Municipality"], address["Locality"]),
+            ("100", "2", "ZAPOPAN", "GUADALAJARA"),
+        )

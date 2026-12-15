@@ -526,6 +526,20 @@ class SatRegimenFiscal(models.Model):
     def __str__(self):
         return f"{self.codigo} - {self.descripcion}"
 
+    #: Tipo de persona por el largo del RFC: 12 caracteres es moral, 13 física.
+    TIPO_PERSONA_POR_LARGO_RFC = {12: "moral", 13: "fisica"}
+
+    def aplica_a_rfc(self, rfc):
+        """#1897: ``False`` si el régimen no aplica al tipo de persona del RFC (13 caracteres:
+        física; 12: moral), según ``aplica_fisica``/``aplica_moral`` (``c_RegimenFiscal`` del
+        SAT). ``True`` si aplica o si no se puede saber: un RFC vacío o de otro largo, o un
+        régimen sin ninguna de las dos banderas. Única definición de la regla: el alta y la
+        edición del cliente y ``importar-csf`` la usan."""
+        tipo = self.TIPO_PERSONA_POR_LARGO_RFC.get(len((rfc or "").strip()))
+        if tipo is None or not (self.aplica_fisica or self.aplica_moral):
+            return True
+        return self.aplica_fisica if tipo == "fisica" else self.aplica_moral
+
 # =========================
 # CONFIGURACIÓN FISCAL
 # =========================

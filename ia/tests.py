@@ -776,3 +776,70 @@ class GoogleReconexionEnStatusTests(TestCase):
         self.integracion.refresh_from_db()
         self.assertEqual(self.integracion.access_token, "nuevo")
         self.assertNotIn("reconnect_required", self.integracion.metadata)
+
+
+@override_settings(FACTURAMA_EMPRESA_CODIGO="")  # nada sale a Facturama
+class CreateClienteExigeCodigo1896Tests(TestCase):
+    """#1896: la herramienta ``create_cliente`` del asistente exige ``C-CRM-CLIENTES``, como
+    ``POST /terceros/clientes/``; superusuario y admin de empresa pasan."""
+
+    def setUp(self):
+        from nucleo.models import Empresa
+
+        self.empresa = Empresa.objects.create(codigo="ia-1896", razon_social="IA 1896")
+        self._n = 0
+
+    def _usuario(self, *claves, **campos):
+        from seguridad.models import Permiso, UsuarioPermiso
+        from usuarios.models import Usuario
+
+        self._n += 1
+        user = Usuario.objects.create(
+            username=f"u{self._n}@ia-1896.test", email=f"u{self._n}@ia-1896.test", empresa=self.empresa, **campos,
+        )
+        for clave in claves:
+            permiso, _ = Permiso.objects.get_or_create(clave=clave, defaults={"nombre": clave})
+            UsuarioPermiso.objects.create(usuario=user, permiso=permiso, tipo=UsuarioPermiso.TIPO_GRANT, empresa=self.empresa)
+        return user
+
+    def _crear(self, user, nombre):
+        from rest_framework.test import APIClient
+
+        respuestas = iter([
+            {"choices": [{"message": {"role": "assistant", "tool_calls": [{
+                "id": "t1", "type": "function",
+                "function": {"name": "create_cliente", "arguments": json.dumps({"nombre": nombre})},
+            }]}}]},
+            {"choices": [{"message": {"role": "assistant", "content": "listo"}}]},
+        ])
+
+        def falso(_self, base_url, api_key, model, messages, tools):
+            return next(respuestas)
+
+        api = APIClient()
+        api.force_authenticate(user)
+        with override_settings(OPENAI_API_KEY="sk-test"), patch.object(AIAssistantAPIView, "_openai_chat", falso):
+            resp = api.post(CHAT_URL, {"message": "Da de alta al cliente"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.data["tool_results"][0]["result"]
+
+    def test_sin_el_codigo_no_crea(self):
+        from terceros.models import Cliente
+
+        resultado = self._crear(self._usuario("R-CRM-CLIENTES", "E-CRM-CLIENTES"), "Sin código")
+        self.assertFalse(resultado["ok"])
+        self.assertIn("C-CRM-CLIENTES", resultado["error"])
+        self.assertFalse(Cliente.objects.filter(nombre="Sin código").exists())
+
+    def test_con_el_codigo_superusuario_o_admin_crea(self):
+        from terceros.models import Cliente
+
+        for nombre, user in (
+            ("con código", self._usuario("C-CRM-CLIENTES")),
+            ("superusuario", self._usuario(is_superuser=True)),
+            ("admin de empresa", self._usuario(is_admin_empresa=True)),
+        ):
+            with self.subTest(user=nombre):
+                resultado = self._crear(user, f"Cliente {nombre}")
+                self.assertTrue(resultado["ok"], resultado)
+                self.assertTrue(Cliente.objects.filter(nombre=f"Cliente {nombre}", empresa=self.empresa).exists())

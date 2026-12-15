@@ -15,6 +15,7 @@ import urllib.request
 
 from nucleo.kpis import error_de_parametro
 from nucleo.models import Empresa
+from nucleo.permisos import CODIGO_CLIENTES_CREAR, exigir_codigo
 from nucleo.api.serializers import EmpresaSerializer
 from seguridad.models import Rol
 from terceros import facturama
@@ -670,6 +671,10 @@ class AIAssistantAPIView(APIView):
         empresa = getattr(user, "empresa", None)
         if not empresa:  # también el superusuario: sin empresa el cliente queda huérfano (#686)
             return {"ok": False, "error": "No tienes empresa activa para crear clientes."}
+        try:  # #1896: el mismo código que ``POST /terceros/clientes/``
+            exigir_codigo(request, CODIGO_CLIENTES_CREAR)
+        except PermissionDenied as exc:
+            return {"ok": False, "error": str(exc.detail)}
 
         payload = dict(args or {})
         serializer = ClienteSerializer(data=payload, context={"request": request})

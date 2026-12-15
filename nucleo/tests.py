@@ -3301,3 +3301,95 @@ class OrdenamientoDeVistaYListadoEstrictoTests(SimpleTestCase):
         self.assertIn("foo", str(ctx.exception.detail["parametros"][0]))
         vista.action = "retrieve"
         vista.initial(self._request("foo=bar"))
+
+
+class CatalogoRegimenesFiscalesSat1895Tests(TestCase):
+    """#1895/#1897: la migración ``0019_regimenes_fiscales_sat`` completa el catálogo SAT de
+    regímenes y corrige sus banderas; ``populate_sat_catalogs`` siembra lo mismo. La
+    migración es idempotente, no pisa descripciones y su reversa no borra nada."""
+
+    CFDI_40 = [
+        "601", "603", "605", "606", "607", "608", "610", "611", "612", "614", "615", "616",
+        "620", "621", "622", "623", "624", "625", "626",
+    ]
+
+    @staticmethod
+    def _migracion():
+        import importlib
+
+        return importlib.import_module("nucleo.migrations.0019_regimenes_fiscales_sat")
+
+    def test_el_seed_es_el_catalogo_cfdi_40_y_coincide_con_la_migracion(self):
+        from nucleo.management.commands.populate_sat_catalogs import REGIMENES_FISCALES
+
+        m = self._migracion()
+        seed = {r["codigo"]: r for r in REGIMENES_FISCALES}
+        self.assertEqual(len(seed), len(REGIMENES_FISCALES))
+        self.assertEqual(sorted(seed), self.CFDI_40)
+        for codigo, descripcion, fisica, moral in m.REGIMENES_NUEVOS:
+            with self.subTest(codigo=codigo):
+                self.assertEqual(seed[codigo], {
+                    "codigo": codigo, "descripcion": descripcion, "aplica_fisica": fisica, "aplica_moral": moral,
+                })
+        for codigo, banderas in m.BANDERAS_CORREGIDAS.items():
+            if codigo in seed:  # 609 y 613 no son de CFDI 4.0: solo se corrigen si existen
+                with self.subTest(codigo=codigo):
+                    self.assertEqual((seed[codigo]["aplica_fisica"], seed[codigo]["aplica_moral"]), banderas)
+        # Todo régimen del seed aplica a alguien (la validación régimen vs. RFC lo necesita, #1897).
+        self.assertEqual([c for c, r in seed.items() if not (r["aplica_fisica"] or r["aplica_moral"])], [])
+
+    def test_la_migracion_completa_corrige_y_es_idempotente(self):
+        from django.apps import apps as registro
+        from nucleo.models import SatRegimenFiscal
+
+        m = self._migracion()
+        nuevos = [codigo for codigo, *_ in m.REGIMENES_NUEVOS]
+        # Como estaba la BD: faltan los nuevos (salvo el 616, dado de alta a mano) y las
+        # banderas equivocadas.
+        SatRegimenFiscal.objects.filter(codigo__in=nuevos).delete()
+        SatRegimenFiscal.objects.create(codigo="616", descripcion="A MANO")
+        for codigo, fisica, moral in (
+            ("606", False, False), ("609", False, False), ("613", False, False), ("610", True, False), ("626", True, False),
+        ):
+            SatRegimenFiscal.objects.create(codigo=codigo, descripcion=f"ANTES {codigo}", aplica_fisica=fisica, aplica_moral=moral)
+        intacto = SatRegimenFiscal.objects.create(codigo="601", descripcion="ANTES 601", aplica_moral=True)
+
+        for _ in range(2):
+            m.completar_catalogo(registro, None)
+
+        regimenes = {r.codigo: r for r in SatRegimenFiscal.objects.filter(codigo__in=[*nuevos, *m.BANDERAS_CORREGIDAS, "601"])}
+        self.assertEqual(len(regimenes), len(nuevos) + len(m.BANDERAS_CORREGIDAS) + 1)  # sin duplicados
+        for codigo, descripcion, fisica, moral in m.REGIMENES_NUEVOS:
+            with self.subTest(codigo=codigo):
+                r = regimenes[codigo]
+                self.assertEqual((r.aplica_fisica, r.aplica_moral, r.activo), (fisica, moral, True))
+                # El que ya existía conserva su descripción.
+                self.assertEqual(r.descripcion, "A MANO" if codigo == "616" else descripcion)
+        for codigo, banderas in m.BANDERAS_CORREGIDAS.items():
+            with self.subTest(codigo=codigo):
+                r = regimenes[codigo]
+                self.assertEqual(((r.aplica_fisica, r.aplica_moral), r.descripcion), (banderas, f"ANTES {codigo}"))
+        intacto.refresh_from_db()
+        self.assertEqual((intacto.descripcion, intacto.aplica_fisica, intacto.aplica_moral), ("ANTES 601", False, True))
+
+    def test_la_reversa_no_borra(self):
+        from django.db import migrations
+
+        operacion = self._migracion().Migration.operations[0]
+        self.assertEqual(operacion.reverse_code, migrations.RunPython.noop)
+
+    def test_populate_sat_catalogs_siembra_los_regimenes(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+        from nucleo.management.commands.populate_sat_catalogs import REGIMENES_FISCALES
+        from nucleo.models import SatRegimenFiscal
+
+        SatRegimenFiscal.objects.filter(codigo__in=self.CFDI_40).delete()
+        call_command("populate_sat_catalogs", stdout=StringIO())
+        call_command("populate_sat_catalogs", stdout=StringIO())  # idempotente
+        guardados = {
+            r["codigo"]: r for r in SatRegimenFiscal.objects.filter(codigo__in=self.CFDI_40)
+            .values("codigo", "descripcion", "aplica_fisica", "aplica_moral")
+        }
+        self.assertEqual(guardados, {r["codigo"]: r for r in REGIMENES_FISCALES})
