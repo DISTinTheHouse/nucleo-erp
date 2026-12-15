@@ -35,6 +35,17 @@ def verificar_rfc_cliente(rfc, empresa):
     return aplica, None if rfc_valido else error_rfc
 
 
+def clientes_con_rfc_duplicado(empresa, rfc):
+    """Clientes activos de ``empresa`` con ese RFC (``rfc`` ya normalizado), o ``None`` si
+    la regla de duplicado no aplica (sin empresa, sin RFC o RFC genérico: público en general
+    / extranjero lo comparten muchos, EC-570, CL-03). Toda la empresa, sin el alcance del
+    vendedor. Única definición para ``ClienteSerializer.validate()`` e ``importar-csf``.
+    """
+    if not (empresa and rfc and rfc not in RFCS_GENERICOS):
+        return None
+    return Cliente.objects.filter(empresa=empresa, rfc__iexact=rfc, activo=True)
+
+
 class ClienteSerializer(serializers.ModelSerializer):
     razon_social = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     correo = serializers.EmailField(required=False, allow_blank=True, allow_null=True)
@@ -118,8 +129,8 @@ class ClienteSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({"rfc": error_rfc})
         # Los RFC genéricos (público en general / extranjero) los comparten
         # muchos clientes: no cuentan como duplicado (EC-570, CL-03).
-        if empresa and rfc and rfc not in RFCS_GENERICOS:
-            qs = Cliente.objects.filter(empresa=empresa, rfc__iexact=rfc, activo=True)
+        qs = clientes_con_rfc_duplicado(empresa, rfc)
+        if qs is not None:
             if self.instance:
                 qs = qs.exclude(pk=self.instance.pk)
             if qs.exists():

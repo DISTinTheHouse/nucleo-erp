@@ -26,6 +26,7 @@ from terceros.api.serializers import (
     ClienteSerializer,
     DireccionClienteSerializer,
     ProveedorSerializer,
+    clientes_con_rfc_duplicado,
     verificar_rfc_cliente,
 )
 from nucleo.kpis import entero_param, error_de_parametro, rango_fechas, TOPE_DRILL_DOWN, validar_parametros
@@ -266,7 +267,14 @@ class ClienteViewSet(viewsets.ModelViewSet):
         existente = clientes_visibles(clientes_base(), request.user).filter(
             rfc=datos["rfc"], activo=True
         ).values_list("id", flat=True).first()
-        return Response({"datos": datos, "cliente_existente_id": existente})
+        # ``cliente_existente_id`` solo apunta a un cliente que el usuario ve; ``rfc_ya_registrado``
+        # aplica la misma regla que el alta (toda la empresa), sin delatar el id (EC-1114).
+        duplicados = clientes_con_rfc_duplicado(getattr(request.user, "empresa", None), datos["rfc"])
+        return Response({
+            "datos": datos,
+            "cliente_existente_id": existente,
+            "rfc_ya_registrado": bool(duplicados is not None and duplicados.exists()),
+        })
 
     # ``detail=False`` fuera de ``get_queryset()`` a propósito (EC-422): mismo
     # criterio que los demás ``kpis`` -- todo con ``aggregate()``/``Sum``/

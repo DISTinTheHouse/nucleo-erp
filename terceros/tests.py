@@ -1925,7 +1925,33 @@ class ImportarCsfTests(TestCase):
 
     def test_avisa_si_el_rfc_ya_es_cliente(self):
         c = Cliente.objects.create(empresa=self.empresa, nombre="Acme", rfc="AAA010101AA1")
-        self.assertEqual(self._post(b"%PDF-1.4 x").data["cliente_existente_id"], c.id)
+        resp = self._post(b"%PDF-1.4 x")
+        self.assertEqual((resp.data["cliente_existente_id"], resp.data["rfc_ya_registrado"]), (c.id, True))
+
+    def test_rfc_ya_registrado_sin_rfc_en_la_empresa(self):  # EC-1114
+        Cliente.objects.create(empresa=Empresa.objects.create(codigo="otra", razon_social="Otra"), nombre="Acme", rfc="AAA010101AA1")
+        Cliente.objects.create(empresa=self.empresa, nombre="Baja", rfc="AAA010101AA1", activo=False)
+        resp = self._post(b"%PDF-1.4 x")
+        self.assertEqual((resp.data["cliente_existente_id"], resp.data["rfc_ya_registrado"]), (None, False))
+
+    def test_vendedor_que_no_ve_el_cliente_sabe_que_el_rfc_existe(self):  # EC-1114
+        """Mismo criterio que el alta (toda la empresa), pero sin el id de un cliente que no ve."""
+        otro = Usuario.objects.create(username="csf-otro", email="csf-otro@example.com", empresa=self.empresa)
+        ajeno = Cliente.objects.create(empresa=self.empresa, nombre="Acme", rfc="AAA010101AA1")
+        ajeno.vendedores.add(otro)
+        vendedor = Usuario.objects.create(username="csf-vend", email="csf-vend@example.com", empresa=self.empresa)
+        self.api.force_authenticate(user=vendedor)
+
+        resp = self._post(b"%PDF-1.4 x")
+        self.assertEqual((resp.data["cliente_existente_id"], resp.data["rfc_ya_registrado"]), (None, True))
+        # Y el alta, en efecto, lo rechaza.
+        alta = self.api.post("/api/v1/terceros/clientes/", {"nombre": "Acme", "rfc": "AAA010101AA1"}, format="json")
+        self.assertEqual(alta.status_code, 400, alta.data)
+        self.assertIn("rfc", alta.data)
+
+        ajeno.vendedores.add(vendedor)
+        resp = self._post(b"%PDF-1.4 x")
+        self.assertEqual((resp.data["cliente_existente_id"], resp.data["rfc_ya_registrado"]), (ajeno.id, True))
 
     def test_rechaza_no_pdf_sin_rfc_y_sin_archivo(self):
         self.assertEqual(self._post(b"hola").status_code, 400)
