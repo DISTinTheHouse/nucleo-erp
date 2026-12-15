@@ -4971,13 +4971,18 @@ Auditoría de Facturama del 14 dic 2026: dos altas iguales en paralelo dejaban d
 **Alta con `Idempotency-Key`** (`POST /notas-credito/`, opcional, UUID; mismas reglas y códigos `X-Error-Code` que cobros, EC-1031):
 - Misma clave y mismo body → `201` con la nota ya creada en su estado actual: no crea otra ni rebaja la CxC otra vez.
 - El timbrado va después de guardar la clave. Si la primera petición se cortó entre guardar y timbrar, el reintento con la misma clave timbra **esa** nota; si ya tiene `cfdi_uuid` o `cfdi_pendiente`, no vuelve a timbrar (con `cfdi_pendiente`: `conciliar-cfdi/`). **Nunca se vuelve a timbrar a ciegas.**
-- Sin clave, cada `POST` es un alta (lo que la detiene es el folio, abajo).
+- Si el reintento llega mientras la primera petición todavía espera a Facturama (`cfdi_pendiente: true` desde hace menos del timeout de Facturama más 30 s), responde `201` con la nota como está y **no** genera la póliza: la primera decide (con el timbre genera la póliza; con un rechazo cancela la nota sin póliza ni contrapóliza). Para ver el resultado, `GET /notas-credito/{id}/` en un minuto. Si las dos peticiones van a timbrar a la vez, la que ya no alcanza a reservar también responde `201` con la nota como está (antes, `400` «Hay un timbrado sin confirmar»).
+- Sin clave, cada `POST` es un alta (lo que la detiene es el folio, abajo): sin clave y sin folio, dos envíos iguales crean dos notas. **El front debe mandar siempre la clave.**
 
 **Folio:**
 - Un `folio` capturado no puede repetir el de otra nota de la empresa (sin distinguir mayúsculas) que no esté cancelada o que tenga CFDI → `400 {"folio": ["Ya existe una nota de crédito con el folio NC-1."]}`. Dos altas simultáneas con el mismo folio: la segunda espera a la primera y responde ese `400`. Una nota cancelada que nunca se timbró libera su folio.
 - Sin `folio`, al emitir toma el siguiente de la serie de la sucursal de la factura **solo si** esa serie tiene un tipo de documento de nota de crédito (`Nota de Crédito`, `NOTA_CREDITO`, `NotaCredito`…); los folios ya ocupados se saltan. Una serie "C" con otro tipo de documento no se usa. Sin serie, la nota queda sin folio, como antes. Los folios históricos no cambian.
 
 **UUID que ya es de otro documento:** si Facturama regresa un UUID que ya tiene otra factura, nota o REP (le llegó el mismo CFDI dos veces y devolvió el primero), la nota **no** lo guarda y se trata como un rechazo: `400 {"cfdi": ["Facturama devolvió el CFDI de egreso que ya tiene … (UUID …): este documento es un duplicado de aquel y no quedó timbrado."], "nota_credito": {"id", "estatus"}}`. La reserva se libera; la nota de un `POST` queda `Cancelada` (la CxC recupera su importe) y la de un Borrador vuelve a `Borrador` (#723/#724). Antes chocaba con el índice único y respondía `500` en HTML con la reserva puesta. Cualquier otro choque con un índice único de finanzas → `409` con `X-Error-Code: registro_duplicado` (JSON).
+
+**`conciliar-cfdi/` genera la póliza que faltaba:** si la emisión se interrumpió esperando a Facturama y Facturama sí timbró, `conciliar-cfdi/` (`resultado: "timbrado"`) guarda el timbre y, si la nota sigue `Emitida` y la empresa contabiliza, genera su póliza (antes la nota quedaba timbrada y aplicada sin póliza). Si la póliza no se puede generar, el timbre se queda y `aviso` lo dice.
+
+**Póliza con la nota bloqueada:** la póliza de una nota emitida se genera con la fila de la nota bloqueada y releyendo que siga `Emitida`. Cancelar la nota bloquea la misma fila: o la cancelación ve la póliza y genera su contrapóliza, o la póliza ya no se genera.
 
 **Cancelar** (`POST /notas-credito/{id}/cancelar/`, `{"motivo": "...", "motivo_sat": "02"|"03"}`; permiso `E-FIN-FACTURAS`):
 
@@ -4994,6 +4999,7 @@ Auditoría de Facturama del 14 dic 2026: dos altas iguales en paralelo dejaban d
 
 - Campos nuevos de solo lectura en la nota: `cfdi_cancelado`, `cfdi_cancelacion_solicitada`, `cfdi_cancelacion_motivo`, `cfdi_cancelacion_en_curso_desde`.
 - Dos sesiones cancelando la misma nota: una llama a Facturama y la otra recibe el `400` de cancelación en curso; la CxC se devuelve una sola vez y hay una sola contrapóliza.
+- Emitir una nota bloquea su factura (antes, solo la nota y la CxC). Si la factura se cancela al mismo tiempo, la nota espera a que termine la cancelación y responde `400 {"factura": ["La factura está cancelada o su cancelación está en proceso."]}` sin aplicarse; antes podía quedar `Emitida` sobre la factura cancelada. Si al mismo tiempo se aplica un cobro a la misma factura, una de las dos operaciones puede recibir el `409` de operación concurrente (`X-Error-Code: operacion_concurrente`): reintentar.
 - **Factura con notas:** mientras una nota esté vigente (Emitida, o Cancelada con su CFDI aún vigente o con cancelación pendiente), cancelar la factura responde `400 {"estatus"}` con los pasos (ver «Cancelar» en Facturama).
 
 ## 🚫 Finanzas - Cancelaciones (motivo, permiso y auditoría)

@@ -137,7 +137,7 @@ from finanzas.services.plan_contable_service import PlanContableService
 from finanzas.services.factura_cancelacion_service import FacturaCancelacionService
 from finanzas.services.factura_inventario_service import FacturaInventarioService
 from finanzas.services.factura_emision_service import FacturaEmisionService
-from finanzas.services.factura_timbrado_service import PENDIENTE_CFDI, FacturaTimbradoService
+from finanzas.services.factura_timbrado_service import PENDIENTE_CFDI, FacturaTimbradoService, timbrado_en_curso
 from finanzas.services.factura_proveedor_responsable import filtrar_por_responsable
 from finanzas.services.factura_vendedor import anotar_vendedor, filtrar_por_vendedor
 from finanzas.services.factura_poliza_service import FacturaPolizaService
@@ -3573,7 +3573,9 @@ class NotaCreditoViewSet(AltaIdempotenteMixin, ListadoLigeroMixin, ListadoPagina
         - Sin CFDI ni reserva: se timbra (``_timbrar_al_emitir``). Sin Facturama en la empresa
           no hay nada que hacer: la póliza se generó al aplicarla.
         - Con CFDI o con reserva: no se vuelve a timbrar; falta, si acaso, la póliza (el motor
-          regresa la existente). La reserva se resuelve con ``conciliar-cfdi/``.
+          regresa la existente). La reserva se resuelve con ``conciliar-cfdi/``. Si la reserva es
+          de la petición original y Facturama todavía puede contestarle, responde la nota como
+          está, sin póliza: la original la genera o deshace la emisión (``_generar_poliza``).
         - Cancelada o Borrador: nada.
         """
         nota.refresh_from_db()
@@ -3584,9 +3586,33 @@ class NotaCreditoViewSet(AltaIdempotenteMixin, ListadoLigeroMixin, ListadoPagina
                 self._timbrar_al_emitir(nota, user, desde_borrador=False)
             return
         try:
-            NotaCreditoPolizaService.generar(nota, user)
+            self._generar_poliza(nota, user, reserva_propia=False)
         except ErrorDeNegocio as exc:
             raise TimbradoNotaCreditoFallido(exc, nota)
+
+    @staticmethod
+    def _generar_poliza(nota, user, reserva_propia):
+        """Póliza de una nota Emitida con CFDI o con reserva (#749), con la fila de la nota bloqueada.
+
+        Cancelar la nota o regresarla a Borrador también la bloquean primero: si se adelantaron,
+        aquí ya no se genera nada; si no, esperan y la contrapóliza encuentra esta póliza. Sin el
+        bloqueo, la póliza de un reintento podía confirmarse después de la cancelación y quedar
+        sin contrapóliza.
+
+        ``reserva_propia``: la reserva ``cfdi_pendiente`` es de esta petición y su llamada a
+        Facturama ya terminó. Si no, mientras Facturama todavía pueda contestarle a la petición
+        que reservó (``timbrado_en_curso``) no se genera: esa petición genera la póliza con el
+        timbre o, con un rechazo, cancela la nota o la regresa a Borrador sin póliza (#723).
+        """
+        with transaction.atomic():
+            actual = NotaCredito.objects.select_for_update(of=("self",)).select_related(
+                "factura", "cliente",
+            ).get(pk=nota.pk)
+            if actual.estatus != NotaCredito.Estatus.EMITIDA or not (actual.cfdi_uuid or actual.cfdi_pendiente):
+                return None
+            if not reserva_propia and timbrado_en_curso(actual):
+                return None
+            return NotaCreditoPolizaService.generar(actual, user)
 
     def perform_create(self, serializer):
         user = self.request.user
@@ -3667,9 +3693,15 @@ class NotaCreditoViewSet(AltaIdempotenteMixin, ListadoLigeroMixin, ListadoPagina
           ``preparar`` falla (#751): se decide con la nota releída, igual que un rechazo.
         - Con CFDI o con timbrado sin confirmar, se genera la póliza; si aun así falla,
           el 400 lo dice junto con la nota (#749).
+        - Otra petición timbró o reservó primero (el reintento con la misma ``Idempotency-Key``
+          llegó a la vez): ``preparar`` falla sin reservar. Esa petición decide; ésta responde la
+          nota como está, sin error, y la póliza solo si Facturama ya no le puede contestar a la
+          otra (``_generar_poliza``).
         """
+        reserva_propia = False
         try:
             error = FacturaTimbradoService._timbrar_nota(nota)
+            reserva_propia = True  # ``preparar`` pasó: esta petición reservó y Facturama ya contestó
         except ErrorDeNegocio as exc:
             error = exc
         nota.refresh_from_db()
@@ -3681,8 +3713,10 @@ class NotaCreditoViewSet(AltaIdempotenteMixin, ListadoLigeroMixin, ListadoPagina
                 NotaCreditoService.cancelar_nota_credito(nota, user)
             nota.refresh_from_db()
         elif con_cfdi:
+            if not reserva_propia and nota.estatus == NotaCredito.Estatus.EMITIDA:
+                error = None
             try:
-                NotaCreditoPolizaService.generar(nota, user)
+                NotaCreditoViewSet._generar_poliza(nota, user, reserva_propia)
             except ErrorDeNegocio as exc:
                 error = error or exc
         if error:
@@ -3845,8 +3879,10 @@ class NotaCreditoViewSet(AltaIdempotenteMixin, ListadoLigeroMixin, ListadoPagina
             error = None
         except ErrorDeNegocio as exc:  # con timeout puede quedar la reserva: también lleva póliza
             error = exc
+        # ``nota`` solo trae CFDI o reserva si esta petición reservó (``_timbrar`` los copia al
+        # terminar); si ``preparar`` falló porque otra ya reservó, sigue sin ellos.
         if sin_poliza and (nota.cfdi_uuid or nota.cfdi_pendiente):
-            NotaCreditoPolizaService.generar(nota, request.user)
+            self._generar_poliza(nota, request.user, reserva_propia=True)
         if error:
             raise error
         return Response(NotaCreditoSerializer(nota).data)
@@ -3856,6 +3892,17 @@ class NotaCreditoViewSet(AltaIdempotenteMixin, ListadoLigeroMixin, ListadoPagina
         """Resuelve un ``cfdi_pendiente`` contra Facturama: trae el timbre o libera la reserva."""
         nota = self.get_object()  # otra empresa -> 404
         resultado, aviso = FacturaTimbradoService.conciliar_cfdi(nota)
+        if resultado == "timbrado":
+            # La emisión que reservó se interrumpió esperando a Facturama, antes de su póliza
+            # (#749): con el timbre ya guardado, la póliza se genera aquí. Si falla, el timbre
+            # se queda y el aviso lo dice; la nota cancelada no lleva póliza.
+            try:
+                self._generar_poliza(nota, request.user, reserva_propia=True)
+            except ErrorDeNegocio as exc:
+                aviso = aviso or (
+                    "El CFDI quedó guardado, pero no se pudo generar la póliza de la nota: "
+                    + " ".join(exc.messages) + " Pide a contabilidad que revise la configuración contable."
+                )
         return Response({"resultado": resultado, "aviso": aviso, "nota_credito": NotaCreditoSerializer(nota).data})
 
 

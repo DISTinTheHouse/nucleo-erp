@@ -225,6 +225,13 @@ def _limite_en_curso():
     return timezone.now() - timedelta(seconds=int(settings.FACTURAMA_TIMEOUT) + 30)
 
 
+def timbrado_en_curso(obj):
+    """La reserva ``cfdi_pendiente`` de ``obj`` es de una llamada a Facturama que todavía puede
+    contestar (#901). La petición que la hizo decide qué pasa con el documento."""
+    desde = obj.cfdi_pendiente_desde
+    return bool(obj.cfdi_pendiente and not obj.cfdi_uuid and desde and desde > _limite_en_curso())
+
+
 @dataclass(frozen=True)
 class _CancelacionSat:
     """Lo que cambia entre cancelar el CFDI de una factura y el de un REP (``_cancelar_ante_sat``).
@@ -383,8 +390,9 @@ def exigir_sin_relacionados_vigentes(factura):
 
     Se llama sin bloqueo al entrar a ``cancelar/`` y con la factura bloqueada antes de reservar la
     cancelación ante el SAT y antes de cancelar en el ERP: aplicar un cobro bloquea también la
-    fila de la factura (``select_related("factura")`` en ``aplicar_cobro``) y, con la reserva o la
-    cancelación guardadas, ``motivo_no_cobrable`` ya no admite cobros nuevos.
+    fila de la factura (``select_related("factura")`` en ``aplicar_cobro``), igual que emitir una
+    nota de crédito (``aplicar_nota_credito``), y, con la reserva o la cancelación guardadas,
+    ``motivo_no_cobrable`` ya no admite cobros nuevos ni ``validar_factura`` notas.
     """
     cobros = list(
         Cobro.objects.filter(cobro_detalles__cxc__factura_id=factura.pk)

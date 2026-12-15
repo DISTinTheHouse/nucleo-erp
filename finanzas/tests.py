@@ -18598,6 +18598,122 @@ class NotaCreditoDuplicadaAuditoriaTests(AuditoriaFacturamaBase):
         self.assertEqual(self.facturama.create_cfdi_emision.call_count, 2)
         self.assertEqual(self._polizas("NotaCredito", nota.pk), (1, 0))
 
+    def test_reintento_mientras_facturama_contesta_a_la_original_no_genera_poliza(self):
+        """El reintento con la misma clave llega mientras la petición original sigue esperando a
+        Facturama (la reserva es de ella). Responde la nota como está y no genera la póliza: si
+        Facturama rechaza, la original cancela la nota sin dejar póliza ni contrapóliza (#723).
+        Antes el reintento generaba la póliza; en paralelo podía confirmarse después de la
+        cancelación y quedar sin contrapóliza."""
+        factura, cxc = self._factura()
+        clave = str(uuid.uuid4())
+        reintento = {}
+
+        def facturama_tarda(payload):
+            reintento["resp"] = self._nota(factura, clave=clave, folio="NC-5")
+            reintento["polizas"] = self._polizas("NotaCredito", NotaCredito.objects.get(factura=factura).pk)
+            raise FacturamaAPIException("rechazo", status_code=400, details={"Message": "RFC inválido"})
+
+        self.facturama.create_cfdi_emision.side_effect = facturama_tarda
+        original = self._nota(factura, clave=clave, folio="NC-5")
+
+        resp = reintento["resp"]
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual((resp.data["estatus"], resp.data["cfdi_pendiente"]), ("Emitida", True))
+        self.assertEqual(reintento["polizas"], (0, 0))
+        self.assertEqual(original.status_code, 400, original.data)
+        self.assertIn("rechazó", str(original.data["cfdi"]))
+        nota = NotaCredito.objects.get(factura=factura)
+        self.assertEqual((nota.estatus, nota.cfdi_pendiente), (NotaCredito.Estatus.CANCELADA, False))
+        self.assertEqual(self._polizas("NotaCredito", nota.pk), (0, 0))
+        self.assertEqual(self._saldo(cxc), Decimal("116.00"))
+        self.assertEqual(self.facturama.create_cfdi_emision.call_count, 2)  # factura y nota, una vez cada una
+
+    def test_el_segundo_que_va_a_timbrar_responde_la_nota_sin_error(self):
+        """Original y reintento revisan la nota antes de la reserva y los dos van a timbrar; el
+        segundo ya no puede reservar. Responde la nota como está, sin el 400 de "timbrado sin
+        confirmar", y no genera la póliza mientras Facturama le contesta al primero."""
+        factura, cxc = self._factura()
+        visto = {}
+
+        def facturama(payload):
+            nota = NotaCredito.objects.get(factura=factura)
+            NotaCreditoViewSet._timbrar_al_emitir(nota, self.a["usuario"], desde_borrador=False)
+            visto["nota"] = (nota.estatus, nota.cfdi_pendiente, nota.cfdi_uuid)
+            visto["polizas"] = self._polizas("NotaCredito", nota.pk)
+            return self.sandbox(payload)
+
+        self.facturama.create_cfdi_emision.side_effect = facturama
+        resp = self._nota(factura, folio="NC-6")
+
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual(visto["nota"], ("Emitida", True, None))
+        self.assertEqual(visto["polizas"], (0, 0))
+        nota = NotaCredito.objects.get(pk=resp.data["id"])
+        self.assertEqual((nota.cfdi_uuid, nota.cfdi_pendiente), (FacturamaComoSandbox.uuid(2), False))
+        self.assertEqual(self._polizas("NotaCredito", nota.pk), (1, 0))
+        self.assertEqual(self._saldo(cxc), Decimal("58.00"))
+
+    def test_reintento_con_la_reserva_de_una_peticion_caida_genera_la_poliza(self):
+        """La original se cayó esperando a Facturama: la reserva quedó y la póliza no. Mientras
+        Facturama todavía le podía contestar, el reintento no la genera; pasado ese tiempo, sí
+        (con CFDI o con reserva lleva póliza, #749), una sola vez."""
+        factura, cxc = self._factura()
+        clave = str(uuid.uuid4())
+        self.facturama.create_cfdi_emision.side_effect = TIMEOUT_FACTURAMA
+        with patch.object(NotaCreditoViewSet, "_generar_poliza", side_effect=RuntimeError("proceso caído")):
+            with self.assertRaises(RuntimeError):
+                self._nota(factura, clave=clave, folio="NC-7")
+        nota = NotaCredito.objects.get(factura=factura)
+        self.assertEqual((nota.estatus, nota.cfdi_pendiente), (NotaCredito.Estatus.EMITIDA, True))
+
+        reciente = self._nota(factura, clave=clave, folio="NC-7")
+        self.assertEqual(reciente.status_code, 201, reciente.data)
+        self.assertEqual(self._polizas("NotaCredito", nota.pk), (0, 0))
+
+        NotaCredito.objects.filter(pk=nota.pk).update(cfdi_pendiente_desde=timezone.now() - timedelta(minutes=10))
+        for _ in range(2):
+            resp = self._nota(factura, clave=clave, folio="NC-7")
+            self.assertEqual((resp.status_code, resp.data["cfdi_pendiente"]), (201, True), resp.data)
+        self.assertEqual(self._polizas("NotaCredito", nota.pk), (1, 0))
+        self.assertEqual(self.facturama.create_cfdi_emision.call_count, 2)  # no se timbra a ciegas
+        self.assertEqual(self._saldo(cxc), Decimal("58.00"))
+
+    def test_conciliar_la_reserva_de_una_peticion_caida_genera_la_poliza(self):
+        """La emisión se cayó esperando a Facturama, que sí timbró. ``conciliar-cfdi/`` trae el
+        timbre y genera la póliza que faltaba; antes la nota quedaba timbrada y aplicada sin
+        póliza, y ``timbrar/`` ya no la generaba porque la nota estaba timbrada."""
+        factura, cxc = self._factura()
+        self.facturama.create_cfdi_emision.side_effect = lambda payload: {"Id": "FID-9"}
+        with patch.object(NotaCreditoViewSet, "_generar_poliza", side_effect=RuntimeError("proceso caído")):
+            with self.assertRaises(RuntimeError):
+                self._nota(factura, folio="NC-9")
+        nota = NotaCredito.objects.get(factura=factura)
+        self.assertEqual((nota.cfdi_pendiente, nota.facturama_id), (True, "FID-9"))
+        self.assertEqual(self._polizas("NotaCredito", nota.pk), (0, 0))
+        NotaCredito.objects.filter(pk=nota.pk).update(cfdi_pendiente_desde=timezone.now() - timedelta(minutes=10))
+        self.facturama.get_cfdi.return_value = FacturamaComoSandbox.respuesta(9)
+
+        resp = self._api().post(f"{NOTAS_CREDITO_URL}{nota.pk}/conciliar-cfdi/", {}, format="json")
+
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual((resp.data["resultado"], resp.data["aviso"]), ("timbrado", None))
+        self.assertEqual(resp.data["nota_credito"]["cfdi_uuid"], FacturamaComoSandbox.uuid(9))
+        self.assertEqual(self._polizas("NotaCredito", nota.pk), (1, 0))
+        self.assertEqual(self._saldo(cxc), Decimal("58.00"))
+
+    def test_la_poliza_no_se_genera_si_la_nota_ya_se_cancelo(self):
+        """``_generar_poliza`` relee la nota con la fila bloqueada: si otra petición la canceló
+        entre la lectura y la póliza, no genera una póliza que nadie va a cancelar."""
+        factura, _ = self._factura()
+        nota = self._nota_timbrada(factura)
+        Poliza.objects.filter(origen_tipo="NotaCredito", origen_id=nota.pk).delete()
+        NotaCredito.objects.filter(pk=nota.pk).update(estatus=NotaCredito.Estatus.CANCELADA)
+
+        self.assertIsNone(NotaCreditoViewSet._generar_poliza(nota, self.a["usuario"], reserva_propia=True))
+
+        self.assertEqual(nota.estatus, NotaCredito.Estatus.EMITIDA)  # la copia en memoria no cambia
+        self.assertEqual(self._polizas("NotaCredito", nota.pk), (0, 0))
+
     def test_sin_folio_toma_el_de_la_serie_de_notas_y_salta_los_capturados(self):
         SerieFolio.objects.create(
             empresa=self.empresa, sucursal=self.sucursal, tipo_documento="Nota de Crédito", serie="C", folio_actual=0,
@@ -19115,6 +19231,63 @@ class NotaCreditoConcurrenteAuditoriaTests(TransactionTestCase):
         self.cxc.refresh_from_db()
         self.assertEqual(self.cxc.saldo, Decimal("900.00"))
 
+    def test_nota_que_se_emite_mientras_se_cancela_la_factura_no_queda_emitida(self):
+        """``A`` cancela la factura y se detiene con ella bloqueada, ya revisado que no tiene notas
+        vigentes; ``B`` emite una nota entonces. Antes ``B`` bloqueaba solo la nota y la CxC: pasaba
+        su revisión, se aplicaba y quedaba Emitida sobre la factura cancelada. Ahora espera la
+        factura y, ya cancelada, responde 400 sin aplicar nada."""
+        from finanzas.services import factura_cancelacion_service
+
+        Factura.objects.filter(pk=self.factura.pk).update(cfdi_uuid=None, facturama_id=None)
+        dentro, soltar, momentos, resultados = threading.Event(), threading.Event(), {}, {}
+        original = factura_cancelacion_service.exigir_sin_relacionados_vigentes
+        llamadas = []
+
+        def exigir(factura):
+            original(factura)
+            if threading.current_thread().name == "A":
+                llamadas.append(1)
+                if len(llamadas) == 2:  # la segunda, en ``_cancelar_en_erp`` con la factura bloqueada
+                    dentro.set()
+                    soltar.wait(self.ESPERA)
+                    momentos["liberado"] = time.perf_counter()
+
+        def cancelar():
+            try:
+                api = APIClient()
+                api.force_authenticate(self.usuario)
+                resultados["A"] = api.post(f"{FACTURAS_URL}{self.factura.pk}/cancelar/",
+                                           {"motivo": MOTIVO_PRUEBA}, format="json")
+            except Exception as exc:  # el hilo no debe morir sin dejar rastro
+                resultados["A"] = exc
+            finally:
+                connection.close()
+
+        with patch.object(factura_cancelacion_service, "exigir_sin_relacionados_vigentes", side_effect=exigir):
+            a = threading.Thread(target=cancelar, name="A", daemon=True)
+            a.start()
+            b = None
+            try:
+                self.assertTrue(dentro.wait(self.ESPERA), "A no llegó a bloquear la factura.")
+                b = self._en_hilo("B", resultados, self._body("NC-F"))
+                time.sleep(self.PAUSA)  # B ya espera la factura
+            finally:
+                soltar.set()
+                a.join(self.ESPERA)
+                if b is not None:
+                    b.join(self.ESPERA)
+        self.assertFalse(a.is_alive() or (b is not None and b.is_alive()), "Un hilo no terminó.")
+
+        cancelacion, nota = resultados["A"], resultados["B"]
+        self.assertEqual((cancelacion.status_code, nota.status_code), (200, 400), (cancelacion.content, nota.content))
+        self.assertIn("cancelada", str(nota.json()["factura"]))
+        self.assertGreater(resultados["B_fin"], momentos["liberado"])  # B esperó a A
+        self.assertFalse(NotaCredito.objects.filter(factura=self.factura).exists())
+        self.factura.refresh_from_db()
+        self.cxc.refresh_from_db()
+        self.assertEqual(self.factura.estatus, Factura.FacturaStatus.CANCELADA)
+        self.assertEqual((self.cxc.estatus, self.cxc.saldo), (CuentaPorCobrar.EstatusCxC.CANCELADA, Decimal("1000.00")))
+
 
 # -- #1822, #1823, #1824 y mensajes del REP sin confirmar -------------------------------------
 
@@ -19630,6 +19803,23 @@ class RegularizarSaldosCxcTests(FinanzasBase):
         self.assertIn("está cancelada; conserva su saldo", salida)
         self.cxc.refresh_from_db()
         self.assertEqual(self.cxc.saldo, Decimal("116.00"))
+
+    def test_a_un_centavo_del_total_pendiente_y_parcial_son_correctos(self):
+        """Aplicar un cobro de 0.01 deja la CxC Parcial y cancelarlo la deja Pendiente
+        (``aplicar_cobro``/``cancelar_cobro``): a un centavo del total las dos son correctas, y no
+        se marcan ni se cambian. Con nada aplicado, Parcial sí está mal."""
+        from finanzas.services.integridad_cxc import inconsistentes
+
+        CobroDetalle.objects.filter(cxc=self.cxc).update(importe_aplicado=Decimal("0.01"))
+        NotaCredito.objects.filter(factura=self.factura).update(estatus=NotaCredito.Estatus.CANCELADA)
+        for estatus in ("Parcial", "Pendiente"):
+            CuentaPorCobrar.objects.filter(pk=self.cxc.pk).update(saldo=Decimal("115.99"), estatus=estatus)
+            self.assertFalse(inconsistentes(CuentaPorCobrar.objects.filter(pk=self.cxc.pk)).exists(), estatus)
+            self.assertIn("[dry-run] 0 CxC por regularizar", self._regularizar())
+
+        CobroDetalle.objects.filter(cxc=self.cxc).delete()
+        CuentaPorCobrar.objects.filter(pk=self.cxc.pk).update(saldo=Decimal("116.00"), estatus="Parcial")
+        self.assertIn("saldo 116.00 Parcial -> 116.00 Pendiente", self._regularizar())
 
 
 class NotaCreditoMigracion0062Tests(FinanzasBase):

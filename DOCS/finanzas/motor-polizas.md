@@ -72,6 +72,9 @@ API: `POST /api/v1/finanzas/polizas/{id}/cancelar/` responde la póliza original
 | Movimiento bancario, depósito | Banco | Contrapartida | `fecha` | Ingreso |
 
 - **Nota de crédito:** se genera al emitirla. Cancelar una nota Emitida crea la contrapóliza; una en Borrador no genera nada.
+  - Con Facturama, se genera después del timbre o de un timbrado sin confirmar. Si Facturama la rechaza, la nota se cancela o vuelve a Borrador sin póliza ni contrapóliza (#723).
+  - Se genera con la fila de la nota bloqueada y releyendo que siga Emitida: una cancelación al mismo tiempo encuentra la póliza y genera su contrapóliza, o la póliza ya no se genera. Un reintento con la misma `Idempotency-Key` no la genera mientras la petición original sigue esperando a Facturama (auditoría 14 dic 2026).
+  - `conciliar-cfdi/` la genera si la nota resulta timbrada y no la tenía (la emisión se interrumpió esperando a Facturama).
 - **Factura de proveedor:** se genera al quedar Registrada (al crearla así o al pasar de Borrador). Compras va al concepto `ComprasInventario`; si contabilidad decide gasto, se reconfigura ese concepto.
 - **Movimiento bancario:** solo los manuales (sin cobro ni pago; esos salen en su documento). La contrapartida es `cuenta_contable_contrapartida` del movimiento o, si no trae, el concepto `ContrapartidaMovimientoCargo` / `ContrapartidaMovimientoAbono`. Cancelarlo crea la contrapóliza.
 - **Sucursal:** la de la factura (nota y factura de proveedor); en el movimiento, la del usuario o la primera activa de la empresa.

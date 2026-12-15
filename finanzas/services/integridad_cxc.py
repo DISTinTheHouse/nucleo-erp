@@ -7,6 +7,9 @@ el saldo, escrita como consulta para revisarla en bloque (``diagnosticar_finanza
     saldo = max(0, total - cobros aplicados y activos - notas de crédito emitidas)
     estatus = Pagada si el saldo es 0; Pendiente si no se ha abonado nada (±0.01); si no, Parcial.
 
+A menos de un centavo del total valen Pendiente y Parcial: aplicar un cobro o una nota deja
+Parcial cualquier saldo entre 0 y el total, y cancelarlos deja Pendiente el que queda a un centavo.
+
 Las CxC canceladas quedan fuera: conservan su saldo a propósito (#574, #603).
 """
 
@@ -47,6 +50,9 @@ def con_saldo_esperado(qs):
         .annotate(esperado=Greatest(F("pendiente"), _cero()))
         .annotate(estatus_esperado=Case(
             When(esperado__lte=CERO, then=Value(CuentaPorCobrar.EstatusCxC.PAGADA.value)),
+            # A un centavo del total: la Parcial que deja aplicar 0.01 también es correcta.
+            When(esperado__lt=F("total"), estatus=CuentaPorCobrar.EstatusCxC.PARCIAL,
+                 then=Value(CuentaPorCobrar.EstatusCxC.PARCIAL.value)),
             When(esperado__gte=F("total") - Value(CENTAVO, output_field=_DINERO),
                  then=Value(CuentaPorCobrar.EstatusCxC.PENDIENTE.value)),
             default=Value(CuentaPorCobrar.EstatusCxC.PARCIAL.value),

@@ -123,7 +123,7 @@ class NotaCreditoService:
     def aplicar_nota_credito(nota: NotaCredito, usuario=None, poliza=True):
         # ``poliza=False``: quien timbra la genera después, solo si Facturama no rechaza
         # (un rechazo regresa la nota a Borrador sin dejar póliza y contrapóliza, #723).
-        # Orden de bloqueo de todo el módulo: primero la nota, después la CxC.
+        # Orden de bloqueo de todo el módulo: primero la nota, después la factura y la CxC.
         # El estatus se relee de la fila ya bloqueada porque el objeto que llega
         # pudo cargarse antes de que otra petición emitiera la misma nota.
         # Si la fila ya no está, ``get`` levanta ``DoesNotExist``: es preferible
@@ -131,6 +131,11 @@ class NotaCreditoService:
         bloqueada = NotaCredito.objects.select_for_update().get(pk=nota.pk)
         if bloqueada.estatus != NotaCredito.Estatus.EMITIDA:
             return
+        # La factura se bloquea antes de validarla, como al aplicar un cobro: cancelarla la bloquea
+        # y luego revisa que no tenga notas vigentes (``exigir_sin_relacionados_vigentes``). Sin
+        # este bloqueo, una nota que se emitía a la vez pasaba las dos revisiones y quedaba Emitida
+        # sobre la factura cancelada. Factura antes que CxC: el mismo orden que la cancelación.
+        bloqueada.factura = Factura.objects.select_for_update().get(pk=bloqueada.factura_id)
         cxc = CuentaPorCobrar.objects.select_for_update().filter(factura_id=bloqueada.factura_id).first()
         total_nc = Decimal(str(bloqueada.total or 0))
         NotaCreditoService.validar_factura(bloqueada.factura)
