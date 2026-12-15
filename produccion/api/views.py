@@ -3257,6 +3257,50 @@ def _categoria_de_linea(categorias, detalle):
     return por_color.get(detalle.color_id) or por_color.get(None) or next(iter(por_color.values()), None)
 
 
+def _insumos_por_talla(detalle, detalles_bom, tallas):
+    """``{PedidoDetalleTalla.id: [renglones del BOM]}`` de las tallas que se dan de
+    alta en ``variante-onboarding``. Cada renglón usa su ``cantidad_por_talla`` de
+    esa talla si la trae (``0`` = el material no va en la talla) y si no
+    ``cantidad``; sin ``cantidad_por_talla`` todas las tallas llevan lo mismo.
+
+    ``400`` si un id no es talla de la línea (en el renglón del material, como los
+    errores de DRF) o si una talla se quedaría sin materiales: sin insumos su SKU
+    no entraría a la pre-orden y el alta incremental ya no la volvería a generar."""
+    renglones = [
+        ({k: v for k, v in d.items() if k != 'cantidad_por_talla'}, d.get('cantidad_por_talla') or {})
+        for d in detalles_bom
+    ]
+    if any(por_talla for _, por_talla in renglones):
+        # Todas las tallas de la línea, no solo las pendientes: un reintento
+        # incremental puede reenviar las de las tallas que ya tienen SKU.
+        de_la_linea = set(
+            PedidoDetalleTalla.objects.filter(pedido_detalle=detalle).values_list('pk', flat=True)
+        )
+        errores = {}
+        for i, (_, por_talla) in enumerate(renglones):
+            ajenas = sorted(set(por_talla) - de_la_linea)
+            if ajenas:
+                errores[i] = {'cantidad_por_talla': [
+                    f"No es talla de esta línea: {', '.join(str(t) for t in ajenas)}."
+                ]}
+        if errores:
+            raise ValidationError({'materia_prima_detalle': errores_por_renglon(errores)})
+    insumos = {}
+    for dt in tallas:
+        insumos[dt.pk] = [
+            campos if dt.pk not in por_talla else {**campos, 'cantidad': por_talla[dt.pk]}
+            for campos, por_talla in renglones
+            if por_talla.get(dt.pk) != 0
+        ]
+    sin_materiales = [dt.talla.nombre for dt in tallas if not insumos[dt.pk]]
+    if sin_materiales:
+        raise ValidationError({'materia_prima_detalle': [
+            f"La talla {nombre} se quedaría sin materiales: todos sus consumos están en 0."
+            for nombre in sin_materiales
+        ]})
+    return insumos
+
+
 def _categoria_para_alta(pedido, detalle, tallas):
     """Categoría de la línea para darla de alta en catálogo; exige que exista y
     que las tallas sean de ella."""
@@ -4189,7 +4233,10 @@ class PedidoEspecialViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mixins.
         talla con cantidad de la línea especial indicada, cada una con su
         propia ``ListaMaterialBom`` -- mismo detalle de insumos enviado una
         sola vez, reutilizado para todas las tallas. Un solo POST, un solo
-        formulario de materiales; nada que capturar por talla.
+        formulario de materiales. El material cuyo consumo cambia por talla
+        trae ``cantidad_por_talla`` (``{"<tallas[].id>": "1.60"}``): cada
+        talla usa la suya, la que no venga usa ``cantidad`` y ``0`` deja el
+        material fuera de esa talla.
 
         Incremental: un reintento solo genera SKU para las tallas con cantidad
         que aún no tienen; si no falta ninguna, responde 400.
@@ -4298,6 +4345,8 @@ class PedidoEspecialViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mixins.
             if not tallas:
                 raise ValidationError({'pedido_detalle_id': 'La línea no tiene tallas con cantidad.'})
 
+            insumos_por_talla = _insumos_por_talla(detalle, detalles_bom, tallas)
+
             alta_catalogo = serializer.validated_data.get('alta_catalogo', False)
             if alta_catalogo:
                 categoria = _categoria_para_alta(pedido, detalle, [dt.talla for dt in tallas])
@@ -4345,7 +4394,7 @@ class PedidoEspecialViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mixins.
                         )
                         BomDetalle.objects.bulk_create([
                             BomDetalle(bom=bom, **{**detalle_bom, "variante_produccion": variante})
-                            for detalle_bom in detalles_bom
+                            for detalle_bom in insumos_por_talla[dt.pk]
                         ])
                         if alta_catalogo:
                             _alta_variante_catalogo(
