@@ -2018,8 +2018,42 @@ Sello Digital: QUFBQUFBQUFBQUFB
 """
 
 
+CSF_REAL_FISICA_REGIMENES = CSF_REAL_FISICA.replace(
+    "Estado del domicilio:",
+    """Actividades Económicas: 
+Orden Actividad Económica Porcentaje Fecha Inicio Fecha Fin
+1 Otros servicios profesionales 100 01/01/2022
+Regímenes:  
+Régimen Fecha Inicio Fecha Fin
+Régimen de Sueldos y Salarios e Ingresos Asimilados a Salarios 01/01/2015 31/12/2021
+Régimen de las Personas Físicas con Actividades Empresariales y 
+Profesionales 01/01/2022
+Régimen de Incorporación Fiscal 01/02/2023
+Obligaciones: 
+Descripción de la Obligación Descripción Vencimiento Fecha Inicio Fecha Fin
+Declaración anual de ISR. Personas Físicas. A más tardar el 30 de abril 01/01/2022
+Estado del domicilio:""",
+)
+
+
 class ImportarCsfFormatoRealTests(TestCase):
     """Constancias con el acomodo real de pypdf (EC-1114)."""
+
+    def setUp(self):
+        from nucleo.models import SatRegimenFiscal
+
+        # Descripciones como en el catálogo SAT de la BD (mayúsculas, con o sin acentos).
+        self.r601 = SatRegimenFiscal.objects.create(
+            codigo="601", descripcion="REGIMEN GENERAL DE LEY PERSONAS MORALES", aplica_moral=True
+        )
+        self.r605 = SatRegimenFiscal.objects.create(
+            codigo="605", descripcion="RÉGIMEN DE SUELDOS Y SALARIOS E INGRESOS ASIMILADOS A SALARIOS", aplica_fisica=True
+        )
+        self.r612 = SatRegimenFiscal.objects.create(
+            codigo="612",
+            descripcion="RÉGIMEN DE LAS PERSONAS FÍSICAS CON ACTIVIDADES EMPRESARIALES Y PROFESIONALES",
+            aplica_fisica=True,
+        )
 
     def test_moral_sin_regimen_de_capital_en_la_razon_social(self):
         from terceros import csf
@@ -2062,6 +2096,70 @@ class ImportarCsfFormatoRealTests(TestCase):
         )
         d = csf.interpretar(texto)
         self.assertEqual((len(d["numero_exterior"]), len(d["delegacion"])), (20, 120))
+
+    def test_moral_con_un_regimen_vigente_lo_prellena(self):
+        from terceros import csf
+
+        d = csf.interpretar(CSF_REAL_MORAL)
+        self.assertEqual(d["regimenes_fiscales"], [{
+            "id": self.r601.pk, "codigo": "601", "descripcion": self.r601.descripcion, "fecha_inicio": "2001-01-01",
+        }])
+        self.assertEqual((d["sat_regimen_fiscal"], d["sat_regimen_fiscal_codigo"]), (self.r601.pk, "601"))
+
+    def test_fisica_sin_regimenes_y_el_alta_acepta_los_datos(self):
+        from rest_framework.test import APIRequestFactory
+
+        from terceros import csf
+        from terceros.api.serializers import ClienteSerializer
+
+        d = csf.interpretar(CSF_REAL_FISICA)
+        self.assertEqual(d["regimenes_fiscales"], [])
+        self.assertEqual((d["sat_regimen_fiscal"], d["sat_regimen_fiscal_codigo"]), (None, ""))
+
+        empresa = Empresa.objects.create(codigo="csf-real", razon_social="Csf Real")
+        user = Usuario.objects.create(username="csf-real", email="csf-real@example.com", empresa=empresa, is_admin_empresa=True)
+        request = APIRequestFactory().post("/api/v1/terceros/clientes/")
+        request.user = user
+        serializer = ClienteSerializer(data=d, context={"request": request})
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+
+    def test_fisica_con_varios_regimenes_solo_los_vigentes(self):
+        from terceros import csf
+
+        d = csf.interpretar(CSF_REAL_FISICA_REGIMENES)
+        self.assertEqual(d["regimenes_fiscales"], [
+            # El de sueldos tiene Fecha Fin: no va. La descripción partida en dos líneas se une.
+            {"id": self.r612.pk, "codigo": "612", "descripcion": self.r612.descripcion, "fecha_inicio": "2022-01-01"},
+            # Vigente pero fuera del catálogo local: va con la descripción de la constancia.
+            {"id": None, "codigo": None, "descripcion": "Régimen de Incorporación Fiscal", "fecha_inicio": "2023-02-01"},
+        ])
+        # Con más de uno vigente elige el usuario.
+        self.assertEqual((d["sat_regimen_fiscal"], d["sat_regimen_fiscal_codigo"]), (None, ""))
+        # Lo que sigue a la tabla no se mezcla con los datos.
+        self.assertEqual((d["correo"], d["ciudad"]), ("juan@example.com", "ZAPOPAN"))
+
+    def test_un_solo_regimen_fuera_del_catalogo_no_prellena(self):
+        from terceros import csf
+
+        texto = CSF_REAL_MORAL.replace("Régimen General de Ley Personas Morales", "Régimen Inventado de Prueba")
+        d = csf.interpretar(texto)
+        self.assertEqual([r["id"] for r in d["regimenes_fiscales"]], [None])
+        self.assertEqual((d["sat_regimen_fiscal"], d["sat_regimen_fiscal_codigo"]), (None, ""))
+
+    def test_vista_responde_la_lista(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        empresa = Empresa.objects.create(codigo="csf-vista", razon_social="Csf Vista")
+        user = Usuario.objects.create(username="csf-vista", email="csf-vista@example.com", empresa=empresa, is_admin_empresa=True)
+        api = APIClient()
+        api.force_authenticate(user=user)
+        archivo = SimpleUploadedFile("csf.pdf", b"%PDF-1.4 x", content_type="application/pdf")
+        with patch("terceros.csf.extraer_texto", return_value=CSF_REAL_FISICA_REGIMENES):
+            resp = api.post("/api/v1/terceros/clientes/importar-csf/", {"archivo": archivo}, format="multipart")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual([r["codigo"] for r in resp.data["datos"]["regimenes_fiscales"]], ["612", None])
+        self.assertEqual(resp.data["datos"]["sat_regimen_fiscal_codigo"], "")
+        self.assertIsNone(resp.data["cliente_existente_id"])
 
 
 @override_settings(FACTURAMA_EMPRESA_CODIGO="duena")

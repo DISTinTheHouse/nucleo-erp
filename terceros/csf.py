@@ -1,6 +1,7 @@
 """Lectura de la Constancia de Situación Fiscal (PDF digital del SAT) para prellenar un Cliente."""
 import re
 import unicodedata
+from datetime import datetime
 
 from django.core.exceptions import FieldDoesNotExist
 from pypdf import PdfReader
@@ -48,6 +49,12 @@ _PIE_PAGINA = re.compile(r"P[aá]gina\s*\[\d+\]\s*de\s*\[\d+\]", re.I)
 _CORREO = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
 # Lo que la constancia pone cuando el domicilio no tiene localidad del catálogo.
 _LOCALIDAD_SIN_CATALOGO = re.compile(r"OTRA NO ESPECIFICADA", re.I)
+# Tabla de regímenes: de "Regímenes:" a lo primero que siga (EC-1114).
+_FIN_TABLA_REGIMENES = re.compile(
+    r"Obligaciones:|Actividades Econ[oó]micas:|Sus datos personales|Cadena Original Sello", re.I
+)
+_ENCABEZADO_REGIMENES = re.compile(r"R[eé]gimen\s+Fecha Inicio\s+Fecha Fin$", re.I)
+_FILA_REGIMEN = re.compile(r"^(?P<descripcion>.+?) (?P<inicio>\d{2}/\d{2}/\d{4})(?: (?P<fin>\d{2}/\d{2}/\d{4}))?$")
 
 
 class CsfInvalida(ValueError):
@@ -89,17 +96,66 @@ def _valores(texto):
     return valores
 
 
-def _regimen(texto):
-    """Primer régimen del contribuyente que coincida con el catálogo SAT (por descripción)."""
-    seccion = re.split(r"Reg[ií]menes:", texto, maxsplit=1, flags=re.I)
+def _normalizada(descripcion):
+    return re.sub(r"\s+", " ", _sin_acentos(descripcion)).strip().upper()
+
+
+def _filas_regimenes(texto):
+    """``(descripción, fecha_inicio, fecha_fin|None)`` de cada fila de la tabla de regímenes.
+
+    pypdf entrega cada fila como ``<descripción> <dd/mm/aaaa> [<dd/mm/aaaa>]``; una
+    descripción larga puede venir partida, y la línea sin fecha se une a la siguiente.
+    """
+    seccion = re.split(r"Reg[ií]menes:", _sin_pie_de_pagina(texto), maxsplit=1, flags=re.I)
     if len(seccion) < 2:
+        return []
+    cuerpo = _FIN_TABLA_REGIMENES.split(seccion[1], maxsplit=1)[0]
+    filas, pendiente = [], ""
+    for linea in cuerpo.splitlines():
+        linea = re.sub(r"\s+", " ", linea).strip()
+        if not linea or _ENCABEZADO_REGIMENES.match(linea):
+            continue
+        fila = _FILA_REGIMEN.match(f"{pendiente} {linea}".strip())
+        fechas = _fechas(fila) if fila else None
+        if fechas is None:
+            pendiente = f"{pendiente} {linea}".strip()
+            continue
+        filas.append((fila["descripcion"], *fechas))
+        pendiente = ""
+    return filas
+
+
+def _fechas(fila):
+    try:
+        inicio = datetime.strptime(fila["inicio"], "%d/%m/%Y").date()
+        fin = datetime.strptime(fila["fin"], "%d/%m/%Y").date() if fila["fin"] else None
+    except ValueError:
         return None
-    cuerpo = _sin_acentos(re.split(r"Obligaciones:", seccion[1], maxsplit=1, flags=re.I)[0])
-    # Más largas primero: "General de Ley Personas Morales" antes que una descripción corta contenida en otra.
-    catalogo = sorted(SatRegimenFiscal.objects.filter(activo=True), key=lambda r: -len(r.descripcion))
-    encontrados = [(cuerpo.find(_sin_acentos(r.descripcion)), r) for r in catalogo]
-    encontrados = [(pos, r) for pos, r in encontrados if pos >= 0]
-    return min(encontrados, key=lambda x: x[0])[1] if encontrados else None
+    return inicio, fin
+
+
+def _regimenes(texto):
+    """Regímenes vigentes (sin Fecha Fin) en el orden de la constancia.
+
+    Cada uno ``{id, codigo, descripcion, fecha_inicio}``; el que no está en el catálogo
+    SAT local va con ``id``/``codigo`` en ``None`` y la descripción de la constancia.
+    """
+    vigentes = [(descripcion, inicio) for descripcion, inicio, fin in _filas_regimenes(texto) if fin is None]
+    if not vigentes:
+        return []
+    catalogo = {}
+    for regimen in SatRegimenFiscal.objects.filter(activo=True).order_by("codigo"):
+        catalogo.setdefault(_normalizada(regimen.descripcion), regimen)
+    resultado = []
+    for descripcion, inicio in vigentes:
+        regimen = catalogo.get(_normalizada(descripcion))
+        resultado.append({
+            "id": regimen.pk if regimen else None,
+            "codigo": regimen.codigo if regimen else None,
+            "descripcion": regimen.descripcion if regimen else descripcion,
+            "fecha_inicio": inicio.isoformat(),
+        })
+    return resultado
 
 
 def interpretar(texto):
@@ -120,14 +176,18 @@ def interpretar(texto):
     if localidad and _LOCALIDAD_SIN_CATALOGO.match(localidad):
         localidad = None
     correo = _CORREO.search(v.get("correo", ""))
-    regimen = _regimen(texto)
+    regimenes = _regimenes(texto)
+    # Solo con un único régimen vigente y del catálogo se prellena el régimen; con varios
+    # elige el usuario. Vacío es "" (no null): el alta rechaza un código null.
+    regimen = regimenes[0] if len(regimenes) == 1 and regimenes[0]["id"] else None
     return _recortado({
         "rfc": rfc,
         "curp": v.get("curp") or None,
         "razon_social": razon,
         "nombre": razon,
-        "sat_regimen_fiscal": regimen.pk if regimen else None,
-        "sat_regimen_fiscal_codigo": regimen.codigo if regimen else None,
+        "sat_regimen_fiscal": regimen["id"] if regimen else None,
+        "sat_regimen_fiscal_codigo": regimen["codigo"] if regimen else "",
+        "regimenes_fiscales": regimenes,
         "direccion_fiscal": calle,
         "numero_exterior": v.get("num_ext") or None,
         "numero_interior": v.get("num_int") or None,
