@@ -4637,8 +4637,8 @@ Endpoint directo para registrar una factura manual pendiente de cobro para un cl
 - `cliente`: obligatorio, debe pertenecer a la empresa del usuario.
 - `moneda`: obligatorio, debe estar activa y disponible para la empresa.
 - `tipo_cambio`: pesos por unidad (`> 0`). **Obligatorio si la moneda no es MXN**, si no `400 {"tipo_cambio": [...]}` (#668). En MXN no se guarda, pero si se manda debe ser válido (`> 0`, hasta 6 decimales), igual que en `PATCH`; lo más simple es no mandarlo (#676).
-- `pedido`: opcional; si se envía, debe pertenecer a la empresa y coincidir con el mismo cliente y moneda.
-- `folio`: opcional; si no se envía, el backend genera uno automáticamente.
+- `pedido`: opcional; si se envía, debe pertenecer a la empresa, coincidir con el mismo cliente y moneda y no estar CANCELADO (`400 {"pedido": [...]}`, como `desde-pedido/`; EC-1115).
+- `folio`: opcional; si no se envía, el backend toma el siguiente de la serie de facturas activa de la sucursal por defecto del usuario (no la del pedido, ver #1798) y la factura guarda esa serie en `serie_folio` (como las altas por piezas, #341); con `folio` capturado no se consume serie y `serie_folio` queda `null`. Sin `folio` y sin serie de facturas activa, o con su rango agotado: `400 {"serie_folio": [...]}` con el motivo, sin guardar nada (EC-1115; antes, 500). El folio se consume dentro de la misma transacción del alta: si el alta falla, el consecutivo no se pierde.
 - `fecha_vencimiento`: opcional.
 - `subtotal`: obligatorio.
 - `descuento`: opcional, default `0.00`.

@@ -19436,6 +19436,223 @@ class FacturaAltasIdempotentesTests(MotorPolizasBase):
         )
 
 
+class PendienteCobroSinSerieTests(MotorPolizasBase):
+    """EC-1115: ``registrar-pendiente-cobro/`` sin ``folio`` en una empresa sin serie de facturas
+    activa (o con su rango agotado) respondía 500 en HTML. Ahora responde el 400 de las otras altas
+    de factura (``{"serie_folio": [...]}``, como ``FacturaService``) sin guardar nada, y la factura
+    guarda la serie de la que salió su folio (#341)."""
+
+    def setUp(self):
+        super().setUp()
+        self.serie = SerieFolio.objects.get(sucursal=self.a["sucursal"], tipo_documento="Factura")
+
+    def _pendiente(self, clave=None, **extra):
+        body = {
+            "cliente": self.a["cliente"].pk, "moneda": self.moneda.pk,
+            "subtotal": "100.00", "descuento": "0.00", "impuestos": "16.00", "total": "116.00", **extra,
+        }
+        headers = {"Idempotency-Key": clave} if clave else {}
+        return self._client(self.a["usuario"]).post(PENDIENTE_COBRO_URL, body, format="json", headers=headers)
+
+    def _conteos(self):
+        from finanzas.models import ClaveIdempotencia
+
+        return (
+            Factura.objects.count(), CuentaPorCobrar.objects.count(), Poliza.objects.count(),
+            ClaveIdempotencia.objects.count(),
+        )
+
+    def _sin_serie(self):
+        self.serie.activo = False
+        self.serie.save(update_fields=["activo"])
+
+    def test_sin_serie_responde_400_serie_folio_sin_guardar_nada(self):
+        self._sin_serie()
+        antes = self._conteos()
+
+        resp = self._pendiente()
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(list(resp.data), ["serie_folio"])
+        self.assertIn("Configure la serie", str(resp.data["serie_folio"][0]))
+        self.assertEqual(self._conteos(), antes)
+        self.serie.refresh_from_db()
+        self.assertEqual(self.serie.folio_actual, 0)
+
+    def test_con_clave_el_400_no_aparta_la_clave_y_el_reintento_crea_la_factura(self):
+        from finanzas.models import ClaveIdempotencia
+
+        self._sin_serie()
+        clave = str(uuid.uuid4())
+        antes = self._conteos()
+
+        rechazada = self._pendiente(clave)
+        self.assertEqual(rechazada.status_code, 400, rechazada.content)
+        self.assertIn("serie_folio", rechazada.data)
+        self.assertEqual(self._conteos(), antes)
+        self.assertFalse(ClaveIdempotencia.objects.filter(clave=clave).exists())
+
+        self.serie.activo = True
+        self.serie.save(update_fields=["activo"])
+        reintento = self._pendiente(clave)
+
+        self.assertEqual(reintento.status_code, 201, reintento.data)
+        factura = Factura.objects.get(pk=reintento.data["factura"]["id"])
+        self.assertEqual(factura.serie_folio_id, self.serie.pk)
+        self.assertEqual(ClaveIdempotencia.objects.get(clave=clave).objeto_id, factura.pk)
+
+    def test_rango_agotado_responde_400_serie_folio(self):
+        self.serie.folio_actual = 5
+        self.serie.folio_final = 5
+        self.serie.save(update_fields=["folio_actual", "folio_final"])
+        antes = self._conteos()
+
+        resp = self._pendiente()
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(list(resp.data), ["serie_folio"])
+        self.assertEqual(self._conteos(), antes)
+        self.serie.refresh_from_db()
+        self.assertEqual(self.serie.folio_actual, 5)
+
+    def test_folio_manual_sin_serie_sigue_creando_la_factura_sin_serie(self):
+        self._sin_serie()
+
+        resp = self._pendiente(folio="MANUAL-1115")
+
+        self.assertEqual(resp.status_code, 201, resp.data)
+        factura = Factura.objects.get(pk=resp.data["factura"]["id"])
+        self.assertEqual(factura.folio, "MANUAL-1115")
+        self.assertIsNone(factura.serie_folio_id)
+
+    def test_folio_manual_con_serie_no_la_consume_ni_la_guarda(self):
+        resp = self._pendiente(folio="MANUAL-1115-B")
+
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertIsNone(Factura.objects.get(pk=resp.data["factura"]["id"]).serie_folio_id)
+        self.serie.refresh_from_db()
+        self.assertEqual(self.serie.folio_actual, 0)
+
+    def test_con_serie_guarda_la_serie_de_la_que_salio_el_folio(self):
+        resp = self._pendiente()
+
+        self.assertEqual(resp.status_code, 201, resp.data)
+        factura = Factura.objects.get(pk=resp.data["factura"]["id"])
+        self.serie.refresh_from_db()
+        self.assertEqual(factura.serie_folio_id, self.serie.pk)
+        self.assertEqual(self.serie.folio_actual, 1)
+        self.assertEqual(resp.data["factura"]["serie_folio"], self.serie.pk)
+
+    def test_con_otra_serie_de_facturas_guarda_la_que_consumio(self):
+        otra = SerieFolio.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], tipo_documento="FAC", serie="Z", folio_actual=0,
+        )
+
+        resp = self._pendiente()
+
+        self.assertEqual(resp.status_code, 201, resp.data)
+        factura = Factura.objects.get(pk=resp.data["factura"]["id"])
+        self.serie.refresh_from_db()
+        otra.refresh_from_db()
+        self.assertEqual(factura.serie_folio_id, self.serie.pk)
+        self.assertEqual((self.serie.folio_actual, otra.folio_actual), (1, 0))
+
+    def test_sin_clave_un_fallo_despues_del_folio_no_consume_la_serie(self):
+        antes = self._conteos()
+
+        with patch(
+            "finanzas.api.views.FacturaPolizaService.generar",
+            side_effect=ErrorDeNegocio({"poliza": ["Configuración contable incompleta."]}),
+        ):
+            resp = self._pendiente()
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("poliza", resp.data)
+        self.assertEqual(self._conteos(), antes)
+        self.serie.refresh_from_db()
+        self.assertEqual(self.serie.folio_actual, 0)
+
+    def test_sin_clave_el_pedido_ya_facturado_no_consume_la_serie(self):
+        primera = self._pendiente(pedido=self.a["pedido"].pk)
+        self.assertEqual(primera.status_code, 201, primera.data)
+        self.serie.refresh_from_db()
+        self.assertEqual(self.serie.folio_actual, 1)
+
+        repetida = self._pendiente(pedido=self.a["pedido"].pk)
+
+        self.assertEqual(repetida.status_code, 400, repetida.content)
+        self.assertIn("pedido", repetida.data)
+        self.serie.refresh_from_db()
+        self.assertEqual(self.serie.folio_actual, 1)
+
+    def test_pedido_cancelado_responde_400_sin_consumir_la_serie(self):
+        from finanzas.models import ClaveIdempotencia
+
+        Pedido.objects.filter(pk=self.a["pedido"].pk).update(estatus=Pedido.ESTATUS_CANCELADO)
+        antes = self._conteos()
+        for clave in (None, str(uuid.uuid4())):
+            with self.subTest(clave=clave):
+                resp = self._pendiente(clave, pedido=self.a["pedido"].pk)
+
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(resp.data, {"pedido": ["El pedido está CANCELADO; no se puede facturar."]})
+                self.assertEqual(self._conteos(), antes)
+                self.serie.refresh_from_db()
+                self.assertEqual(self.serie.folio_actual, 0)
+                if clave:
+                    self.assertFalse(ClaveIdempotencia.objects.filter(clave=clave).exists())
+
+    def test_cfdi_y_rep_llevan_la_misma_serie_y_folio_que_las_facturas_por_piezas(self):
+        """Solo documenta la paridad: la factura por monto lleva ``Serie``/``Folio`` en el CFDI y en
+        el ``DoctoRelacionado`` del REP con la misma forma que una de ``_crear_factura``."""
+        import re
+
+        from finanzas.services.facturama import cfdi_payload
+
+        Sucursal.objects.filter(pk=self.a["sucursal"].pk).update(cp="64000")
+        Pedido.objects.filter(pk=self.a["pedido"].pk).update(metodo_pago="PPD")
+        por_piezas = self._client(self.a["usuario"]).post(
+            DESDE_PEDIDO_URL, {"pedido": self.a["pedido"].pk}, format="json"
+        )
+        self.assertEqual(por_piezas.status_code, 201, por_piezas.data)
+        pedido_monto = Pedido.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], cliente=self.a["cliente"],
+            moneda=self.moneda, folio="PED-1115", persona_pagos="Pagos", correo_facturas="a@acme.test",
+            telefono_pagos="8100000000", forma_pago="03", metodo_pago="PPD", uso_cfdi="G03",
+        )
+        por_monto = self._pendiente(pedido=pedido_monto.pk)
+        self.assertEqual(por_monto.status_code, 201, por_monto.data)
+
+        facturas = [Factura.objects.get(pk=por_piezas.data["id"]), Factura.objects.get(pk=por_monto.data["factura"]["id"])]
+        self.assertEqual([f.serie_folio_id for f in facturas], [self.serie.pk, self.serie.pk])
+        self.assertEqual(len({re.sub(r"\d+$", "", f.folio) for f in facturas}), 1)
+
+        with patch.object(cfdi_payload, "_receptor", return_value={}), \
+                patch.object(cfdi_payload, "_conceptos", return_value=[]):
+            cfdis = [cfdi_payload.construir_payload_cfdi(Factura.objects.get(pk=f.pk)) for f in facturas]
+        self.assertEqual([(c["Serie"], c["Folio"]) for c in cfdis], [(self.serie.serie, f.folio) for f in facturas])
+
+        cuenta = self._crear_cuenta_bancaria(self.a["empresa"])
+        cobro = Cobro.objects.create(
+            empresa=self.a["empresa"], cliente=self.a["cliente"], cuenta_bancaria=cuenta,
+            sucursal=self.a["sucursal"], metodo_pago="Transferencia", estatus=Cobro.Estatus.APLICADO,
+            total_cobrado=Decimal("20.00"),
+        )
+        for n, factura in enumerate(facturas):
+            Factura.objects.filter(pk=factura.pk).update(cfdi_uuid=f"UUID-1115-{n}")
+            cxc = CuentaPorCobrar.objects.filter(factura=factura).first() or CuentaPorCobrar.objects.create(
+                empresa=self.a["empresa"], cliente=self.a["cliente"], factura=factura,
+                total=factura.total, saldo=factura.total,
+            )
+            CobroDetalle.objects.create(cobro=cobro, cxc=cxc, importe_aplicado=Decimal("10.00"))
+        with patch.object(cfdi_payload, "_receptor", return_value={}):
+            rep = cfdi_payload.construir_payload_rep(Cobro.objects.get(pk=cobro.pk))
+        documentos = [
+            (d["Serie"], d["Folio"]) for pago in rep["Complemento"]["Payments"] for d in pago["RelatedDocuments"]
+        ]
+        self.assertEqual(sorted(documentos), sorted((self.serie.serie, f.folio) for f in facturas))
+
+
 class FacturasOpenApiTests(TestCase):
     """#1824: el schema ya no anuncia ``POST /facturas/`` (responde 405); las altas que sí existen
     publican ``Idempotency-Key`` (#1822)."""

@@ -5,6 +5,7 @@ import logging
 
 from django.db import IntegrityError, OperationalError, transaction
 from django.core.exceptions import FieldDoesNotExist
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db.models import (
     BooleanField, Case, Count, DecimalField, Exists, ExpressionWrapper, Max, Min, OuterRef, Prefetch, Q, Subquery, Sum,
     Value, When,
@@ -154,11 +155,11 @@ from finanzas.scope import (
     sucursales_de_cxcs,
     sucursales_de_cxps,
 )
-from finanzas.utils.folios import generate_factura_folio, generate_poliza_folio
+from finanzas.utils.folios import TIPOS_DOCUMENTO_FACTURA, generate_factura_folio, generate_poliza_folio
 from nucleo.borrado import BorradoProtegidoComo409Mixin
 from nucleo.kpis import entero_estricto, error_de_parametro, vacio
 from nucleo.listados import ListadoPaginableMixin, respuesta_listado_paginable
-from nucleo.models import Moneda, Sucursal
+from nucleo.models import Moneda, SerieFolio, Sucursal
 
 PERMISO_CANCELAR_FACTURA = 'E-FIN-FACTURAS'
 from ventas.models import Pedido, PedidoDetalleTalla
@@ -1136,8 +1137,6 @@ class FacturaViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, FinanzasBaseVi
         folio = (data.get('folio') or '').strip()
         if folio and Factura.objects.filter(empresa=empresa, folio=folio, activo=True).exists():
             raise ValidationError({'folio': 'Ya existe una factura activa con ese folio.'})
-        if not folio:
-            folio = generate_factura_folio(empresa, sucursal)
 
         with transaction.atomic():
             if pedido is not None:
@@ -1146,6 +1145,8 @@ class FacturaViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, FinanzasBaseVi
                 pedido = pedido_qs_for_update.first()
                 if pedido is None:
                     raise ValidationError({'pedido': 'Pedido no encontrado o sin acceso.'})
+                # Un pedido cancelado no se factura, como en ``desde-pedido/`` (EC-1115).
+                FacturaService._exigir_pedido_vigente(pedido)
                 ya_facturado = (
                     Factura.objects.filter(pedido=pedido, activo=True)
                     .exclude(estatus=Factura.FacturaStatus.CANCELADA)
@@ -1160,6 +1161,20 @@ class FacturaViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, FinanzasBaseVi
             fecha_vencimiento = data.get('fecha_vencimiento')
             if fecha_vencimiento is None and cliente.dias_credito:
                 fecha_vencimiento = timezone.localdate() + timedelta(days=cliente.dias_credito)
+
+            # EC-1115: el folio se consume dentro de esta transacción, ya validado el pedido (como
+            # ``_crear_factura``): si algo falla después, el consecutivo se revierte con el alta y la
+            # serie queda bloqueada hasta el final. Sin serie activa (o con su rango agotado), el 400
+            # de las otras altas de factura en vez del 500.
+            serie_folio = None
+            if not folio:
+                try:
+                    folio = generate_factura_folio(empresa, sucursal)
+                except DjangoValidationError as exc:
+                    raise ErrorDeNegocio({'serie_folio': exc.messages})
+                # La serie guardada es la de la que salió el folio (#341), ya bloqueada por el
+                # consumo; un folio capturado a mano no sale de ninguna serie.
+                serie_folio = SerieFolio.resolve(empresa, sucursal, TIPOS_DOCUMENTO_FACTURA)
             factura = Factura.objects.create(
                 empresa=empresa,
                 sucursal=sucursal,
@@ -1167,6 +1182,7 @@ class FacturaViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, FinanzasBaseVi
                 pedido=pedido,
                 moneda=moneda,
                 tipo_cambio=tipo_cambio,
+                serie_folio=serie_folio,
                 folio=folio,
                 fecha_vencimiento=fecha_vencimiento,
                 subtotal=data['subtotal'],
