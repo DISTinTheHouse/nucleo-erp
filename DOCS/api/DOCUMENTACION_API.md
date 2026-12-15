@@ -2355,7 +2355,8 @@ Cada documento que nació del pedido, para la pestaña "Documentos" del detalle.
 
 Por SKU: cuánto hay, cuánto está comprometido y cuánto viene en camino. **Solo informativo**: no aparta piezas, no mueve inventario y no cambia cómo se autoriza ni cómo se surte un pedido.
 
-- **Listado**: `GET /api/v1/ventas/stock-digital/` — SKUs activos de producto terminado de la empresa activa, ordenados por SKU, paginado (`page`; `page_size` 50 por omisión, entero de 1 a 200: otro valor → `400`; `page` inválido o fuera de rango → `404 "Página inválida."`).
+- **Listado**: `GET /api/v1/ventas/stock-digital/` — SKUs activos de producto terminado de la empresa activa, ordenados por producto, color y talla de chica a grande (EC-1080), paginado (`page`; `page_size` 50 por omisión, entero de 1 a 200: otro valor → `400`; `page` inválido o fuera de rango → `404 "Página inválida."`).
+  - `agrupar=producto` (formato producto → color → tallas): la página es de **productos**, no de SKUs. `count` cuenta productos y `page_size` también (20 por omisión, entero de 1 a 50); cada página trae **todos** los SKUs de sus productos que pasan los filtros, con la misma fila y el mismo orden, así que un producto nunca queda partido entre dos páginas. Los filtros siguen siendo por SKU (con `talla`, `solo` o `q` de un SKU solo vienen los SKUs que pasan, y cuentan sus productos). Otro valor → `400 {"agrupar": [...]}`.
   - Filtros: `q` (SKU, nombre de la variante o del producto), `producto`, `categoria`, `color`, `talla` (ids), `variantes=1,2,3` (hasta 200 ids distintos, aunque estén inactivos; p. ej. los renglones de una cotización; presente y vacío → ningún SKU, no el catálogo), `sucursal` (solo existencias, pedidos, OP y OC de esa sucursal; misma regla que `mis-sucursales`: activa y, si no eres superusuario ni admin de empresa, una de tus sucursales permitidas; si no → `400 {"sucursal": [...]}`, #1799), `solo=disponibles|faltantes|comprometidos|entradas|existencia`. Un valor inválido → `400`.
 - **Detalle**: `GET /api/v1/ventas/stock-digital/{variante_id}/` — los mismos totales y de dónde salen. Acepta `sucursal`. De otra empresa o inexistente → `404`.
 - **Permisos**: `R-CRM`, `R-CRM-COTIZACIONES`, `R-CRM-PEDIDOS`, `R-MESACONTROL`, `R-MESACONTROL-COTI` o `R-MESACONTROL-PEDIDOS` (admin de empresa y superusuario pasan); sin ninguno → `403`.
@@ -2371,6 +2372,7 @@ Por SKU: cuánto hay, cuánto está comprometido y cuánto viene en camino. **So
   | `disponible_hoy` | `existencia_real − comprometido`. |
   | `disponible_digital` | `existencia_real + en_produccion + en_compra − comprometido`. Negativa = faltante. |
   | `proxima_entrada` | La `fecha_entrega_estimada` más cercana de esas OP/OC (`null` si no se capturó). |
+  | `proxima_entrada_folio`, `proxima_entrada_tipo` | De qué OP u OC es esa entrada: su folio y `produccion` o `compra`. La más cercana con fecha; sin fecha, al final. El mismo día, producción antes que compra y luego por folio. Si ninguna tiene fecha, `proxima_entrada` es `null` pero el folio y el tipo sí vienen; sin entradas, los tres son `null`. Igual en el listado y en el detalle. |
 
 - **Respuesta del listado** (`200`):
   ```json
@@ -2383,7 +2385,7 @@ Por SKU: cuánto hay, cuánto está comprometido y cuánto viene en camino. **So
         "color_id": 1, "color": "Rojo", "talla_id": 3, "talla": "CH", "activo": true,
         "existencia_real": 120.0, "comprometido": 30.0, "en_produccion": 50.0, "en_compra": 0.0,
         "en_transito_interno": 8.0, "disponible_hoy": 90.0, "disponible_digital": 140.0,
-        "proxima_entrada": "2026-12-15"
+        "proxima_entrada": "2026-12-15", "proxima_entrada_folio": "OP-0123", "proxima_entrada_tipo": "produccion"
       }
     ]
   }

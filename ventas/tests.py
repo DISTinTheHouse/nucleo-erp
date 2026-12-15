@@ -14987,6 +14987,155 @@ class StockDigitalTests(TestCase):
         self._recepcion_oc(1, folio="RC-SD-OC2", estatus=Recepcion.EstatusRecepcion.BORRADOR)
         self.assertEqual([consultas(url) for url in urls], antes)
 
+    # --- Próxima entrada con folio y tipo (formato de lista de vendedores) ---
+
+    def _proxima(self, variante=None):
+        """``(fecha, folio, tipo)`` de la próxima entrada de ``variante``. Los tres caminos que
+        la calculan dan lo mismo: la página del listado, ``?solo=`` (totales de toda la
+        empresa) y el detalle."""
+        variante = variante or self.var_m
+        claves = ("proxima_entrada", "proxima_entrada_folio", "proxima_entrada_tipo")
+        fila = self._filas(f"{STOCK_DIGITAL_URL}?variantes={variante.pk}")[variante.pk]
+        proxima = tuple(fila[k] for k in claves)
+        detalle = self._get(f"{STOCK_DIGITAL_URL}{variante.pk}/").data
+        self.assertEqual(tuple(detalle[k] for k in claves), proxima)
+        con_solo = self._filas(f"{STOCK_DIGITAL_URL}?variantes={variante.pk}&solo=entradas")
+        self.assertEqual(tuple(con_solo[variante.pk][k] for k in claves) if con_solo else (None,) * 3, proxima)
+        return proxima
+
+    def test_proxima_entrada_con_folio_y_tipo(self):
+        """La OP u OC con la fecha estimada más cercana, sin fecha al final; el mismo día,
+        producción antes que compra. Sin entradas, las tres nulas."""
+        from compras.models import OrdenCompra
+
+        oc = OrdenCompra.objects.filter(estatus=OrdenCompra.EstatusOrdenCompra.AUTORIZADA, empresa=self.empresa)
+        oc.update(folio="OC-SD-1")
+        op = OrdenProduccion.objects.filter(folio_op="OP-SD-1")
+        # La OC (1 dic) llega antes que la OP (15 dic).
+        self.assertEqual(self._proxima(), (date(2026, 12, 1), "OC-SD-1", "compra"))
+        self.assertEqual(self._proxima(self.var_xl), (None, None, None))
+        oc.update(fecha_entrega_estimada=date(2026, 12, 20))
+        self.assertEqual(self._proxima(), (date(2026, 12, 15), "OP-SD-1", "produccion"))
+        oc.update(fecha_entrega_estimada=date(2026, 12, 15))
+        self.assertEqual(self._proxima(), (date(2026, 12, 15), "OP-SD-1", "produccion"))
+        # Sin fecha va al final: gana la OC aunque la OP sea de producción.
+        op.update(fecha_entrega_estimada=None)
+        self.assertEqual(self._proxima(), (date(2026, 12, 15), "OC-SD-1", "compra"))
+        # Ninguna tiene fecha: la fecha es nula, pero el folio y el tipo dicen qué viene.
+        oc.update(fecha_entrega_estimada=None)
+        self.assertEqual(self._proxima(), (None, "OP-SD-1", "produccion"))
+
+    def test_proxima_entrada_entre_varias_op(self):
+        """Entre OP manda la fecha, no el folio; el mismo día, el folio menor. Igual en el
+        listado (la primera de cada tipo sale en la misma consulta agrupada) y en el detalle."""
+        from compras.models import OrdenCompra
+        from nucleo.models import UnidadMedida
+        from produccion.models import ListaMaterialBom, OrdenProduccionDetalle
+
+        OrdenCompra.objects.filter(empresa=self.empresa).update(fecha_entrega_estimada=date(2027, 1, 31))
+        op0 = OrdenProduccion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, folio_op="OP-SD-0",
+            estatus_op=OrdenProduccion.EstatusOrdenProduccion.PREPARACION, fecha_entrega_estimada=date(2026, 12, 20),
+        )
+        OrdenProduccionDetalle.objects.create(
+            op=op0, bom=ListaMaterialBom.objects.get(producto_variante=self.var_m), cantidad=3,
+            unidad=UnidadMedida.objects.get(clave="PZA-SD"), producto_variante=self.var_m,
+        )
+        self.assertEqual(self._proxima(), (date(2026, 12, 15), "OP-SD-1", "produccion"))
+        OrdenProduccion.objects.filter(pk=op0.pk).update(fecha_entrega_estimada=date(2026, 12, 15))
+        self.assertEqual(self._proxima(), (date(2026, 12, 15), "OP-SD-0", "produccion"))
+
+    # --- ``?agrupar=producto``: la página es de productos ---
+
+    def _ids(self, url, user=None):
+        resp = self._get(url, user)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.data["count"], [f["variante_id"] for f in resp.data["results"]]
+
+    def test_agrupar_por_producto(self):
+        """``count`` y ``page_size`` cuentan productos y cada página trae todos los SKUs de sus
+        productos, en el orden del listado: ningún producto queda partido entre páginas."""
+        gris = Color.objects.create(nombre="Gris AG", codigo="112", codigo_hex="#888888", cod_proscai="GRA")
+        polo = Producto.objects.create(tipo=_tipo_producto(), empresa=self.empresa, nombre="Polo AG", cod_proscai="A00002")
+        pantalon = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=self.empresa, nombre="Pantalón AG", cod_proscai="B00002",
+        )
+
+        def v(prod, talla):
+            return ProductoVariante.objects.create(
+                producto=prod, empresa=self.empresa, color=gris, talla=Talla.objects.get_or_create(nombre=talla)[0],
+                sku=f"{prod.cod_proscai}GRA{talla}", precio_base="100",
+            )
+
+        polo_g, polo_ch, polo_m = v(polo, "G"), v(polo, "CH"), v(polo, "M")  # en desorden
+        pantalon_m = v(pantalon, "M")
+        fixture = [self.var_m.pk, self.var_l.pk, self.var_xl.pk]  # ``cod_proscai`` vacío: va primero
+        polos = [polo_ch.pk, polo_m.pk, polo_g.pk]
+        url = f"{STOCK_DIGITAL_URL}?agrupar=producto"
+
+        paginas = [self._ids(f"{url}&page_size=1&page={n}") for n in (1, 2, 3)]
+        self.assertEqual(paginas, [(3, fixture), (3, polos), (3, [pantalon_m.pk])])
+        self.assertEqual(self._get(f"{url}&page_size=1&page=4").status_code, 404)
+        # Juntas, las páginas son el listado de siempre; 20 productos por omisión.
+        self.assertEqual(sum((ids for _, ids in paginas), []), self._ids(STOCK_DIGITAL_URL)[1])
+        self.assertEqual(self._ids(url), (3, fixture + polos + [pantalon_m.pk]))
+        self.assertEqual(self._ids(f"{url}&page_size=2&page=2"), (3, [pantalon_m.pk]))
+        # Los filtros siguen siendo por SKU: solo los que pasan, y cuentan sus productos.
+        self.assertEqual(polo_m.talla_id, self.var_m.talla_id)  # la misma «M»
+        self.assertEqual(
+            self._ids(f"{url}&talla={self.var_m.talla_id}&page_size=2"), (3, [self.var_m.pk, polo_m.pk]),
+        )
+        self.assertEqual(self._ids(f"{url}&solo=comprometidos"), (1, [self.var_m.pk, self.var_l.pk]))
+        self.assertEqual(self._ids(f"{url}&q=polo%20ag"), (1, polos))
+        self.assertEqual(self._ids(f"{url}&q=A00002GRAM"), (1, [polo_m.pk]))
+        self.assertEqual(self._ids(f"{url}&variantes={pantalon_m.pk},{polo_g.pk}"), (2, [polo_g.pk, pantalon_m.pk]))
+        self.assertEqual(self._ids(f"{url}&q=ajena"), (0, []))  # nunca otra empresa
+        # Mismas filas y totales que sin agrupar.
+        agrupadas = {f["variante_id"]: f for f in self._get(url).data["results"]}
+        self.assertEqual(agrupadas[self.var_m.pk], self._filas(STOCK_DIGITAL_URL)[self.var_m.pk])
+        # Sin empresa activa, nada.
+        sin_empresa = Usuario.objects.create(username="root_ag", email="root_ag@acme.test", is_superuser=True)
+        self.assertEqual(self._ids(url, sin_empresa), (0, []))
+
+    def test_agrupar_valida_y_no_suma_consultas(self):
+        otro = Producto.objects.create(tipo=_tipo_producto(), empresa=self.empresa, nombre="Otro AG", cod_proscai="C1")
+        for talla in ("CH", "M"):
+            ProductoVariante.objects.create(
+                producto=otro, empresa=self.empresa, color=self.var_m.color,
+                talla=Talla.objects.get_or_create(nombre=f"AG-{talla}")[0], sku=f"C1-{talla}", precio_base="100",
+            )
+        for params, clave in (("agrupar=talla", "agrupar"), ("agrupar=producto&page_size=51", "page_size"),
+                              ("agrupar=producto&page_size=0", "page_size")):
+            resp = self._get(f"{STOCK_DIGITAL_URL}?{params}")
+            self.assertEqual(resp.status_code, 400, params)
+            self.assertIn(clave, resp.data)
+        # También calienta el orden de tallas, que se invalida al crear tallas.
+        self.assertEqual(self._ids(f"{STOCK_DIGITAL_URL}?agrupar=PRODUCTO&page_size=50")[0], 2)
+
+        def consultas(params):
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(self._get(f"{STOCK_DIGITAL_URL}?agrupar=producto&{params}").status_code, 200)
+            return len(ctx.captured_queries)
+
+        # 1 producto con 3 SKUs contra 2 con 5.
+        for extra in ("", "&q=a", "&solo=existencia"):
+            self.assertEqual(consultas(f"page_size=1{extra}"), consultas(f"page_size=2{extra}"), extra)
+
+    def test_solo_pasa_los_skus_en_un_solo_parametro(self):
+        """``?solo=`` filtra la página con ``id = ANY(arreglo)``, un parámetro, no con
+        ``IN (%s, %s, …)``: con miles de SKUs psycopg tardaba más en armar la consulta que la
+        BD en resolverla. Si ninguno cumple, la página sale vacía."""
+        with CaptureQueriesContext(connection) as ctx:
+            self.assertEqual(self._ids(f"{STOCK_DIGITAL_URL}?solo=comprometidos"), (2, [self.var_m.pk, self.var_l.pk]))
+        pagina = [q["sql"] for q in ctx.captured_queries if ' LIMIT ' in q["sql"] and 'FROM "variantes_producto"' in q["sql"]]
+        self.assertTrue(pagina)
+        self.assertTrue(all('"variantes_producto"."id" = ANY(' in sql for sql in pagina), pagina)
+        vacia = Sucursal.objects.create(empresa=self.empresa, codigo="SD9", nombre="Sin movimientos")
+        for agrupar in ("", "&agrupar=producto"):
+            self.assertEqual(
+                self._ids(f"{STOCK_DIGITAL_URL}?solo=existencia&sucursal={vacia.pk}{agrupar}", self.admin), (0, []),
+            )
+
 
 PARCIALIDADES_URL = "/api/v1/ventas/pedidos/parcialidades/"
 

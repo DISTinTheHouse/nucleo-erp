@@ -39,6 +39,10 @@ OC. Por variante de catálogo (SKU):
   Negativa = faltante: lo comprometido no alcanza ni con lo que viene.
 
 Fechas: ``fecha_entrega_estimada`` de cada OP y OC (nula si no se capturó).
+**Próxima entrada** (``_proxima``): la OP u OC por entrar con la fecha más cercana
+(sin fecha al final); el mismo día, producción antes que compra y luego por folio.
+Da ``proxima_entrada`` (su fecha, nula si ninguna la tiene), ``proxima_entrada_folio``
+y ``proxima_entrada_tipo`` (``produccion``/``compra``); las tres nulas sin entradas.
 ``estatus_display`` del detalle, en tipo oración y con acentos para pedidos, OP y
 OC por igual (#1426); ``estatus`` sigue siendo el código.
 Fuera de alcance: muestras (sin SKU de catálogo) y tallas de pedido sin variante.
@@ -50,10 +54,11 @@ from datetime import date
 from decimal import Decimal
 from types import SimpleNamespace
 
+from django.contrib.postgres.aggregates import ArrayAgg
 from django.db.models import (
     Case, DecimalField, ExpressionWrapper, F, Min, OuterRef, Q, Subquery, Sum, Value, When,
 )
-from django.db.models.functions import Coalesce, Greatest
+from django.db.models.functions import Coalesce, Collate, Greatest
 
 from compras.models import (
     CalidadInspeccion, CalidadInspeccionDetalle, OrdenCompra, OrdenCompraDetalle, Recepcion, RecepcionDetalle,
@@ -254,8 +259,26 @@ def renglones_oc(empresa_id, sucursal_id=None):
     return _con_pendiente(qs, "orden_compra_detalle_id", Q(orden_compra__estatus__in=ESTATUS_OC_ABIERTAS))
 
 
-def _totales(real=CERO, comprometido=CERO, en_produccion=CERO, en_compra=CERO, fechas=(), en_transito=CERO):
-    fechas = [f for f in fechas if f]
+#: ``proxima_entrada_tipo``. El mismo día, producción va antes que compra (``_proxima``).
+ENTRADA_PRODUCCION, ENTRADA_COMPRA = "produccion", "compra"
+_ORDEN_TIPO_ENTRADA = {ENTRADA_PRODUCCION: 0, ENTRADA_COMPRA: 1}
+
+
+def _proxima(entradas):
+    """La próxima entrada de ``entradas`` (tuplas ``(fecha, tipo, folio)``): la de fecha
+    más cercana, sin fecha al final; el mismo día, producción antes que compra y luego el
+    folio (sin folio al final). ``(None, None, None)`` si no hay entradas.
+
+    El listado elige la primera de cada tipo en la BD (``totales``) con el mismo orden: el
+    folio con intercalación ``C``, que compara como Python. Así listado y detalle coinciden."""
+    return min(
+        entradas, default=(None, None, None),
+        key=lambda e: (e[0] is None, e[0] or date.min, _ORDEN_TIPO_ENTRADA[e[1]], e[2] is None, e[2] or ""),
+    )
+
+
+def _totales(real=CERO, comprometido=CERO, en_produccion=CERO, en_compra=CERO, entradas=(), en_transito=CERO):
+    fecha, tipo, folio = _proxima(entradas)
     return {
         "existencia_real": real,
         "comprometido": comprometido,
@@ -264,7 +287,9 @@ def _totales(real=CERO, comprometido=CERO, en_produccion=CERO, en_compra=CERO, f
         "en_transito_interno": en_transito,
         "disponible_hoy": real - comprometido,
         "disponible_digital": real + en_produccion + en_compra - comprometido,
-        "proxima_entrada": min(fechas) if fechas else None,
+        "proxima_entrada": fecha,
+        "proxima_entrada_folio": folio,
+        "proxima_entrada_tipo": tipo,
     }
 
 
@@ -279,19 +304,25 @@ def totales(empresa_id, variantes=None, sucursal_id=None):
     def de_las_variantes(qs, campo):
         return qs if variantes is None else qs.filter(**{f"{campo}__in": variantes})
 
-    def agrupar(qs, campo, total, fecha=None):
+    def agrupar(qs, campo, total, fecha=None, folio=None):
+        """``{variante: (total, fecha más cercana, folio de esa entrada)}``. El folio es el
+        primero de los renglones en el orden de ``_proxima`` (fecha, sin fecha al final, y
+        folio), en el mismo ``GROUP BY``: ninguna consulta más."""
         anotaciones = {"t": Sum(total)}
         if fecha:
             anotaciones["f"] = Min(fecha)
+            anotaciones["folios"] = ArrayAgg(folio, order_by=(
+                F(fecha).asc(nulls_last=True), Collate(F(folio), "C").asc(nulls_last=True),
+            ))
         filas = de_las_variantes(qs, campo).order_by().values(campo).annotate(**anotaciones)
-        return {r[campo]: (r["t"] or CERO, r.get("f")) for r in filas}
+        return {r[campo]: (r["t"] or CERO, r.get("f"), (r.get("folios") or [None])[0]) for r in filas}
 
     real = agrupar(existencias(empresa_id, sucursal_id), "producto_variante_id", "cantidad")
     comp = agrupar(tallas_comprometidas(empresa_id, sucursal_id), "variante_id", "pendiente")
     prod = agrupar(renglones_op(empresa_id, sucursal_id), "producto_variante_id", "pendiente",
-                   "op__fecha_entrega_estimada")
+                   "op__fecha_entrega_estimada", "op__folio_op")
     compra = agrupar(renglones_oc(empresa_id, sucursal_id), "producto_variante_id", "pendiente",
-                     "orden_compra__fecha_entrega_estimada")
+                     "orden_compra__fecha_entrega_estimada", "orden_compra__folio")
     interno = {}
     for r in transito_interno(
         de_las_variantes(existencias_fuera_de_surtido(empresa_id, sucursal_id), "producto_variante_id")
@@ -299,9 +330,15 @@ def totales(empresa_id, variantes=None, sucursal_id=None):
         interno[r["producto_variante_id"]] = interno.get(r["producto_variante_id"], CERO) + r["transito"]
     salida = {}
     for vid in set(real) | set(comp) | set(prod) | set(compra) | set(interno):
-        p, fp = prod.get(vid, (CERO, None))
-        c, fc = compra.get(vid, (CERO, None))
-        salida[vid] = _totales(real.get(vid, (CERO,))[0], comp.get(vid, (CERO,))[0], p, c, (fp, fc),
+        entradas = []
+        p = c = CERO
+        if vid in prod:
+            p, fecha, folio = prod[vid]
+            entradas.append((fecha, ENTRADA_PRODUCCION, folio))
+        if vid in compra:
+            c, fecha, folio = compra[vid]
+            entradas.append((fecha, ENTRADA_COMPRA, folio))
+        salida[vid] = _totales(real.get(vid, (CERO,))[0], comp.get(vid, (CERO,))[0], p, c, entradas,
                                interno.get(vid, CERO))
     return salida
 
@@ -406,7 +443,8 @@ def detalle(empresa_id, variante_id, sucursal_id=None):
             sum((c["pendiente"] for c in compromisos), CERO),
             sum((e["pendiente"] for e in entradas_op), CERO),
             sum((e["pendiente"] for e in entradas_oc), CERO),
-            [e["fecha_entrega_estimada"] for e in entradas_op + entradas_oc],
+            [(e["fecha_entrega_estimada"], ENTRADA_PRODUCCION, e["folio"]) for e in entradas_op]
+            + [(e["fecha_entrega_estimada"], ENTRADA_COMPRA, e["folio"]) for e in entradas_oc],
             sum((e["cantidad"] for e in transito), CERO),
         ),
         "existencias": existencia,
