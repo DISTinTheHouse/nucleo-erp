@@ -1920,6 +1920,150 @@ class ImportarCsfTests(TestCase):
         self.assertLess(time.perf_counter() - inicio, 2.0)
 
 
+# EC-1114: mismo acomodo que entrega pypdf con una constancia real (encabezado con el RFC
+# sin etiqueta, pares de etiquetas en una línea, saltos de página a mitad de un campo,
+# leyenda, cadena original y sello). Todos los datos son inventados.
+CSF_REAL_MORAL = """Página  [1] de [3]
+CÉDULA DE IDENTIFICACIÓN FISCAL
+AAA010101AA1
+Registro Federal de Contribuyentes
+ACME
+Nombre, denominación o razón
+social
+idCIF: 10000000000
+VALIDA TU INFORMACIÓN
+FISCAL
+CONSTANCIA DE SITUACIÓN FISCAL
+Lugar y Fecha de Emisión
+GUADALAJARA , JALISCO A 01 DE OCTUBRE DE
+2025
+AAA010101AA1
+Datos de Identificación del Contribuyente:
+RFC: AAA010101AA1
+Denominación/Razón Social: ACME
+Régimen Capital: SOCIEDAD ANONIMA DE CAPITAL VARIABLE
+Nombre Comercial:
+Fecha inicio de operaciones: 01 DE ENERO DE 2001
+Estatus en el padrón: ACTIVO
+Fecha de último cambio de estado: 01 DE ENERO DE 2001
+Datos del domicilio registrado
+Código Postal:44100 Tipo de Vialidad: CALLE
+Nombre de Vialidad: HIDALGO Número Exterior: 100
+Número Interior: Nombre de la Colonia: CENTRO
+Nombre de la Localidad: GUADALAJARA Nombre del Municipio o Demarcación Territorial: GUADALAJARA
+Nombre de la Entidad Federativa: JALISCO Entre Calle: MORELOS
+Y Calle: JUAREZ
+Actividades Económicas:
+Página  [2] de [3]
+Orden Actividad Económica Porcentaje Fecha Inicio Fecha Fin
+1 Comercio al por mayor de ropa 100 01/01/2001
+Regímenes:
+Régimen Fecha Inicio Fecha Fin
+Régimen General de Ley Personas Morales 01/01/2001
+Obligaciones:
+Descripción de la Obligación Descripción Vencimiento Fecha Inicio Fecha Fin
+Pago provisional mensual de ISR personas morales régimen
+general
+A más tardar el día 17 del mes inmediato
+posterior al periodo que corresponda.
+01/01/2001
+Sus datos personales son protegidos por el SAT.
+Quejas y denuncias: denuncias@example.com
+Cadena Original Sello: ||2025/10/01 10:00:00|AAA010101AA1|CONSTANCIA DE SITUACIÓN
+Página  [3] de [3]
+FISCAL|200001088888800000031|QUFBQQ==||
+Sello Digital: QUFBQUFBQUFBQUFB
+"""
+
+CSF_REAL_FISICA = """Página  [1] de [2]
+CÉDULA DE IDENTIFICACIÓN FISCAL
+PEPJ800101AB6
+Registro Federal de Contribuyentes
+JUAN PEREZ
+JIMENEZ
+Nombre, denominación o razón
+social
+idCIF: 10000000001
+VALIDA TU INFORMACIÓN
+FISCAL
+CONSTANCIA DE SITUACIÓN FISCAL
+Lugar y Fecha de Emisión
+ZAPOPAN , JALISCO A 01 DE JUNIO DE 2022
+PEPJ800101AB6
+Datos de Identificación del Contribuyente:
+RFC: PEPJ800101AB6
+CURP: PEPJ800101HJCRRN09
+Nombre (s): JUAN
+Primer Apellido: PEREZ
+Segundo Apellido: JIMENEZ
+Fecha inicio de operaciones:
+Estatus en el padrón: ACTIVO
+Fecha de último cambio de estado: 01 DE ENERO DE 2017
+Nombre Comercial:
+Datos del domicilio registrado
+Código Postal:45000 Tipo de Vialidad: AVENIDA (AV.)
+Nombre de Vialidad: PATRIA Número Exterior: 10
+Número Interior:20 Nombre de la Colonia: CENTRO
+Nombre de la Localidad: OTRA NO ESPECIFICADA EN EL
+CATALOGO Nombre del Municipio o Demarcación Territorial: ZAPOPAN
+Nombre de la Entidad Federativa: JALISCO Entre Calle: NA
+Página  [2] de [2]
+Y Calle: NA Correo Electrónico: juan@example.com
+Tel. Fijo Lada: 33 Número: 10000000
+Estado del domicilio: Domicilio sin verificar Estado del contribuyente en el domicilio: SIN DATOS - SIN DETALLE
+Sus datos personales son protegidos por el SAT.
+Quejas y denuncias: denuncias@example.com
+Cadena Original Sello: ||2022/06/01|PEPJ800101AB6|CONSTANCIA DE SITUACIÓN FISCAL|200001088888800000031||
+Sello Digital: QUFBQUFBQUFBQUFB
+"""
+
+
+class ImportarCsfFormatoRealTests(TestCase):
+    """Constancias con el acomodo real de pypdf (EC-1114)."""
+
+    def test_moral_sin_regimen_de_capital_en_la_razon_social(self):
+        from terceros import csf
+
+        d = csf.interpretar(CSF_REAL_MORAL)
+        self.assertEqual((d["rfc"], d["razon_social"], d["nombre"]), ("AAA010101AA1", "ACME", "ACME"))
+        self.assertEqual((d["direccion_fiscal"], d["numero_exterior"], d["numero_interior"]), ("CALLE HIDALGO", "100", None))
+        self.assertEqual((d["colonia"], d["codigo_postal"]), ("CENTRO", "44100"))
+        self.assertEqual((d["delegacion"], d["ciudad"], d["estado"]), ("GUADALAJARA", "GUADALAJARA", "JALISCO"))
+        self.assertEqual(d["correo"], "")
+
+    def test_fisica_correo_limpio_y_ciudad_del_municipio(self):
+        from terceros import csf
+
+        d = csf.interpretar(CSF_REAL_FISICA)
+        self.assertEqual((d["rfc"], d["curp"]), ("PEPJ800101AB6", "PEPJ800101HJCRRN09"))
+        self.assertEqual(d["razon_social"], "JUAN PEREZ JIMENEZ")
+        self.assertEqual(d["correo"], "juan@example.com")
+        # La localidad "OTRA NO ESPECIFICADA EN EL CATALOGO" no es una ciudad.
+        self.assertEqual((d["ciudad"], d["delegacion"], d["estado"]), ("ZAPOPAN", "ZAPOPAN", "JALISCO"))
+        self.assertEqual((d["numero_exterior"], d["numero_interior"]), ("10", "20"))
+
+    def test_el_encabezado_de_pagina_no_entra_en_los_valores(self):
+        from terceros import csf
+
+        v = csf._valores(CSF_REAL_FISICA)
+        self.assertEqual((v["entre_calle"], v["y_calle"]), ("NA", "NA"))
+
+    def test_correo_sin_direccion_valida_queda_vacio(self):
+        from terceros import csf
+
+        texto = CSF_REAL_FISICA.replace("juan@example.com", "SIN CORREO")
+        self.assertEqual(csf.interpretar(texto)["correo"], "")
+
+    def test_recorta_al_largo_del_modelo(self):
+        from terceros import csf
+
+        texto = CSF_REAL_MORAL.replace("Número Exterior: 100", "Número Exterior: " + "1" * 30).replace(
+            "Territorial: GUADALAJARA", "Territorial: " + "G" * 200
+        )
+        d = csf.interpretar(texto)
+        self.assertEqual((len(d["numero_exterior"]), len(d["delegacion"])), (20, 120))
+
+
 @override_settings(FACTURAMA_EMPRESA_CODIGO="duena")
 class VerificarRfcTest(TestCase):
     URL = "/api/v1/terceros/verificar-rfc/"
