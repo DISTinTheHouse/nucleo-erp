@@ -1265,6 +1265,27 @@ class ClienteFacturamaTests(TestCase):
     def _alta(self, **datos):
         return self.api.post("/api/v1/terceros/clientes/", {**self.completo, **datos}, format="json")
 
+    def test_municipality_es_la_delegacion_y_si_no_la_ciudad(self):  # EC-1114
+        from terceros.facturama import _payload
+
+        casos = (
+            ({"delegacion": "ZAPOPAN", "ciudad": "GUADALAJARA"}, "ZAPOPAN"),
+            # Los clientes ya sincronizados no tienen delegación: siguen mandando la ciudad.
+            ({"delegacion": None, "ciudad": "GUADALAJARA"}, "GUADALAJARA"),
+            ({"delegacion": "  ", "ciudad": "GUADALAJARA"}, "GUADALAJARA"),
+        )
+        for campos, esperado in casos:
+            with self.subTest(**campos):
+                self.assertEqual(_payload(Cliente(rfc="URE180429TM6", **campos))["Address"]["Municipality"], esperado)
+        self.assertNotIn("Municipality", _payload(Cliente(rfc="URE180429TM6", delegacion=None, ciudad=""))["Address"])
+
+    def test_alta_manda_la_delegacion_como_municipality(self):  # EC-1114
+        self.fc.post.return_value = {"Id": "abc"}
+        resp = self._alta(delegacion="ZAPOPAN", ciudad="GUADALAJARA")
+
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual(self.fc.post.call_args.kwargs["json"]["Address"]["Municipality"], "ZAPOPAN")
+
     def test_sin_correo_se_guarda_sin_verificar_y_sin_llamar_a_facturama(self):  # #659
         resp = self._alta(correo="")
 
