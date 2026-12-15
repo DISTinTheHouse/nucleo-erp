@@ -6,7 +6,8 @@ import logging
 from django.db import IntegrityError, OperationalError, transaction
 from django.core.exceptions import FieldDoesNotExist
 from django.db.models import (
-    BooleanField, Case, Count, DecimalField, Exists, Max, Min, OuterRef, Prefetch, Q, Subquery, Sum, Value, When,
+    BooleanField, Case, Count, DecimalField, Exists, ExpressionWrapper, Max, Min, OuterRef, Prefetch, Q, Subquery, Sum,
+    Value, When,
 )
 from django.db.models.functions import Coalesce
 from django.http import HttpResponse
@@ -25,6 +26,7 @@ from finanzas.api.permisos import permisos_de_la_peticion
 from finanzas.services import cancelacion_auditoria as canc
 from finanzas.services.facturama.acceso import empresa_usa_facturama, puede_consultar_cfdis, puede_usar_facturama
 from finanzas.services.facturama.service import FacturamaService
+from finanzas.services.facturama.cfdi_payload import metodo_pago_de_la_factura_en_consulta, q_factura_ppd
 from finanzas.services.facturama.exceptions import FacturamaAPIException
 from finanzas.services.pdf_fusion_service import fusionar_pdf_factura_proveedor
 from finanzas.services.factura_proveedor_montos import completar_linea, recalcular_encabezado
@@ -774,6 +776,8 @@ class CuentaPorCobrarViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
                 'factura__sucursal',
             )
         )
+        # EC-1107: ``factura_metodo_pago`` (columna del pedido por JOIN, sin traer la fila).
+        qs = qs.annotate(factura_metodo_pago=metodo_pago_de_la_factura_en_consulta("factura__"))
         qs = _aplicar_filtros_fecha(qs, qp, fecha_campo="fecha_emision")
         if empresa is None:
             return CuentaPorCobrar.objects.none()
@@ -1766,6 +1770,16 @@ def _num_partidas(modelo, fk):
     FK indexado de la línea: ni ``GROUP BY`` ni filas repetidas (EC-1015, #1663)."""
     lineas = modelo.objects.filter(**{fk: OuterRef("pk")}).order_by().values(fk)
     return Coalesce(Subquery(lineas.annotate(n=Count("pk")).values("n")), 0)
+
+
+def _facturas_ppd_del_cobro():
+    """EC-1107: ``facturas_ppd`` del listado ligero, que no trae las líneas: el cobro tiene
+    alguna y ninguna es de una factura ajena o sin pedido PPD. Dos subconsultas por el FK
+    indexado de la línea, sin ``GROUP BY`` ni filas repetidas; la misma regla que
+    ``CobroLecturaSerializer.get_facturas_ppd`` sobre las líneas precargadas."""
+    lineas = CobroDetalle.objects.filter(cobro_id=OuterRef("pk")).order_by()
+    no_ppd = lineas.exclude(Q(cxc__factura__empresa_id=OuterRef("empresa_id")) & q_factura_ppd("cxc__factura__"))
+    return ExpressionWrapper(Q(Exists(lineas)) & ~Q(Exists(no_ppd)), output_field=BooleanField())
 
 
 def _param_ligero(sustituto, lineas):
@@ -2777,11 +2791,14 @@ class CobroViewSet(ListadoLigeroMixin, ListadoPaginableMixin, AltaIdempotenteMix
             # #1552: ``moneda`` para ``moneda_codigo``.
             qs = qs.select_related("cliente", "cuenta_bancaria__moneda", "moneda", "sucursal", "cancelado_por")
             if self._es_listado_ligero():  # #1663: sin las líneas, solo cuántas son
-                qs = qs.annotate(num_partidas=_num_partidas(CobroDetalle, "cobro"))
+                # EC-1107: y si todas son de facturas PPD, en la misma consulta.
+                qs = qs.annotate(num_partidas=_num_partidas(CobroDetalle, "cobro"), facturas_ppd=_facturas_ppd_del_cobro())
             else:
-                qs = qs.prefetch_related(
-                    Prefetch("cobro_detalles", queryset=CobroDetalle.objects.select_related("cxc__factura"))
-                )
+                # EC-1107: cada línea con el método de pago de su factura (columna del pedido
+                # por JOIN, misma consulta); ``facturas_ppd`` sale de estas líneas.
+                lineas = CobroDetalle.objects.select_related("cxc__factura").annotate(
+                    factura_metodo_pago=metodo_pago_de_la_factura_en_consulta("cxc__factura__"))
+                qs = qs.prefetch_related(Prefetch("cobro_detalles", queryset=lineas))
         qp = self.request.query_params
         cliente = self.id_filtro("cliente")
         metodo_pago = (qp.get("metodo_pago") or "").strip()

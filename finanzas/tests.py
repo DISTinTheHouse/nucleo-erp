@@ -11692,13 +11692,44 @@ class CobroCamposCuentaBancariaTests(LecturaJerarquicaBase):
                 self.assertEqual(client.get(COBROS_URL).status_code, 200)
             return len(ctx.captured_queries)
 
+        def cobro_con_linea():
+            # EC-1107: cada cobro con una línea de su propia factura y pedido (PPD), para
+            # cubrir ``factura_metodo_pago`` y ``facturas_ppd``.
+            n = Cobro.objects.count()
+            pedido = Pedido.objects.create(
+                empresa=self.a["empresa"], sucursal=self.a["sucursal"], cliente=self.a["cliente"],
+                moneda=self.moneda, folio=f"PED-N1-{n}", persona_pagos="Pagos", correo_facturas="a@acme.test",
+                telefono_pagos="8100000000", forma_pago="03", metodo_pago="PPD", uso_cfdi="G03",
+            )
+            factura = Factura.objects.create(
+                empresa=self.a["empresa"], sucursal=self.a["sucursal"], cliente=self.a["cliente"],
+                moneda=self.moneda, folio=f"F-N1-{n}", pedido=pedido, total=Decimal("1.00"),
+            )
+            cxc = CuentaPorCobrar.objects.create(
+                empresa=self.a["empresa"], cliente=self.a["cliente"], factura=factura,
+                total=factura.total, saldo=factura.total,
+            )
+            cobro = Cobro.objects.create(
+                empresa=self.a["empresa"], cliente=self.a["cliente"], cuenta_bancaria=self.registros["a"]["cuenta"],
+                sucursal=self.a["sucursal"], total_cobrado=Decimal("1.00"),
+            )
+            CobroDetalle.objects.create(cobro=cobro, cxc=cxc, importe_aplicado=Decimal("1.00"))
+
+        cobro_con_linea()
         una = consultas()
+        filas = len(client.get(COBROS_URL).data)
         for _ in range(3):
             Cobro.objects.create(
                 empresa=self.a["empresa"], cliente=self.a["cliente"], cuenta_bancaria=self.registros["a"]["cuenta"],
                 total_cobrado=Decimal("1.00"),
             )
+            cobro_con_linea()
         self.assertEqual(consultas(), una)
+        data = client.get(COBROS_URL).data
+        self.assertEqual(len(data), filas + 6)
+        con_lineas = [f for f in data if f["cobro_detalles"]]
+        self.assertGreaterEqual(len(con_lineas), 4)
+        self.assertTrue(all(f["facturas_ppd"] is True for f in con_lineas if f["id"] > self.registros["a"]["cobros"]))
 
 
 class CobrosResumenTests(LecturaJerarquicaBase):
@@ -14788,11 +14819,14 @@ class VendedorFacturasYCxcEC1014Tests(VendedorEnListadosBase):
     def test_consultas_constantes(self):
         def crear():
             # Una con cotización y otra con el vendedor del cliente: ambas rutas.
-            self._cxc(cotizacion_de=self._usuario("Ana", "Ruiz"), cliente=self._cliente(self._usuario()))
+            cxc = self._cxc(cotizacion_de=self._usuario("Ana", "Ruiz"), cliente=self._cliente(self._usuario()))
+            # EC-1107: ``factura_metodo_pago`` del pedido de cada factura.
+            Pedido.objects.filter(pk=cxc.factura.pedido_id).update(metodo_pago="PPD")
 
         for url in (CXC_URL, self.FACTURAS_URL):
             with self.subTest(url=url):
                 self._assert_consultas_constantes(url, crear)
+        self.assertEqual({f["factura_metodo_pago"] for f in self._filas(self.client_a.get(CXC_URL).data)}, {"PPD"})
 
     def test_consultas_constantes_con_el_vendedor_del_cliente(self):
         for url in (CXC_URL, self.FACTURAS_URL):
@@ -17630,11 +17664,20 @@ class ListadoLigeroCobrosPagosNotasTests(FinanzasBase):
             self._pago(lineas)
             self._nota(lineas)
 
-    def _factura(self):
+    def _factura(self, pedido=None):
         n = Factura.objects.count() + 1
         return Factura.objects.create(
             empresa=self.a["empresa"], sucursal=self.a["sucursal"], cliente=self.a["cliente"],
-            moneda=self.moneda, folio=f"F-1663-{n}", total=Decimal("100.00"),
+            moneda=self.moneda, folio=f"F-1663-{n}", total=Decimal("100.00"), pedido=pedido,
+        )
+
+    def _pedido_ppd(self):
+        # EC-1107: las líneas de cobro con pedido PPD propio cubren ``facturas_ppd``.
+        n = Pedido.objects.count() + 1
+        return Pedido.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], cliente=self.a["cliente"],
+            moneda=self.moneda, folio=f"PED-1663-{n}", persona_pagos="Pagos", correo_facturas="a@acme.test",
+            telefono_pagos="8100000000", forma_pago="03", metodo_pago="PPD", uso_cfdi="G03",
         )
 
     def _cobro(self, lineas):
@@ -17644,7 +17687,7 @@ class ListadoLigeroCobrosPagosNotasTests(FinanzasBase):
         )
         for _ in range(lineas):
             cxc = CuentaPorCobrar.objects.create(
-                empresa=self.a["empresa"], cliente=self.a["cliente"], factura=self._factura(),
+                empresa=self.a["empresa"], cliente=self.a["cliente"], factura=self._factura(self._pedido_ppd()),
                 total=Decimal("100.00"), saldo=Decimal("100.00"),
             )
             CobroDetalle.objects.create(cobro=cobro, cxc=cxc, importe_aplicado=Decimal("10.00"))
@@ -17712,10 +17755,12 @@ class ListadoLigeroCobrosPagosNotasTests(FinanzasBase):
         for url, _ in self.CASOS:
             with self.subTest(url=url, filas="más"):
                 with CaptureQueriesContext(connection) as mas:
-                    self.client_a.get(url, {"ligero": "1"})
+                    filas = self.client_a.get(url, {"ligero": "1"}).json()
                 with CaptureQueriesContext(connection) as menos:
                     self.client_a.get(url, {"ligero": "1", "limit": 1})
                 self.assertEqual(len(mas) + 1, len(menos))  # + el COUNT de la página
+                if url == COBROS_URL:  # EC-1107: ``facturas_ppd`` sale de la misma consulta
+                    self.assertEqual(sorted(f["facturas_ppd"] for f in filas), [False, True, True, True])
 
     def test_ligero_invalido_responde_400(self):
         for url, _ in self.CASOS:
@@ -19866,3 +19911,197 @@ class NotaCreditoMigracion0062Tests(FinanzasBase):
             NotaCredito.objects.filter(pk=nuevo).values_list("cfdi_cancelado", "cfdi_cancelacion_solicitada").get(),
             (False, False),
         )
+
+
+class MetodoPagoDeLaFacturaEC1107Tests(FinanzasBase):
+    """EC-1107: ``factura_metodo_pago`` (PUE/PPD/NA del pedido de la factura) en las líneas
+    del cobro y en la CxC, y ``facturas_ppd`` en la lectura del cobro, para que el front
+    oculte «Timbrar REP» sin preguntar. La regla es la de la validación del REP: el pedido
+    de ``pedido_de_la_factura`` (sin pedido o de otra empresa no cuenta) y, como el resto
+    de los datos de la factura, ``null`` si la factura es de otra empresa."""
+
+    def setUp(self):
+        self.client_a = self._client(self.a["usuario"])
+        self.a["usuario"].sucursales.add(self.a["sucursal"])
+        self.cuenta = self._crear_cuenta_bancaria(self.a["empresa"])
+        Sucursal.objects.filter(pk=self.a["sucursal"].pk).update(cp="64000")  # lugar de expedición del REP
+        self._n = 0
+
+    def _pedido(self, metodo, empresa=None):
+        self._n += 1
+        pedido = Pedido.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], cliente=self.a["cliente"],
+            moneda=self.moneda, folio=f"PED-1107-{self._n}", persona_pagos="Pagos",
+            correo_facturas="a@acme.test", telefono_pagos="8100000000", forma_pago="03",
+            metodo_pago=metodo, uso_cfdi="G03",
+        )
+        if empresa is not None:
+            # ``save()`` rechaza el cruce: por ``update()``, como un dato viejo.
+            Pedido.objects.filter(pk=pedido.pk).update(empresa=empresa)
+        return pedido
+
+    def _cxc(self, metodo=None, *, pedido_ajeno=False, factura_ajena=False):
+        """CxC de ``a`` sobre una factura timbrada; ``metodo`` es el de su pedido (``None``:
+        sin pedido). ``factura_ajena``: factura y pedido de ``b`` (la regla del pedido pasa;
+        solo cuenta que la factura es de otra empresa que la CxC o el cobro)."""
+        ajeno = pedido_ajeno or factura_ajena
+        pedido = None if metodo is None else self._pedido(metodo, self.b["empresa"] if ajeno else None)
+        self._n += 1
+        factura = Factura.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], cliente=self.a["cliente"],
+            moneda=self.moneda, folio=f"F-1107-{self._n}", pedido=pedido, total=Decimal("116.00"),
+            cfdi_uuid=f"UUID-1107-{self._n}",
+        )
+        if factura_ajena:
+            Factura.objects.filter(pk=factura.pk).update(empresa=self.b["empresa"])
+        return CuentaPorCobrar.objects.create(
+            empresa=self.a["empresa"], cliente=self.a["cliente"], factura=factura,
+            total=factura.total, saldo=factura.total,
+        )
+
+    def _cobro(self, *cxcs):
+        cobro = Cobro.objects.create(
+            empresa=self.a["empresa"], cliente=self.a["cliente"], cuenta_bancaria=self.cuenta,
+            sucursal=self.a["sucursal"], metodo_pago="Transferencia", estatus=Cobro.Estatus.APLICADO,
+            total_cobrado=Decimal("10.00") * len(cxcs),
+        )
+        for cxc in cxcs:
+            CobroDetalle.objects.create(cobro=cobro, cxc=cxc, importe_aplicado=Decimal("10.00"))
+        return cobro
+
+    def _lecturas(self, cobro):
+        """El cobro en el listado, en el listado ligero y en el detalle."""
+        def fila(params):
+            resp = self.client_a.get(COBROS_URL, params)
+            self.assertEqual(resp.status_code, 200, resp.content[:300])
+            return next(f for f in resp.json() if f["id"] == cobro.pk)
+
+        detalle = self.client_a.get(f"{COBROS_URL}{cobro.pk}/")
+        self.assertEqual(detalle.status_code, 200, detalle.content[:300])
+        return {"listado": fila({}), "ligero": fila({"ligero": "1"}), "detalle": detalle.json()}
+
+    def _payload_rep(self, cobro):
+        from finanzas.services.facturama import cfdi_payload
+
+        with patch.object(cfdi_payload, "_receptor", return_value={}):
+            return cfdi_payload.construir_payload_rep(Cobro.objects.get(pk=cobro.pk))
+
+    def _rep_se_arma(self, cobro):
+        try:
+            self._payload_rep(cobro)
+        except ErrorDeNegocio:
+            return False
+        return True
+
+    CASOS_METODO = {
+        "PUE": ({"metodo": "PUE"}, "PUE"),
+        "PPD": ({"metodo": "PPD"}, "PPD"),
+        "NA": ({"metodo": "NA"}, "NA"),
+        # Sin normalizar (dato viejo o importado): como lo compara el REP, ``strip`` + mayúsculas.
+        "ppd en minúsculas": ({"metodo": "ppd"}, "PPD"),
+        "PPD con espacios": ({"metodo": " PPD "}, "PPD"),
+        "pue con tab y espacio duro": ({"metodo": "\tpue\u00a0"}, "PUE"),
+        "solo espacios": ({"metodo": "  "}, None),
+        "sin pedido": ({}, None),
+        "pedido de otra empresa": ({"metodo": "PPD", "pedido_ajeno": True}, None),
+        "factura de otra empresa": ({"metodo": "PPD", "factura_ajena": True}, None),
+    }
+
+    # -- factura_metodo_pago ------------------------------------------------
+
+    def test_factura_metodo_pago_en_las_lineas_del_cobro(self):
+        cxcs = {caso: self._cxc(**datos) for caso, (datos, _) in self.CASOS_METODO.items()}
+        cobro = self._cobro(*cxcs.values())
+        lecturas = self._lecturas(cobro)
+        for fuente in ("listado", "detalle"):
+            lineas = {l["cxc"]: l for l in lecturas[fuente]["cobro_detalles"]}
+            for caso, (_, esperado) in self.CASOS_METODO.items():
+                with self.subTest(fuente=fuente, caso=caso):
+                    self.assertEqual(lineas[cxcs[caso].pk]["factura_metodo_pago"], esperado)
+        self.assertNotIn("cobro_detalles", lecturas["ligero"])
+
+    def test_factura_metodo_pago_en_la_cxc(self):
+        cxcs = {caso: self._cxc(**datos) for caso, (datos, _) in self.CASOS_METODO.items()}
+        filas = {f["id"]: f for f in self.client_a.get(CXC_URL).json()}
+        for caso, (_, esperado) in self.CASOS_METODO.items():
+            pk = cxcs[caso].pk
+            detalle = self.client_a.get(f"{CXC_URL}{pk}/")
+            self.assertEqual(detalle.status_code, 200, detalle.content[:300])
+            for fuente, fila in (("listado", filas[pk]), ("detalle", detalle.json())):
+                with self.subTest(fuente=fuente, caso=caso):
+                    self.assertEqual(fila["factura_metodo_pago"], esperado)
+
+    def test_la_respuesta_de_editar_la_cxc_trae_factura_metodo_pago(self):
+        cxc = self._cxc("PPD")
+        resp = self.client_a.patch(f"{CXC_URL}{cxc.pk}/", {"observaciones": "ok"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(resp.data["factura_metodo_pago"], "PPD")
+
+    # -- facturas_ppd -------------------------------------------------------
+
+    def _casos_facturas_ppd(self):
+        return {
+            "todas PPD": (self._cobro(self._cxc("PPD"), self._cxc("PPD")), True),
+            "una PPD": (self._cobro(self._cxc("PPD")), True),
+            "ppd y PPD con espacios": (self._cobro(self._cxc("ppd"), self._cxc(" PPD ")), True),
+            "ppd con tab y espacio duro": (self._cobro(self._cxc("\u00a0ppd\t")), True),
+            "ppd y pue": (self._cobro(self._cxc("ppd"), self._cxc("pue")), False),
+            "PUE y PPD": (self._cobro(self._cxc("PPD"), self._cxc("PUE")), False),
+            "solo PUE": (self._cobro(self._cxc("PUE")), False),
+            "NA": (self._cobro(self._cxc("NA")), False),
+            "sin líneas": (self._cobro(), False),
+            "PPD y sin pedido": (self._cobro(self._cxc("PPD"), self._cxc()), False),
+            "PPD y pedido de otra empresa": (self._cobro(self._cxc("PPD"), self._cxc("PPD", pedido_ajeno=True)), False),
+            "PPD y factura de otra empresa": (self._cobro(self._cxc("PPD"), self._cxc("PPD", factura_ajena=True)), False),
+        }
+
+    def test_facturas_ppd_en_listado_ligero_y_detalle(self):
+        for caso, (cobro, esperado) in self._casos_facturas_ppd().items():
+            for fuente, fila in self._lecturas(cobro).items():
+                with self.subTest(caso=caso, fuente=fuente):
+                    self.assertIs(fila["facturas_ppd"], esperado)
+
+    def test_las_respuestas_de_escritura_no_traen_facturas_ppd(self):
+        # El front solo copia de ellas los campos de la acción y relee el cobro.
+        from finanzas.api.serializers import CobroDetalleSerializer, CobroSerializer
+
+        self.assertNotIn("facturas_ppd", CobroSerializer().fields)
+        self.assertNotIn("factura_metodo_pago", CobroDetalleSerializer().fields)
+
+    # -- validación del REP ---------------------------------------------------
+
+    def test_rep_de_facturas_ppd_lleva_todas(self):
+        payload = self._payload_rep(self._cobro(self._cxc("PPD"), self._cxc("PPD")))
+        self.assertEqual(len(payload["Complemento"]["Payments"][0]["RelatedDocuments"]), 2)
+
+    def test_rep_rechaza_factura_pue(self):
+        cxc = self._cxc("PUE")
+        with self.assertRaisesMessage(
+            ErrorDeNegocio, f"La factura {cxc.factura.folio} no es PPD: no lleva complemento de pago."
+        ):
+            self._payload_rep(self._cobro(cxc))
+
+    def test_rep_de_un_cobro_mixto_se_rechaza_completo(self):
+        ppd, pue = self._cxc("PPD"), self._cxc("PUE")
+        with self.assertRaises(ErrorDeNegocio) as ctx:
+            self._payload_rep(self._cobro(ppd, pue))
+        mensaje = " ".join(ctx.exception.message_dict["rep"])
+        self.assertIn(f"La factura {pue.factura.folio} no es PPD", mensaje)
+        self.assertNotIn(f"La factura {ppd.factura.folio} ", mensaje)
+
+    def test_rep_no_lee_el_pedido_de_otra_empresa(self):
+        cxc = self._cxc("PPD", pedido_ajeno=True)
+        with self.assertRaisesMessage(
+            ErrorDeNegocio, f"La factura {cxc.factura.folio} no es PPD: no lleva complemento de pago."
+        ):
+            self._payload_rep(self._cobro(cxc))
+
+    def test_rep_y_facturas_ppd_dan_el_mismo_veredicto(self):
+        # Sin «factura de otra empresa»: la validación del REP no revisa la empresa de la
+        # factura (fuera de EC-1107); ``facturas_ppd`` la trata como cualquier dato ajeno.
+        casos = self._casos_facturas_ppd()
+        del casos["PPD y factura de otra empresa"]
+        for caso, (cobro, esperado) in casos.items():
+            with self.subTest(caso=caso):
+                self.assertIs(self._lecturas(cobro)["detalle"]["facturas_ppd"], esperado)
+                self.assertIs(self._rep_se_arma(cobro), esperado)
