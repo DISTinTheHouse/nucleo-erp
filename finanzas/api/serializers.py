@@ -11,6 +11,7 @@ from rest_framework.settings import api_settings
 from nucleo.listados import nombre_para_mostrar_usuario
 from nucleo.models import Sucursal
 from terceros.models import Cliente, Proveedor
+from ventas.models import Pedido
 from finanzas.models import (
     AlertaMora,
     Banco,
@@ -49,6 +50,7 @@ from finanzas.api.permisos import permisos_de_la_peticion
 from finanzas.services.factura_proveedor_recepcion import error_folio_repetido, error_recepcion_no_facturable
 from finanzas.services.factura_proveedor_responsable import responsable_de_factura_proveedor
 from finanzas.services.factura_service import FacturaService
+from finanzas.services.facturama.cfdi_payload import metodo_pago_de_la_factura
 from finanzas.services.factura_vendedor import vendedor_anotado
 from finanzas.services.poliza_origen_service import folios_de_origen
 from finanzas.services.poliza_service import PolizaService
@@ -296,6 +298,21 @@ class ConciliacionPrepararInputSerializer(serializers.Serializer):
     )
 
 
+_SIN_ANOTAR = object()
+
+
+def _factura_metodo_pago(obj, factura):
+    """EC-1107: ``factura_metodo_pago`` de una CxC o línea de cobro. Los viewsets lo anotan
+    (``metodo_pago_de_la_factura_en_consulta``); sin anotación se calcula con la misma
+    regla sobre la instancia (``metodo_pago_de_la_factura``)."""
+    valor = getattr(obj, "factura_metodo_pago", _SIN_ANOTAR)
+    return metodo_pago_de_la_factura(factura) if valor is _SIN_ANOTAR else valor
+
+
+#: Esquema de ``factura_metodo_pago``: el ``metodo_pago`` del pedido o ``null``.
+_CAMPO_FACTURA_METODO_PAGO = serializers.ChoiceField(choices=Pedido.MetodoPago.choices, allow_null=True)
+
+
 class CuentaPorCobrarSerializer(serializers.ModelSerializer):
     cliente_nombre = serializers.CharField(source="cliente.nombre", read_only=True)
     factura_id = serializers.IntegerField(read_only=True)
@@ -316,6 +333,10 @@ class CuentaPorCobrarSerializer(serializers.ModelSerializer):
         source="factura.sucursal.nombre", read_only=True, allow_null=True, default=None)
     sucursal_codigo = serializers.CharField(
         source="factura.sucursal.codigo", read_only=True, allow_null=True, default=None)
+    # EC-1107: PUE/PPD/NA del pedido de la factura (``metodo_pago_de_la_factura``), para
+    # saber sin otra petición si sus cobros llevan REP. ``null`` sin pedido o si es de
+    # otra empresa. ``CuentaPorCobrarViewSet`` lo anota.
+    factura_metodo_pago = serializers.SerializerMethodField()
     cobrable = serializers.SerializerMethodField()
     # #1328: por qué no es cobrable (null si lo es), con su texto para mostrar.
     motivo_no_cobrable = serializers.SerializerMethodField()
@@ -326,6 +347,10 @@ class CuentaPorCobrarSerializer(serializers.ModelSerializer):
         if not hasattr(obj, "_motivo_no_cobrable"):
             obj._motivo_no_cobrable = obj.motivo_no_cobrable()
         return obj._motivo_no_cobrable
+
+    @extend_schema_field(_CAMPO_FACTURA_METODO_PAGO)
+    def get_factura_metodo_pago(self, obj):
+        return _factura_metodo_pago(obj, obj.factura)
 
     @extend_schema_field(OpenApiTypes.BOOL)  # #1341
     def get_cobrable(self, obj):
@@ -369,6 +394,7 @@ class CuentaPorCobrarSerializer(serializers.ModelSerializer):
             "sucursal_id",
             "sucursal_nombre",
             "sucursal_codigo",
+            "factura_metodo_pago",
             "cobrable",
             "motivo_no_cobrable",
             "motivo_no_cobrable_display",
@@ -380,7 +406,7 @@ class CuentaPorCobrarSerializer(serializers.ModelSerializer):
     #: #1518: datos que salen de la factura; ``null`` si la factura es de otra empresa.
     CAMPOS_FACTURA_AJENA = ("factura_folio", "moneda_id", "moneda_codigo", "factura_cfdi_cancelado",
                             "factura_cfdi_cancelacion_solicitada", "factura_cfdi_pendiente", "factura",
-                            "sucursal_id", "sucursal_nombre", "sucursal_codigo")
+                            "sucursal_id", "sucursal_nombre", "sucursal_codigo", "factura_metodo_pago")
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
@@ -2060,12 +2086,39 @@ class CobroDetalleLecturaSerializer(_FacturaDeLaEmpresaDelDocumentoMixin, CobroD
     # Factura de la CxC, con los nombres de ``CuentaPorCobrarSerializer``. Sin saldo.
     factura_id = serializers.IntegerField(source="cxc.factura_id", read_only=True)
     factura_folio = serializers.CharField(source="cxc.factura.folio", read_only=True, default=None)
+    # EC-1107: como en ``CuentaPorCobrarSerializer``; ``CobroViewSet`` lo anota en las líneas.
+    factura_metodo_pago = serializers.SerializerMethodField()
 
-    documento, factura, campos_factura = "cobro", "cxc.factura", ("factura_id", "factura_folio")
+    documento, factura, campos_factura = (
+        "cobro", "cxc.factura", ("factura_id", "factura_folio", "factura_metodo_pago"))
+
+    @extend_schema_field(_CAMPO_FACTURA_METODO_PAGO)
+    def get_factura_metodo_pago(self, obj):
+        return _factura_metodo_pago(obj, obj.cxc.factura)
+
+
+def _linea_ppd(cobro, linea):
+    """EC-1107: la línea es de una factura de la empresa del cobro y su
+    ``factura_metodo_pago`` es PPD (lo que la línea serializada muestra)."""
+    factura = linea.cxc.factura
+    return factura.empresa_id == cobro.empresa_id and _factura_metodo_pago(linea, factura) == "PPD"
 
 
 class CobroLecturaSerializer(CobroSerializer):
     cobro_detalles = CobroDetalleLecturaSerializer(many=True, read_only=True)
+    # EC-1107: ``true`` solo si el cobro tiene líneas y todas son de facturas PPD (la regla
+    # de ``factura_metodo_pago``). No dice si el REP se puede timbrar: las demás condiciones
+    # (cobro aplicado, sin REP, facturas timbradas...) siguen en ``timbrar-rep/``. Solo en
+    # la lectura (listado, ``?ligero=1`` y detalle); las respuestas de escritura no lo traen.
+    facturas_ppd = serializers.SerializerMethodField()
+
+    @extend_schema_field(OpenApiTypes.BOOL)
+    def get_facturas_ppd(self, obj) -> bool:
+        anotado = getattr(obj, "facturas_ppd", None)  # listado ligero (``CobroViewSet``)
+        if anotado is not None:
+            return anotado
+        lineas = list(obj.cobro_detalles.all())  # listado y detalle: las del prefetch
+        return bool(lineas) and all(_linea_ppd(obj, linea) for linea in lineas)
 
 
 class _NumPartidasMixin(serializers.Serializer):
