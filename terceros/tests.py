@@ -2182,6 +2182,28 @@ class ImportarCsfFormatoRealTests(TestCase):
         self.assertEqual(resp.data["datos"]["sat_regimen_fiscal_codigo"], "")
         self.assertIsNone(resp.data["cliente_existente_id"])
 
+    def test_constancias_reales_locales(self):
+        """Opcional: ``CSF_PDFS_REALES`` = rutas a PDFs reales separadas por ``os.pathsep``.
+
+        Sin la variable se salta. Las constancias reales nunca se suben al repositorio.
+        """
+        import os
+        import re
+        import unittest
+
+        rutas = [r for r in os.environ.get("CSF_PDFS_REALES", "").split(os.pathsep) if r.strip()]
+        if not rutas:
+            raise unittest.SkipTest("Sin CSF_PDFS_REALES")
+        from terceros import csf
+
+        for ruta in rutas:
+            with self.subTest(pdf=os.path.basename(ruta)), open(ruta, "rb") as archivo:
+                d = csf.leer_csf(archivo)
+                self.assertNotRegex(d["razon_social"], r"(?i)r[eé]gimen capital")
+                self.assertRegex(d["correo"], r"^$|^[^@\s]+@[^@\s]+$")
+                self.assertIsNotNone(d["sat_regimen_fiscal_codigo"])
+                self.assertFalse(re.search(r"(?i)OTRA NO ESPECIFICADA", d["ciudad"]))
+
 
 @override_settings(FACTURAMA_EMPRESA_CODIGO="duena")
 class VerificarRfcTest(TestCase):
