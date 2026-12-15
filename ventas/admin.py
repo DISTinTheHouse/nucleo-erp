@@ -1,4 +1,5 @@
 from django.contrib import admin
+from finanzas.services.facturama.cfdi_payload import CAMPOS_DEL_PEDIDO_EN_EL_CFDI, factura_con_cfdi_vigente
 from ventas.models import (
     Prospecto,
     Oportunidad,
@@ -146,6 +147,14 @@ class PedidoAdmin(admin.ModelAdmin):
         "cliente_regimen_fiscal",
     )
     inlines = (PedidoDetalleInline,)
+
+    def get_readonly_fields(self, request, obj=None):
+        campos = super().get_readonly_fields(request, obj)
+        # #1886: con una factura timbrada vigente, el método y la forma de pago ya van en su
+        # CFDI; la misma regla que la API (``errores_pago_con_cfdi_vigente``).
+        if obj is not None and factura_con_cfdi_vigente(obj) is not None:
+            return (*campos, *CAMPOS_DEL_PEDIDO_EN_EL_CFDI)
+        return campos
 
 
 @admin.register(PedidoDetalle)

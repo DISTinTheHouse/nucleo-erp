@@ -282,10 +282,34 @@ class CobroAdmin(admin.ModelAdmin):
     inlines = (CobroDetalleInline,)
 
 
+class PagoDetalleFormSet(BaseInlineFormSet):
+    """#1889: el admin tampoco liga al pago una CxP de otra empresa (la suya o la de su
+    factura de proveedor); misma regla que la API (``admite_pago_de_la_empresa``)."""
+
+    def clean(self):
+        super().clean()
+        empresa_id = self.instance.empresa_id
+        for form in self.forms:
+            datos = getattr(form, "cleaned_data", None) or {}
+            cxp = datos.get("cxp")
+            if cxp is None or datos.get("DELETE") or empresa_id is None:
+                continue  # sin empresa en el pago ya lo rechaza su propio formulario
+            if not cxp.admite_pago_de_la_empresa(empresa_id):
+                form.add_error("cxp", CuentaPorPagar.mensaje_otra_empresa(cxp.pk))
+
+
 class PagoDetalleInline(admin.TabularInline):
     model = PagoDetalle
+    formset = PagoDetalleFormSet
     extra = 0
     autocomplete_fields = ("cxp",)
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        # #1889: la factura de proveedor en el mismo SELECT de cada CxP; la validación del
+        # formset la lee y, sin esto, sería una consulta a ``facturas_proveedores`` por línea.
+        if db_field.name == "cxp":
+            kwargs["queryset"] = CuentaPorPagar.objects.select_related("factura_proveedor")
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
 
 
 @admin.register(Pago)

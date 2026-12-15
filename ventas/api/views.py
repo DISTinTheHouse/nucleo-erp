@@ -46,6 +46,7 @@ from finanzas.api.idempotencia import (
 )
 from finanzas.api.views import ConcurrencyConflictsAs409Mixin
 from finanzas.models import Factura, FacturaDetalle, NotaCreditoDetalle
+from finanzas.services.facturama.cfdi_payload import errores_pago_con_cfdi_vigente
 from ventas.models import (
     Cotizacion,
     CotizacionComentario,
@@ -3742,7 +3743,11 @@ class PedidoViewSet(viewsets.ModelViewSet):
         if campos_mesa_control & set(serializer.validated_data.keys()):
             self._require_mesa_control(self.request.user)
         # La restricción #537 (campos de contabilidad) ya corrió en ``update()``,
-        # antes de validar el payload.
+        # antes de validar el payload. #1886: con una factura timbrada vigente, el método
+        # y la forma de pago ya van en su CFDI y no cambian.
+        errores_cfdi = errores_pago_con_cfdi_vigente(serializer.instance, serializer.validated_data)
+        if errores_cfdi:
+            raise ValidationError(errores_cfdi)
         self._validar_cambio_estatus(serializer.instance, serializer.validated_data.get("estatus"))
         self._validar_vaciado_confirmacion(serializer.instance, serializer.validated_data)
         nuevo_cliente = serializer.validated_data.get("cliente")
@@ -4295,6 +4300,11 @@ class PedidoViewSet(viewsets.ModelViewSet):
             servicios_extras_data = (
                 serializer.validated_data.get("servicios_extras") or []
             )
+            # #1886: la misma regla que el PATCH del pedido. Hoy los bloqueos de arriba ya
+            # detienen al pedido con factura emitida o ligada a sus renglones (409).
+            errores_cfdi = errores_pago_con_cfdi_vigente(pedido, pedido_data)
+            if errores_cfdi:
+                raise ValidationError(errores_cfdi)
 
             if "cliente" in pedido_data and pedido_data["cliente"].pk != pedido.cliente_id:
                 _vaciar_foto_cliente(pedido)  # #1127

@@ -1797,9 +1797,16 @@ class PagoSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin, Creat
         return fields
 
     def validate_pago_detalles(self, value):
-        return _exigir_lineas_sin_repetir(
-            value, "cxp", "pago", "CxP", _empresa_del_documento(self), "factura_proveedor",
-        )
+        empresa_id = _empresa_del_documento(self)
+        # #1889 (EC-1111 en cobros): la CxP y su factura de proveedor, ambas de la empresa del
+        # pago, antes que cualquier otra regla de las líneas, para no nombrar una ajena por su
+        # folio. El queryset de ``cxp`` acota sólo por la CxP y ya trae la factura en
+        # ``select_related``: sin consultas extra.
+        for linea in value:
+            cxp = linea.get("cxp")
+            if cxp is not None and not cxp.admite_pago_de_la_empresa(empresa_id):
+                raise ValidationError(CuentaPorPagar.mensaje_otra_empresa(cxp.pk))
+        return _exigir_lineas_sin_repetir(value, "cxp", "pago", "CxP", empresa_id, "factura_proveedor")
 
     def validate(self, attrs):
         if self.instance is not None:
