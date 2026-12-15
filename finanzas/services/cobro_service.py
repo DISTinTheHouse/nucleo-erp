@@ -79,7 +79,7 @@ class CobroService:
             # factura viene en ``select_related``. Se nombra por su id, no por el folio.
             if not cxc.admite_cobro_de_la_empresa(cobro.empresa_id):
                 raise ErrorDeNegocio(
-                    {"cobro_detalles": f"La CxC {cxc.pk} no pertenece a la misma empresa que el cobro."}
+                    {"cobro_detalles": CuentaPorCobrar.mensaje_otra_empresa(cxc.pk)}
                 )
             if cxc.cliente_id != cobro.cliente_id:  # #643: también si el cliente cambió por PATCH
                 raise ErrorDeNegocio({"cobro_detalles": f"La {nombre_cxc(cxc.pk)} es de otro cliente."})

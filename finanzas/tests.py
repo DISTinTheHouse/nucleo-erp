@@ -20195,7 +20195,7 @@ class CobroConFacturaDeOtraEmpresaEC1111Tests(FinanzasBase):
     def _assert_rechazo(self, resp, cxc):
         self.assertEqual(resp.status_code, 400, resp.data)
         mensaje = str(resp.data["cobro_detalles"])
-        self.assertIn(f"La CxC {cxc.pk} no pertenece a la misma empresa que el cobro.", mensaje)
+        self.assertIn(CuentaPorCobrar.mensaje_otra_empresa(cxc.pk), mensaje)
         self.assertNotIn(cxc.factura.folio, mensaje)
 
     def _usuarios(self):
@@ -20298,4 +20298,4 @@ class CobroConFacturaDeOtraEmpresaEC1111Tests(FinanzasBase):
                 self.assertFalse(formset.is_valid())
                 self.assertEqual(formset.forms[0].errors, {})
                 errores = formset.forms[1].errors["cxc"]
-                self.assertEqual(errores, [f"La CxC {ajena.pk} no pertenece a la misma empresa que el cobro."])
+                self.assertEqual(errores, [CuentaPorCobrar.mensaje_otra_empresa(ajena.pk)])

@@ -253,7 +253,7 @@ class CobroDetalleFormSet(BaseInlineFormSet):
             if cxc is None or datos.get("DELETE") or empresa_id is None:
                 continue  # sin empresa en el cobro ya lo rechaza su propio formulario
             if not cxc.admite_cobro_de_la_empresa(empresa_id):
-                form.add_error("cxc", f"La CxC {cxc.pk} no pertenece a la misma empresa que el cobro.")
+                form.add_error("cxc", CuentaPorCobrar.mensaje_otra_empresa(cxc.pk))
 
 
 class CobroDetalleInline(admin.TabularInline):

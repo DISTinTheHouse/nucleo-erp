@@ -2942,7 +2942,7 @@ class CobroViewSet(ListadoLigeroMixin, ListadoPaginableMixin, AltaIdempotenteMix
                 # factura en ``select_related``: sin consultas extra.
                 if not cxc.admite_cobro_de_la_empresa(cobro.empresa_id):
                     raise ValidationError(
-                        {"cobro_detalles": [f"La CxC {cxc.pk} no pertenece a la misma empresa que el cobro."]}
+                        {"cobro_detalles": [CuentaPorCobrar.mensaje_otra_empresa(cxc.pk)]}
                     )
                 if cxc.cliente_id != cobro.cliente_id:  # #576
                     raise ValidationError(
