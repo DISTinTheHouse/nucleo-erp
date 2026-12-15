@@ -20308,15 +20308,22 @@ class CobroConFacturaDeOtraEmpresaEC1111Tests(FinanzasBase):
 
     # -- admin -----------------------------------------------------------------
 
-    def _formset_admin(self, cobro, cxcs):
-        from django.forms import inlineformset_factory
-
-        from finanzas.admin import CobroDetalleFormSet, CobroDetalleInline
-
-        self.assertIs(CobroDetalleInline.formset, CobroDetalleFormSet)
-        FormSet = inlineformset_factory(
-            Cobro, CobroDetalle, formset=CobroDetalleFormSet, fields=("cxc", "importe_aplicado"), extra=0,
+    def _cobro_borrador(self):
+        return Cobro.objects.create(
+            empresa=self.a["empresa"], cliente=self.a["cliente"], cuenta_bancaria=self.cuenta,
+            sucursal=self.a["sucursal"], metodo_pago="Transferencia", estatus=Cobro.Estatus.BORRADOR,
         )
+
+    def _formset_admin(self, cobro, cxcs):
+        """El formset del inline real (``get_formset``), con sus campos y su queryset de ``cxc``."""
+        from django.contrib import admin as django_admin
+        from django.test import RequestFactory
+
+        from finanzas.admin import CobroDetalleInline
+
+        request = RequestFactory().post("/")
+        request.user = self.su
+        FormSet = CobroDetalleInline(Cobro, django_admin.site).get_formset(request, cobro)
         prefijo = FormSet.get_default_prefix()
         datos = {f"{prefijo}-TOTAL_FORMS": str(len(cxcs)), f"{prefijo}-INITIAL_FORMS": "0"}
         for i, cxc in enumerate(cxcs):
@@ -20325,10 +20332,7 @@ class CobroConFacturaDeOtraEmpresaEC1111Tests(FinanzasBase):
         return FormSet(datos, instance=cobro, prefix=prefijo)
 
     def test_inline_del_admin_rechaza_cxc_o_factura_de_otra_empresa(self):
-        cobro = Cobro.objects.create(
-            empresa=self.a["empresa"], cliente=self.a["cliente"], cuenta_bancaria=self.cuenta,
-            sucursal=self.a["sucursal"], metodo_pago="Transferencia", estatus=Cobro.Estatus.BORRADOR,
-        )
+        cobro = self._cobro_borrador()
         self.assertTrue(self._formset_admin(cobro, [self._cxc()]).is_valid())
         for caso, ajena in (
             ("factura de otra empresa", self._cxc(factura_ajena=True)),
@@ -20340,3 +20344,21 @@ class CobroConFacturaDeOtraEmpresaEC1111Tests(FinanzasBase):
                 self.assertEqual(formset.forms[0].errors, {})
                 errores = formset.forms[1].errors["cxc"]
                 self.assertEqual(errores, [CuentaPorCobrar.mensaje_otra_empresa(ajena.pk)])
+
+    def test_inline_del_admin_no_consulta_facturas_por_linea(self):
+        """La validación lee la factura de cada CxC: viene en el mismo SELECT (``select_related``),
+        así que las consultas no crecen con las líneas y ninguna va aparte a ``facturas``."""
+        cobro = self._cobro_borrador()
+
+        def consultas(n):
+            formset = self._formset_admin(cobro, [self._cxc() for _ in range(n)])
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertTrue(formset.is_valid(), formset.errors)
+            return [q["sql"] for q in ctx.captured_queries]
+
+        una, tres = consultas(1), consultas(3)
+        a_facturas = [s for s in tres if s.startswith("SELECT") and 'FROM "facturas"' in s]
+        self.assertEqual(a_facturas, [])
+        # Por línea, sólo lo del ``ModelChoiceField``: el SELECT de la CxC (con su factura por
+        # JOIN) y el ``SELECT 1`` con que Django valida el FK; sin la corrección eran tres.
+        self.assertEqual(len(tres) - len(una), 2 * 2, tres)

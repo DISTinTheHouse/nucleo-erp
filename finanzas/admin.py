@@ -262,6 +262,13 @@ class CobroDetalleInline(admin.TabularInline):
     extra = 0
     autocomplete_fields = ("cxc",)
 
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        # EC-1111: la factura en el mismo SELECT de cada CxC; la validación del formset la
+        # lee y, sin esto, era una consulta a ``facturas`` por línea.
+        if db_field.name == "cxc":
+            kwargs["queryset"] = CuentaPorCobrar.objects.select_related("factura")
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
 
 @admin.register(Cobro)
 class CobroAdmin(admin.ModelAdmin):
