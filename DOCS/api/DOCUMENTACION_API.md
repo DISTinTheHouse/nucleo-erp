@@ -5237,6 +5237,7 @@ Siguen siendo baja lógica (`activo=false`), pensadas para errores de captura. A
 - **Aislamiento multi-empresa**: `empresa` es de **solo lectura** en la entrada. En el alta la fija el servidor con la empresa del usuario autenticado (superusuario incluido) y en `PUT`/`PATCH` no se reasigna; si el body la trae, se ignora. Sigue saliendo en la respuesta. Un usuario sin empresa recibe `400`.
 - `producto_variante` y `variante_produccion` deben ser de la empresa del usuario: un id de otra empresa responde `400` en ese campo, con el mismo mensaje que un id inexistente.
 - Lo mismo aplica a `componente` y `variante_produccion` de cada renglón de `materia_prima_detalle`, también en `/api/v1/produccion/bom-detalle/` (`400` en `materia_prima_detalle[i].componente` o en `componente`, según el endpoint).
+- `cantidad` de cada renglón: 0 o más. Un negativo responde `400` en `cantidad` (`"Asegúrese de que este valor es mayor o igual a 0."`), aquí, en `/api/v1/produccion/bom-detalle/` y en `variante-onboarding`: restaba en la pre-orden y en la habilitación de la OP. Los renglones que ya estén guardados en negativo no cambian.
 
 ### 5) Orden de Producción (Onboarding)
 
@@ -6454,7 +6455,7 @@ Para que producción vea qué pedidos traen muestras/renglones sin SKU de catál
   - Valores: mismas reglas que `cantidad` (2 decimales, 12 dígitos) y sin negativos.
   - Sin `cantidad_por_talla`, todas las tallas llevan lo mismo, como antes.
   - En un reintento incremental cada talla pendiente usa la suya. Se puede reenviar el mapa completo: los ids de tallas que ya tienen SKU se ignoran.
-  - Una llave que no es talla de la línea, que no es un id o con una cantidad inválida responde `400` en el renglón del material, con todos los mensajes en `cantidad_por_talla`: `{"materia_prima_detalle": {"1": {"cantidad_por_talla": ["No es talla de esta línea: 999."]}}}` o `["Talla 901: Asegúrese de que no haya más de 2 decimales."]`.
+  - Una llave que no es talla de la línea, que no es un id o con una cantidad inválida responde `400` en el renglón del material, con todos los mensajes en `cantidad_por_talla`: `{"materia_prima_detalle": {"1": {"cantidad_por_talla": ["No es talla de esta línea: 999."]}}}` o, con el nombre de la talla, `["Talla 6XG: Asegúrese de que no haya más de 2 decimales."]`.
   - Una talla que se quedaría sin materiales (todos sus consumos en `0`) responde `400 {"materia_prima_detalle": ["La talla 6XG se quedaría sin materiales: todos sus consumos están en 0."]}`.
   - En ningún caso de error se crea nada.
 - **Cálculo por talla**: la pre-orden y la OP usan el BOM de cada talla.
@@ -6463,6 +6464,45 @@ Para que producción vea qué pedidos traen muestras/renglones sin SKU de catál
 - Crea una `catalogo.VarianteProductoProduccion` (SKU server-generado, formato `MP{pedido_detalle_id}-{color.codigo}-{talla.nombre}`) **por cada talla con cantidad** de esa línea, cada una con su propia `ListaMaterialBom`. Vive en tabla separada del catálogo real (`productos`/`variantes_producto`) — no aparece en listados ni búsquedas de catálogo. Cada variante en la respuesta trae `aplica_catalogo` y `sku_catalogo`.
 - **`alta_catalogo: true`** (opcional, checkbox "Dar de alta en catálogo"): en la misma transacción crea también el `Producto` de catálogo (categoría de la línea, código consecutivo de la categoría — preview con `GET /api/v1/catalogo/producto/siguiente-codigo/?categoria_producto=`, Producto Terminado, precio de la línea) y una `ProductoVariante` por talla (SKU `{codigo}-{color.codigo}-{talla}`, precio de la talla). Así tiene existencias y se vende como producto normal. La respuesta trae `sku_catalogo` y `aplica_catalogo: true`. El BOM de cada talla queda ligado también al SKU de catálogo (`ListaMaterialBom.producto_variante`), así sale en Nueva OP (`producto-variante?con_bom=true`) y en movimientos de inventario. Si la línea ya tiene `Producto` de catálogo (alta incremental), las tallas nuevas cuelgan del mismo. Sin categoría en la línea, con una categoría sin tallas configuradas (#927), con tallas que no son de la categoría o con el SKU ya existente en la empresa → `400 {"alta_catalogo": ...}`; categoría sin códigos disponibles → `400 {"categoria_producto": ...}`. En ningún caso se crea nada.
 - La línea cuyo color no tiene `codigo` responde `400 {"pedido_detalle_id": "El color de la línea no tiene código para generar el SKU; …"}`. Todos los SKU (producción y catálogo) se guardan en mayúsculas.
+
+**Consumo por talla de una línea con SKU**: `GET` / `PATCH /api/v1/produccion/pedidos-especiales/{id}/consumo-por-talla/`
+
+- Para ver y corregir el consumo de cada talla de una línea que ya tiene SKU, con la misma tira de tallas del alta y sin entrar talla por talla al módulo de BOM. Lee y cambia el BOM vigente de cada talla: el activo más reciente de su SKU, el mismo que toma el alta de la OP.
+- `GET ?pedido_detalle_id=123` (obligatorio; sin él, `400 {"pedido_detalle_id": ["Este parámetro es obligatorio."]}`). Mismos códigos de lectura que el detalle del pedido especial. Una línea que no es especial de ese pedido responde `400 {"pedido_detalle_id": ["No es una línea de producción especial de este pedido."]}`.
+
+```json
+{
+  "pedido_detalle_id": 123,
+  "tallas": [
+    {"id": 901, "talla_nombre": "2XCH", "cantidad": 2, "sku_produccion": "MP123-MAR-2XCH", "op_folios": [], "editable": true},
+    {"id": 903, "talla_nombre": "6XG", "cantidad": 4, "sku_produccion": "MP123-MAR-6XG", "op_folios": ["OP-00045"], "editable": false},
+    {"id": 904, "talla_nombre": "7XG", "cantidad": 2, "sku_produccion": null, "op_folios": [], "editable": false}
+  ],
+  "materia_prima_detalle": [
+    {"componente": 55, "componente_nombre": "Tela", "unidad": 3, "unidad_clave": "MTR", "desperdicio": "10.00",
+     "cantidad_por_talla": {"901": "1.00", "903": "1.75"}}
+  ]
+}
+```
+
+  - `tallas`: todas las de la línea, por id.
+    - `op_folios`: las OP no canceladas ni dadas de baja en las que ya está la talla, por su SKU de producción o, si se dio de alta en catálogo, por su BOM.
+    - `editable`: la talla tiene SKU con BOM activo y no está en ninguna OP.
+  - `materia_prima_detalle`: un renglón por material de la línea, en el orden en que se capturaron.
+    - `cantidad_por_talla` trae todas las tallas con BOM; `"0.00"` = el material no va en esa talla. Si el material está dos veces en el BOM de una talla, trae la suma.
+    - `desperdicio` es `null` si cambia entre tallas.
+- `PATCH` con la forma de `cantidad_por_talla` del alta: `{"pedido_detalle_id": 123, "materia_prima_detalle": [{"componente": 55, "cantidad_por_talla": {"901": "1.10", "902": "0"}}]}`.
+  - Por material, solo las tallas que cambian. Un valor igual al actual no cuenta como cambio: se puede reenviar la tira completa, también con las tallas que ya están en una OP.
+  - `"0"` quita el material del BOM de esa talla. Un valor mayor que 0 en una talla que no lo tenía lo agrega, con la unidad, el desperdicio y `obligatorio` de su primer renglón en la línea.
+  - Solo materiales que ya están en el BOM de la línea; uno nuevo se agrega en el módulo de BOM.
+  - Valores: mismas reglas que en el alta (2 decimales, 12 dígitos, sin negativos).
+  - Mismo gate que `variante-onboarding`: Producción, admin de empresa o superusuario; si no, `400 {"permiso": ...}`. Un pedido cancelado o dado de baja responde `400 {"pedido": [...]}`.
+  - Al guardar recalcula la pre-orden del pedido y responde `200` con la matriz ya corregida, la misma del `GET`.
+  - Una talla que ya está en una OP no cambia: la OP calcula su habilitación con el BOM de la talla cada vez que se consulta. Una OP cancelada no bloquea. Usa el mismo candado que `crear-op`: si nace una OP al mismo tiempo, el `PATCH` espera y ya la ve. El módulo de BOM (`lista-material`, `bom-detalle`) no tiene este bloqueo.
+  - Errores: `400` en el renglón del material (`materia_prima_detalle.N`), con todos sus mensajes. Con cualquier error no se cambia nada.
+    - `componente`: `["El material no está en el BOM de esta línea; agrégalo desde el módulo de BOM."]`, o `Material repetido (renglón N)…` si el material viene dos veces.
+    - `cantidad_por_talla`: `"No es talla de esta línea: 999."`, `"Talla 7XG: todavía no tiene SKU; dala de alta primero."`, `"Talla 6XG: su SKU no tiene BOM activo."`, `"Talla 6XG: ya está en la OP OP-00045; su consumo ya no se puede cambiar."`, `"Talla XG: el material está 2 veces en su BOM; corrígelo en el módulo de BOM."`, `"Indica al menos una talla."` y los del valor, con el nombre de la talla (`"Talla 2XCH: Asegúrese de que no haya más de 2 decimales."`).
+    - Una talla que se quedaría sin materiales: `400 {"materia_prima_detalle": ["La talla 2XCH se quedaría sin materiales: todos sus consumos están en 0."]}`.
 
 **Alta en catálogo de SKU ya generados**: `POST /api/v1/produccion/pedidos-especiales/{id}/alta-catalogo/`
 

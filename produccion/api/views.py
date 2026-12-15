@@ -101,6 +101,8 @@ from produccion.api.serializers import (
     leer_mapa_pdt,
     nombre_cancelado_por,
     AltaCatalogoInputSerializer,
+    ConsumoPorTallaInputSerializer,
+    ConsumoPorTallaSerializer,
     ListaMaterialBomSerializer,
     BomDetalleSerializer,
     BomBulkItemSerializer,
@@ -3301,6 +3303,187 @@ def _insumos_por_talla(detalle, detalles_bom, tallas):
     return insumos
 
 
+@dataclass
+class _ConsumoDeLinea:
+    """Consumo por talla de una línea especial (``_consumo_de_linea``)."""
+    detalle: object
+    tallas: list  # ``PedidoDetalleTalla`` de la línea, por id
+    variantes: dict  # talla_id -> ``VarianteProductoProduccion`` activa
+    bom_de: dict  # variante_id -> bom_id vigente
+    renglones: dict  # (variante_id, componente_id) -> [``BomDetalle``]
+    materiales: dict  # componente_id -> su primer ``BomDetalle`` en la línea
+    ops: dict  # variante_id -> {folio de OP}
+
+
+def _linea_especial(pedido, pedido_detalle_id):
+    detalle = _detalles_especiales_qs().filter(pedido=pedido, pk=pedido_detalle_id).first()
+    if detalle is None:
+        raise ValidationError({'pedido_detalle_id': ['No es una línea de producción especial de este pedido.']})
+    return detalle
+
+
+def _consumo_de_linea(pedido, detalle):
+    """Lo que leen el GET y el PATCH de ``consumo-por-talla``, en 5 consultas sin
+    importar cuántas tallas o materiales tenga la línea: sus tallas, sus SKU
+    activos, el BOM vigente de cada SKU (el activo más reciente, el mismo que toma
+    el alta de la OP), sus materiales y las OP no canceladas ni dadas de baja en
+    las que ya está cada talla. La OP llega por el SKU de producción o por el BOM
+    (la de un SKU de catálogo solo trae el BOM)."""
+    tallas = list(
+        PedidoDetalleTalla.objects.filter(pedido_detalle=detalle).select_related('talla').order_by('id')
+    )
+    variantes = {
+        v.talla_id: v
+        for v in variantes_produccion_activas().filter(pedido_detalle=detalle).only('id', 'sku', 'talla_id')
+    }
+    vids = [v.pk for v in variantes.values()]
+    bom_de = {}
+    for bom_id, vid in ListaMaterialBom.objects.filter(
+        variante_produccion_id__in=vids, activo=True, empresa_id=pedido.empresa_id,
+    ).values_list('bom_id', 'variante_produccion_id'):
+        bom_de[vid] = max(bom_de.get(vid, 0), bom_id)
+    variante_de_bom = {bom_id: vid for vid, bom_id in bom_de.items()}
+    renglones, materiales = defaultdict(list), {}
+    for d in (
+        BomDetalle.objects.filter(bom_id__in=list(variante_de_bom), activo=True, componente__isnull=False)
+        .select_related('componente', 'unidad').order_by('bom_detalle_id')
+    ):
+        renglones[(variante_de_bom[d.bom_id], d.componente_id)].append(d)
+        materiales.setdefault(d.componente_id, d)
+    ops = defaultdict(set)
+    for vid, vid_bom, folio in (
+        OrdenProduccionDetalle.objects.filter(
+            Q(variante_produccion_id__in=vids) | Q(bom__variante_produccion_id__in=vids),
+            activo=True, op__activo=True,
+        )
+        .exclude(op__estatus_op=OrdenProduccion.EstatusOrdenProduccion.CANCELADO)
+        .values_list('variante_produccion_id', 'bom__variante_produccion_id', 'op__folio_op')
+    ):
+        for v in {vid, vid_bom} & set(vids):
+            ops[v].add(folio)
+    return _ConsumoDeLinea(detalle, tallas, variantes, bom_de, renglones, materiales, ops)
+
+
+def _matriz_consumo(estado):
+    """Matriz material × talla (``ConsumoPorTallaSerializer``). ``cantidad_por_talla``
+    trae todas las tallas con BOM: ``0`` si el material no va en esa talla."""
+    con_bom = []
+    tallas = []
+    for dt in estado.tallas:
+        variante = estado.variantes.get(dt.talla_id)
+        tiene_bom = variante is not None and variante.pk in estado.bom_de
+        folios = sorted(estado.ops.get(variante.pk, ())) if variante else []
+        if tiene_bom:
+            con_bom.append((dt, variante))
+        tallas.append({
+            'id': dt.pk,
+            'talla_nombre': dt.talla.nombre,
+            'cantidad': dt.cantidad,
+            'sku_produccion': (variante.sku or None) if variante else None,
+            'op_folios': folios,
+            'editable': tiene_bom and not folios,
+        })
+    materiales = []
+    for componente_id, primero in estado.materiales.items():
+        por_talla, desperdicios = {}, set()
+        for dt, variante in con_bom:
+            renglones = estado.renglones.get((variante.pk, componente_id), [])
+            por_talla[dt.pk] = sum((r.cantidad for r in renglones), Decimal('0'))
+            desperdicios.update(r.desperdicio for r in renglones)
+        materiales.append({
+            'componente': componente_id,
+            'componente_nombre': primero.componente.nombre,
+            'unidad': primero.unidad_id,
+            'unidad_clave': primero.unidad.clave,
+            'desperdicio': next(iter(desperdicios)) if len(desperdicios) == 1 else None,
+            'cantidad_por_talla': por_talla,
+        })
+    return {'pedido_detalle_id': estado.detalle.pk, 'tallas': tallas, 'materia_prima_detalle': materiales}
+
+
+def _plan_consumo_por_talla(estado, materiales):
+    """``(borrar, actualizar, crear)`` de ``BomDetalle`` para el PATCH de
+    ``consumo-por-talla``, o ``400`` con todos los errores.
+
+    Solo cambia lo que difiere del BOM actual: un valor igual al actual no cuenta,
+    aunque la talla ya esté en una OP. ``0`` quita el material de la talla; un
+    material que la talla no tenía se agrega con la unidad, el desperdicio y lo
+    obligatorio de su primer renglón en la línea. Una talla que ya está en una OP
+    no cambia (la OP calcula con su BOM cada vez que se consulta), ni una talla
+    que se quedaría sin materiales."""
+    por_id = {dt.pk: dt for dt in estado.tallas}
+    errores, borrar, actualizar, crear, tocadas = {}, [], [], [], {}
+    for i, material in enumerate(materiales):
+        componente_id = material['componente']
+        primero = estado.materiales.get(componente_id)
+        if primero is None:
+            errores[i] = {'componente': [
+                'El material no está en el BOM de esta línea; agrégalo desde el módulo de BOM.'
+            ]}
+            continue
+        mensajes = []
+        ajenas = sorted(t for t in material['cantidad_por_talla'] if t not in por_id)
+        if ajenas:
+            mensajes.append(f"No es talla de esta línea: {', '.join(str(t) for t in ajenas)}.")
+        for talla_id, nueva in material['cantidad_por_talla'].items():
+            dt = por_id.get(talla_id)
+            if dt is None:
+                continue
+            talla = dt.talla.nombre
+            variante = estado.variantes.get(dt.talla_id)
+            if variante is None:
+                mensajes.append(f"Talla {talla}: todavía no tiene SKU; dala de alta primero.")
+                continue
+            bom_id = estado.bom_de.get(variante.pk)
+            if bom_id is None:
+                mensajes.append(f"Talla {talla}: su SKU no tiene BOM activo.")
+                continue
+            actuales = estado.renglones.get((variante.pk, componente_id), [])
+            if sum((r.cantidad for r in actuales), Decimal('0')) == nueva:
+                continue
+            folios = sorted(estado.ops.get(variante.pk, ()))
+            if folios:
+                en = 'la OP' if len(folios) == 1 else 'las OP'
+                mensajes.append(f"Talla {talla}: ya está en {en} {', '.join(folios)}; su consumo ya no se puede cambiar.")
+                continue
+            if len(actuales) > 1:
+                mensajes.append(
+                    f"Talla {talla}: el material está {len(actuales)} veces en su BOM; corrígelo en el módulo de BOM."
+                )
+                continue
+            tocadas[variante.pk] = talla
+            if not actuales:
+                crear.append(BomDetalle(
+                    bom_id=bom_id, variante_produccion_id=variante.pk, componente_id=componente_id,
+                    cantidad=nueva, unidad_id=primero.unidad_id, desperdicio=primero.desperdicio,
+                    obligatorio=primero.obligatorio,
+                ))
+            elif nueva == 0:
+                borrar.append((variante.pk, actuales[0]))
+            else:
+                actuales[0].cantidad = nueva
+                actualizar.append(actuales[0])
+        if mensajes:
+            errores[i] = {'cantidad_por_talla': mensajes}
+    if errores:
+        raise ValidationError({'materia_prima_detalle': errores_por_renglon(errores)})
+    # Mismo criterio que el alta: sin materiales, el SKU saldría de la pre-orden.
+    quedan = defaultdict(set)
+    for variante_id, componente_id in estado.renglones:
+        quedan[variante_id].add(componente_id)
+    for variante_id, renglon in borrar:
+        quedan[variante_id].discard(renglon.componente_id)
+    for renglon in crear:
+        quedan[renglon.variante_produccion_id].add(renglon.componente_id)
+    sin_materiales = [talla for variante_id, talla in tocadas.items() if not quedan[variante_id]]
+    if sin_materiales:
+        raise ValidationError({'materia_prima_detalle': [
+            f"La talla {talla} se quedaría sin materiales: todos sus consumos están en 0."
+            for talla in sin_materiales
+        ]})
+    return [renglon for _, renglon in borrar], actualizar, crear
+
+
 def _categoria_para_alta(pedido, detalle, tallas):
     """Categoría de la línea para darla de alta en catálogo; exige que exista y
     que las tallas sean de ella."""
@@ -3997,7 +4180,9 @@ class PedidoEspecialViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mixins.
     """
 
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
-    codigos_lectura = _lectura(CODIGOS_PRODUCCION_ALTA_OP, "resumen", "clientes")  # EC-1046, EC-1063
+    codigos_lectura = _lectura(
+        CODIGOS_PRODUCCION_ALTA_OP, "resumen", "clientes", "consumo_por_talla",
+    )  # EC-1046, EC-1063
     # EC-1063: listado estricto y ``?ordering=`` por las columnas de la tabla.
     filter_backends = [DjangoFilterBackend, BusquedaSoloListadoFilter, OrdenamientoDeVista]
     parametros_listado = frozenset({
@@ -4265,7 +4450,7 @@ class PedidoEspecialViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mixins.
         # Con contexto: ``BomDetalleSerializer`` valida ``componente`` contra la
         # empresa de ``request.user`` y sin ``request`` rechaza todo.
         serializer = VarianteProduccionOnboardingSerializer(
-            data=request.data, context=self.get_serializer_context()
+            data=request.data, context={**self.get_serializer_context(), 'pedido': pedido}
         )
         serializer.is_valid(raise_exception=True)
         pedido_detalle_id = serializer.validated_data['pedido_detalle_id']
@@ -4474,6 +4659,66 @@ class PedidoEspecialViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mixins.
                 precio = precios.get(v.talla_id)
                 _alta_variante_catalogo(v, producto, precio if precio is not None else detalle.precio_unitario)
         return Response(VarianteProduccionSerializer(variantes, many=True).data, status=status.HTTP_201_CREATED)
+
+    @extend_schema(
+        parameters=[OpenApiParameter(
+            "pedido_detalle_id", OpenApiTypes.INT, required=True,
+            description="Línea especial del pedido (`detalles[].id`).",
+        )],
+        responses={200: ConsumoPorTallaSerializer, 400: OpenApiResponse(description="Validación")},
+    )
+    @action(detail=True, methods=['get'], url_path='consumo-por-talla')
+    def consumo_por_talla(self, request, pk=None):
+        """Consumo por talla de una línea que ya tiene SKU: la matriz material ×
+        talla del BOM vigente de cada talla, para verlo y corregirlo en la misma
+        tira de tallas del alta. Cada talla trae sus OP y si se puede editar."""
+        pedido = self.get_object()
+        pedido_detalle_id = entero_param(request, 'pedido_detalle_id', positivo=True)
+        if pedido_detalle_id is None:
+            raise error_de_parametro('pedido_detalle_id', 'Este parámetro es obligatorio.')
+        estado = _consumo_de_linea(pedido, _linea_especial(pedido, pedido_detalle_id))
+        return Response(ConsumoPorTallaSerializer(_matriz_consumo(estado)).data)
+
+    @extend_schema(
+        request=ConsumoPorTallaInputSerializer,
+        responses={200: ConsumoPorTallaSerializer, 400: OpenApiResponse(description="Validación")},
+    )
+    @consumo_por_talla.mapping.patch
+    def editar_consumo_por_talla(self, request, pk=None):
+        """Corrige el consumo por talla de una línea que ya tiene SKU, con la forma
+        de ``cantidad_por_talla`` del alta: por material, solo las tallas que
+        cambian (``0`` = el material ya no va en esa talla). Las tallas que ya
+        están en una OP no cambian. Recalcula la pre-orden y responde la matriz."""
+        pedido = self.get_object()
+        _require_produccion(request.user)
+        if pedido.estatus == Pedido.ESTATUS_CANCELADO:
+            raise ValidationError({'pedido': ['El pedido está CANCELADO; no se puede cambiar su consumo.']})
+        if not pedido.activo:
+            raise ValidationError({'pedido': ['El pedido está dado de baja; no se puede cambiar su consumo.']})
+        serializer = ConsumoPorTallaInputSerializer(
+            data=request.data, context={**self.get_serializer_context(), 'pedido': pedido}
+        )
+        serializer.is_valid(raise_exception=True)
+        with transaction.atomic():
+            # Mismo candado que ``crear-op`` y la pre-orden: una OP que nace al mismo
+            # tiempo espera, y la talla que ya entró a una OP no se edita.
+            Pedido.objects.select_for_update().filter(pk=pedido.pk).values_list('pk', flat=True).first()
+            detalle = _linea_especial(pedido, serializer.validated_data['pedido_detalle_id'])
+            estado = _consumo_de_linea(pedido, detalle)
+            borrar, actualizar, crear = _plan_consumo_por_talla(
+                estado, serializer.validated_data['materia_prima_detalle']
+            )
+            if borrar or actualizar or crear:
+                if borrar:
+                    BomDetalle.objects.filter(pk__in=[r.pk for r in borrar]).delete()
+                if actualizar:
+                    BomDetalle.objects.bulk_update(actualizar, ['cantidad'])
+                if crear:
+                    BomDetalle.objects.bulk_create(crear)
+                from produccion.services.pre_orden_service import sincronizar_pre_orden
+                sincronizar_pre_orden(pedido.pk, usuario=request.user)
+                estado = _consumo_de_linea(pedido, detalle)
+        return Response(ConsumoPorTallaSerializer(_matriz_consumo(estado)).data)
 
 
 def _compromiso_pre_orden():
