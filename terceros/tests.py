@@ -1265,6 +1265,27 @@ class ClienteFacturamaTests(TestCase):
     def _alta(self, **datos):
         return self.api.post("/api/v1/terceros/clientes/", {**self.completo, **datos}, format="json")
 
+    def test_municipality_es_la_delegacion_y_si_no_la_ciudad(self):  # EC-1114
+        from terceros.facturama import _payload
+
+        casos = (
+            ({"delegacion": "ZAPOPAN", "ciudad": "GUADALAJARA"}, "ZAPOPAN"),
+            # Los clientes ya sincronizados no tienen delegación: siguen mandando la ciudad.
+            ({"delegacion": None, "ciudad": "GUADALAJARA"}, "GUADALAJARA"),
+            ({"delegacion": "  ", "ciudad": "GUADALAJARA"}, "GUADALAJARA"),
+        )
+        for campos, esperado in casos:
+            with self.subTest(**campos):
+                self.assertEqual(_payload(Cliente(rfc="URE180429TM6", **campos))["Address"]["Municipality"], esperado)
+        self.assertNotIn("Municipality", _payload(Cliente(rfc="URE180429TM6", delegacion=None, ciudad=""))["Address"])
+
+    def test_alta_manda_la_delegacion_como_municipality(self):  # EC-1114
+        self.fc.post.return_value = {"Id": "abc"}
+        resp = self._alta(delegacion="ZAPOPAN", ciudad="GUADALAJARA")
+
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual(self.fc.post.call_args.kwargs["json"]["Address"]["Municipality"], "ZAPOPAN")
+
     def test_sin_correo_se_guarda_sin_verificar_y_sin_llamar_a_facturama(self):  # #659
         resp = self._alta(correo="")
 
@@ -1904,7 +1925,33 @@ class ImportarCsfTests(TestCase):
 
     def test_avisa_si_el_rfc_ya_es_cliente(self):
         c = Cliente.objects.create(empresa=self.empresa, nombre="Acme", rfc="AAA010101AA1")
-        self.assertEqual(self._post(b"%PDF-1.4 x").data["cliente_existente_id"], c.id)
+        resp = self._post(b"%PDF-1.4 x")
+        self.assertEqual((resp.data["cliente_existente_id"], resp.data["rfc_ya_registrado"]), (c.id, True))
+
+    def test_rfc_ya_registrado_sin_rfc_en_la_empresa(self):  # EC-1114
+        Cliente.objects.create(empresa=Empresa.objects.create(codigo="otra", razon_social="Otra"), nombre="Acme", rfc="AAA010101AA1")
+        Cliente.objects.create(empresa=self.empresa, nombre="Baja", rfc="AAA010101AA1", activo=False)
+        resp = self._post(b"%PDF-1.4 x")
+        self.assertEqual((resp.data["cliente_existente_id"], resp.data["rfc_ya_registrado"]), (None, False))
+
+    def test_vendedor_que_no_ve_el_cliente_sabe_que_el_rfc_existe(self):  # EC-1114
+        """Mismo criterio que el alta (toda la empresa), pero sin el id de un cliente que no ve."""
+        otro = Usuario.objects.create(username="csf-otro", email="csf-otro@example.com", empresa=self.empresa)
+        ajeno = Cliente.objects.create(empresa=self.empresa, nombre="Acme", rfc="AAA010101AA1")
+        ajeno.vendedores.add(otro)
+        vendedor = Usuario.objects.create(username="csf-vend", email="csf-vend@example.com", empresa=self.empresa)
+        self.api.force_authenticate(user=vendedor)
+
+        resp = self._post(b"%PDF-1.4 x")
+        self.assertEqual((resp.data["cliente_existente_id"], resp.data["rfc_ya_registrado"]), (None, True))
+        # Y el alta, en efecto, lo rechaza.
+        alta = self.api.post("/api/v1/terceros/clientes/", {"nombre": "Acme", "rfc": "AAA010101AA1"}, format="json")
+        self.assertEqual(alta.status_code, 400, alta.data)
+        self.assertIn("rfc", alta.data)
+
+        ajeno.vendedores.add(vendedor)
+        resp = self._post(b"%PDF-1.4 x")
+        self.assertEqual((resp.data["cliente_existente_id"], resp.data["rfc_ya_registrado"]), (ajeno.id, True))
 
     def test_rechaza_no_pdf_sin_rfc_y_sin_archivo(self):
         self.assertEqual(self._post(b"hola").status_code, 400)
@@ -1918,6 +1965,377 @@ class ImportarCsfTests(TestCase):
         for _ in range(50):
             csf.interpretar(CSF_MORAL)
         self.assertLess(time.perf_counter() - inicio, 2.0)
+
+
+# EC-1114: mismo acomodo que entrega pypdf con una constancia real (encabezado con el RFC
+# sin etiqueta, pares de etiquetas en una línea, saltos de página a mitad de un campo,
+# leyenda, cadena original y sello). Todos los datos son inventados.
+CSF_REAL_MORAL = """Página  [1] de [3]
+CÉDULA DE IDENTIFICACIÓN FISCAL
+AAA010101AA1
+Registro Federal de Contribuyentes
+ACME
+Nombre, denominación o razón
+social
+idCIF: 10000000000
+VALIDA TU INFORMACIÓN
+FISCAL
+CONSTANCIA DE SITUACIÓN FISCAL
+Lugar y Fecha de Emisión
+GUADALAJARA , JALISCO A 01 DE OCTUBRE DE
+2025
+AAA010101AA1
+Datos de Identificación del Contribuyente:
+RFC: AAA010101AA1
+Denominación/Razón Social: ACME
+Régimen Capital: SOCIEDAD ANONIMA DE CAPITAL VARIABLE
+Nombre Comercial:
+Fecha inicio de operaciones: 01 DE ENERO DE 2001
+Estatus en el padrón: ACTIVO
+Fecha de último cambio de estado: 01 DE ENERO DE 2001
+Datos del domicilio registrado
+Código Postal:44100 Tipo de Vialidad: CALLE
+Nombre de Vialidad: HIDALGO Número Exterior: 100
+Número Interior: Nombre de la Colonia: CENTRO
+Nombre de la Localidad: GUADALAJARA Nombre del Municipio o Demarcación Territorial: GUADALAJARA
+Nombre de la Entidad Federativa: JALISCO Entre Calle: MORELOS
+Y Calle: JUAREZ
+Actividades Económicas:
+Página  [2] de [3]
+Orden Actividad Económica Porcentaje Fecha Inicio Fecha Fin
+1 Comercio al por mayor de ropa 100 01/01/2001
+Regímenes:
+Régimen Fecha Inicio Fecha Fin
+Régimen General de Ley Personas Morales 01/01/2001
+Obligaciones:
+Descripción de la Obligación Descripción Vencimiento Fecha Inicio Fecha Fin
+Pago provisional mensual de ISR personas morales régimen
+general
+A más tardar el día 17 del mes inmediato
+posterior al periodo que corresponda.
+01/01/2001
+Sus datos personales son protegidos por el SAT.
+Quejas y denuncias: denuncias@example.com
+Cadena Original Sello: ||2025/10/01 10:00:00|AAA010101AA1|CONSTANCIA DE SITUACIÓN
+Página  [3] de [3]
+FISCAL|200001088888800000031|QUFBQQ==||
+Sello Digital: QUFBQUFBQUFBQUFB
+"""
+
+CSF_REAL_FISICA = """Página  [1] de [2]
+CÉDULA DE IDENTIFICACIÓN FISCAL
+PEPJ800101AB6
+Registro Federal de Contribuyentes
+JUAN PEREZ
+JIMENEZ
+Nombre, denominación o razón
+social
+idCIF: 10000000001
+VALIDA TU INFORMACIÓN
+FISCAL
+CONSTANCIA DE SITUACIÓN FISCAL
+Lugar y Fecha de Emisión
+ZAPOPAN , JALISCO A 01 DE JUNIO DE 2022
+PEPJ800101AB6
+Datos de Identificación del Contribuyente:
+RFC: PEPJ800101AB6
+CURP: PEPJ800101HJCRRN09
+Nombre (s): JUAN
+Primer Apellido: PEREZ
+Segundo Apellido: JIMENEZ
+Fecha inicio de operaciones:
+Estatus en el padrón: ACTIVO
+Fecha de último cambio de estado: 01 DE ENERO DE 2017
+Nombre Comercial:
+Datos del domicilio registrado
+Código Postal:45000 Tipo de Vialidad: AVENIDA (AV.)
+Nombre de Vialidad: PATRIA Número Exterior: 10
+Número Interior:20 Nombre de la Colonia: CENTRO
+Nombre de la Localidad: OTRA NO ESPECIFICADA EN EL
+CATALOGO Nombre del Municipio o Demarcación Territorial: ZAPOPAN
+Nombre de la Entidad Federativa: JALISCO Entre Calle: NA
+Página  [2] de [2]
+Y Calle: NA Correo Electrónico: juan@example.com
+Tel. Fijo Lada: 33 Número: 10000000
+Estado del domicilio: Domicilio sin verificar Estado del contribuyente en el domicilio: SIN DATOS - SIN DETALLE
+Sus datos personales son protegidos por el SAT.
+Quejas y denuncias: denuncias@example.com
+Cadena Original Sello: ||2022/06/01|PEPJ800101AB6|CONSTANCIA DE SITUACIÓN FISCAL|200001088888800000031||
+Sello Digital: QUFBQUFBQUFBQUFB
+"""
+
+
+CSF_REAL_FISICA_REGIMENES = CSF_REAL_FISICA.replace(
+    "Estado del domicilio:",
+    """Actividades Económicas: 
+Orden Actividad Económica Porcentaje Fecha Inicio Fecha Fin
+1 Otros servicios profesionales 100 01/01/2022
+Regímenes:  
+Régimen Fecha Inicio Fecha Fin
+Régimen de Sueldos y Salarios e Ingresos Asimilados a Salarios 01/01/2015 31/12/2021
+Régimen de las Personas Físicas con Actividades Empresariales y 
+Profesionales 01/01/2022
+Régimen de Incorporación Fiscal 01/02/2023
+Obligaciones: 
+Descripción de la Obligación Descripción Vencimiento Fecha Inicio Fecha Fin
+Declaración anual de ISR. Personas Físicas. A más tardar el 30 de abril 01/01/2022
+Estado del domicilio:""",
+)
+
+
+class ImportarCsfFormatoRealTests(TestCase):
+    """Constancias con el acomodo real de pypdf (EC-1114)."""
+
+    def setUp(self):
+        from nucleo.models import SatRegimenFiscal
+
+        # Descripciones como en el catálogo SAT de la BD (mayúsculas, con o sin acentos).
+        self.r601 = SatRegimenFiscal.objects.create(
+            codigo="601", descripcion="REGIMEN GENERAL DE LEY PERSONAS MORALES", aplica_moral=True
+        )
+        self.r605 = SatRegimenFiscal.objects.create(
+            codigo="605", descripcion="RÉGIMEN DE SUELDOS Y SALARIOS E INGRESOS ASIMILADOS A SALARIOS", aplica_fisica=True
+        )
+        self.r612 = SatRegimenFiscal.objects.create(
+            codigo="612",
+            descripcion="RÉGIMEN DE LAS PERSONAS FÍSICAS CON ACTIVIDADES EMPRESARIALES Y PROFESIONALES",
+            aplica_fisica=True,
+        )
+
+    def test_moral_sin_regimen_de_capital_en_la_razon_social(self):
+        from terceros import csf
+
+        d = csf.interpretar(CSF_REAL_MORAL)
+        self.assertEqual((d["rfc"], d["razon_social"], d["nombre"]), ("AAA010101AA1", "ACME", "ACME"))
+        self.assertEqual((d["direccion_fiscal"], d["numero_exterior"], d["numero_interior"]), ("CALLE HIDALGO", "100", None))
+        self.assertEqual((d["colonia"], d["codigo_postal"]), ("CENTRO", "44100"))
+        self.assertEqual((d["delegacion"], d["ciudad"], d["estado"]), ("GUADALAJARA", "GUADALAJARA", "JALISCO"))
+        self.assertEqual(d["correo"], "")
+
+    def test_fisica_correo_limpio_y_ciudad_del_municipio(self):
+        from terceros import csf
+
+        d = csf.interpretar(CSF_REAL_FISICA)
+        self.assertEqual((d["rfc"], d["curp"]), ("PEPJ800101AB6", "PEPJ800101HJCRRN09"))
+        self.assertEqual(d["razon_social"], "JUAN PEREZ JIMENEZ")
+        self.assertEqual(d["correo"], "juan@example.com")
+        # La localidad "OTRA NO ESPECIFICADA EN EL CATALOGO" no es una ciudad.
+        self.assertEqual((d["ciudad"], d["delegacion"], d["estado"]), ("ZAPOPAN", "ZAPOPAN", "JALISCO"))
+        self.assertEqual((d["numero_exterior"], d["numero_interior"]), ("10", "20"))
+
+    def test_el_encabezado_de_pagina_no_entra_en_los_valores(self):
+        from terceros import csf
+
+        v = csf._valores(CSF_REAL_FISICA)
+        self.assertEqual((v["entre_calle"], v["y_calle"]), ("NA", "NA"))
+
+    def test_correo_sin_direccion_valida_queda_vacio(self):
+        from terceros import csf
+
+        texto = CSF_REAL_FISICA.replace("juan@example.com", "SIN CORREO")
+        self.assertEqual(csf.interpretar(texto)["correo"], "")
+
+    def test_correo_que_no_cabe_queda_vacio(self):
+        from terceros import csf
+
+        largo = "a" * 250 + "@example.com"  # 262 > 254 del modelo
+        d = csf.interpretar(CSF_REAL_FISICA.replace("juan@example.com", largo))
+        self.assertEqual(d["correo"], "")
+
+    def test_recorta_al_largo_del_modelo(self):
+        from terceros import csf
+
+        texto = CSF_REAL_MORAL.replace("Número Exterior: 100", "Número Exterior: " + "1" * 30).replace(
+            "Territorial: GUADALAJARA", "Territorial: " + "G" * 200
+        )
+        d = csf.interpretar(texto)
+        self.assertEqual((len(d["numero_exterior"]), len(d["delegacion"])), (20, 120))
+
+    def test_moral_con_un_regimen_vigente_lo_prellena(self):
+        from terceros import csf
+
+        d = csf.interpretar(CSF_REAL_MORAL)
+        self.assertEqual(d["regimenes_fiscales"], [{
+            "id": self.r601.pk, "codigo": "601", "descripcion": self.r601.descripcion, "fecha_inicio": "2001-01-01",
+        }])
+        self.assertEqual((d["sat_regimen_fiscal"], d["sat_regimen_fiscal_codigo"]), (self.r601.pk, "601"))
+
+    def test_fisica_sin_regimenes_y_el_alta_acepta_los_datos(self):
+        from rest_framework.test import APIRequestFactory
+
+        from terceros import csf
+        from terceros.api.serializers import ClienteSerializer
+
+        d = csf.interpretar(CSF_REAL_FISICA)
+        self.assertEqual(d["regimenes_fiscales"], [])
+        self.assertEqual((d["sat_regimen_fiscal"], d["sat_regimen_fiscal_codigo"]), (None, ""))
+
+        empresa = Empresa.objects.create(codigo="csf-real", razon_social="Csf Real")
+        user = Usuario.objects.create(username="csf-real", email="csf-real@example.com", empresa=empresa, is_admin_empresa=True)
+        request = APIRequestFactory().post("/api/v1/terceros/clientes/")
+        request.user = user
+        serializer = ClienteSerializer(data=d, context={"request": request})
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+
+    def test_fisica_con_varios_regimenes_solo_los_vigentes(self):
+        from terceros import csf
+
+        d = csf.interpretar(CSF_REAL_FISICA_REGIMENES)
+        self.assertEqual(d["regimenes_fiscales"], [
+            # El de sueldos tiene Fecha Fin: no va. La descripción partida en dos líneas se une.
+            {"id": self.r612.pk, "codigo": "612", "descripcion": self.r612.descripcion, "fecha_inicio": "2022-01-01"},
+            # Vigente pero fuera del catálogo local: va con la descripción de la constancia.
+            {"id": None, "codigo": None, "descripcion": "Régimen de Incorporación Fiscal", "fecha_inicio": "2023-02-01"},
+        ])
+        # Con más de uno vigente elige el usuario.
+        self.assertEqual((d["sat_regimen_fiscal"], d["sat_regimen_fiscal_codigo"]), (None, ""))
+        # Lo que sigue a la tabla no se mezcla con los datos.
+        self.assertEqual((d["correo"], d["ciudad"]), ("juan@example.com", "ZAPOPAN"))
+
+    def test_un_solo_regimen_fuera_del_catalogo_no_prellena(self):
+        from terceros import csf
+
+        texto = CSF_REAL_MORAL.replace("Régimen General de Ley Personas Morales", "Régimen Inventado de Prueba")
+        d = csf.interpretar(texto)
+        self.assertEqual([r["id"] for r in d["regimenes_fiscales"]], [None])
+        self.assertEqual((d["sat_regimen_fiscal"], d["sat_regimen_fiscal_codigo"]), (None, ""))
+
+    def test_catalogo_sin_prefijo_regimen_coincide(self):
+        from nucleo.models import SatRegimenFiscal
+        from terceros import csf
+
+        # Así está el 603 en el catálogo: sin "RÉGIMEN DE LAS".
+        r603 = SatRegimenFiscal.objects.create(codigo="603", descripcion="PERSONAS MORALES CON FINES NO LUCRATIVOS", aplica_moral=True)
+        texto = CSF_REAL_MORAL.replace(
+            "Régimen General de Ley Personas Morales", "Régimen de las Personas Morales con Fines no Lucrativos"
+        )
+        d = csf.interpretar(texto)
+        self.assertEqual([(r["id"], r["codigo"]) for r in d["regimenes_fiscales"]], [(r603.pk, "603")])
+        self.assertEqual((d["sat_regimen_fiscal"], d["sat_regimen_fiscal_codigo"]), (r603.pk, "603"))
+
+    def test_contenida_solo_si_resuelve_a_uno(self):
+        from terceros import csf
+
+        catalogo = csf._Catalogo()
+        # Contenida en uno solo (612): se acepta.
+        self.assertEqual(catalogo.buscar("Régimen de las Personas Físicas con Actividades Empresariales")[0], self.r612)
+        # "PERSONAS" está en el 601 y en el 612: ambigua, no se acepta.
+        self.assertEqual(catalogo.buscar("Régimen de las Personas"), (None, csf._Catalogo.NINGUNA))
+        self.assertEqual(catalogo.buscar("Régimen General de Ley Personas Morales"), (self.r601, csf._Catalogo.EXACTA))
+
+    def _tabla(self, filas, base=None):
+        """``base`` con la tabla de regímenes cambiada por ``filas`` (texto con el acomodo de pypdf)."""
+        base = base or CSF_REAL_MORAL
+        inicio = base.index("Régimen Fecha Inicio Fecha Fin")
+        fin = base.index("Obligaciones:")
+        return base[:inicio] + filas + base[fin:]
+
+    def _descripciones(self, texto):
+        from terceros import csf
+
+        return [f[0] for f in csf._filas_regimenes(csf._lineas_tabla_regimenes(texto), csf._Catalogo())]
+
+    def test_encabezado_partido_no_se_pega_a_la_fila(self):
+        from terceros import csf
+
+        texto = self._tabla("Régimen Fecha Inicio\nFecha Fin\nRégimen General de Ley Personas Morales 01/01/2001\n")
+        self.assertEqual(self._descripciones(texto), ["Régimen General de Ley Personas Morales"])
+        d = csf.interpretar(texto)
+        self.assertEqual([(r["codigo"], r["fecha_inicio"]) for r in d["regimenes_fiscales"]], [("601", "2001-01-01")])
+        self.assertEqual(d["sat_regimen_fiscal_codigo"], "601")
+
+    def test_fecha_en_la_primera_linea_de_una_descripcion_partida(self):
+        from terceros import csf
+
+        texto = self._tabla(
+            "Régimen Fecha Inicio Fecha Fin\n"
+            "Régimen de las Personas Físicas con Actividades Empresariales y 01/01/2022\n"
+            "Profesionales\n"
+            "Régimen de Sueldos y Salarios e Ingresos Asimilados a Salarios 01/01/2015\n",
+            base=CSF_REAL_FISICA_REGIMENES,
+        )
+        self.assertEqual(self._descripciones(texto), [
+            "Régimen de las Personas Físicas con Actividades Empresariales y Profesionales",
+            "Régimen de Sueldos y Salarios e Ingresos Asimilados a Salarios",
+        ])
+        d = csf.interpretar(texto)
+        self.assertEqual(
+            [(r["codigo"], r["fecha_inicio"]) for r in d["regimenes_fiscales"]], [("612", "2022-01-01"), ("605", "2015-01-01")]
+        )
+
+    def test_continuacion_y_principio_en_el_mismo_hueco(self):
+        from terceros import csf
+
+        # "Profesionales" cierra la fila anterior y "Régimen de Sueldos y Salarios e" abre la siguiente.
+        texto = self._tabla(
+            "Régimen de las Personas Físicas con Actividades Empresariales y 01/01/2022\n"
+            "Profesionales\n"
+            "Régimen de Sueldos y Salarios e\n"
+            "Ingresos Asimilados a Salarios 01/01/2015\n",
+            base=CSF_REAL_FISICA_REGIMENES,
+        )
+        self.assertEqual(self._descripciones(texto), [
+            "Régimen de las Personas Físicas con Actividades Empresariales y Profesionales",
+            "Régimen de Sueldos y Salarios e Ingresos Asimilados a Salarios",
+        ])
+        d = csf.interpretar(texto)
+        self.assertEqual([r["codigo"] for r in d["regimenes_fiscales"]], ["612", "605"])
+
+    def test_fila_con_fecha_invalida_se_descarta(self):
+        from terceros import csf
+
+        texto = self._tabla(
+            "Régimen Fecha Inicio Fecha Fin\n"
+            "Régimen de Incorporación Fiscal 31/02/2014\n"
+            "Régimen General de Ley Personas Morales 01/01/2001\n"
+        )
+        self.assertEqual(self._descripciones(texto), ["Régimen General de Ley Personas Morales"])
+        d = csf.interpretar(texto)
+        self.assertEqual([(r["codigo"], r["descripcion"]) for r in d["regimenes_fiscales"]], [("601", self.r601.descripcion)])
+        self.assertEqual(d["sat_regimen_fiscal_codigo"], "601")
+
+    def test_vista_responde_la_lista(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        empresa = Empresa.objects.create(codigo="csf-vista", razon_social="Csf Vista")
+        user = Usuario.objects.create(username="csf-vista", email="csf-vista@example.com", empresa=empresa, is_admin_empresa=True)
+        api = APIClient()
+        api.force_authenticate(user=user)
+        archivo = SimpleUploadedFile("csf.pdf", b"%PDF-1.4 x", content_type="application/pdf")
+        with patch("terceros.csf.extraer_texto", return_value=CSF_REAL_FISICA_REGIMENES):
+            resp = api.post("/api/v1/terceros/clientes/importar-csf/", {"archivo": archivo}, format="multipart")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual([r["codigo"] for r in resp.data["datos"]["regimenes_fiscales"]], ["612", None])
+        self.assertEqual(resp.data["datos"]["sat_regimen_fiscal_codigo"], "")
+        self.assertIsNone(resp.data["cliente_existente_id"])
+
+    def test_constancias_reales_locales(self):
+        """Opcional: ``CSF_PDFS_REALES`` = rutas a PDFs reales separadas por ``os.pathsep``.
+
+        Sin la variable se salta. Las constancias reales nunca se suben al repositorio.
+        """
+        import os
+        import re
+        import unittest
+
+        rutas = [r for r in os.environ.get("CSF_PDFS_REALES", "").split(os.pathsep) if r.strip()]
+        if not rutas:
+            raise unittest.SkipTest("Sin CSF_PDFS_REALES")
+        from terceros import csf
+
+        for ruta in rutas:
+            with self.subTest(pdf=os.path.basename(ruta)), open(ruta, "rb") as archivo:
+                d = csf.leer_csf(archivo)
+                self.assertNotRegex(d["razon_social"], r"(?i)r[eé]gimen capital")
+                self.assertRegex(d["correo"], r"^$|^[^@\s]+@[^@\s]+$")
+                self.assertIsInstance(d["sat_regimen_fiscal_codigo"], str)
+                regimenes = d["regimenes_fiscales"]
+                if len(regimenes) == 1 and regimenes[0]["id"] is not None:
+                    esperado = (regimenes[0]["id"], regimenes[0]["codigo"])
+                else:
+                    esperado = (None, "")
+                self.assertEqual((d["sat_regimen_fiscal"], d["sat_regimen_fiscal_codigo"]), esperado)
+                self.assertFalse(re.search(r"(?i)OTRA NO ESPECIFICADA", d["ciudad"]))
 
 
 @override_settings(FACTURAMA_EMPRESA_CODIGO="duena")

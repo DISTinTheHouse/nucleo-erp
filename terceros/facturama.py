@@ -26,7 +26,9 @@ def _payload(cliente):
         "Street": (cliente.direccion_fiscal or "").strip(),
         "Neighborhood": (cliente.colonia or "").strip(),
         "ZipCode": (cliente.codigo_postal or "").strip(),
-        "Municipality": (cliente.ciudad or "").strip(),
+        # El municipio vive en ``delegacion``; los clientes ya sincronizados lo tienen vacío y
+        # siguen mandando ``ciudad`` como antes (EC-1114).
+        "Municipality": ((cliente.delegacion or "").strip() or (cliente.ciudad or "").strip()),
         "State": (cliente.estado or "").strip(),
         "Country": "MEXICO",
     }
