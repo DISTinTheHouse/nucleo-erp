@@ -13987,11 +13987,9 @@ class OnboardingPedidoYCatalogosEC1097Tests(TestCase):
                 self.assertEqual(despues, antes[url])
 
 
-class ConsumoPorTallaOnboardingTests(TestCase):
-    """Fabricación especial: ``cantidad_por_talla`` en ``variante-onboarding``. Cada
-    talla lleva su consumo (``0`` = el material no va en esa talla, la que no venga
-    usa ``cantidad``) y la pre-orden y la OP suman las piezas de cada talla por el
-    BOM de esa misma talla."""
+class _ConsumoPorTallaBase(TestCase):
+    """Línea especial con 2XCH (2 piezas), XG (3) y 6XG (4), y otra línea con M (1),
+    para el consumo por talla del alta y de su edición."""
 
     @classmethod
     def setUpTestData(cls):
@@ -14064,6 +14062,13 @@ class ConsumoPorTallaOnboardingTests(TestCase):
         )
         self.assertEqual(resp.status_code, 201, resp.content)
 
+
+class ConsumoPorTallaOnboardingTests(_ConsumoPorTallaBase):
+    """Fabricación especial: ``cantidad_por_talla`` en ``variante-onboarding``. Cada
+    talla lleva su consumo (``0`` = el material no va en esa talla, la que no venga
+    usa ``cantidad``) y la pre-orden y la OP suman las piezas de cada talla por el
+    BOM de esa misma talla."""
+
     def test_cada_talla_con_su_cantidad_y_la_que_no_viene_usa_la_base(self):
         resp = self._post(
             self._material(self.tela, "1.20", **{"2XCH": "1.00", "6XG": "1.75"}),
@@ -14104,10 +14109,20 @@ class ConsumoPorTallaOnboardingTests(TestCase):
         self.assertEqual(resp.status_code, 400, resp.content)
         self.assertEqual(list(resp.json()), ["materia_prima_detalle"])
         errores = resp.json()["materia_prima_detalle"]["0"]["cantidad_por_talla"]
-        self.assertEqual(len(errores), 4, errores)
-        for talla in self.dt.values():
-            self.assertTrue(any(e.startswith(f"Talla {talla.pk}: ") for e in errores), errores)
-        self.assertIn("«abc» no es un id de talla.", errores)
+        # Cada mensaje con el nombre de su talla, no con su id.
+        self.assertCountEqual(errores, [
+            "Talla 2XCH: Asegúrese de que no haya más de 2 decimales.",
+            "Talla XG: Asegúrese de que este valor es mayor o igual a 0.",
+            "Talla 6XG: Se requiere un número válido.",
+            "«abc» no es un id de talla.",
+        ])
+        self._sin_alta()
+
+    def test_cantidad_base_negativa_responde_400(self):
+        resp = self._post(self._material(self.tela, "-1.00"))
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"materia_prima_detalle": {"0": {"cantidad": [
+            "Asegúrese de que este valor es mayor o igual a 0."]}}})
         self._sin_alta()
 
     def test_talla_que_se_queda_sin_materiales_responde_400(self):
@@ -14176,3 +14191,291 @@ class ConsumoPorTallaOnboardingTests(TestCase):
         self.assertEqual(con_desperdicio, {"Tela": Decimal("13.86"), "Refuerzo": Decimal("1.20")})
         planeado = {r["producto_nombre"]: Decimal(r["planeado"]) for r in resp.json()["consumos_resumen"]}
         self.assertEqual(planeado, con_desperdicio)
+
+
+class ConsumoPorTallaEdicionTests(_ConsumoPorTallaBase):
+    """``GET``/``PATCH`` ``pedidos-especiales/{id}/consumo-por-talla/``: la matriz
+    material × talla de una línea que ya tiene SKU y su corrección por talla. Una
+    talla que ya está en una OP no cancelada no cambia: la OP calcula con su BOM."""
+
+    def setUp(self):
+        self._alta_bata()
+        self.url_consumo = f"/api/v1/produccion/pedidos-especiales/{self.pedido.pk}/consumo-por-talla/"
+
+    def _client(self, usuario=None):
+        client = APIClient()
+        client.force_authenticate(usuario or self.admin)
+        return client
+
+    def _get(self, usuario=None, linea=None):
+        return self._client(usuario).get(self.url_consumo, {"pedido_detalle_id": (linea or self.linea).pk})
+
+    def _patch(self, *materiales, usuario=None, linea=None):
+        body = {"pedido_detalle_id": (linea or self.linea).pk, "materia_prima_detalle": list(materiales)}
+        return self._client(usuario).patch(self.url_consumo, body, format="json")
+
+    def _cambio(self, componente, **por_talla):
+        """``por_talla``: ``{"XG": "1.50"}`` por nombre de talla de la línea."""
+        return {"componente": componente.pk, "cantidad_por_talla": {str(self.dt[t].pk): c for t, c in por_talla.items()}}
+
+    def _variante(self, talla):
+        return VarianteProductoProduccion.objects.get(pedido_detalle=self.linea, talla__nombre=talla)
+
+    def _op(self, talla, folio="OP-CPT-1", estatus=OrdenProduccion.EstatusOrdenProduccion.PENDIENTE, catalogo=False):
+        """OP con el renglón de ``talla``. ``catalogo``: el renglón lleva el SKU de
+        catálogo y solo el BOM de la talla, como una OP de un SKU dado de alta."""
+        variante = self._variante(talla)
+        op = OrdenProduccion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, pedido=self.pedido, folio_op=folio, estatus_op=estatus,
+        )
+        if catalogo:
+            producto = Producto.objects.create(tipo=_tipo_producto(), empresa=self.empresa, nombre="Bata catálogo")
+            sku = {"producto_variante": ProductoVariante.objects.create(
+                producto=producto, empresa=self.empresa, color=self.linea.color, sku=f"BATA-{talla}", precio_base="100",
+            )}
+        else:
+            sku = {"variante_produccion": variante}
+        OrdenProduccionDetalle.objects.create(
+            op=op, bom=ListaMaterialBom.objects.get(variante_produccion=variante), cantidad=self.dt[talla].cantidad,
+            unidad=self.pza, pedido_detalle=self.linea, **sku,
+        )
+
+    def test_get_matriz_material_por_talla(self):
+        # 7XG llegó después del alta (editar-mesa-control): sin SKU, fuera de los mapas.
+        siete = PedidoDetalleTalla.objects.create(
+            pedido_detalle=self.linea, talla=Talla.objects.create(nombre="7XG"), cantidad=2,
+        )
+        resp = self._get()
+        self.assertEqual(resp.status_code, 200, resp.content)
+        ids = {t: str(dt.pk) for t, dt in self.dt.items()}
+
+        def talla(nombre, piezas):
+            return {"id": self.dt[nombre].pk, "talla_nombre": nombre, "cantidad": piezas,
+                    "sku_produccion": f"MP{self.linea.pk}-MAR-{nombre}", "op_folios": [], "editable": True}
+
+        self.assertEqual(resp.json(), {
+            "pedido_detalle_id": self.linea.pk,
+            "tallas": [
+                talla("2XCH", 2), talla("XG", 3), talla("6XG", 4),
+                {"id": siete.pk, "talla_nombre": "7XG", "cantidad": 2, "sku_produccion": None,
+                 "op_folios": [], "editable": False},
+            ],
+            "materia_prima_detalle": [
+                {"componente": self.tela.pk, "componente_nombre": "Tela", "unidad": self.mtr.pk, "unidad_clave": "mtr",
+                 "desperdicio": "10.00",
+                 "cantidad_por_talla": {ids["2XCH"]: "1.00", ids["XG"]: "1.20", ids["6XG"]: "1.75"}},
+                {"componente": self.refuerzo.pk, "componente_nombre": "Refuerzo", "unidad": self.pza.pk,
+                 "unidad_clave": "pza", "desperdicio": "0.00",
+                 "cantidad_por_talla": {ids["2XCH"]: "0.00", ids["XG"]: "0.00", ids["6XG"]: "0.30"}},
+            ],
+        })
+
+    def test_patch_cambia_quita_y_agrega_y_recalcula_la_pre_orden(self):
+        from produccion.models import PreOrdenEvento, PreOrdenProduccion
+        from produccion.services.pre_orden_service import materiales
+
+        resp = self._patch(
+            self._cambio(self.tela, **{"2XCH": "1.00", "XG": "1.30"}),  # 2XCH igual: no es cambio
+            self._cambio(self.refuerzo, **{"6XG": "0", "XG": "0.40"}),
+        )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(self._bom("2XCH"), {"Tela": Decimal("1.00")})
+        self.assertEqual(self._bom("XG"), {"Tela": Decimal("1.30"), "Refuerzo": Decimal("0.40")})
+        self.assertEqual(self._bom("6XG"), {"Tela": Decimal("1.75")})
+        # El material que la talla no tenía copia unidad, desperdicio y obligatorio de la línea.
+        nuevo = BomDetalle.objects.get(bom__variante_produccion=self._variante("XG"), componente=self.refuerzo)
+        self.assertEqual(
+            (nuevo.unidad, nuevo.desperdicio, nuevo.obligatorio, nuevo.variante_produccion),
+            (self.pza, Decimal("0.00"), True, self._variante("XG")),
+        )
+        # Responde la matriz ya corregida.
+        self.assertEqual(resp.json()["materia_prima_detalle"][1]["cantidad_por_talla"], {
+            str(self.dt["2XCH"].pk): "0.00", str(self.dt["XG"].pk): "0.40", str(self.dt["6XG"].pk): "0.00",
+        })
+        pre = PreOrdenProduccion.objects.get(pedido=self.pedido)
+        self.assertTrue(PreOrdenEvento.objects.filter(pre_orden=pre, evento=PreOrdenEvento.Evento.BOM_EDITADO).exists())
+        requerido = {m["nombre"]: m["requerido"] for m in materiales(pre)}
+        # Tela: (2 × 1.00 + 3 × 1.30 + 4 × 1.75) × 1.10; refuerzo: las 3 piezas de XG × 0.40.
+        self.assertEqual(requerido, {"Tela": Decimal("14.19"), "Refuerzo": Decimal("1.20")})
+
+    def test_sin_cambios_no_toca_nada(self):
+        from produccion.models import PreOrdenEvento
+
+        resp = self._patch(self._cambio(self.tela, **{"2XCH": "1", "XG": "1.2", "6XG": "1.75"}))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertFalse(PreOrdenEvento.objects.filter(evento=PreOrdenEvento.Evento.BOM_EDITADO).exists())
+
+    def test_talla_en_una_op_no_cambia_y_su_valor_actual_se_acepta(self):
+        self._op("6XG")
+        resp = self._patch(self._cambio(self.tela, **{"6XG": "2.00", "XG": "1.25"}))
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"materia_prima_detalle": {"0": {"cantidad_por_talla": [
+            "Talla 6XG: ya está en la OP OP-CPT-1; su consumo ya no se puede cambiar."]}}})
+        # Con un error no se aplica nada, tampoco la talla que sí podía cambiar.
+        self.assertEqual(self._bom("6XG"), {"Tela": Decimal("1.75"), "Refuerzo": Decimal("0.30")})
+        self.assertEqual(self._bom("XG"), {"Tela": Decimal("1.20")})
+
+        # Su valor actual no es un cambio: el front puede reenviar la tira completa.
+        resp = self._patch(self._cambio(self.tela, **{"6XG": "1.75", "XG": "1.25"}))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(self._bom("XG"), {"Tela": Decimal("1.25")})
+        seis = next(t for t in resp.json()["tallas"] if t["talla_nombre"] == "6XG")
+        self.assertEqual((seis["op_folios"], seis["editable"]), (["OP-CPT-1"], False))
+
+    def test_op_cancelada_no_bloquea_y_la_de_catalogo_por_su_bom_si(self):
+        self._op("6XG", estatus=OrdenProduccion.EstatusOrdenProduccion.CANCELADO)
+        resp = self._patch(self._cambio(self.tela, **{"6XG": "2.00"}))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(self._bom("6XG"), {"Tela": Decimal("2.00"), "Refuerzo": Decimal("0.30")})
+
+        self._op("XG", folio="OP-CPT-2", catalogo=True)
+        resp = self._patch(self._cambio(self.tela, **{"XG": "1.50"}))
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json()["materia_prima_detalle"]["0"]["cantidad_por_talla"], [
+            "Talla XG: ya está en la OP OP-CPT-2; su consumo ya no se puede cambiar."])
+
+    def test_errores_de_la_linea_por_renglon(self):
+        siete = PedidoDetalleTalla.objects.create(
+            pedido_detalle=self.linea, talla=Talla.objects.create(nombre="7XG"), cantidad=2,
+        )
+        tela = self._cambio(self.tela)
+        tela["cantidad_por_talla"] = {str(self.dt_otra_linea.pk): "1.00", str(siete.pk): "1.00"}
+        resp = self._patch(self._cambio(self.hilo, XG="1.00"), tela)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"materia_prima_detalle": {
+            "0": {"componente": ["El material no está en el BOM de esta línea; agrégalo desde el módulo de BOM."]},
+            "1": {"cantidad_por_talla": [
+                f"No es talla de esta línea: {self.dt_otra_linea.pk}.",
+                "Talla 7XG: todavía no tiene SKU; dala de alta primero.",
+            ]},
+        }})
+
+    def test_errores_del_body(self):
+        casos = [
+            ([self._cambio(self.tela, **{"2XCH": "-1"})],
+             {"materia_prima_detalle": {"0": {"cantidad_por_talla": [
+                 "Talla 2XCH: Asegúrese de que este valor es mayor o igual a 0."]}}}),
+            ([self._cambio(self.tela, XG="1.30"), self._cambio(self.tela, XG="1.40")],
+             {"materia_prima_detalle": {"1": {"componente": [
+                 "Material repetido (renglón 1); junta las cantidades en un solo renglón."]}}}),
+            ([self._cambio(self.tela)],
+             {"materia_prima_detalle": {"0": {"cantidad_por_talla": ["Indica al menos una talla."]}}}),
+            ([], {"materia_prima_detalle": ["Se requiere al menos un material."]}),
+        ]
+        for materiales, esperado in casos:
+            with self.subTest(esperado=esperado):
+                resp = self._patch(*materiales)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(resp.json(), esperado)
+        self.assertEqual(self._bom("XG"), {"Tela": Decimal("1.20")})
+
+    def test_talla_que_se_queda_sin_materiales_responde_400(self):
+        resp = self._patch(self._cambio(self.tela, **{"2XCH": "0"}))
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"materia_prima_detalle": [
+            "La talla 2XCH se quedaría sin materiales: todos sus consumos están en 0."]})
+        self.assertEqual(self._bom("2XCH"), {"Tela": Decimal("1.00")})
+        # A la 6XG le queda el refuerzo: quitarle la tela sí se puede.
+        resp = self._patch(self._cambio(self.tela, **{"6XG": "0"}))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(self._bom("6XG"), {"Refuerzo": Decimal("0.30")})
+
+    def test_material_repetido_en_el_bom_de_una_talla(self):
+        BomDetalle.objects.create(
+            bom=ListaMaterialBom.objects.get(variante_produccion=self._variante("XG")),
+            componente=self.tela, cantidad=Decimal("0.10"), unidad=self.mtr,
+        )
+        tela = self._get().json()["materia_prima_detalle"][0]
+        self.assertEqual(tela["cantidad_por_talla"][str(self.dt["XG"].pk)], "1.30")  # la suma
+        resp = self._patch(self._cambio(self.tela, XG="1.50"))
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json()["materia_prima_detalle"]["0"]["cantidad_por_talla"], [
+            "Talla XG: el material está 2 veces en su BOM; corrígelo en el módulo de BOM."])
+
+    def test_permisos_empresa_y_pedido_cancelado(self):
+        sin_produccion = Usuario.objects.create(
+            username="cpt-ventas", email="cpt-ventas@cpt.test", empresa=self.empresa, sucursal_default=self.sucursal,
+        )
+        self.assertEqual(self._get(usuario=sin_produccion).status_code, 403)
+        resp = self._patch(self._cambio(self.tela, XG="1.50"), usuario=sin_produccion)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"permiso": "Acción disponible solo para producción."})
+
+        otra = Empresa.objects.create(codigo="cpt-otra", razon_social="Otra CPT SA")
+        ajeno = Usuario.objects.create(
+            username="cpt-ajeno", email="cpt-ajeno@otra.test", empresa=otra, is_admin_empresa=True,
+        )
+        self.assertEqual(self._get(usuario=ajeno).status_code, 404)
+        self.assertEqual(self._patch(self._cambio(self.tela, XG="1.50"), usuario=ajeno).status_code, 404)
+
+        resp = self._client().get(self.url_consumo)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"pedido_detalle_id": ["Este parámetro es obligatorio."]})
+        resp = self._client().get(self.url_consumo, {"pedido_detalle_id": 2_000_000_000})
+        self.assertEqual(resp.json(), {"pedido_detalle_id": ["No es una línea de producción especial de este pedido."]})
+
+        Pedido.objects.filter(pk=self.pedido.pk).update(estatus=Pedido.ESTATUS_CANCELADO)
+        self.assertEqual(self._get().status_code, 200)
+        resp = self._patch(self._cambio(self.tela, XG="1.50"))
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"pedido": ["El pedido está CANCELADO; no se puede cambiar su consumo."]})
+        self.assertEqual(self._bom("XG"), {"Tela": Decimal("1.20")})
+
+    def test_consultas_no_crecen_con_las_tallas(self):
+        linea = PedidoDetalle.objects.create(
+            pedido=self.pedido, producto_nombre_externo="Bata 11 tallas", color=self.linea.color,
+        )
+        tallas = [
+            PedidoDetalleTalla.objects.create(pedido_detalle=linea, talla=Talla.objects.create(nombre=f"T{i}"), cantidad=1)
+            for i in range(11)
+        ]
+        resp = self._client().post(self.url, {"pedido_detalle_id": linea.pk, "materia_prima_detalle": [
+            self._material(self.tela, "1.20"), self._material(self.refuerzo, "0.30"),
+        ]}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+
+        def consultas(metodo, *args, **kwargs):
+            with CaptureQueriesContext(connection) as ctx:
+                resp = metodo(*args, **kwargs)
+            self.assertEqual(resp.status_code, 200, resp.content)
+            return len(ctx)
+
+        self.assertEqual(consultas(self._get, linea=linea), consultas(self._get))
+        tela_11 = {"componente": self.tela.pk, "cantidad_por_talla": {str(dt.pk): "1.50" for dt in tallas}}
+        tela_3 = self._cambio(self.tela, **{t: "1.50" for t in self.dt})
+        self.assertEqual(consultas(self._patch, tela_11, linea=linea), consultas(self._patch, tela_3))
+
+
+class BomCantidadNoNegativaTests(_BomTenantBase, TestCase):
+    """``cantidad`` del BOM en 0 o más en todos sus consumidores (``lista-material``,
+    ``bom-detalle`` y ``variante-onboarding``): un consumo negativo restaba en la
+    pre-orden y en la habilitación de la OP."""
+
+    MENSAJE = "Asegúrese de que este valor es mayor o igual a 0."
+
+    def test_lista_material_rechaza_negativo_y_acepta_cero(self):
+        resp = self._client().post(
+            self.URL_BOM, self._body_bom(materia_prima_detalle=[self._insumo(cantidad="-0.01")]), format="json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"materia_prima_detalle": {"0": {"cantidad": [self.MENSAJE]}}})
+        self.assertFalse(ListaMaterialBom.objects.exists())
+
+        resp = self._client().post(
+            self.URL_BOM, self._body_bom(materia_prima_detalle=[self._insumo(cantidad="0")]), format="json",
+        )
+        self.assertEqual(resp.status_code, 201, resp.content)
+
+    def test_bom_detalle_rechaza_negativo_y_acepta_cero(self):
+        detalle = self._bom().materia_prima_detalle.get()
+        url = f"{self.URL_BOM_DETALLE}{detalle.pk}/"
+        resp = self._client().patch(url, {"cantidad": "-1"}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"cantidad": [self.MENSAJE]})
+        detalle.refresh_from_db()
+        self.assertEqual(detalle.cantidad, Decimal("1"))
+
+        resp = self._client().patch(url, {"cantidad": "0"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        detalle.refresh_from_db()
+        self.assertEqual(detalle.cantidad, Decimal("0"))

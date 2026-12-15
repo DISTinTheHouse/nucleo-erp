@@ -314,7 +314,8 @@ class BomDetalleSerializer(serializers.ModelSerializer):
         model = BomDetalle
         fields = '__all__'
         read_only_fields = ['bom', 'activo']
-        extra_kwargs = {'unidad': {'required': False}}
+        # Un consumo negativo restaría en la pre-orden y en la habilitación de la OP.
+        extra_kwargs = {'unidad': {'required': False}, 'cantidad': {'min_value': 0}}
 
 
 def validar_sin_duplicados(detalles):
@@ -3466,7 +3467,45 @@ class PedidoEspecialDetailSerializer(serializers.ModelSerializer):
     "additionalProperties": {"type": "string", "format": "decimal", "pattern": r"^\d{0,10}(?:\.\d{0,2})?$"},
 })
 class _CantidadPorTallaField(serializers.DictField):
-    """``{"<tallas[].id>": "1.60"}``; lo valida ``validate_cantidad_por_talla``."""
+    """``{"<tallas[].id>": "1.60"}``; lo valida ``_validar_cantidad_por_talla``."""
+
+
+def _nombre_de_talla(serializer, talla_id):
+    """Nombre de la talla para los mensajes de error, de las tallas del pedido que la
+    vista pone en ``context["pedido"]``; un id que no es de ese pedido se queda como id.
+    Una consulta por petición y solo cuando hay errores."""
+    contexto = serializer.context
+    nombres = contexto.get("_nombres_talla")
+    if nombres is None:
+        pedido = contexto.get("pedido")
+        nombres = dict(
+            PedidoDetalleTalla.objects.filter(pedido_detalle__pedido=pedido).values_list("pk", "talla__nombre")
+        ) if pedido is not None else {}
+        contexto["_nombres_talla"] = nombres
+    return nombres.get(talla_id) or talla_id
+
+
+def _validar_cantidad_por_talla(serializer, value):
+    """``{talla_id: Decimal}``. Mismas reglas que ``cantidad`` (12 dígitos, 2
+    decimales) y sin negativos; todos los errores juntos, cada uno con su talla.
+    Que cada id sea talla de la línea lo revisa la vista, con el pedido bloqueado."""
+    cantidad = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=0)
+    limpio, errores = {}, []
+    for llave, valor in value.items():
+        try:
+            talla_id = int(llave)
+        except (TypeError, ValueError):
+            talla_id = 0
+        if talla_id <= 0:
+            errores.append(f"«{llave}» no es un id de talla.")
+            continue
+        try:
+            limpio[talla_id] = cantidad.run_validation(valor)
+        except serializers.ValidationError as exc:
+            errores.extend(f"Talla {_nombre_de_talla(serializer, talla_id)}: {msg}" for msg in exc.detail)
+    if errores:
+        raise serializers.ValidationError(errores)
+    return limpio
 
 
 class BomDetalleOnboardingSerializer(BomDetalleSerializer):
@@ -3479,25 +3518,7 @@ class BomDetalleOnboardingSerializer(BomDetalleSerializer):
     cantidad_por_talla = _CantidadPorTallaField(required=False, write_only=True)
 
     def validate_cantidad_por_talla(self, value):
-        # Mismas reglas que ``cantidad`` (12 dígitos, 2 decimales) y sin negativos.
-        # Todos los errores en la llave del renglón, cada uno con su talla.
-        cantidad = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=0)
-        limpio, errores = {}, []
-        for llave, valor in value.items():
-            try:
-                talla_id = int(llave)
-            except (TypeError, ValueError):
-                talla_id = 0
-            if talla_id <= 0:
-                errores.append(f"«{llave}» no es un id de talla.")
-                continue
-            try:
-                limpio[talla_id] = cantidad.run_validation(valor)
-            except serializers.ValidationError as exc:
-                errores.extend(f"Talla {talla_id}: {msg}" for msg in exc.detail)
-        if errores:
-            raise serializers.ValidationError(errores)
-        return limpio
+        return _validar_cantidad_por_talla(self, value)
 
 
 class VarianteProduccionOnboardingSerializer(serializers.Serializer):
@@ -3521,6 +3542,61 @@ class VarianteProduccionOnboardingSerializer(serializers.Serializer):
         if not value:
             raise serializers.ValidationError("Se requiere al menos un insumo.")
         return validar_sin_duplicados(value)
+
+
+class ConsumoPorTallaRenglonSerializer(serializers.Serializer):
+    """Renglón del ``PATCH`` de ``consumo-por-talla``: un material que ya está en el
+    BOM de la línea y la cantidad de las tallas que cambian."""
+    componente = serializers.IntegerField(min_value=1)
+    cantidad_por_talla = _CantidadPorTallaField()
+
+    def validate_cantidad_por_talla(self, value):
+        if not value:
+            raise serializers.ValidationError("Indica al menos una talla.")
+        return _validar_cantidad_por_talla(self, value)
+
+
+class ConsumoPorTallaInputSerializer(serializers.Serializer):
+    """Body del ``PATCH`` de ``PedidoEspecialViewSet.consumo_por_talla``."""
+    pedido_detalle_id = serializers.IntegerField()
+    materia_prima_detalle = ConsumoPorTallaRenglonSerializer(many=True)
+
+    def validate_materia_prima_detalle(self, value):
+        if not value:
+            raise serializers.ValidationError("Se requiere al menos un material.")
+        return validar_sin_duplicados(value)
+
+
+class ConsumoPorTallaTallaSerializer(serializers.Serializer):
+    id = serializers.IntegerField(help_text="`PedidoDetalleTalla.id` (`tallas[].id` del detalle).")
+    talla_nombre = serializers.CharField()
+    cantidad = serializers.IntegerField(help_text="Piezas de la talla en el pedido.")
+    sku_produccion = serializers.CharField(allow_null=True)
+    op_folios = serializers.ListField(
+        child=serializers.CharField(), help_text="OP (no canceladas) en las que ya está la talla."
+    )
+    editable = serializers.BooleanField(help_text="Con SKU, con BOM activo y sin OP.")
+
+
+class ConsumoPorTallaMaterialSerializer(serializers.Serializer):
+    componente = serializers.IntegerField()
+    componente_nombre = serializers.CharField()
+    unidad = serializers.IntegerField()
+    unidad_clave = serializers.CharField(allow_null=True)
+    desperdicio = serializers.DecimalField(
+        max_digits=5, decimal_places=2, allow_null=True, help_text="`null` si cambia entre tallas.",
+    )
+    cantidad_por_talla = serializers.DictField(
+        child=serializers.DecimalField(max_digits=12, decimal_places=2),
+        help_text="Todas las tallas con BOM; `0.00` = el material no va en esa talla.",
+    )
+
+
+class ConsumoPorTallaSerializer(serializers.Serializer):
+    """Matriz material × talla de una línea especial (``GET`` y respuesta del ``PATCH``)."""
+    pedido_detalle_id = serializers.IntegerField()
+    tallas = ConsumoPorTallaTallaSerializer(many=True)
+    materia_prima_detalle = ConsumoPorTallaMaterialSerializer(many=True)
 
 
 class AltaCatalogoInputSerializer(serializers.Serializer):
