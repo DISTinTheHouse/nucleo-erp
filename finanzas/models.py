@@ -386,6 +386,11 @@ class Factura(CancelacionFinanzasMixin, StatusLifecycleModel):
             or self.cfdi_cancelacion_en_curso_desde is not None
         )
 
+    # Tiene (o pudo tener, si el timbrado no se confirmó) un CFDI que el SAT no ha cancelado:
+    # el pedido ya no cambia el método ni la forma de pago que ese CFDI lleva (#1886). La misma
+    # regla que ``NotaCredito.Q_CFDI_VIGENTE``.
+    Q_CFDI_VIGENTE = (models.Q(cfdi_uuid__isnull=False) | models.Q(cfdi_pendiente=True)) & models.Q(cfdi_cancelado=False)
+
 class FacturaDetalle(models.Model):
     factura = models.ForeignKey(Factura, on_delete=models.CASCADE, related_name="factura_detalles")
     # Un renglón es de piezas (``pedido_detalle`` + talla + ``producto``) o de un
@@ -759,6 +764,20 @@ class CuentaPorPagar(CancelacionFinanzasMixin, models.Model):
 
     def __str__(self):
         return str(self.id)
+
+    def admite_pago_de_la_empresa(self, empresa_id):
+        """#1889, como ``CuentaPorCobrar.admite_cobro_de_la_empresa`` (EC-1111): la CxP entra
+        en un pago de ``empresa_id`` sólo si ella Y su factura de proveedor son de esa empresa.
+        Única definición de la regla: la usan las líneas del pago por API,
+        ``PagoService.aplicar_pago`` y el inline del admin. Toca ``factura_proveedor``: quien
+        la use en un bucle debe traerla con ``select_related``."""
+        return self.empresa_id == empresa_id and self.factura_proveedor.empresa_id == empresa_id
+
+    @staticmethod
+    def mensaje_otra_empresa(cxp_id):
+        """El 400 de ``admite_pago_de_la_empresa`` (#1889), el mismo en todos los caminos:
+        nombra la línea por su CxP, nunca con datos (folio) de la otra empresa."""
+        return f"La CxP {cxp_id} no pertenece a la misma empresa que el pago."
 
 class Cobro(CancelacionFinanzasMixin, models.Model):
     class OpcionesReferencia(models.TextChoices):

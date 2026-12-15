@@ -20408,3 +20408,283 @@ class CobroConFacturaDeOtraEmpresaEC1111Tests(FinanzasBase):
         # Por línea, sólo lo del ``ModelChoiceField``: el SELECT de la CxC (con su factura por
         # JOIN) y el ``SELECT 1`` con que Django valida el FK; sin la corrección eran tres.
         self.assertEqual(len(tres) - len(una), 2 * 2, tres)
+
+
+class PagoConFacturaDeOtraEmpresa1889Tests(FinanzasBase):
+    """#1889 (EC-1111 en cobros): una línea de pago exige que la CxP Y su factura de proveedor
+    sean de la empresa del pago, al crearlo, al aplicarlo y en el inline del admin. Las líneas
+    no se editan por PATCH (``CreateOnlyNestedLinesMixin``). El 400 nombra la línea por su CxP,
+    nunca con datos de la otra empresa."""
+
+    def setUp(self):
+        self.cuenta = self._crear_cuenta_bancaria(self.a["empresa"])
+        self.su = Usuario.objects.create(
+            username="su-1889@acme.test", email="su-1889@acme.test", empresa=self.a["empresa"], is_superuser=True,
+        )
+        self.proveedor, _, _, _, _, _, self.base = self._crear_oc_recepcion_y_factura_proveedor(
+            self.a["empresa"], self.a["sucursal"], self.a["usuario"],
+        )
+        self._n = 0
+
+    def _cxp(self, *, factura_ajena=False, cxp_ajena=False):
+        """CxP de ``a`` en su propia factura de proveedor de ``a`` (copia de la base, otro folio).
+        ``factura_ajena``: la factura pasa a ``b`` por ``update()``, como un dato viejo;
+        ``cxp_ajena``: la CxP."""
+        self._n += 1
+        factura = FacturaProveedor.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], proveedor=self.proveedor,
+            oc=self.base.oc, recepcion=self.base.recepcion, moneda=self.moneda, folio=f"FP-1889-{self._n}",
+            estatus=FacturaProveedor.FacturaProveedorStatus.REGISTRADA, total=Decimal("100.00"),
+        )
+        cxp = CuentaPorPagar.objects.create(
+            empresa=self.a["empresa"], proveedor=self.proveedor, factura_proveedor=factura,
+            total=Decimal("100.00"), saldo=Decimal("100.00"),
+        )
+        if factura_ajena:
+            FacturaProveedor.objects.filter(pk=factura.pk).update(empresa=self.b["empresa"])
+        if cxp_ajena:
+            CuentaPorPagar.objects.filter(pk=cxp.pk).update(empresa=self.b["empresa"])
+        return CuentaPorPagar.objects.select_related("factura_proveedor").get(pk=cxp.pk)
+
+    def _cuerpo(self, cxps, estatus="Aplicado"):
+        return {
+            "proveedor": self.proveedor.pk, "cuenta_bancaria": self.cuenta.pk, "estatus": estatus,
+            "total_pagado": str(Decimal("10.00") * len(cxps)),
+            "pago_detalles": [{"cxp": c.pk, "importe_aplicado": "10.00"} for c in cxps],
+        }
+
+    def _assert_rechazo(self, resp, cxp):
+        self.assertEqual(resp.status_code, 400, resp.data)
+        mensaje = str(resp.data["pago_detalles"])
+        self.assertIn(CuentaPorPagar.mensaje_otra_empresa(cxp.pk), mensaje)
+        self.assertNotIn(cxp.factura_proveedor.folio, mensaje)
+
+    def _usuarios(self):
+        return (("usuario", self.a["usuario"]), ("superusuario en su empresa activa", self.su))
+
+    def _pago_borrador(self, cxps):
+        pago = Pago.objects.create(
+            empresa=self.a["empresa"], proveedor=self.proveedor, cuenta_bancaria=self.cuenta,
+            sucursal=self.a["sucursal"], estatus=Pago.Estatus.BORRADOR,
+            total_pagado=Decimal("10.00") * len(cxps),
+        )
+        for cxp in cxps:
+            PagoDetalle.objects.create(pago=pago, cxp=cxp, importe_aplicado=Decimal("10.00"))
+        return pago
+
+    def test_post_rechaza_cxp_con_factura_de_otra_empresa(self):
+        for nombre, user in self._usuarios():
+            for estatus in ("Borrador", "Aplicado"):
+                with self.subTest(user=nombre, estatus=estatus):
+                    ajena = self._cxp(factura_ajena=True)
+                    resp = self._client(user).post(
+                        PAGOS_URL, self._cuerpo([self._cxp(), ajena], estatus), format="json",
+                    )
+                    self._assert_rechazo(resp, ajena)
+        self.assertFalse(Pago.objects.exists())
+        # La línea propia sola sigue entrando.
+        resp = self._client(self.a["usuario"]).post(PAGOS_URL, self._cuerpo([self._cxp()], "Borrador"), format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+
+    def test_patch_no_agrega_lineas_ni_ajenas(self):
+        """Las líneas del pago solo se escriben al crearlo: un PATCH en Borrador con una ajena
+        responde 200 y no la agrega (el mismo comportamiento de antes)."""
+        propia = self._cxp()
+        pago = self._pago_borrador([propia])
+        ajena = self._cxp(factura_ajena=True)
+        resp = self._client(self.a["usuario"]).patch(
+            f"{PAGOS_URL}{pago.pk}/", {"pago_detalles": [{"cxp": ajena.pk, "importe_aplicado": "10.00"}]},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(list(pago.pago_detalles.values_list("cxp_id", flat=True)), [propia.pk])
+
+    def test_aplicar_rechaza_linea_con_cxp_o_factura_de_otra_empresa(self):
+        # La línea ajena ya está en el Borrador (dato viejo o admin previo a #1889).
+        for nombre, user in self._usuarios():
+            for caso, extra in (("factura de otra empresa", {"factura_ajena": True}),
+                                ("CxP de otra empresa", {"cxp_ajena": True})):
+                with self.subTest(user=nombre, caso=caso):
+                    propia, ajena = self._cxp(), self._cxp(**extra)
+                    pago = self._pago_borrador([propia, ajena])
+                    resp = self._client(user).patch(f"{PAGOS_URL}{pago.pk}/", {"estatus": "Aplicado"}, format="json")
+                    self._assert_rechazo(resp, ajena)
+                    pago.refresh_from_db()
+                    propia.refresh_from_db()
+                    self.assertEqual((pago.estatus, propia.saldo), (Pago.Estatus.BORRADOR, Decimal("100.00")))
+                    self.assertFalse(MovimientoBancario.objects.filter(pago=pago).exists())
+
+    def test_las_lineas_no_agregan_consultas_por_la_factura(self):
+        """La empresa de la factura sale del mismo SELECT de la CxP: ningún SELECT aparte a
+        ``facturas_proveedor`` por línea, con 1 o con 3 líneas."""
+        def consultas(n):
+            cxps = [self._cxp() for _ in range(n)]
+            with CaptureQueriesContext(connection) as ctx:
+                resp = self._client(self.a["usuario"]).post(PAGOS_URL, self._cuerpo(cxps, "Borrador"), format="json")
+            self.assertEqual(resp.status_code, 201, resp.data)
+            return [q["sql"] for q in ctx.captured_queries]
+
+        def a_facturas(sqls):
+            return [s for s in sqls if s.startswith("SELECT") and 'FROM "facturas_proveedor"' in s]
+
+        una, tres = consultas(1), consultas(3)
+        self.assertEqual(len(a_facturas(una)), len(a_facturas(tres)), a_facturas(tres))
+        self.assertEqual(len(una), len(tres) - 2 * 2, tres)  # por línea, solo su SELECT y su INSERT
+
+    # -- admin -----------------------------------------------------------------
+
+    def _formset_admin(self, pago, cxps):
+        """El formset del inline real (``get_formset``), con sus campos y su queryset de ``cxp``."""
+        from django.contrib import admin as django_admin
+        from django.test import RequestFactory
+
+        from finanzas.admin import PagoDetalleInline
+
+        request = RequestFactory().post("/")
+        request.user = self.su
+        FormSet = PagoDetalleInline(Pago, django_admin.site).get_formset(request, pago)
+        prefijo = FormSet.get_default_prefix()
+        datos = {f"{prefijo}-TOTAL_FORMS": str(len(cxps)), f"{prefijo}-INITIAL_FORMS": "0"}
+        for i, cxp in enumerate(cxps):
+            datos[f"{prefijo}-{i}-cxp"] = str(cxp.pk)
+            datos[f"{prefijo}-{i}-importe_aplicado"] = "10.00"
+        return FormSet(datos, instance=pago, prefix=prefijo)
+
+    def test_inline_del_admin_rechaza_cxp_o_factura_de_otra_empresa(self):
+        pago = self._pago_borrador([])
+        self.assertTrue(self._formset_admin(pago, [self._cxp()]).is_valid())
+        for caso, ajena in (
+            ("factura de otra empresa", self._cxp(factura_ajena=True)),
+            ("CxP de otra empresa", self._cxp(cxp_ajena=True)),
+        ):
+            with self.subTest(caso=caso):
+                formset = self._formset_admin(pago, [self._cxp(), ajena])
+                self.assertFalse(formset.is_valid())
+                self.assertEqual(formset.forms[0].errors, {})
+                self.assertEqual(formset.forms[1].errors["cxp"], [CuentaPorPagar.mensaje_otra_empresa(ajena.pk)])
+
+    def test_inline_del_admin_no_consulta_facturas_por_linea(self):
+        pago = self._pago_borrador([])
+
+        def consultas(n):
+            formset = self._formset_admin(pago, [self._cxp() for _ in range(n)])
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertTrue(formset.is_valid(), formset.errors)
+            return [q["sql"] for q in ctx.captured_queries]
+
+        una, tres = consultas(1), consultas(3)
+        self.assertEqual([s for s in tres if s.startswith("SELECT") and 'FROM "facturas_proveedor"' in s], [])
+        # Por línea, sólo lo del ``ModelChoiceField``: el SELECT de la CxP (con su factura por
+        # JOIN) y el ``SELECT 1`` con que Django valida el FK.
+        self.assertEqual(len(tres) - len(una), 2 * 2, tres)
+
+
+class PedidoPagoConCfdiVigente1886Tests(FinanzasBase):
+    """#1886: con una factura timbrada vigente, el método y la forma de pago del pedido ya van en
+    su CFDI: el PATCH del pedido no los cambia (400) y el admin los muestra de solo lectura.
+    Reenviar el mismo valor, editar otros campos, un CFDI cancelado, una factura sin timbrar o
+    una de otra empresa siguen dejando editarlos."""
+
+    def setUp(self):
+        self.pedido = self.a["pedido"]  # PUE / 03
+        self.admin = Usuario.objects.create(
+            username="admin-1886@acme.test", email="admin-1886@acme.test", empresa=self.a["empresa"],
+            is_admin_empresa=True,
+        )
+        self.su = Usuario.objects.create(
+            username="su-1886@acme.test", email="su-1886@acme.test", empresa=self.a["empresa"], is_superuser=True,
+        )
+        self._n = 0
+
+    def _factura(self, tenant=None, **campos):
+        t = tenant or self.a
+        self._n += 1
+        datos = {
+            "empresa": t["empresa"], "sucursal": t["sucursal"], "cliente": t["cliente"], "moneda": self.moneda,
+            "pedido": self.pedido, "folio": f"F-1886-{self._n}", "total": Decimal("100.00"),
+            "estatus": Factura.FacturaStatus.EMITIDA, **campos,
+        }
+        return Factura.objects.create(**datos)
+
+    def _timbrada(self, tenant=None, **campos):
+        self._n += 1
+        return self._factura(tenant, cfdi_uuid=f"00000000-0000-0000-0000-{self._n:012d}", **campos)
+
+    def _patch(self, user, **datos):
+        return self._client(user).patch(f"/api/v1/ventas/pedidos/{self.pedido.pk}/", datos, format="json")
+
+    def _guardado(self):
+        return tuple(Pedido.objects.filter(pk=self.pedido.pk).values_list("metodo_pago", "forma_pago").get())
+
+    def test_timbrada_vigente_rechaza_cambiar_metodo_y_forma(self):
+        factura = self._timbrada()
+        for nombre, user in (("admin de empresa", self.admin), ("superusuario", self.su)):
+            for datos in ({"metodo_pago": "PPD"}, {"forma_pago": "01"}, {"metodo_pago": "PPD", "forma_pago": "01"}):
+                with self.subTest(user=nombre, **datos):
+                    resp = self._patch(user, **datos)
+                    self.assertEqual(resp.status_code, 400, resp.data)
+                    self.assertEqual(set(resp.data), set(datos))
+                    for campo in datos:
+                        self.assertIn(factura.folio, str(resp.data[campo]))
+                    self.assertEqual(self._guardado(), ("PUE", "03"))
+
+    def test_timbrado_en_vuelo_tambien_bloquea(self):
+        self._factura(cfdi_pendiente=True)  # Facturama no confirmó: el CFDI pudo quedar timbrado
+        resp = self._patch(self.admin, metodo_pago="PPD")
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(self._guardado(), ("PUE", "03"))
+
+    def test_mismo_valor_y_otros_campos_pasan(self):
+        self._timbrada()
+        resp = self._patch(self.admin, metodo_pago="PUE", forma_pago="03", observaciones="Sin cambio de pago")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.pedido.refresh_from_db()
+        self.assertEqual(self.pedido.observaciones, "Sin cambio de pago")
+        self.assertEqual(self._guardado(), ("PUE", "03"))
+
+    def test_sin_cfdi_vigente_se_puede_cambiar(self):
+        casos = (
+            ("sin factura", lambda: None),
+            ("factura emitida sin timbrar", lambda: self._factura()),
+            ("CFDI cancelado", lambda: self._timbrada(cfdi_cancelado=True, estatus=Factura.FacturaStatus.CANCELADA)),
+            ("factura timbrada de otra empresa", lambda: self._timbrada(self.b)),
+        )
+        for caso, crear in casos:
+            with self.subTest(caso=caso):
+                Factura.objects.filter(pedido=self.pedido).delete()
+                Pedido.objects.filter(pk=self.pedido.pk).update(metodo_pago="PUE", forma_pago="03")
+                crear()
+                resp = self._patch(self.admin, metodo_pago="PPD", forma_pago="01")
+                self.assertEqual(resp.status_code, 200, resp.data)
+                self.assertEqual(self._guardado(), ("PPD", "01"))
+
+    def test_sin_cambio_no_consulta_las_facturas(self):
+        """Reenviar el método y la forma guardados no agrega consultas: la regla solo busca
+        facturas cuando el valor cambia."""
+        self._timbrada()
+
+        def consultas(**datos):
+            with CaptureQueriesContext(connection) as ctx:
+                resp = self._patch(self.admin, observaciones="x", **datos)
+            self.assertEqual(resp.status_code, 200, resp.data)
+            return len(ctx.captured_queries)
+
+        self.assertEqual(consultas(), consultas(metodo_pago="PUE", forma_pago="03"))
+
+    def test_admin_muestra_metodo_y_forma_de_solo_lectura(self):
+        from django.contrib import admin as django_admin
+        from django.test import RequestFactory
+
+        from ventas.admin import PedidoAdmin
+
+        request = RequestFactory().get("/")
+        request.user = self.su
+        modelo_admin = PedidoAdmin(Pedido, django_admin.site)
+        self.assertNotIn("metodo_pago", modelo_admin.get_readonly_fields(request, self.pedido))
+        factura = self._timbrada()
+        campos = modelo_admin.get_readonly_fields(request, self.pedido)
+        self.assertIn("metodo_pago", campos)
+        self.assertIn("forma_pago", campos)
+        Factura.objects.filter(pk=factura.pk).update(cfdi_cancelado=True)
+        self.assertNotIn("metodo_pago", modelo_admin.get_readonly_fields(request, self.pedido))
+        self.assertNotIn("forma_pago", modelo_admin.get_readonly_fields(request, None))

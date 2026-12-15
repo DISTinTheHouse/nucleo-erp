@@ -68,6 +68,17 @@ class PagoService:
             .filter(pk__in=cxp_ids)
             .all()
         }
+        # Si un re-apuntado concurrente movió una CxP antes de bloquearla, se bloquea también la
+        # factura que la respalda ahora. No levanta errores: va antes de validar las líneas para
+        # que la regla de empresa (#1889) lea la factura de cada CxP ya en memoria.
+        faltantes = {cxp.factura_proveedor_id for cxp in cxps.values()} - facturas.keys()
+        if faltantes:
+            facturas.update(
+                (factura.pk, factura)
+                for factura in FacturaProveedor.objects.select_for_update().filter(pk__in=faltantes)
+            )
+        for cxp in cxps.values():
+            cxp.factura_proveedor = facturas[cxp.factura_proveedor_id]
 
         suma_aplicado = Decimal("0.00")
         for det in detalles:
@@ -76,9 +87,12 @@ class PagoService:
                 raise ErrorDeNegocio(
                     {"pago_detalles": f"CxP {det.cxp_id} no encontrada."}
                 )
-            if cxp.empresa_id and pago.empresa_id and cxp.empresa_id != pago.empresa_id:
+            # #1889 (EC-1111 en cobros): la CxP Y su factura de proveedor, ambas de la empresa
+            # del pago, antes que cualquier otra regla de la línea. Se nombra por su id: ni el
+            # folio ni otro dato de la otra empresa.
+            if not cxp.admite_pago_de_la_empresa(pago.empresa_id):
                 raise ErrorDeNegocio(
-                    {"pago_detalles": "CxP no pertenece a la misma empresa que el pago."}
+                    {"pago_detalles": CuentaPorPagar.mensaje_otra_empresa(cxp.pk)}
                 )
             importe = Decimal(str(det.importe_aplicado or 0))
             if importe <= 0:
@@ -108,15 +122,7 @@ class PagoService:
                 }
             )
 
-        # Después de las validaciones previas, para no cambiar cuál error sale
-        # primero. Si un re-apuntado concurrente movió una CxP antes de bloquearla,
-        # se bloquea también la factura que la respalda ahora.
-        faltantes = {cxp.factura_proveedor_id for cxp in cxps.values()} - facturas.keys()
-        if faltantes:
-            facturas.update(
-                (factura.pk, factura)
-                for factura in FacturaProveedor.objects.select_for_update().filter(pk__in=faltantes)
-            )
+        # Después de las validaciones previas, para no cambiar cuál error sale primero.
         CuentaPorPagarService.ensure_payment_accounts_have_registered_invoices(
             cxps, facturas
         )

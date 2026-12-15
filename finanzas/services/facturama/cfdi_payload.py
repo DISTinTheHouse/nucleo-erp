@@ -140,6 +140,48 @@ def facturas_del_pedido(pedido):
     return Factura.objects.filter(q_factura_del_pedido(empresa_id=pedido.empresa_id), pedido_id=pedido.pk)
 
 
+#: Campos del pedido que el CFDI de ingreso copia al timbrar (``PaymentMethod`` y
+#: ``PaymentForm`` en ``construir_payload_cfdi``) y que el REP y ``factura_metodo_pago``/
+#: ``facturas_ppd`` siguen leyendo del pedido (EC-1107). Con un CFDI vigente no cambian
+#: (#1886): el SAT no deja corregir un CFDI timbrado, se cancela y se vuelve a timbrar.
+CAMPOS_DEL_PEDIDO_EN_EL_CFDI = {
+    "metodo_pago": "El método de pago ya va en el CFDI de la factura {factura} de este pedido: "
+                   "para cambiarlo, cancela antes ese CFDI.",
+    "forma_pago": "La forma de pago ya va en el CFDI de la factura {factura} de este pedido: "
+                  "para cambiarla, cancela antes ese CFDI.",
+}
+
+
+def factura_con_cfdi_vigente(pedido):
+    """``(id, folio)`` de la primera factura de ``pedido`` (regla de ``facturas_del_pedido``)
+    con un CFDI vigente (``Factura.Q_CFDI_VIGENTE``), o ``None``. Una consulta (#1886)."""
+    from finanzas.models import Factura
+
+    return (
+        facturas_del_pedido(pedido).filter(Factura.Q_CFDI_VIGENTE)
+        .order_by("id").values_list("id", "folio").first()
+    )
+
+
+def errores_pago_con_cfdi_vigente(pedido, datos):
+    """#1886: ``{campo: mensaje}`` si ``datos`` cambia el método o la forma de pago de
+    ``pedido`` y éste tiene una factura con CFDI vigente; ``{}`` si no. Solo cuenta un cambio
+    real, comparado como lo lee el timbrado (``_texto(...).upper()``): reenviar lo guardado
+    (un formulario completo) pasa, y sin cambio no se consulta. Única definición de la regla:
+    la usan el PATCH/PUT del pedido, ``editar-mesa-control/`` y el admin."""
+    cambiados = [
+        campo for campo in CAMPOS_DEL_PEDIDO_EN_EL_CFDI
+        if campo in datos and _texto(datos[campo]).upper() != _texto(getattr(pedido, campo)).upper()
+    ]
+    if not cambiados:
+        return {}
+    factura = factura_con_cfdi_vigente(pedido)
+    if factura is None:
+        return {}
+    nombre = _texto(factura[1]) or f"#{factura[0]}"
+    return {campo: CAMPOS_DEL_PEDIDO_EN_EL_CFDI[campo].format(factura=nombre) for campo in cambiados}
+
+
 def receptor_fiscal(pedido, cliente):
     """Datos fiscales del receptor de una factura (EC-904): los que el pedido congeló
     al capturarse y, si vienen vacíos, los del ``Cliente``. El uso de CFDI es el del
