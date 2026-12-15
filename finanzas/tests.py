@@ -20096,11 +20096,58 @@ class MetodoPagoDeLaFacturaEC1107Tests(FinanzasBase):
         ):
             self._payload_rep(self._cobro(cxc))
 
+    # -- EC-1111: factura de otra empresa en el REP ------------------------------
+
+    def _mensaje_rep(self, cobro):
+        with self.assertRaises(ErrorDeNegocio) as ctx:
+            self._payload_rep(cobro)
+        return " ".join(ctx.exception.message_dict["rep"])
+
+    def test_rep_rechaza_factura_de_otra_empresa(self):
+        ajena = self._cxc("PPD", factura_ajena=True)
+        mensaje = self._mensaje_rep(self._cobro(ajena))
+        self.assertIn(f"La CxC {ajena.pk} tiene una factura de otra empresa.", mensaje)
+        # Ningún dato de la otra empresa: ni el folio ni el UUID de su factura.
+        self.assertNotIn(ajena.factura.folio, mensaje)
+        self.assertNotIn(ajena.factura.cfdi_uuid, mensaje)
+
+    def test_rep_con_factura_de_otra_empresa_y_una_valida_se_rechaza_completo(self):
+        propia, ajena = self._cxc("PPD"), self._cxc("PPD", factura_ajena=True)
+        mensaje = self._mensaje_rep(self._cobro(propia, ajena))
+        self.assertIn(f"La CxC {ajena.pk} tiene una factura de otra empresa.", mensaje)
+        self.assertNotIn(ajena.factura.folio, mensaje)
+        self.assertNotIn(f"La factura {propia.factura.folio} ", mensaje)
+
+    def test_rep_ajeno_no_manda_datos_de_la_otra_empresa_al_receptor(self):
+        # Con la factura ajena en la primera línea, el receptor (y sus mensajes de RFC,
+        # razón social...) se arma con la factura propia, nunca con la de la otra empresa.
+        from finanzas.services.facturama import cfdi_payload
+
+        ajena, propia = self._cxc("PPD", factura_ajena=True), self._cxc("PPD")
+        with patch.object(cfdi_payload, "_receptor", wraps=cfdi_payload._receptor) as receptor:
+            with self.assertRaises(ErrorDeNegocio):
+                cfdi_payload.construir_payload_rep(self._cobro(ajena, propia))
+        self.assertEqual(receptor.call_args.args[0].pk, propia.factura_id)
+
+    def test_timbrar_rep_con_factura_de_otra_empresa_400_sin_llamar_a_facturama(self):
+        propia, ajena = self._cxc("PPD"), self._cxc("PPD", factura_ajena=True)
+        cobro = self._cobro(propia, ajena)
+        svc = "finanzas.services.factura_timbrado_service"
+        with override_settings(FACTURAMA_EMPRESA_CODIGO=self.a["empresa"].codigo), \
+                patch("finanzas.services.facturama.cfdi_payload._receptor", return_value={}), \
+                patch(f"{svc}.FacturamaService") as facturama:
+            resp = self.client_a.post(f"{COBROS_URL}{cobro.pk}/timbrar-rep/", {}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.data)
+        mensaje = str(resp.data["rep"])
+        self.assertIn(f"La CxC {ajena.pk} tiene una factura de otra empresa.", mensaje)
+        self.assertNotIn(ajena.factura.folio, mensaje)
+        facturama.return_value.create_cfdi_emision.assert_not_called()
+        cobro.refresh_from_db()
+        self.assertEqual((cobro.rep_pendiente, cobro.rep_uuid), (False, None))
+
     def test_rep_y_facturas_ppd_dan_el_mismo_veredicto(self):
-        # Sin «factura de otra empresa»: la validación del REP no revisa la empresa de la
-        # factura (fuera de EC-1107); ``facturas_ppd`` la trata como cualquier dato ajeno.
+        # EC-1111: «factura de otra empresa» incluida; el REP ya revisa la empresa de la factura.
         casos = self._casos_facturas_ppd()
-        del casos["PPD y factura de otra empresa"]
         for caso, (cobro, esperado) in casos.items():
             with self.subTest(caso=caso):
                 self.assertIs(self._lecturas(cobro)["detalle"]["facturas_ppd"], esperado)

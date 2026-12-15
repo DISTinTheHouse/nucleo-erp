@@ -361,6 +361,11 @@ def construir_payload_rep(cobro):
     documentos = []
     for d in detalles:
         f = d.cxc.factura
+        # EC-1111: una factura de otra empresa nunca entra al REP. Se nombra la línea por
+        # su CxC: ni el folio ni otro dato de la otra empresa salen en el mensaje.
+        if f.empresa_id != cobro.empresa_id:
+            errores[f"cxc{d.cxc_id}"] = f"La CxC {d.cxc_id} tiene una factura de otra empresa."
+            continue
         if not f.cfdi_uuid:
             errores[f"f{f.pk}"] = f"La factura {f.folio} no está timbrada."
             continue
@@ -394,8 +399,11 @@ def construir_payload_rep(cobro):
             "Taxes": _iva_proporcional(f, d.importe_aplicado),
         })
 
-    factura = detalles[0].cxc.factura if detalles else None
-    rfcs = {_texto(receptor_fiscal(pedido_de_la_factura(d.cxc.factura), d.cxc.factura.cliente).rfc).upper() for d in detalles}
+    # EC-1111: receptor y lugar de expedición sólo con las facturas de la empresa del
+    # cobro; una ajena ya rechazó el REP arriba y sus datos no deben llegar al mensaje.
+    propios = [d for d in detalles if d.cxc.factura.empresa_id == cobro.empresa_id]
+    factura = propios[0].cxc.factura if propios else None
+    rfcs = {_texto(receptor_fiscal(pedido_de_la_factura(d.cxc.factura), d.cxc.factura.cliente).rfc).upper() for d in propios}
     if len(rfcs) > 1:  # #582: un REP tiene un solo receptor
         errores["receptor"] = "Las facturas del cobro tienen distinto RFC receptor: haz un cobro por receptor."
     receptor = _receptor(factura, errores) if factura else {}
