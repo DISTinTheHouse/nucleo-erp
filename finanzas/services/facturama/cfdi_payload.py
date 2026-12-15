@@ -18,8 +18,9 @@ import re
 from decimal import Decimal
 from typing import NamedTuple
 
-from django.db.models import Case, CharField, F, Q, Sum, Value, When
-from django.db.models.functions import NullIf
+from django.db.models import Case, CharField, F, Func, Q, Sum, Value, When
+from django.db.models.functions import Coalesce, NullIf, Upper
+from django.db.models.lookups import Exact
 from django.utils import timezone
 
 from finanzas.exceptions import ErrorDeNegocio
@@ -95,30 +96,38 @@ def q_factura_del_pedido(prefijo="", *, empresa_id=None):
 
 
 def metodo_pago_de_la_factura(factura):
-    """PUE/PPD/NA del pedido de ``factura`` con la regla de ``pedido_de_la_factura``:
-    ``None`` sin pedido, si es de otra empresa o si no tiene método (EC-1107). De aquí
-    deciden la validación del REP y ``factura_metodo_pago``/``facturas_ppd`` de la API,
-    para que la pantalla y el timbrado nunca digan cosas distintas."""
-    return getattr(pedido_de_la_factura(factura), "metodo_pago", None) or None
+    """PUE/PPD/NA del pedido de ``factura`` con la regla de ``pedido_de_la_factura``,
+    normalizado como lo compara el REP (``_texto(...).upper()``): ``None`` sin pedido, si
+    es de otra empresa o si queda vacío (EC-1107). De aquí deciden la validación del REP y
+    ``factura_metodo_pago``/``facturas_ppd`` de la API, para que la pantalla y el timbrado
+    nunca digan cosas distintas (un ``" ppd"`` guardado cuenta como PPD en los dos)."""
+    return _texto(getattr(pedido_de_la_factura(factura), "metodo_pago", None)).upper() or None
+
+
+#: Lo que ``str.strip()`` (``_texto``) quita: todo espacio en blanco Unicode. El ``TRIM``
+#: de Postgres solo quita espacios, así que ``BTRIM`` recibe el mismo conjunto.
+_ESPACIOS = "".join(chr(i) for i in range(0x3001) if chr(i).isspace())
 
 
 def metodo_pago_de_la_factura_en_consulta(prefijo=""):
     """``metodo_pago_de_la_factura`` como expresión de consulta (EC-1107): la columna del
-    pedido por JOIN, sin traer la fila del pedido. ``prefijo`` como en
-    ``q_factura_del_pedido``. Sin pedido, de otra empresa o vacío: ``NULL``."""
-    return NullIf(
-        Case(
-            When(q_factura_del_pedido(prefijo), then=F(f"{prefijo}pedido__metodo_pago")),
-            default=Value(None),
-            output_field=CharField(),
-        ),
-        Value(""),
+    pedido por JOIN, sin traer la fila del pedido, recortada y en mayúsculas como
+    ``_texto(...).upper()``. ``prefijo`` como en ``q_factura_del_pedido``. Sin pedido, de
+    otra empresa o vacío: ``NULL``."""
+    metodo = Case(
+        When(q_factura_del_pedido(prefijo), then=F(f"{prefijo}pedido__metodo_pago")),
+        default=Value(None),
+        output_field=CharField(),
     )
+    recortado = Func(metodo, Value(_ESPACIOS), function="BTRIM", output_field=CharField())
+    return NullIf(Upper(recortado), Value(""))
 
 
 def q_factura_ppd(prefijo=""):
-    """``Q`` de las facturas cuyo ``metodo_pago_de_la_factura`` es PPD (EC-1107)."""
-    return q_factura_del_pedido(prefijo) & Q(**{f"{prefijo}pedido__metodo_pago": "PPD"})
+    """``Q`` de las facturas cuyo ``metodo_pago_de_la_factura`` es PPD (EC-1107). Sobre la
+    expresión normalizada, nunca ``NULL`` (``Coalesce``): negado en un ``exclude`` una
+    factura sin pedido cuenta como no PPD."""
+    return Q(Exact(Coalesce(metodo_pago_de_la_factura_en_consulta(prefijo), Value("")), "PPD"))
 
 
 def facturas_del_pedido(pedido):

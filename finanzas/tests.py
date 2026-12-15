@@ -19997,6 +19997,11 @@ class MetodoPagoDeLaFacturaEC1107Tests(FinanzasBase):
         "PUE": ({"metodo": "PUE"}, "PUE"),
         "PPD": ({"metodo": "PPD"}, "PPD"),
         "NA": ({"metodo": "NA"}, "NA"),
+        # Sin normalizar (dato viejo o importado): como lo compara el REP, ``strip`` + mayúsculas.
+        "ppd en minúsculas": ({"metodo": "ppd"}, "PPD"),
+        "PPD con espacios": ({"metodo": " PPD "}, "PPD"),
+        "pue con tab y espacio duro": ({"metodo": "\tpue\u00a0"}, "PUE"),
+        "solo espacios": ({"metodo": "  "}, None),
         "sin pedido": ({}, None),
         "pedido de otra empresa": ({"metodo": "PPD", "pedido_ajeno": True}, None),
         "factura de otra empresa": ({"metodo": "PPD", "factura_ajena": True}, None),
@@ -20038,6 +20043,9 @@ class MetodoPagoDeLaFacturaEC1107Tests(FinanzasBase):
         return {
             "todas PPD": (self._cobro(self._cxc("PPD"), self._cxc("PPD")), True),
             "una PPD": (self._cobro(self._cxc("PPD")), True),
+            "ppd y PPD con espacios": (self._cobro(self._cxc("ppd"), self._cxc(" PPD ")), True),
+            "ppd con tab y espacio duro": (self._cobro(self._cxc("\u00a0ppd\t")), True),
+            "ppd y pue": (self._cobro(self._cxc("ppd"), self._cxc("pue")), False),
             "PUE y PPD": (self._cobro(self._cxc("PPD"), self._cxc("PUE")), False),
             "solo PUE": (self._cobro(self._cxc("PUE")), False),
             "NA": (self._cobro(self._cxc("NA")), False),
