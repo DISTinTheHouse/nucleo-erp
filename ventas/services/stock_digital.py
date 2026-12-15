@@ -43,6 +43,10 @@ Fechas: ``fecha_entrega_estimada`` de cada OP y OC (nula si no se capturó).
 (sin fecha al final); el mismo día, producción antes que compra y luego por folio.
 Da ``proxima_entrada`` (su fecha, nula si ninguna la tiene), ``proxima_entrada_folio``
 y ``proxima_entrada_tipo`` (``produccion``/``compra``); las tres nulas sin entradas.
+**Entradas** (el listado con ``?agrupar=producto``, ``lista_de_entradas``): cada OP u OC
+que trae piezas del SKU, ``{tipo, id, folio, fecha_entrega_estimada, pendiente}``, en ese
+mismo orden (la primera es la próxima entrada). Sus ``pendiente`` suman ``en_produccion``
++ ``en_compra``: salen de las mismas filas agrupadas por SKU y orden.
 ``estatus_display`` del detalle, en tipo oración y con acentos para pedidos, OP y
 OC por igual (#1426); ``estatus`` sigue siendo el código.
 Fuera de alcance: muestras (sin SKU de catálogo) y tallas de pedido sin variante.
@@ -54,11 +58,10 @@ from datetime import date
 from decimal import Decimal
 from types import SimpleNamespace
 
-from django.contrib.postgres.aggregates import ArrayAgg
 from django.db.models import (
-    Case, DecimalField, ExpressionWrapper, F, Min, OuterRef, Q, Subquery, Sum, Value, When,
+    Case, DecimalField, ExpressionWrapper, F, OuterRef, Q, Subquery, Sum, Value, When,
 )
-from django.db.models.functions import Coalesce, Collate, Greatest
+from django.db.models.functions import Coalesce, Greatest
 
 from compras.models import (
     CalidadInspeccion, CalidadInspeccionDetalle, OrdenCompra, OrdenCompraDetalle, Recepcion, RecepcionDetalle,
@@ -264,17 +267,17 @@ ENTRADA_PRODUCCION, ENTRADA_COMPRA = "produccion", "compra"
 _ORDEN_TIPO_ENTRADA = {ENTRADA_PRODUCCION: 0, ENTRADA_COMPRA: 1}
 
 
-def _proxima(entradas):
-    """La próxima entrada de ``entradas`` (tuplas ``(fecha, tipo, folio)``): la de fecha
-    más cercana, sin fecha al final; el mismo día, producción antes que compra y luego el
-    folio (sin folio al final). ``(None, None, None)`` si no hay entradas.
+def _orden_de_entrada(e):
+    """Fecha más cercana, sin fecha al final; el mismo día, producción antes que compra y
+    luego el folio (sin folio al final). ``e`` empieza con ``(fecha, tipo, folio)``."""
+    return (e[0] is None, e[0] or date.min, _ORDEN_TIPO_ENTRADA[e[1]], e[2] is None, e[2] or "")
 
-    El listado elige la primera de cada tipo en la BD (``totales``) con el mismo orden: el
-    folio con intercalación ``C``, que compara como Python. Así listado y detalle coinciden."""
-    return min(
-        entradas, default=(None, None, None),
-        key=lambda e: (e[0] is None, e[0] or date.min, _ORDEN_TIPO_ENTRADA[e[1]], e[2] is None, e[2] or ""),
-    )
+
+def _proxima(entradas):
+    """``(fecha, tipo, folio)`` de la próxima entrada de ``entradas`` (tuplas que empiezan
+    con ``(fecha, tipo, folio)``), en el orden de ``_orden_de_entrada``. ``(None, None,
+    None)`` si no hay entradas. Listado y detalle usan esta misma regla."""
+    return min(entradas, default=(None, None, None), key=_orden_de_entrada)[:3]
 
 
 def _totales(real=CERO, comprometido=CERO, en_produccion=CERO, en_compra=CERO, entradas=(), en_transito=CERO):
@@ -296,33 +299,39 @@ def _totales(real=CERO, comprometido=CERO, en_produccion=CERO, en_compra=CERO, e
 TOTALES_VACIOS = _totales()
 
 
-def totales(empresa_id, variantes=None, sucursal_id=None):
+def totales(empresa_id, variantes=None, sucursal_id=None, con_entradas=False):
     """``{variante_id: totales}`` de ``variantes`` (lista de ids o subconsulta de pks;
     ``None``: todas las de la empresa). Solo trae las que tienen algo; el resto es
-    ``TOTALES_VACIOS``. 5 consultas."""
+    ``TOTALES_VACIOS``. 5 consultas. ``con_entradas``: cada uno trae además ``entradas``, las
+    tuplas ``(fecha, tipo, folio, id, pendiente)`` de sus OP y OC (de las mismas consultas),
+    sin formato: ``lista_de_entradas`` las formatea, y así solo se hace con las filas de la
+    página (con ``solo`` aquí vienen las de toda la empresa)."""
 
     def de_las_variantes(qs, campo):
         return qs if variantes is None else qs.filter(**{f"{campo}__in": variantes})
 
-    def agrupar(qs, campo, total, fecha=None, folio=None):
-        """``{variante: (total, fecha más cercana, folio de esa entrada)}``. El folio es el
-        primero de los renglones en el orden de ``_proxima`` (fecha, sin fecha al final, y
-        folio), en el mismo ``GROUP BY``: ninguna consulta más."""
-        anotaciones = {"t": Sum(total)}
-        if fecha:
-            anotaciones["f"] = Min(fecha)
-            anotaciones["folios"] = ArrayAgg(folio, order_by=(
-                F(fecha).asc(nulls_last=True), Collate(F(folio), "C").asc(nulls_last=True),
-            ))
-        filas = de_las_variantes(qs, campo).order_by().values(campo).annotate(**anotaciones)
-        return {r[campo]: (r["t"] or CERO, r.get("f"), (r.get("folios") or [None])[0]) for r in filas}
+    def agrupar(qs, campo, total):
+        filas = de_las_variantes(qs, campo).order_by().values(campo).annotate(t=Sum(total))
+        return {r[campo]: r["t"] or CERO for r in filas}
+
+    def por_orden(qs, tipo, orden, folio, fecha):
+        """``({variante: pendiente}, {variante: [(fecha, tipo, folio, id, pendiente)]})``: lo
+        que falta por entrar de cada orden, sumado por SKU y orden en la BD (una OP u OC con
+        dos renglones del mismo SKU es una sola entrada), y su total por SKU."""
+        total, por_variante = {}, {}
+        for r in (de_las_variantes(qs, "producto_variante_id").order_by()
+                  .values("producto_variante_id", orden, folio, fecha).annotate(t=Sum("pendiente"))):
+            vid, pendiente = r["producto_variante_id"], r["t"] or CERO
+            total[vid] = total.get(vid, CERO) + pendiente
+            por_variante.setdefault(vid, []).append((r[fecha], tipo, r[folio], r[orden], pendiente))
+        return total, por_variante
 
     real = agrupar(existencias(empresa_id, sucursal_id), "producto_variante_id", "cantidad")
     comp = agrupar(tallas_comprometidas(empresa_id, sucursal_id), "variante_id", "pendiente")
-    prod = agrupar(renglones_op(empresa_id, sucursal_id), "producto_variante_id", "pendiente",
-                   "op__fecha_entrega_estimada", "op__folio_op")
-    compra = agrupar(renglones_oc(empresa_id, sucursal_id), "producto_variante_id", "pendiente",
-                     "orden_compra__fecha_entrega_estimada", "orden_compra__folio")
+    prod, entradas_prod = por_orden(renglones_op(empresa_id, sucursal_id), ENTRADA_PRODUCCION,
+                                    "op_id", "op__folio_op", "op__fecha_entrega_estimada")
+    compra, entradas_compra = por_orden(renglones_oc(empresa_id, sucursal_id), ENTRADA_COMPRA, "orden_compra_id",
+                                        "orden_compra__folio", "orden_compra__fecha_entrega_estimada")
     interno = {}
     for r in transito_interno(
         de_las_variantes(existencias_fuera_de_surtido(empresa_id, sucursal_id), "producto_variante_id")
@@ -330,17 +339,22 @@ def totales(empresa_id, variantes=None, sucursal_id=None):
         interno[r["producto_variante_id"]] = interno.get(r["producto_variante_id"], CERO) + r["transito"]
     salida = {}
     for vid in set(real) | set(comp) | set(prod) | set(compra) | set(interno):
-        entradas = []
-        p = c = CERO
-        if vid in prod:
-            p, fecha, folio = prod[vid]
-            entradas.append((fecha, ENTRADA_PRODUCCION, folio))
-        if vid in compra:
-            c, fecha, folio = compra[vid]
-            entradas.append((fecha, ENTRADA_COMPRA, folio))
-        salida[vid] = _totales(real.get(vid, (CERO,))[0], comp.get(vid, (CERO,))[0], p, c, entradas,
-                               interno.get(vid, CERO))
+        entradas = entradas_prod.get(vid, []) + entradas_compra.get(vid, [])
+        salida[vid] = _totales(real.get(vid, CERO), comp.get(vid, CERO), prod.get(vid, CERO),
+                               compra.get(vid, CERO), entradas, interno.get(vid, CERO))
+        if con_entradas:
+            salida[vid]["entradas"] = entradas
     return salida
+
+
+def lista_de_entradas(entradas):
+    """``entradas`` de ``totales`` (tuplas ``(fecha, tipo, folio, id, pendiente)``) como las da
+    el listado, en el orden de ``_orden_de_entrada`` (y el id): la primera es la próxima
+    entrada."""
+    return [
+        {"tipo": tipo, "id": pk, "folio": folio, "fecha_entrega_estimada": fecha, "pendiente": pendiente}
+        for fecha, tipo, folio, pk, pendiente in sorted(entradas, key=lambda e: (*_orden_de_entrada(e), e[3]))
+    ]
 
 
 def _nombre(first, last):

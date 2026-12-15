@@ -15090,9 +15090,11 @@ class StockDigitalTests(TestCase):
         self.assertEqual(self._ids(f"{url}&q=A00002GRAM"), (1, [polo_m.pk]))
         self.assertEqual(self._ids(f"{url}&variantes={pantalon_m.pk},{polo_g.pk}"), (2, [polo_g.pk, pantalon_m.pk]))
         self.assertEqual(self._ids(f"{url}&q=ajena"), (0, []))  # nunca otra empresa
-        # Mismas filas y totales que sin agrupar.
+        # Mismas filas y totales que sin agrupar (más ``entradas``, que solo vienen agrupando).
         agrupadas = {f["variante_id"]: f for f in self._get(url).data["results"]}
-        self.assertEqual(agrupadas[self.var_m.pk], self._filas(STOCK_DIGITAL_URL)[self.var_m.pk])
+        fila_m = dict(agrupadas[self.var_m.pk])
+        self.assertEqual(len(fila_m.pop("entradas")), 2)
+        self.assertEqual(fila_m, self._filas(STOCK_DIGITAL_URL)[self.var_m.pk])
         # Sin empresa activa, nada.
         sin_empresa = Usuario.objects.create(username="root_ag", email="root_ag@acme.test", is_superuser=True)
         self.assertEqual(self._ids(url, sin_empresa), (0, []))
@@ -15120,6 +15122,73 @@ class StockDigitalTests(TestCase):
         # 1 producto con 3 SKUs contra 2 con 5.
         for extra in ("", "&q=a", "&solo=existencia"):
             self.assertEqual(consultas(f"page_size=1{extra}"), consultas(f"page_size=2{extra}"), extra)
+
+    def test_agrupar_trae_entradas_por_orden(self):
+        """Con ``agrupar=producto`` cada SKU trae las OP y OC que le traen piezas
+        (``{tipo, id, folio, fecha_entrega_estimada, pendiente}``) en el orden de la próxima
+        entrada: la primera es ``proxima_entrada``. Una orden con dos renglones del mismo SKU
+        es una entrada; sus ``pendiente`` suman ``en_produccion`` + ``en_compra``, de las
+        mismas consultas. Sin agrupar no vienen."""
+        from compras.models import OrdenCompra
+        from nucleo.models import UnidadMedida
+        from produccion.models import ListaMaterialBom, OrdenProduccionDetalle
+
+        oc = OrdenCompra.objects.get(estatus=OrdenCompra.EstatusOrdenCompra.AUTORIZADA, empresa=self.empresa)
+        # El mismo día que OP-SD-1 (pendiente 6 − 2 recibidas = 4): producción va primero.
+        OrdenCompra.objects.filter(pk=oc.pk).update(folio="OC-SD-1", fecha_entrega_estimada=date(2026, 12, 15))
+        op1 = OrdenProduccion.objects.get(folio_op="OP-SD-1")
+        url = f"{STOCK_DIGITAL_URL}?agrupar=producto"
+
+        def consultas():
+            with CaptureQueriesContext(connection) as ctx:
+                filas = self._filas(url)
+            return len(ctx.captured_queries), filas
+
+        antes, _ = consultas()
+        otra = Sucursal.objects.create(empresa=self.empresa, codigo="SD2", nombre="Otra SD")
+        op3 = OrdenProduccion.objects.create(  # sin fecha: al final
+            empresa=self.empresa, sucursal=otra, folio_op="OP-SD-3",
+            estatus_op=OrdenProduccion.EstatusOrdenProduccion.PREPARACION,
+        )
+        unidad = UnidadMedida.objects.get(clave="PZA-SD")
+        for variante, cantidad in ((self.var_m, 2), (self.var_m, 3), (self.var_l, 7)):
+            OrdenProduccionDetalle.objects.create(
+                op=op3, unidad=unidad, producto_variante=variante, cantidad=cantidad,
+                bom=ListaMaterialBom.objects.get_or_create(
+                    empresa=self.empresa, producto_variante=variante, defaults={"activo": True})[0],
+            )
+        despues, filas = consultas()
+        self.assertEqual(despues, antes)
+
+        def entrada(tipo, orden, folio, fecha, pendiente):
+            return {"tipo": tipo, "id": orden.pk, "folio": folio, "fecha_entrega_estimada": fecha,
+                    "pendiente": pendiente}
+
+        m, l = filas[self.var_m.pk], filas[self.var_l.pk]
+        self.assertEqual(m["entradas"], [
+            entrada("produccion", op1, "OP-SD-1", date(2026, 12, 15), 4),
+            entrada("compra", oc, "OC-SD-1", date(2026, 12, 15), 5),
+            entrada("produccion", op3, "OP-SD-3", None, 5),
+        ])
+        self.assertEqual(sum(e["pendiente"] for e in m["entradas"]), m["en_produccion"] + m["en_compra"])
+        self.assertEqual(
+            (m["proxima_entrada"], m["proxima_entrada_folio"], m["proxima_entrada_tipo"]),
+            (date(2026, 12, 15), "OP-SD-1", "produccion"),
+        )
+        self.assertEqual(l["entradas"], [entrada("produccion", op3, "OP-SD-3", None, 7)])
+        self.assertEqual(l["en_produccion"], 7)
+        self.assertEqual(filas[self.var_xl.pk]["entradas"], [])
+        # Lo mismo con ``solo`` (totales de toda la empresa); con ``sucursal``, solo las suyas.
+        con_solo = self._filas(f"{url}&solo=entradas")
+        self.assertEqual((con_solo[self.var_m.pk]["entradas"], con_solo[self.var_l.pk]["entradas"]),
+                         (m["entradas"], l["entradas"]))
+        self.assertNotIn(self.var_xl.pk, con_solo)
+        de_matriz = self._filas(f"{url}&sucursal={self.sucursal.pk}", self.admin)
+        self.assertEqual(de_matriz[self.var_m.pk]["entradas"], m["entradas"][:2])
+        self.assertEqual(de_matriz[self.var_l.pk]["entradas"], [])
+        # Sin agrupar, las filas no cambian.
+        self.assertNotIn("entradas", self._filas(STOCK_DIGITAL_URL)[self.var_m.pk])
+        self.assertNotIn("entradas", self._filas(f"{STOCK_DIGITAL_URL}?solo=entradas")[self.var_m.pk])
 
     # --- ``?q=`` por palabras, como buscan los vendedores ---
 
