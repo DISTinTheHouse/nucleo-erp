@@ -20208,9 +20208,10 @@ class CobroConFacturaDeOtraEmpresaEC1111Tests(FinanzasBase):
         )
         self._n = 0
 
-    def _cxc(self, *, factura_ajena=False, cxc_ajena=False):
+    def _cxc(self, *, factura_ajena=False, cxc_ajena=False, sucursal_ajena=False):
         """CxC de ``a`` sobre una factura de ``a`` (sucursal de ``a``). ``factura_ajena``: la
-        factura pasa a ``b`` por ``update()``, como un dato viejo; ``cxc_ajena``: la CxC."""
+        factura pasa a ``b`` por ``update()``, como un dato viejo; ``cxc_ajena``: la CxC;
+        ``sucursal_ajena``: la factura también con la sucursal de ``b`` (el dato viejo real)."""
         self._n += 1
         factura = Factura.objects.create(
             empresa=self.a["empresa"], sucursal=self.a["sucursal"], cliente=self.a["cliente"],
@@ -20221,7 +20222,8 @@ class CobroConFacturaDeOtraEmpresaEC1111Tests(FinanzasBase):
             total=factura.total, saldo=factura.total,
         )
         if factura_ajena:
-            Factura.objects.filter(pk=factura.pk).update(empresa=self.b["empresa"])
+            cambios = {"sucursal": self.b["sucursal"]} if sucursal_ajena else {}
+            Factura.objects.filter(pk=factura.pk).update(empresa=self.b["empresa"], **cambios)
         if cxc_ajena:
             CuentaPorCobrar.objects.filter(pk=cxc.pk).update(empresa=self.b["empresa"])
         return CuentaPorCobrar.objects.select_related("factura").get(pk=cxc.pk)
@@ -20305,6 +20307,50 @@ class CobroConFacturaDeOtraEmpresaEC1111Tests(FinanzasBase):
 
         una, tres = consultas(1), consultas(3)
         self.assertEqual(len(a_facturas(una)), len(a_facturas(tres)), a_facturas(tres))
+
+    # -- dato viejo realista: factura de B con sucursal de B ---------------------
+
+    def _datos_de_b(self, cxc):
+        """Textos de ``b`` que la respuesta no debe mostrar: folio de la factura, empresa y sucursal."""
+        empresa, sucursal = self.b["empresa"], self.b["sucursal"]
+        return [cxc.factura.folio, sucursal.nombre, empresa.razon_social, empresa.nombre_comercial]
+
+    def _assert_sin_datos_de_b(self, resp, cxc):
+        contenido = resp.content.decode()
+        for dato in self._datos_de_b(cxc):
+            if dato and len(dato) >= 4:  # códigos cortos chocarían con cualquier texto
+                self.assertNotIn(dato, contenido)
+
+    def test_factura_y_sucursal_de_otra_empresa_400_en_post_y_patch(self):
+        """La regla nueva no llega a correr: el 400 sale antes, del alcance de la CxC por
+        sucursal (no admin: «no existe») o de la sucursal de las facturas (superusuario). Se
+        fija ese comportamiento y que no muestre datos de ``b``; no se cambia el orden."""
+        esperado = {"usuario": "cobro_detalles", "superusuario en su empresa activa": "sucursal"}
+        for nombre, user in self._usuarios():
+            client = self._client(user)
+            with self.subTest(user=nombre, via="POST"):
+                ajena = self._cxc(factura_ajena=True, sucursal_ajena=True)
+                resp = client.post(COBROS_URL, self._cuerpo([ajena], "Borrador"), format="json")
+                self.assertEqual(resp.status_code, 400, resp.data)
+                self.assertIn(esperado[nombre], resp.data)
+                self._assert_sin_datos_de_b(resp, ajena)
+            with self.subTest(user=nombre, via="PATCH en Borrador"):
+                propia = self._cxc()
+                creado = client.post(COBROS_URL, self._cuerpo([propia], "Borrador"), format="json")
+                self.assertEqual(creado.status_code, 201, creado.data)
+                ajena = self._cxc(factura_ajena=True, sucursal_ajena=True)
+                resp = client.patch(
+                    f"{COBROS_URL}{creado.data['id']}/",
+                    {"cobro_detalles": [{"cxc": ajena.pk, "importe_aplicado": "10.00"}]}, format="json",
+                )
+                self.assertEqual(resp.status_code, 400, resp.data)
+                self.assertIn(esperado[nombre], resp.data)
+                self._assert_sin_datos_de_b(resp, ajena)
+                self.assertEqual(
+                    list(CobroDetalle.objects.filter(cobro_id=creado.data["id"]).values_list("cxc_id", flat=True)),
+                    [propia.pk],
+                )
+        self.assertFalse(CobroDetalle.objects.filter(cxc__factura__empresa=self.b["empresa"]).exists())
 
     # -- admin -----------------------------------------------------------------
 
