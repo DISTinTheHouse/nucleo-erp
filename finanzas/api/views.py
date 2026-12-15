@@ -5,6 +5,7 @@ import logging
 
 from django.db import IntegrityError, OperationalError, transaction
 from django.core.exceptions import FieldDoesNotExist
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db.models import (
     BooleanField, Case, Count, DecimalField, Exists, ExpressionWrapper, Max, Min, OuterRef, Prefetch, Q, Subquery, Sum,
     Value, When,
@@ -154,11 +155,11 @@ from finanzas.scope import (
     sucursales_de_cxcs,
     sucursales_de_cxps,
 )
-from finanzas.utils.folios import generate_factura_folio, generate_poliza_folio
+from finanzas.utils.folios import TIPOS_DOCUMENTO_FACTURA, generate_factura_folio, generate_poliza_folio
 from nucleo.borrado import BorradoProtegidoComo409Mixin
 from nucleo.kpis import entero_estricto, error_de_parametro, vacio
 from nucleo.listados import ListadoPaginableMixin, respuesta_listado_paginable
-from nucleo.models import Moneda, Sucursal
+from nucleo.models import Moneda, SerieFolio, Sucursal
 
 PERMISO_CANCELAR_FACTURA = 'E-FIN-FACTURAS'
 from ventas.models import Pedido, PedidoDetalleTalla
@@ -1136,8 +1137,17 @@ class FacturaViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, FinanzasBaseVi
         folio = (data.get('folio') or '').strip()
         if folio and Factura.objects.filter(empresa=empresa, folio=folio, activo=True).exists():
             raise ValidationError({'folio': 'Ya existe una factura activa con ese folio.'})
+        serie_folio = None
         if not folio:
-            folio = generate_factura_folio(empresa, sucursal)
+            # EC-1115: sin serie de facturas activa (o con su rango agotado) el helper lanza la
+            # ``ValidationError`` de Django, que salía como 500. Mismo 400 que ``FacturaService``.
+            try:
+                folio = generate_factura_folio(empresa, sucursal)
+            except DjangoValidationError as exc:
+                raise ErrorDeNegocio({'serie_folio': exc.messages})
+            # La serie guardada es la de la que salió el folio (#341); un folio capturado a mano
+            # no sale de ninguna serie.
+            serie_folio = SerieFolio.resolve(empresa, sucursal, TIPOS_DOCUMENTO_FACTURA)
 
         with transaction.atomic():
             if pedido is not None:
@@ -1167,6 +1177,7 @@ class FacturaViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, FinanzasBaseVi
                 pedido=pedido,
                 moneda=moneda,
                 tipo_cambio=tipo_cambio,
+                serie_folio=serie_folio,
                 folio=folio,
                 fecha_vencimiento=fecha_vencimiento,
                 subtotal=data['subtotal'],
