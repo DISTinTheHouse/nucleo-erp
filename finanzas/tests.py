@@ -20166,6 +20166,26 @@ class MetodoPagoDeLaFacturaEC1107Tests(FinanzasBase):
         payload = self._payload_rep(self._cobro(self._cxc("PPD", cxc_sin_empresa=True)))
         self.assertEqual(len(payload["Complemento"]["Payments"][0]["RelatedDocuments"]), 1)
 
+    def test_rep_no_cuenta_como_parcialidad_un_cobro_de_otra_empresa(self):
+        """EC-1111: la parcialidad y el saldo anterior salen sólo de cobros previos de la
+        empresa del cobro; uno de otra empresa sobre la misma CxC (dato viejo) no cuenta."""
+        cxc = self._cxc("PPD")
+        hace = timezone.localdate() - timedelta(days=10)
+        ajeno = Cobro.objects.create(
+            empresa=self.b["empresa"], cliente=self.b["cliente"],
+            cuenta_bancaria=self._crear_cuenta_bancaria(self.b["empresa"]), sucursal=self.b["sucursal"],
+            metodo_pago="Transferencia", estatus=Cobro.Estatus.APLICADO, total_cobrado=Decimal("30.00"),
+            fecha_cobro=hace,
+        )
+        CobroDetalle.objects.create(cobro=ajeno, cxc=cxc, importe_aplicado=Decimal("30.00"))
+        previo = self._cobro(cxc)  # control: uno previo de la misma empresa sí cuenta
+        Cobro.objects.filter(pk=previo.pk).update(fecha_cobro=hace + timedelta(days=1))
+
+        documento = self._payload_rep(self._cobro(cxc))["Complemento"]["Payments"][0]["RelatedDocuments"][0]
+
+        self.assertEqual(documento["PartialityNumber"], 2)
+        self.assertEqual(documento["PreviousBalanceAmount"], 106.0)  # 116 - 10 del previo propio
+
     def test_rep_y_facturas_ppd_dan_el_mismo_veredicto(self):
         # EC-1111: «factura de otra empresa» incluida; el REP ya revisa la empresa de la factura.
         casos = self._casos_facturas_ppd()

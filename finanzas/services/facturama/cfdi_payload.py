@@ -381,8 +381,10 @@ def construir_payload_rep(cobro):
         if f.moneda.codigo_iso.upper() != moneda:
             errores[f"f{f.pk}"] = f"La factura {f.folio} está en {f.moneda.codigo_iso} y el cobro en {moneda}."
             continue
+        # EC-1111: sólo cobros de la empresa de éste; uno de otra empresa sobre la misma CxC
+        # (dato viejo) no es una parcialidad de este emisor ni baja su saldo.
         previos = CobroDetalle.objects.filter(
-            cxc=d.cxc, cobro__activo=True, cobro__estatus="Aplicado",
+            cxc=d.cxc, cobro__activo=True, cobro__estatus="Aplicado", cobro__empresa_id=cobro.empresa_id,
         ).exclude(cobro=cobro).filter(_cobros_previos(cobro))
         pagado_antes = sum((p.importe_aplicado for p in previos), Decimal("0"))
         # #579: las notas de crédito emitidas también bajan el saldo.
