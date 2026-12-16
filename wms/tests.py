@@ -11478,14 +11478,16 @@ class RastreoDespachoDhlEC1120Tests(TestCase):
         self.assertIn("no reconoce", guia["mensaje"])
 
     def _envios_ajenos(self, guia):
-        """Forma de la respuesta real del despacho 98: varios envíos de otros países que
-        traen la guía solo como referencia."""
-        def ajeno(id_, servicio, pais, codigo):
+        """Forma de la respuesta real del despacho 98: envíos de otros países que traen la
+        guía como referencia; el de Tailandia también en ``pieceIds``."""
+        def ajeno(id_, servicio, pais, codigo, piezas=()):
             return {"id": id_, "service": servicio, "status": {"statusCode": codigo, "timestamp": "2026-09-23T16:00:48+07:00",
                                                                "location": {"address": {"countryCode": pais}}},
                     "origin": {"address": {"countryCode": pais}},
-                    "details": {"references": [{"number": guia, "type": "customer-reference"}]}}
-        return {"shipments": [ajeno("TH1", "ecommerce-apac", "TH", "failure"), ajeno("SE1", "freight", "SE", "delivered"),
+                    "details": {"references": [{"number": guia, "type": "customer-reference"}],
+                                "pieceIds": list(piezas)}}
+        return {"shipments": [ajeno("TH1", "ecommerce-apac", "TH", "failure", piezas=[guia]),
+                              ajeno("SE1", "freight", "SE", "delivered"),
                               ajeno("SE2", "freight", "SE", "delivered"), ajeno("TR1", "freight", "TR", "delivered")]}
 
     def test_envios_ajenos_que_solo_mencionan_la_guia_son_no_encontrada(self):
@@ -11869,6 +11871,18 @@ class RastreoFallasYGuiasEC1120Tests(TestCase):
 class ReservaRastreoConcurrenteEC1120Tests(TransactionTestCase):
     """EC-1120: dos peticiones a la vez no pasan las dos el freno de ``CuotaRastreo``."""
 
+    # Igual que ``LecturasRFIDOrdenDeConfirmacionTests``: sin ``serialized_rollback`` el
+    # flush recrea los content types con otros ids y la siguiente clase serializada del
+    # mismo worker choca al recargarlos.
+    serialized_rollback = True
+
+    def _fixture_teardown(self):
+        super()._fixture_teardown()
+        for alias in self._databases_names(include_mirrors=False):
+            contenido = getattr(connections[alias], "_test_serialized_contents", None)
+            if contenido:
+                connections[alias].creation.deserialize_db_from_string(contenido)
+
     def _en_paralelo(self, cliente, ahora):
         import threading
 
@@ -11956,15 +11970,21 @@ class EstatusRastreoDhlEC1120Tests(SimpleTestCase):
         from wms.services.rastreo.exceptions import GuiaNoEncontrada
 
         ajeno = {"id": "X1", "service": "freight", "status": {"statusCode": "failure"}}
-        por_id = {"id": " abc123 ", "status": {"statusCode": "pre-transit"}}  # sin espacios ni mayúsculas
-        por_pieza = {"id": "Z3", "status": {"statusCode": "transit"}, "details": {"pieceIds": ["P-1", "abc123"]}}
+        mx = {"origin": {"address": {"countryCode": "mx"}}}
+        # Sin espacios ni mayúsculas; id exacto sin país de origen en la respuesta: se acepta.
+        por_id = {"id": " abc123 ", "status": {"statusCode": "pre-transit"}}
+        por_id_mx = {**por_id, **mx, "status": {"statusCode": "failure"}}
+        por_id_ajeno = {**por_id, "origin": {"address": {"countryCode": "TH"}}}
+        por_pieza = {"id": "Z3", "status": {"statusCode": "transit"}, "details": {"pieceIds": ["P-1", "abc123"]}, **mx}
+        pieza_ajena = {**por_pieza, "origin": {"address": {"countryCode": "TH"}}}
         ref_mx = {"id": "Y2", "status": {"statusCode": "delivered"},
                   "origin": {"address": {"addressLocality": "MONTERREY", "countryCode": "mx"}},
                   "details": {"references": [{"number": "OTRA"}, {"number": "ABC123", "type": "shipper-reference"}]}}
         ref_ajena = {**ref_mx, "id": "Y9", "status": {"statusCode": "failure"},
                      "origin": {"address": {"countryCode": "TH"}}}
         casos = {
-            "id": ([ajeno, por_id], "PREPARACION"),
+            "id sin país": ([ajeno, por_id], "PREPARACION"),
+            "id de México": ([ajeno, por_id_mx], "INCIDENCIA"),
             "pieza": ([ajeno, por_pieza], "EN_TRANSITO"),
             "referencia MX": ([ajeno, ref_mx], "ENTREGADO"),
             # Preferencia: id, luego pieza, luego referencia de México.
@@ -11978,6 +11998,9 @@ class EstatusRastreoDhlEC1120Tests(SimpleTestCase):
 
         rechazos = {
             "referencia de otro país": [ref_ajena],
+            "id de otro país": [por_id_ajeno],
+            "pieza de otro país (despacho 98)": [pieza_ajena, ref_ajena],
+            "pieza sin origen": [{**por_pieza, "origin": None}],
             "referencia sin origen": [{**ref_mx, "origin": None}],
             "nada coincide (antes se tomaba el primero)": [ajeno, {"id": "Q", "status": {"statusCode": "transit"}}],
         }
@@ -11986,15 +12009,22 @@ class EstatusRastreoDhlEC1120Tests(SimpleTestCase):
                 self._elegir(envios)
 
     @override_settings(DHL_PAIS_ORIGEN="")
-    def test_sin_pais_de_origen_ninguna_referencia_se_acepta(self):
+    def test_sin_pais_de_origen_solo_el_id_exacto_sin_origen(self):
+        from wms.services.rastreo.dhl import ClienteDHL
         from wms.services.rastreo.exceptions import GuiaNoEncontrada
 
-        ref_mx = {"id": "Y2", "origin": {"address": {"countryCode": "MX"}},
-                  "details": {"references": [{"number": "ABC123"}]}}
-        with self.assertRaises(GuiaNoEncontrada):
-            from wms.services.rastreo.dhl import ClienteDHL
-
-            ClienteDHL()._respuesta(_RespuestaDHL(200), "ABC123", {"shipments": [ref_mx]})
+        mx = {"origin": {"address": {"countryCode": "MX"}}}
+        rechazos = {
+            "referencia": {"id": "Y2", **mx, "details": {"references": [{"number": "ABC123"}]}},
+            "pieza": {"id": "Z3", **mx, "details": {"pieceIds": ["ABC123"]}},
+            "id con país": {"id": "ABC123", **mx},
+        }
+        for caso, envio in rechazos.items():
+            with self.subTest(caso=caso), self.assertRaises(GuiaNoEncontrada):
+                ClienteDHL()._respuesta(_RespuestaDHL(200), "ABC123", {"shipments": [envio]})
+        sin_origen = {"id": "ABC123", "status": {"statusCode": "transit"}}
+        resultado = ClienteDHL()._respuesta(_RespuestaDHL(200), "ABC123", {"shipments": [sin_origen]})
+        self.assertEqual(resultado.estatus, "EN_TRANSITO")
 
     def test_ubicacion_del_estatus_como_codigo_usa_la_del_ultimo_evento(self):
         """Forma real (servicio dgf): el estatus trae ``SGSIN`` y el evento "Singapore"."""

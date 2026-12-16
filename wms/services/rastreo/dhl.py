@@ -231,16 +231,18 @@ class ClienteDHL(ClienteRastreo):
 
 def _envio_de_la_guia(envios, guia, pais_origen):
     """El envío que es de verdad esta guía, o ``None``. DHL busca el número también como
-    pieza o referencia de cualquier envío del mundo, así que solo se acepta (guía sin
-    espacios y sin distinguir mayúsculas), en este orden de preferencia:
+    id, pieza o referencia de envíos de otros clientes en todo el mundo, así que (guía sin
+    espacios y sin distinguir mayúsculas) siempre se exige el país de origen
+    (``origin.address.countryCode`` igual a ``pais_origen``), en este orden de preferencia:
 
-    1. ``id`` igual a la guía;
-    2. la guía en ``details.pieceIds``;
-    3. la guía en ``details.references[].number`` y el envío sale de ``pais_origen``
-       (``origin.address.countryCode``).
+    1. ``id`` igual a la guía, del país; o sin país de origen en la respuesta (la única
+       excepción: coincidencia exacta con el dato faltante);
+    2. la guía en ``details.pieceIds``, del país;
+    3. la guía en ``details.references[].number``, del país.
 
-    Nunca se cae al primer envío."""
+    Sin ``pais_origen`` solo queda la excepción del punto 1. Nunca se cae al primer envío."""
     guia = _normal(guia)
+    pais = _normal(pais_origen)
     if not guia:
         return None
 
@@ -250,20 +252,25 @@ def _envio_de_la_guia(envios, guia, pais_origen):
     def lista(valor):
         return valor if isinstance(valor, list) else []
 
-    def por_id(envio):
-        return _normal(envio.get("id")) == guia
-
-    def por_pieza(envio):
-        return any(_normal(p) == guia for p in lista(detalles(envio).get("pieceIds")))
-
-    def por_referencia_del_pais(envio):
+    def pais_del_envio(envio):
         origen = envio.get("origin") if isinstance(envio.get("origin"), dict) else {}
         direccion = origen.get("address") if isinstance(origen.get("address"), dict) else {}
-        return (bool(pais_origen) and _normal(direccion.get("countryCode")) == _normal(pais_origen)
-                and any(isinstance(r, dict) and _normal(r.get("number")) == guia
-                        for r in lista(detalles(envio).get("references"))))
+        return _normal(direccion.get("countryCode"))
 
-    for regla in (por_id, por_pieza, por_referencia_del_pais):
+    def del_pais(envio):
+        return bool(pais) and pais_del_envio(envio) == pais
+
+    def por_id(envio):
+        return _normal(envio.get("id")) == guia and (del_pais(envio) or not pais_del_envio(envio))
+
+    def por_pieza(envio):
+        return del_pais(envio) and any(_normal(p) == guia for p in lista(detalles(envio).get("pieceIds")))
+
+    def por_referencia(envio):
+        return del_pais(envio) and any(isinstance(r, dict) and _normal(r.get("number")) == guia
+                                       for r in lista(detalles(envio).get("references")))
+
+    for regla in (por_id, por_pieza, por_referencia):
         envio = next((e for e in envios if regla(e)), None)
         if envio is not None:
             return envio

@@ -231,7 +231,7 @@ DHL_BASE_URL = config('DHL_BASE_URL', default='https://api-eu.dhl.com/track/ship
 DHL_TIMEOUT = config('DHL_TIMEOUT', default=3, cast=int)
 DHL_IDIOMA = config('DHL_IDIOMA', default='es')
 # País de origen de los envíos (ISO 3166-1 alfa-2): se manda como ``originCountryCode`` y
-# una guía que DHL solo encuentra como referencia se acepta si el envío sale de aquí.
+# solo se aceptan envíos que salen de aquí (o un id exacto sin país de origen en la respuesta).
 DHL_PAIS_ORIGEN = config('DHL_PAIS_ORIGEN', default='MX')
 DHL_LIMITE_DIARIO = config('DHL_LIMITE_DIARIO', default=250, cast=int)
 DHL_INTERVALO_SEGUNDOS = config('DHL_INTERVALO_SEGUNDOS', default=5, cast=int)
