@@ -19653,6 +19653,329 @@ class PendienteCobroSinSerieTests(MotorPolizasBase):
         self.assertEqual(sorted(documentos), sorted((self.serie.serie, f.folio) for f in facturas))
 
 
+class FolioDeFacturaOcupado1904Tests(FinanzasBase):
+    """#1904: el folio que sale de la serie ya no repite el de otra factura activa de la empresa (uno
+    capturado a mano, o el de otra sucursal con la misma serie): se salta al siguiente libre, como en
+    pólizas (#1573) y WMS (#1245), en las tres altas (``registrar-pendiente-cobro/``, ``onboarding/`` y
+    ``desde-pedido/``). Ocupado es lo que ya revisaba el folio capturado: una factura activa de la
+    empresa con ese folio."""
+
+    def setUp(self):
+        super().setUp()
+        self.serie = SerieFolio.objects.get(sucursal=self.a["sucursal"], tipo_documento="Factura")
+
+    def _factura(self, folio, tenant=None, **extra):
+        t = tenant or self.a
+        return Factura.objects.create(
+            empresa=t["empresa"], sucursal=t["sucursal"], cliente=t["cliente"], moneda=self.moneda, folio=folio,
+            **extra,
+        )
+
+    def _pendiente(self, **extra):
+        body = {
+            "cliente": self.a["cliente"].pk, "moneda": self.moneda.pk,
+            "subtotal": "100.00", "impuestos": "16.00", "total": "116.00", **extra,
+        }
+        return self._client(self.a["usuario"]).post(PENDIENTE_COBRO_URL, body, format="json")
+
+    def _onboarding(self):
+        return self._client(self.a["usuario"]).post(ONBOARDING_URL, {
+            "pedido": self.a["pedido"].pk,
+            "factura_detalles": [{"pedido_detalle_talla": self.a["talla_pedido"].pk, "cantidad": 1}],
+        }, format="json")
+
+    def _desde_pedido(self):
+        return self._client(self.a["usuario"]).post(DESDE_PEDIDO_URL, {"pedido": self.a["pedido"].pk}, format="json")
+
+    def _folio_actual(self, serie=None):
+        serie = serie or self.serie
+        serie.refresh_from_db()
+        return serie.folio_actual
+
+    def test_pendiente_de_cobro_sin_folio_salta_los_folios_ocupados(self):
+        self._factura("A-000001")
+        self._factura("A-000002", estatus=Factura.FacturaStatus.EMITIDA)
+
+        resp = self._pendiente()
+
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual(resp.data["factura"]["folio"], "A-000003")
+        # La serie queda consumida hasta el folio libre, y la factura guarda la serie de su folio (#341).
+        self.assertEqual(self._folio_actual(), 3)
+        self.assertEqual(Factura.objects.get(pk=resp.data["factura"]["id"]).serie_folio_id, self.serie.pk)
+
+    def test_onboarding_salta_el_folio_ocupado(self):
+        self._factura("A-000001")
+
+        resp = self._onboarding()
+
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(resp.data["folio"], "A-000002")
+        self.assertEqual(self._folio_actual(), 2)
+        self.assertEqual(resp.data["serie_folio"], self.serie.pk)
+
+    def test_desde_pedido_salta_el_folio_ocupado(self):
+        self._factura("A-000001")
+
+        resp = self._desde_pedido()
+
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual(resp.data["folio"], "A-000002")
+        self.assertEqual(self._folio_actual(), 2)
+        self.assertEqual(resp.data["serie_folio"], self.serie.pk)
+
+    def test_el_folio_de_una_factura_eliminada_se_reutiliza_y_el_de_una_cancelada_no(self):
+        """La regla del folio capturado: solo ocupa una factura activa. Una cancelada sigue activa (su
+        folio ya se usó); una eliminada (el borrado lógico de un Borrador sin CFDI) ya no."""
+        self._factura("A-000001", activo=False)
+        self._factura("A-000002", estatus=Factura.FacturaStatus.CANCELADA)
+
+        primera = self._pendiente()
+        segunda = self._pendiente()
+
+        self.assertEqual((primera.status_code, segunda.status_code), (201, 201), (primera.data, segunda.data))
+        self.assertEqual(
+            [primera.data["factura"]["folio"], segunda.data["factura"]["folio"]], ["A-000001", "A-000003"]
+        )
+        self.assertEqual(self._folio_actual(), 3)
+
+    def test_el_folio_de_otra_empresa_no_ocupa(self):
+        self._factura("A-000001", tenant=self.b)
+
+        resp = self._pendiente()
+
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual(resp.data["factura"]["folio"], "A-000001")
+
+    def test_dos_sucursales_con_la_misma_serie_no_repiten_el_folio_en_la_empresa(self):
+        """Cada sucursal con su propia serie ``A`` empezaba en ``A-000001`` (lo que #1573 resolvió en
+        pólizas). Ahora cada una salta lo que ya emitió la otra, por cualquiera de las altas."""
+        empresa, usuario = self.a["empresa"], self.a["usuario"]
+        norte = Sucursal.objects.create(empresa=empresa, codigo="NTE", nombre="Norte")
+        serie_norte = SerieFolio.objects.create(
+            empresa=empresa, sucursal=norte, tipo_documento="Factura", serie="A", folio_actual=0,
+        )
+
+        primera = self._pendiente()
+        usuario.sucursal_default = norte
+        usuario.save(update_fields=["sucursal_default"])
+        segunda = self._pendiente()
+        usuario.sucursal_default = self.a["sucursal"]
+        usuario.save(update_fields=["sucursal_default"])
+        tercera = self._desde_pedido()
+
+        self.assertEqual(
+            [r.status_code for r in (primera, segunda, tercera)], [201, 201, 201],
+            [r.data for r in (primera, segunda, tercera)],
+        )
+        self.assertEqual(
+            [primera.data["factura"]["folio"], segunda.data["factura"]["folio"], tercera.data["folio"]],
+            ["A-000001", "A-000002", "A-000003"],
+        )
+        self.assertEqual((self._folio_actual(), self._folio_actual(serie_norte)), (3, 2))
+        self.assertEqual(
+            Factura.objects.get(pk=segunda.data["factura"]["id"]).serie_folio_id, serie_norte.pk
+        )
+        folios = list(Factura.objects.filter(empresa=empresa, activo=True).values_list("folio", flat=True))
+        self.assertEqual(len(folios), len(set(folios)))
+
+    def test_folio_capturado_de_otra_factura_activa_sigue_respondiendo_400(self):
+        self._factura("F-1904")
+        self._factura("F-BAJA", activo=False)
+        antes = (Factura.objects.count(), CuentaPorCobrar.objects.count())
+
+        resp = self._pendiente(folio="F-1904")
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"folio": "Ya existe una factura activa con ese folio."})  # sin cambios
+        self.assertEqual((Factura.objects.count(), CuentaPorCobrar.objects.count()), antes)
+        self.assertEqual(self._folio_actual(), 0)
+        # El de una factura eliminada se puede volver a capturar, como antes.
+        resp = self._pendiente(folio="F-BAJA")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual(self._folio_actual(), 0)
+
+    def test_sin_folio_libre_en_el_rango_responde_400_sin_consumir_la_serie(self):
+        self.serie.folio_final = 2
+        self.serie.save(update_fields=["folio_final"])
+        self._factura("A-000001")
+        self._factura("A-000002")
+        antes = (Factura.objects.count(), CuentaPorCobrar.objects.count())
+
+        resp = self._pendiente()
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.data, {"serie_folio": ["Rango de folios agotado"]})
+        self.assertEqual((Factura.objects.count(), CuentaPorCobrar.objects.count()), antes)
+        self.assertEqual(self._folio_actual(), 0)
+
+    def test_tope_de_folios_ocupados_seguidos_responde_400_sin_consumir_la_serie(self):
+        self._factura("A-000001")
+        self._factura("A-000002")
+
+        with patch("finanzas.utils.folios.MAX_FOLIOS_OCUPADOS_FACTURA", 2):
+            resp = self._desde_pedido()
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.data, {"serie_folio": [
+            "La serie de facturas choca con folios ya usados en la empresa; ajusta su folio actual."
+        ]})
+        self.assertFalse(Factura.objects.filter(pedido=self.a["pedido"]).exists())
+        self.assertEqual(self._folio_actual(), 0)
+
+
+class FolioDeFacturaConcurrente1904Tests(TransactionTestCase):
+    """#1904 con dos conexiones a Postgres (un hilo cada una), como EC-1031: el alta ``A`` se detiene
+    dentro de su transacción, ya creada su factura; entonces arranca ``B``. Antes el folio capturado se
+    revisaba fuera de la transacción y el generado no se revisaba: ``B`` no esperaba a ``A`` y repetía
+    su folio. Ahora las altas toman, dentro de su transacción y antes de revisar o generar el folio, el
+    candado de folios de factura de la empresa.
+
+    Todas las esperas tienen tope y ``A`` se suelta siempre en ``finally``: la prueba no puede colgar
+    la suite."""
+
+    serialized_rollback = True
+    ESPERA = 10
+    PAUSA = 0.6
+
+    def _fixture_teardown(self):
+        super()._fixture_teardown()
+        for alias in self._databases_names(include_mirrors=False):
+            contenido = getattr(connections[alias], "_test_serialized_contents", None)
+            if contenido:
+                connections[alias].creation.deserialize_db_from_string(contenido)
+
+    def _usuario(self, empresa, sucursal, correo):
+        return Usuario.objects.create(
+            username=correo, email=correo, empresa=empresa, sucursal_default=sucursal, is_admin_empresa=True,
+        )
+
+    def setUp(self):
+        super().setUp()
+        self.moneda = Moneda.objects.create(codigo_iso="MXN", nombre="Peso")
+        self.empresa = Empresa.objects.create(codigo="fol1904", razon_social="Folios 1904 SA")
+        sucursal = Sucursal.objects.create(empresa=self.empresa, codigo="MTY", nombre="MTY")
+        self.norte = Sucursal.objects.create(empresa=self.empresa, codigo="NTE", nombre="Norte")
+        for suc in (sucursal, self.norte):
+            SerieFolio.objects.create(empresa=self.empresa, sucursal=suc, tipo_documento="Factura", serie="A")
+        self.cliente = Cliente.objects.create(empresa=self.empresa, nombre="Cliente", correo="c@fol1904.test")
+        self.usuario = self._usuario(self.empresa, sucursal, "mty@fol1904.test")
+        self.usuario_norte = self._usuario(self.empresa, self.norte, "nte@fol1904.test")
+        producto = Producto.objects.create(empresa=self.empresa, nombre="Prod 1904", tipo=_tipo_producto())
+        self.pedido = Pedido.objects.create(
+            empresa=self.empresa, sucursal=sucursal, cliente=self.cliente, moneda=self.moneda, folio="PED-1904",
+            persona_pagos="Pagos", correo_facturas="c@fol1904.test", telefono_pagos="8100000000",
+            forma_pago="03", metodo_pago="PUE", uso_cfdi="G03",
+        )
+        detalle = PedidoDetalle.objects.create(pedido=self.pedido, producto=producto, precio_unitario=Decimal("100.00"))
+        PedidoDetalleTalla.objects.create(pedido_detalle=detalle, talla=Talla.objects.create(nombre="M"), cantidad=3)
+
+    def _post(self, usuario, url, body):
+        api = APIClient()
+        api.force_authenticate(usuario)
+        return api.post(url, body, format="json")
+
+    def _pendiente(self, usuario, cliente, **extra):
+        body = {"cliente": cliente.pk, "moneda": self.moneda.pk, "subtotal": "100.00", "total": "100.00", **extra}
+        return lambda: self._post(usuario, PENDIENTE_COBRO_URL, body)
+
+    def _en_hilo(self, nombre, resultados, alta):
+        def correr():
+            try:
+                resultados[f"{nombre}_inicio"] = time.perf_counter()
+                resultados[nombre] = alta()
+                resultados[f"{nombre}_fin"] = time.perf_counter()
+            except Exception as exc:  # el hilo no debe morir sin dejar rastro
+                resultados[nombre] = exc
+            finally:
+                connection.close()
+
+        hilo = threading.Thread(target=correr, name=nombre, daemon=True)
+        hilo.start()
+        return hilo
+
+    def _carrera(self, alta_a, alta_b, objeto, metodo, *, b_no_espera=False):
+        """``A`` se detiene al salir de ``objeto.metodo``, ya creada su factura y dentro de su
+        transacción; ``B`` arranca entonces. Con ``b_no_espera``, ``A`` se suelta hasta que ``B``
+        termina (o se agota la espera)."""
+        dentro, soltar, momentos, resultados = threading.Event(), threading.Event(), {}, {}
+        original = getattr(objeto, metodo)
+
+        def envuelto(*args, **kwargs):
+            respuesta = original(*args, **kwargs)
+            if threading.current_thread().name == "A":
+                dentro.set()
+                soltar.wait(self.ESPERA)
+                momentos["liberado"] = time.perf_counter()
+            return respuesta
+
+        with patch.object(objeto, metodo, side_effect=envuelto):
+            a = self._en_hilo("A", resultados, alta_a)
+            b = None
+            try:
+                self.assertTrue(dentro.wait(self.ESPERA), "A no llegó a su alta.")
+                b = self._en_hilo("B", resultados, alta_b)
+                if b_no_espera:
+                    b.join(self.ESPERA)
+                else:
+                    time.sleep(self.PAUSA)  # B ya espera el candado de A
+            finally:
+                soltar.set()
+                a.join(self.ESPERA)
+                if b is not None:
+                    b.join(self.ESPERA)
+        self.assertFalse(a.is_alive() or (b is not None and b.is_alive()), "Un hilo no terminó.")
+        return resultados, momentos
+
+    def test_dos_altas_con_el_mismo_folio_capturado_a_la_vez_solo_una_lo_registra(self):
+        alta = self._pendiente(self.usuario, self.cliente, folio="F-1904")
+
+        resultados, momentos = self._carrera(alta, alta, FacturaPolizaService, "generar")
+
+        a, b = resultados["A"], resultados["B"]
+        self.assertEqual((a.status_code, b.status_code), (201, 400), (a.content, b.content))
+        self.assertEqual(b.json(), {"folio": "Ya existe una factura activa con ese folio."})
+        self.assertEqual(Factura.objects.filter(empresa=self.empresa, folio="F-1904").count(), 1)
+        self.assertEqual(CuentaPorCobrar.objects.filter(empresa=self.empresa).count(), 1)
+        # B esperó el candado de la empresa hasta que A confirmó.
+        self.assertLess(resultados["B_inicio"], momentos["liberado"])
+        self.assertGreater(resultados["B_fin"], momentos["liberado"])
+
+    def test_dos_sucursales_con_la_misma_serie_a_la_vez_no_repiten_el_folio(self):
+        """``A`` factura el pedido desde MTY (``desde-pedido/``) y ``B`` registra otra por monto desde
+        Norte, cada sucursal con su serie ``A``: las dos tomaban ``A-000001``."""
+        from finanzas.services.factura_inventario_service import FacturaInventarioService
+
+        alta_a = lambda: self._post(self.usuario, DESDE_PEDIDO_URL, {"pedido": self.pedido.pk})  # noqa: E731
+        alta_b = self._pendiente(self.usuario_norte, self.cliente)
+
+        resultados, momentos = self._carrera(alta_a, alta_b, FacturaInventarioService, "redescontar")
+
+        a, b = resultados["A"], resultados["B"]
+        self.assertEqual((a.status_code, b.status_code), (201, 201), (a.content, b.content))
+        self.assertEqual((a.json()["folio"], b.json()["factura"]["folio"]), ("A-000001", "A-000002"))
+        self.assertGreater(resultados["B_fin"], momentos["liberado"])  # B esperó a que A confirmara
+        self.assertEqual(SerieFolio.objects.get(sucursal=self.norte).folio_actual, 2)
+
+    def test_el_alta_de_otra_empresa_no_espera(self):
+        """El candado es por empresa: una alta de otra empresa no se forma detrás."""
+        otra = Empresa.objects.create(codigo="fol1904b", razon_social="Otra 1904 SA")
+        sucursal_otra = Sucursal.objects.create(empresa=otra, codigo="MTY", nombre="MTY")
+        SerieFolio.objects.create(empresa=otra, sucursal=sucursal_otra, tipo_documento="Factura", serie="A")
+        cliente_otra = Cliente.objects.create(empresa=otra, nombre="Cliente otra", correo="c@fol1904b.test")
+        usuario_otra = self._usuario(otra, sucursal_otra, "u@fol1904b.test")
+
+        resultados, momentos = self._carrera(
+            self._pendiente(self.usuario, self.cliente), self._pendiente(usuario_otra, cliente_otra),
+            FacturaPolizaService, "generar", b_no_espera=True,
+        )
+
+        a, b = resultados["A"], resultados["B"]
+        self.assertEqual((a.status_code, b.status_code), (201, 201), (a.content, b.content))
+        self.assertLess(resultados["B_fin"], momentos["liberado"])  # B terminó con A detenida
+        self.assertEqual((a.json()["factura"]["folio"], b.json()["factura"]["folio"]), ("A-000001", "A-000001"))
+
+
 class FacturasOpenApiTests(TestCase):
     """#1824: el schema ya no anuncia ``POST /facturas/`` (responde 405); las altas que sí existen
     publican ``Idempotency-Key`` (#1822)."""

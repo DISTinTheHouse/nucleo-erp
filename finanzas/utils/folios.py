@@ -1,4 +1,4 @@
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Q
 from django.core.exceptions import ValidationError
 from nucleo.models import SerieFolio
@@ -19,15 +19,64 @@ TIPOS_DOCUMENTO_NOTA_CREDITO = [
 # Folios ocupados que se saltan seguidos antes de rendirse, como en pólizas y WMS.
 MAX_FOLIOS_OCUPADOS_NOTA_CREDITO = 1000
 
+# #1904: espacio del candado consultivo de los folios de factura de la empresa (el de WMS es 1245 y
+# el de las notas de crédito 1890).
+CANDADO_FOLIOS_FACTURA = 1904
+# Folios ocupados que se saltan seguidos antes de rendirse, como en pólizas y WMS.
+MAX_FOLIOS_OCUPADOS_FACTURA = 1000
+# El mismo texto que ``SerieFolio.consumir_siguiente_folio`` sin serie activa.
+SIN_SERIE_FACTURA = (
+    "No se encontró una serie de folio activa para Factura en la empresa y sucursal indicadas. "
+    "Configure la serie antes de generar el documento."
+)
+
+
+def tomar_candado_folios_factura(empresa_id):
+    """Candado de los folios de factura de la empresa hasta el fin de la transacción (#1904), como el
+    de los folios de WMS (#1245): dos altas de la empresa no generan ni capturan el mismo folio. Va
+    dentro de la transacción del alta, antes de revisar o generar el folio."""
+    empresa_pk = getattr(empresa_id, "pk", empresa_id)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT pg_advisory_xact_lock(%s, %s)", [CANDADO_FOLIOS_FACTURA, int(empresa_pk) % 2147483647]
+        )
+
+
+def folio_factura_ocupado(empresa_id, folio):
+    """Otra factura activa de la empresa ya tiene ``folio`` (#1904): la regla con la que
+    ``registrar-pendiente-cobro/`` rechaza un folio capturado."""
+    from finanzas.models import Factura
+
+    empresa_pk = getattr(empresa_id, "pk", empresa_id)
+    return Factura.objects.filter(empresa_id=empresa_pk, folio=folio, activo=True).exists()
+
 
 @transaction.atomic
 def generate_factura_folio(empresa_id, sucursal_id):
-    """Shim backward-compatible. Delegación a ``SerieFolio.consumir_siguiente_folio``."""
-    return SerieFolio.consumir_siguiente_folio(
-        empresa_id,
-        sucursal_id,
-        TIPOS_DOCUMENTO_FACTURA,
-        descripcion_documento="Factura",
+    """Siguiente folio de la serie de facturas de la sucursal, consumido de forma atómica.
+
+    #1904: con el candado de folios de factura de la empresa tomado (dura hasta el fin de la
+    transacción del alta), salta los folios que ya tiene otra factura activa de la empresa (uno
+    capturado a mano, o el de otra sucursal con la misma serie), como pólizas (#1573) y WMS (#1245).
+    La serie queda consumida hasta el folio libre. Sin serie activa, o con su rango agotado,
+    ``ValidationError`` como antes.
+    """
+    tomar_candado_folios_factura(empresa_id)
+    serie = SerieFolio.resolve(empresa_id, sucursal_id, TIPOS_DOCUMENTO_FACTURA, lock=True)
+    if serie is None:
+        raise ValidationError(SIN_SERIE_FACTURA)
+    for _ in range(MAX_FOLIOS_OCUPADOS_FACTURA):
+        try:
+            folio, consecutivo, anio = serie.get_siguiente_folio()
+        except ValueError as e:
+            raise ValidationError(str(e))
+        serie.folio_actual = consecutivo
+        serie.ultimo_anio = anio
+        if not folio_factura_ocupado(empresa_id, folio):
+            serie.save(update_fields=["folio_actual", "ultimo_anio", "updated_at"])
+            return folio
+    raise ValidationError(
+        "La serie de facturas choca con folios ya usados en la empresa; ajusta su folio actual."
     )
 
 

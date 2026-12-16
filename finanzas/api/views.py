@@ -155,7 +155,13 @@ from finanzas.scope import (
     sucursales_de_cxcs,
     sucursales_de_cxps,
 )
-from finanzas.utils.folios import TIPOS_DOCUMENTO_FACTURA, generate_factura_folio, generate_poliza_folio
+from finanzas.utils.folios import (
+    TIPOS_DOCUMENTO_FACTURA,
+    folio_factura_ocupado,
+    generate_factura_folio,
+    generate_poliza_folio,
+    tomar_candado_folios_factura,
+)
 from nucleo.borrado import BorradoProtegidoComo409Mixin
 from nucleo.kpis import entero_estricto, error_de_parametro, vacio
 from nucleo.listados import ListadoPaginableMixin, respuesta_listado_paginable
@@ -1135,8 +1141,6 @@ class FacturaViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, FinanzasBaseVi
                 raise ValidationError({'pedido': 'El pedido no corresponde a la moneda indicada.'})
 
         folio = (data.get('folio') or '').strip()
-        if folio and Factura.objects.filter(empresa=empresa, folio=folio, activo=True).exists():
-            raise ValidationError({'folio': 'Ya existe una factura activa con ese folio.'})
 
         with transaction.atomic():
             if pedido is not None:
@@ -1167,7 +1171,15 @@ class FacturaViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, FinanzasBaseVi
             # serie queda bloqueada hasta el final. Sin serie activa (o con su rango agotado), el 400
             # de las otras altas de factura en vez del 500.
             serie_folio = None
-            if not folio:
+            if folio:
+                # #1904: el folio capturado se revisa dentro de la transacción, con el candado de folios
+                # de factura de la empresa (el que toma ``generate_factura_folio``) tomado después del
+                # pedido, en el orden de ``_crear_factura``. Antes se revisaba fuera y sin candado: dos
+                # altas simultáneas con el mismo folio pasaban las dos.
+                tomar_candado_folios_factura(empresa)
+                if folio_factura_ocupado(empresa, folio):
+                    raise ValidationError({'folio': 'Ya existe una factura activa con ese folio.'})
+            else:
                 try:
                     folio = generate_factura_folio(empresa, sucursal)
                 except DjangoValidationError as exc:
