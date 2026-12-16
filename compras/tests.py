@@ -6273,6 +6273,21 @@ class RecepcionSalidaMaquilaTests(TestCase):
         self.assertIsNone(r.data["oc_folio"])
         self.assertEqual(r.data["salida_maquila_folio"], "SM-T1")
 
+    def test_factura_de_maquila_va_en_mxn_sin_tipo_de_cambio_y_su_cxp_igual(self):
+        """#1854: nace en MXN, donde el tipo de cambio no se guarda (vale 1); su CxP copia los dos."""
+        from finanzas.models import CuentaPorPagar
+
+        self._recibir_sm(4)
+        factura = FacturaProveedor.objects.get(salida_maquila=self.sm)
+        self.assertEqual((factura.moneda.codigo_iso, factura.tipo_cambio), ("MXN", None))
+        r = self.client.patch(
+            f"/api/v1/finanzas/facturas-proveedor/{factura.pk}/", {"estatus": "Registrada"}, format="json",
+        )
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertIsNone(r.data["tipo_cambio"])
+        cxp = CuentaPorPagar.objects.get(factura_proveedor=factura)
+        self.assertEqual((cxp.moneda_id, cxp.tipo_cambio), (factura.moneda_id, None))
+
 
 class RecepcionSalidaMaquilaServicioTests(TestCase):
     """SM de OB: se cuentan las piezas por renglón de la SM, sin inventario; la

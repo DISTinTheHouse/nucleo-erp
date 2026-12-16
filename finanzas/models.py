@@ -450,6 +450,10 @@ class FacturaProveedor(CancelacionFinanzasMixin, models.Model):
                                        related_name="facturas_proveedores")
     recepcion = models.ForeignKey('compras.Recepcion', on_delete=models.PROTECT, related_name="facturas_proveedores")
     moneda = models.ForeignKey('nucleo.Moneda', on_delete=models.PROTECT, related_name="facturas_proveedores")
+    # Pesos por unidad de ``moneda`` (#1854), como ``Factura.tipo_cambio``: el capturado, el
+    # del DOF o el de su OC (``services.factura_proveedor_tipo_cambio``). ``null`` en MXN
+    # (vale 1) y en las facturas anteriores a #1854.
+    tipo_cambio = models.DecimalField(max_digits=18, decimal_places=6, null=True, blank=True)
     fecha_emision = models.DateField(default=timezone.localdate)
     fecha_vencimiento = models.DateField(null=True, blank=True)
     folio = models.CharField(max_length=30, null=True, blank=True)
@@ -743,6 +747,12 @@ class CuentaPorPagar(CancelacionFinanzasMixin, models.Model):
     empresa = models.ForeignKey('nucleo.Empresa', on_delete=models.PROTECT, related_name="cuentas_por_pagar")
     proveedor = models.ForeignKey('terceros.Proveedor', on_delete=models.PROTECT, related_name="cuentas_por_pagar")
     factura_proveedor = models.ForeignKey(FacturaProveedor, on_delete=models.PROTECT, related_name="cuentas_por_pagar")
+    # Los de su factura al nacer (#1854): sus importes van en ``moneda`` y ``tipo_cambio``
+    # (pesos por unidad, ``null`` en MXN) los valúa en pesos. ``null`` en las anteriores a #1854.
+    moneda = models.ForeignKey(
+        'nucleo.Moneda', on_delete=models.PROTECT, related_name="cuentas_por_pagar", null=True, blank=True,
+    )
+    tipo_cambio = models.DecimalField(max_digits=18, decimal_places=6, null=True, blank=True)
     fecha_emision = models.DateField(default=timezone.localdate)
     fecha_vencimiento = models.DateField(null=True, blank=True)
     total = models.DecimalField(max_digits=18, decimal_places=2, default=0)

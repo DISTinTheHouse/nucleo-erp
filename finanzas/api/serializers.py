@@ -49,6 +49,7 @@ from finanzas.scope import por_sucursal
 from finanzas.api.permisos import permisos_de_la_peticion
 from finanzas.services.factura_proveedor_recepcion import error_folio_repetido, error_recepcion_no_facturable
 from finanzas.services.factura_proveedor_responsable import responsable_de_factura_proveedor
+from finanzas.services.factura_proveedor_tipo_cambio import resolver_tipo_cambio
 from finanzas.services.factura_service import FacturaService
 from finanzas.services.facturama.cfdi_payload import metodo_pago_de_la_factura
 from finanzas.services.factura_vendedor import vendedor_anotado
@@ -1239,6 +1240,7 @@ class FacturaProveedorSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombre
         # La factura de maquila nace en el servidor al recibir la SM (``facturar_maquila``):
         # por la API no se liga ni se cambia de SM, ni a una de otra empresa (#1293).
         read_only_fields = ["salida_maquila"]
+        extra_kwargs = {"tipo_cambio": {"min_value": Decimal("0.000001")}}  # #1854
 
     def get_tiene_pdf_adjunto(self, obj):
         anotado = getattr(obj, "_tiene_pdf", None)
@@ -1284,7 +1286,40 @@ class FacturaProveedorSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombre
         self._validar_proveedor_y_moneda_de_la_oc(attrs)
         self._validar_folio_en_la_recepcion(attrs)
         self._validar_montos_contra_lineas(attrs)
+        self._resolver_tipo_cambio(attrs)
         return attrs
+
+    def _resolver_tipo_cambio(self, attrs):
+        """#1854: pesos por unidad de su moneda (``resolver_tipo_cambio``). En el alta
+        siempre; al editar, solo si cambia la moneda, la fecha de emisión o el tipo de
+        cambio (reenviar lo guardado no es una edición; ``null`` pide resolverlo). Con CxP
+        viva no se recalcula: la CxP ya lo copió y cambiarlo responde 400
+        (``ensure_invoice_edit_keeps_account``). Una cancelada no se edita (``perform_update``)."""
+        inst = self.instance
+        if inst is None:
+            user = getattr(self.context.get("request"), "user", None)
+            attrs["tipo_cambio"] = resolver_tipo_cambio(
+                moneda=attrs.get("moneda"), capturado=attrs.get("tipo_cambio"),
+                fecha_emision=attrs.get("fecha_emision"), oc=attrs.get("oc"),
+                empresa_id=getattr(user, "empresa_id", None),
+            )
+            return
+        if inst.estatus == FacturaProveedor.FacturaProveedorStatus.CANCELADA:
+            return
+        moneda = attrs.get("moneda", inst.moneda)
+        fecha = attrs.get("fecha_emision", inst.fecha_emision)
+        enviado = attrs.get("tipo_cambio")
+        cambia_tipo = "tipo_cambio" in attrs and enviado != inst.tipo_cambio
+        if not cambia_tipo and moneda.pk == inst.moneda_id and fecha == inst.fecha_emision:
+            return
+        if enviado is None and CuentaPorPagar.objects.filter(factura_proveedor=inst).exclude(
+            estatus=CuentaPorPagar.EstatusCxP.CANCELADA
+        ).exists():
+            return
+        attrs["tipo_cambio"] = resolver_tipo_cambio(
+            moneda=moneda, capturado=enviado, fecha_emision=fecha,
+            oc=attrs.get("oc", inst.oc), empresa_id=inst.empresa_id,
+        )
 
     def _validar_proveedor_y_moneda_de_la_oc(self, attrs):
         """Proveedor y moneda son los de la OC, como ya los siembra el front: una factura en
@@ -1472,11 +1507,16 @@ class CuentaPorPagarSerializer(
         if fp is not None and fp.empresa_id != instance.empresa_id:
             data.update(dict.fromkeys((  # #1518
                 "factura_proveedor_folio", "moneda_id", "moneda_codigo", "sucursal_id", "sucursal_nombre", "sucursal_codigo",
+                "moneda", "tipo_cambio",  # #1854: los copió de esa factura
             )))
+        elif fp is not None and data.get("moneda") is None:
+            data["moneda"] = fp.moneda_id  # #1854: CxP anterior a que copiara la de su factura
         return data
     class Meta:
         model = CuentaPorPagar
         fields = "__all__"
+        # #1854: los de su factura, al nacer, al revivirla o al re-apuntarla (servidor).
+        read_only_fields = ("moneda", "tipo_cambio")
 
     def get_total_pagado(self, obj):
         t = Decimal(str(obj.total or 0)) - Decimal(str(obj.saldo or 0))
@@ -1525,7 +1565,7 @@ class CuentaPorPagarSerializer(
             # En una edición se vuelve a cruzar contra la factura si cambia algo de
             # lo que ata la CxP a ella: si no, una CxP creada cuadrada podía
             # editarse después hacia otra factura, otro proveedor u otro total. Al
-            # re-apuntarla se cruza además la moneda, que la CxP lee de su factura.
+            # re-apuntarla se cruza además la moneda, la de sus importes (#1854).
             self._validate_matches_invoice(
                 attrs.get("proveedor", self.instance.proveedor),
                 attrs.get("total", self.instance.total),
@@ -1572,7 +1612,7 @@ class CuentaPorPagarCreateSerializer(CuentaPorPagarSerializer):
     """
 
     class Meta(CuentaPorPagarSerializer.Meta):
-        read_only_fields = ("saldo", "estatus")
+        read_only_fields = (*CuentaPorPagarSerializer.Meta.read_only_fields, "saldo", "estatus")
 
 
 class CuentaPorPagarLecturaSerializer(ResponsableFacturaProveedorMixin, CuentaPorPagarSerializer):
@@ -2156,8 +2196,8 @@ class PagoDetalleLecturaSerializer(_FacturaDeLaEmpresaDelDocumentoMixin, PagoDet
 class PagoLecturaSerializer(PagoSerializer):
     pago_detalles = PagoDetalleLecturaSerializer(many=True, read_only=True)
     # El pago no guarda moneda: es la de su cuenta bancaria, con la forma de
-    # ``FacturaSerializer`` (id + código ISO). Sin tipo de cambio: el lado de
-    # proveedores no lo registra en ningún documento.
+    # ``FacturaSerializer`` (id + código ISO). Sin tipo de cambio: el pago todavía
+    # no lo registra; su CxP y su factura de proveedor sí (#1854).
     moneda = serializers.IntegerField(source="cuenta_bancaria.moneda_id", read_only=True)
     moneda_nombre = serializers.CharField(source="cuenta_bancaria.moneda.codigo_iso", read_only=True)
 
