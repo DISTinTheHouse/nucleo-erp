@@ -3720,6 +3720,7 @@ class SurtidoPedidosPestanasEC988Tests(TestCase):
             username="norte988@example.com", email="norte988@example.com", empresa=self.empresa,
             sucursal_default=self.norte,
         )
+        _conceder_codigos(operador, "R-WMS-PEDIDOS")  # #1868: el código de la pantalla
         api = _api_de(operador)
         self.assertEqual([x["id"] for x in self._lista(api=api, por_surtir=1)["results"]], [self.en_proceso.pk])
         self.assertEqual(api.get(f"{SURTIDO_URL}resumen/").json()["por_surtir"], 1)
@@ -3740,6 +3741,137 @@ class SurtidoPedidosPestanasEC988Tests(TestCase):
             self.api.get(f"{SURTIDO_URL}filtros/", {"por_surtir": 1})
         with self.assertNumQueries(1):
             self.api.get(f"{SURTIDO_URL}resumen/")
+
+
+class SurtidoPedidosPermisoLectura1868Tests(TestCase):
+    """#1868: las lecturas de ``surtido-pedidos`` piden el código de una de las dos
+    pantallas del front que las llaman: ``R-WMS-PEDIDOS`` (Pedidos de almacén,
+    ``/wms/orders``) o ``R-WMS-PICKING`` (Avance de surtido, ``/wms/order-fulfillment``).
+    Antes bastaba la sesión: ``?por_surtir=1`` le daba a cualquiera la lista que el
+    onboarding de picking protege con ``C-WMS-PICKING``. El alcance no cambia."""
+
+    NEGADO = {"detail": "No tienes permiso para consultar esta información."}
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.d = _documentos_wms("sp1")
+        cls.ajena = _documentos_wms("sp2")
+        cls.pedido = cls.d["pedido"]
+        detalle = f"{SURTIDO_URL}{cls.pedido.pk}/"
+        cls.urls = (
+            SURTIDO_URL, f"{SURTIDO_URL}?por_surtir=1", f"{SURTIDO_URL}?estatus=todos&completo=1", detalle,
+            f"{SURTIDO_URL}filtros/", f"{SURTIDO_URL}filtros/?por_surtir=1", f"{SURTIDO_URL}resumen/",
+        )
+
+    def _usuario(self, nombre, *claves, sucursal=None, **extra):
+        return _usuario_wms(self.d["empresa"], sucursal or self.d["sucursal"], f"1868-{nombre}", *claves, **extra)
+
+    def _estados(self, user):
+        api = _api_de(user)
+        return {url: api.get(url).status_code for url in self.urls}
+
+    def test_sin_codigo_de_las_pantallas_es_403(self):
+        """El de módulo, el del alta de surtido y los de otras secciones no abren nada."""
+        for claves in ((), ("R-WMS",), ("C-WMS-PICKING",), ("R-WMS-PACKING", "R-WMS-ENVIO"), ("R-CRM-PEDIDOS",)):
+            user = self._usuario("-".join(claves).lower() or "sin", *claves)
+            api = _api_de(user)
+            for url in self.urls:
+                with self.subTest(claves=claves, url=url):
+                    resp = api.get(url)
+                    self.assertEqual((resp.status_code, resp.json()), (403, self.NEGADO))
+        # El caso del issue: sin códigos de WMS, 403 en el onboarding y ahora también aquí.
+        api = _api_de(self._usuario("issue"))
+        self.assertEqual(api.get("/api/v1/wms/pickings/onboarding/").status_code, 403)
+        self.assertEqual(api.get(SURTIDO_URL, {"por_surtir": 1}).status_code, 403)
+
+    def test_cualquiera_de_los_dos_codigos_abre_todas_las_lecturas(self):
+        for clave in ("R-WMS-PEDIDOS", "R-WMS-PICKING"):
+            with self.subTest(clave=clave):
+                estados = self._estados(self._usuario(clave.lower(), clave))
+                self.assertEqual(set(estados.values()), {200}, estados)
+
+    def test_admin_y_superusuario_pasan_sin_codigo(self):
+        for extra in ({"is_admin_empresa": True}, {"is_superuser": True}):
+            with self.subTest(**extra):
+                estados = self._estados(self._usuario(next(iter(extra)), **extra))
+                self.assertEqual(set(estados.values()), {200}, estados)
+
+    def test_un_deny_gana_y_el_codigo_de_otra_empresa_no_cuenta(self):
+        from seguridad.models import Permiso, UsuarioPermiso
+
+        negado = self._usuario("deny", "R-WMS-PEDIDOS")
+        UsuarioPermiso.objects.create(
+            usuario=negado, permiso=Permiso.objects.get(clave="R-WMS-PEDIDOS"),
+            tipo=UsuarioPermiso.TIPO_DENY, empresa=self.d["empresa"],
+        )
+        self.assertEqual(set(self._estados(negado).values()), {403})
+        ajeno = self._usuario("ajeno", "R-WMS-PEDIDOS", "R-WMS-PICKING")
+        ajeno.overrides_permisos.update(empresa=self.ajena["empresa"])
+        self.assertEqual(set(self._estados(ajeno).values()), {403})
+
+    def test_head_pide_el_mismo_codigo_que_get(self):
+        for nombre, claves in (("sin", ()), ("pedidos", ("R-WMS-PEDIDOS",)), ("picking", ("R-WMS-PICKING",))):
+            api = _api_de(self._usuario(f"head-{nombre}", *claves))
+            for url in self.urls:
+                with self.subTest(nombre=nombre, url=url):
+                    self.assertEqual(api.head(url).status_code, api.get(url).status_code)
+
+    def test_el_codigo_no_amplia_el_alcance(self):
+        """Con el código: su sucursal, nunca otra empresa (404 en el detalle, como antes)."""
+        propio = _api_de(self._usuario("propio", "R-WMS-PEDIDOS"))
+        self.assertEqual([x["id"] for x in propio.get(SURTIDO_URL, {"estatus": "todos"}).json()["results"]],
+                         [self.pedido.pk])
+        self.assertEqual(propio.get(f"{SURTIDO_URL}{self.ajena['pedido'].pk}/").status_code, 404)
+        norte = Sucursal.objects.create(empresa=self.d["empresa"], codigo="Nsp1", nombre="Norte sp1")
+        otra_sucursal = _api_de(self._usuario("norte", "R-WMS-PEDIDOS", "R-WMS-PICKING", sucursal=norte))
+        self.assertEqual(otra_sucursal.get(SURTIDO_URL, {"estatus": "todos"}).json()["count"], 0)
+        self.assertEqual(otra_sucursal.get(f"{SURTIDO_URL}{self.pedido.pk}/").status_code, 404)
+        self.assertEqual(otra_sucursal.get(f"{SURTIDO_URL}filtros/", {"estatus": "todos"}).json(),
+                         {"clientes": [], "sucursales": []})
+        self.assertEqual(otra_sucursal.get(f"{SURTIDO_URL}resumen/").json()["surtidos"], 0)
+
+    def test_sin_sesion_no_entra(self):
+        for url in self.urls:
+            with self.subTest(url=url):
+                self.assertIn(APIClient().get(url).status_code, (401, 403))
+
+    def test_escrituras_siguen_en_405_y_options_no_pide_codigo(self):
+        api = _api_de(self._usuario("metodos"))
+        detalle = f"{SURTIDO_URL}{self.pedido.pk}/"
+        for url, metodo in [(SURTIDO_URL, "post"), (f"{SURTIDO_URL}resumen/", "post")] + [
+            (detalle, metodo) for metodo in ("put", "patch", "delete")
+        ]:
+            with self.subTest(url=url, metodo=metodo):
+                self.assertEqual(getattr(api, metodo)(url, {}, format="json").status_code, 405)
+        resp = api.options(detalle)
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotIn(self.pedido.folio, resp.content.decode())
+
+    def test_el_codigo_cuesta_una_consulta_fija(self):
+        """Quien no es admin paga 1 consulta por petición (sus códigos), no por fila."""
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from ventas.models import Pedido
+
+        for n in range(3):  # más filas visibles en la misma sucursal
+            copia = Pedido.objects.get(pk=self.pedido.pk)
+            copia.pk, copia.folio = None, f"P-sp1-{n}"
+            copia.save()
+        admin = _api_de(self._usuario("q-admin", is_admin_empresa=True))
+        con_codigo = _api_de(self._usuario("q-codigo", "R-WMS-PICKING"))
+
+        def consultas(api, url, params):
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(api.get(url, params).status_code, 200)
+            return len(ctx.captured_queries)
+
+        for url, params in (
+            (SURTIDO_URL, {"estatus": "todos", "page_size": 1}), (SURTIDO_URL, {"estatus": "todos", "page_size": 200}),
+            (SURTIDO_URL, {"por_surtir": 1}), (f"{SURTIDO_URL}{self.pedido.pk}/", {}),
+            (f"{SURTIDO_URL}filtros/", {"estatus": "todos"}), (f"{SURTIDO_URL}resumen/", {}),
+        ):
+            with self.subTest(url=url, params=params):
+                self.assertEqual(consultas(con_codigo, url, params), consultas(admin, url, params) + 1)
 
 
 class TransferenciaPickingBackfillTests(TestCase):

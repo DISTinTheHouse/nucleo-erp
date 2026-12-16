@@ -6979,7 +6979,8 @@ Vista informativa de solo lectura de lo que cada pedido lleva en WMS (#1223, #12
 - **Empacadas** y **despachadas**: informativas. **Salidas manuales**: neto de salidas menos entradas ligadas al pedido fuera de WMS; no cuentan como surtido.
 - **Etapa**: `DESPACHADO` (lo despachado cubre cada talla), `SURTIDO` (lo surtido cubre cada talla), `PARCIAL` (algo surtido) o `SIN_SURTIR`.
 - **Surtido completo**: `pedidas > 0` y `comprometidas = 0`.
-- **Alcance**: pedidos `activo` de la empresa activa (`user.empresa`), superusuario incluido; dentro de ella el superusuario y el admin ven todas las sucursales y el resto `sucursales_permitidas()`. Sin empresa → `200` vacío. Otra empresa → `404` en el detalle y fuera del listado.
+- **Alcance**: pedidos `activo` de la empresa activa (`user.empresa`), superusuario incluido; dentro de ella el superusuario y el admin ven todas las sucursales y el resto `sucursales_permitidas()`. Sin empresa → `200` vacío para el superusuario y el admin (el resto recibe el `403` del permiso, abajo). Otra empresa → `404` en el detalle y fuera del listado.
+- **Permiso (#1868)**: todas las lecturas (listado, detalle, `filtros/` y `resumen/`, también en `HEAD`) piden `R-WMS-PEDIDOS` (Pedidos de almacén, `/wms/orders`) o `R-WMS-PICKING` (Avance de surtido, `/wms/order-fulfillment`), los códigos de las dos pantallas del front que lo leen (`nucleo.permisos.CODIGOS_WMS_SURTIDO_PEDIDOS`). Superusuario y admin de empresa pasan siempre; sin el código → `403 {"detail": "No tienes permiso para consultar esta información."}`. `R-WMS` (módulo) y `C-WMS-PICKING` (alta de surtido) no bastan. Sin empresa activa no hay códigos (son por empresa) → `403`, salvo un permiso concedido sin empresa (#1038). Antes bastaba la sesión. El alcance no cambia. Para quien no es admin cuesta 1 consulta fija por petición (sus códigos), no por fila.
 
 ### 1) Listado
 

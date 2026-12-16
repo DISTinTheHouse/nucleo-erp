@@ -42,6 +42,10 @@ EC-988 (pestañas "Por surtir" y "Surtidos" de Pedidos WMS en modo servidor):
   ``completo``, ``pendientes``), sin los demás filtros.
 - ``resumen/``: ``por_surtir`` y ``surtidos`` (los números de las pestañas), sin
   parámetros, en una consulta.
+
+Permiso (#1868): toda lectura pide ``R-WMS-PEDIDOS`` (Pedidos de almacén) o
+``R-WMS-PICKING`` (Avance de surtido), ``CODIGOS_WMS_SURTIDO_PEDIDOS``; superusuario y
+admin de empresa pasan siempre. Antes bastaba la sesión.
 """
 from decimal import Decimal
 
@@ -58,12 +62,14 @@ from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import mixins
 from rest_framework.decorators import action
 from rest_framework.pagination import PageNumberPagination
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.viewsets import GenericViewSet
 from nucleo.kpis import error_de_parametro
 
 from inventarios.models import MovimientoInventarioDetalle
 from nucleo.listados import OrdenamientoPorColumnas
+from nucleo.permisos import CODIGOS_WMS_SURTIDO_PEDIDOS, LecturaPorCodigo
 from nucleo.selectores import q_param
 from ventas.models import Pedido, PedidoDetalleTalla
 from wms.api.pickings_listado import _valores_param
@@ -451,6 +457,15 @@ class _Pagina(PageNumberPagination):
 
 
 class SurtidoPedidoViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet):
+    # #1868: cada lectura pide el código de una de las pantallas del front que la usan
+    # (``R-WMS-PEDIDOS`` o ``R-WMS-PICKING``); antes bastaba la sesión. El alcance no cambia.
+    permission_classes = [IsAuthenticated, LecturaPorCodigo]
+    codigos_lectura = {
+        "list": CODIGOS_WMS_SURTIDO_PEDIDOS,
+        "retrieve": CODIGOS_WMS_SURTIDO_PEDIDOS,
+        "filtros": CODIGOS_WMS_SURTIDO_PEDIDOS,
+        "resumen": CODIGOS_WMS_SURTIDO_PEDIDOS,
+    }
     pagination_class = _Pagina
     # Sólo ``?ordering=`` con lista blanca (EC-988); los NULL (folio, fecha de
     # confirmación) al final. Sin él, el orden de ``get_queryset`` (``-id``).
