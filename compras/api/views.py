@@ -4141,7 +4141,29 @@ class CalidadInspeccionViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyMo
             if ya_inspeccionados:
                 raise ValidationError({"detalle": "Esta recepción ya tiene renglones inspeccionados."})
 
-            detalle_in = data["detalle"]
+            detalle_in = data.get("detalle") or []
+            if data["auditoria_externa"] and not detalle_in:
+                # Auditoría externa sin renglones: se acepta lo recibido de cada uno,
+                # ``liberado`` y truncado a 2 decimales como lo compara la regla de abajo.
+                detalle_in = [
+                    {
+                        "recepcion_detalle": pk,
+                        "cantidad_aprobada": renglones[pk].cantidad_recibida.quantize(
+                            Decimal("0.01"), rounding=ROUND_DOWN
+                        ),
+                        "cantidad_rechazada": Decimal("0"),
+                        "resultado": "liberado",
+                    }
+                    for pk in sorted(renglones)
+                ]
+            elif data["auditoria_externa"]:
+                for it in detalle_in:
+                    if it["cantidad_rechazada"] or it["resultado"] != "liberado":
+                        raise ValidationError({"detalle": (
+                            f"Con auditoría externa se acepta toda la mercancía: el renglón "
+                            f"{it['recepcion_detalle']} debe ir liberado y sin cantidad rechazada. "
+                            "Quita la casilla para rechazar."
+                        )})
             ids_enviados = {it["recepcion_detalle"] for it in detalle_in}
             if ids_enviados != set(renglones.keys()):
                 raise ValidationError(
@@ -4176,6 +4198,7 @@ class CalidadInspeccionViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyMo
                 fecha=data.get("fecha") or timezone.localdate(),
                 estado="pendiente",
                 observaciones=data.get("observaciones") or None,
+                auditoria_externa=data["auditoria_externa"],
             )
 
             movimientos = []

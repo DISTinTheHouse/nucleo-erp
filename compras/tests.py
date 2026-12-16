@@ -8717,6 +8717,7 @@ class CalidadInspeccionListadoServidorTests(TestCase):
             "inspector", "inspector_nombre", "fecha", "estado", "estado_label", "observaciones", "detalles",
             "motivo_anulacion", "fecha_anulacion", "anulada_por", "anulada_por_nombre",
             "tiene_devolucion_pendiente",
+            "auditoria_externa",  # casilla «Auditoría externa» del onboarding (aditivo, sin consultas)
         }
         por_defecto = ["sm_or", "sm_ob", "op_con_sm", "op_sin", "op", "oc_sin", "oc_m2m", "oc"]
         esperado = [self.i[c].pk for c in por_defecto]
@@ -11315,3 +11316,143 @@ class CalidadTotalesYRechazoParcialTests(TestCase):
             f"{self.DEVOLUCIONES_URL}pendientes/", {"calidad_inspeccion": inspeccion_id}).json(), [])
         dev = self.api.post(self.DEVOLUCIONES_URL, {"calidad_inspeccion": inspeccion_id, "motivo": "x"}, format="json")
         self.assertEqual(dev.json(), {"detalles": "No hay nada rechazado ni en cuarentena pendiente de devolver."})
+
+
+class CalidadAuditoriaExternaTests(TestCase):
+    """Casilla «Auditoría externa» del onboarding de calidad: confirma la auditoría y acepta
+    toda la mercancía. Sin ``detalle`` libera lo recibido de cada renglón; con él, todo
+    debe ir ``liberado`` y sin rechazo. El inspector sigue siendo obligatorio.
+
+    Fixture de ``CalidadTotalesYRechazoParcialTests``."""
+
+    CALIDAD_URL = CalidadTotalesYRechazoParcialTests.CALIDAD_URL
+    _recepcion_en_calidad = CalidadTotalesYRechazoParcialTests._recepcion_en_calidad
+    _inspeccionar = CalidadTotalesYRechazoParcialTests._inspeccionar
+    _existencia = CalidadTotalesYRechazoParcialTests._existencia
+
+    @classmethod
+    def setUpTestData(cls):
+        CalidadTotalesYRechazoParcialTests.setUpTestData.__func__(cls)
+
+    def setUp(self):
+        self.api = APIClient()
+        self.api.force_authenticate(self.admin)
+
+    def _auditoria(self, recepcion, **extra):
+        return self.api.post(f"{self.CALIDAD_URL}onboarding/", {
+            "recepcion": recepcion.pk, "inspector": self.inspectores["a"].pk, "auditoria_externa": True, **extra,
+        }, format="json")
+
+    def _sin_escribir(self, recepcion):
+        recepcion.refresh_from_db()
+        self.assertEqual(recepcion.estatus, Recepcion.EstatusRecepcion.EN_CALIDAD)
+        self.assertFalse(CalidadInspeccion.objects.filter(recepcion=recepcion).exists())
+
+    def test_sin_renglones_acepta_todo_lo_recibido(self):
+        recepcion, renglon = self._recepcion_en_calidad(6)
+        # Segundo renglón con 4 decimales: se acepta truncado a 2, como compara la regla.
+        otro = RecepcionDetalle.objects.create(
+            recepcion=recepcion, producto=self.a["producto"], orden_compra_detalle=renglon.orden_compra_detalle,
+            cantidad_recibida=Decimal("2.3456"),
+        )
+        antes = self._existencia()
+
+        resp = self._auditoria(recepcion)
+
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        cuerpo = resp.json()
+        inspeccion = cuerpo["calidad_inspeccion"]
+        self.assertIs(inspeccion["auditoria_externa"], True)
+        self.assertEqual(inspeccion["estado"], "aprobada")
+        self.assertEqual(
+            [(d["recepcion_detalle"], d["cantidad_aprobada"], d["cantidad_rechazada"], d["resultado"])
+             for d in inspeccion["detalles"]],
+            [(renglon.pk, "6.00", "0.00", "liberado"), (otro.pk, "2.34", "0.00", "liberado")],
+        )
+        self.assertIsNotNone(cuerpo["movimiento_inventario_id"])
+        self.assertEqual(self._existencia() - antes, Decimal("8.34"))
+        recepcion.refresh_from_db()
+        self.assertEqual(recepcion.estatus, Recepcion.EstatusRecepcion.CERRADA)
+        self.assertTrue(CalidadInspeccion.objects.get(pk=inspeccion["id"]).auditoria_externa)
+        # Detalle y listado la traen igual.
+        self.assertIs(self.api.get(f"{self.CALIDAD_URL}{inspeccion['id']}/").json()["auditoria_externa"], True)
+
+    def test_detalle_vacio_es_como_sin_renglones(self):
+        recepcion, renglon = self._recepcion_en_calidad(3)
+
+        resp = self._auditoria(recepcion, detalle=[])
+
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        self.assertEqual([(d["cantidad_aprobada"], d["resultado"]) for d in resp.json()["calidad_inspeccion"]["detalles"]],
+                         [("3.00", "liberado")])
+
+    def test_con_renglones_todos_liberados_pasa(self):
+        recepcion, renglon = self._recepcion_en_calidad(4)
+
+        resp = self._auditoria(recepcion, detalle=[{
+            "recepcion_detalle": renglon.pk, "cantidad_aprobada": "4", "cantidad_rechazada": "0", "resultado": "liberado",
+        }])
+
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        self.assertIs(resp.json()["calidad_inspeccion"]["auditoria_externa"], True)
+
+    def test_no_admite_rechazo_ni_otro_resultado(self):
+        recepcion, renglon = self._recepcion_en_calidad(4)
+        mensaje = (
+            f"Con auditoría externa se acepta toda la mercancía: el renglón {renglon.pk} debe ir liberado "
+            "y sin cantidad rechazada. Quita la casilla para rechazar."
+        )
+        for aprobada, rechazada, resultado in ((3, 1, "liberado"), (0, 4, "rechazo"), (4, 0, "concesion_cc"),
+                                               (4, 0, "cuarentena")):
+            with self.subTest(resultado=resultado, rechazada=rechazada):
+                resp = self._auditoria(recepcion, detalle=[{
+                    "recepcion_detalle": renglon.pk, "cantidad_aprobada": str(aprobada),
+                    "cantidad_rechazada": str(rechazada), "resultado": resultado,
+                }])
+                self.assertEqual((resp.status_code, resp.json()), (400, {"detalle": mensaje}))
+                self._sin_escribir(recepcion)
+
+    def test_las_reglas_de_siempre_siguen_con_la_casilla(self):
+        recepcion, renglon = self._recepcion_en_calidad(4)
+        # Menos de lo recibido: la regla de suma (verificación del 11 dic) aplica igual.
+        resp = self._auditoria(recepcion, detalle=[{
+            "recepcion_detalle": renglon.pk, "cantidad_aprobada": "3", "cantidad_rechazada": "0", "resultado": "liberado",
+        }])
+        self.assertEqual(resp.status_code, 400, resp.content[:300])
+        self._sin_escribir(recepcion)
+        # El inspector sigue siendo obligatorio.
+        resp = self.api.post(f"{self.CALIDAD_URL}onboarding/", {
+            "recepcion": recepcion.pk, "auditoria_externa": True}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content[:300])
+        self.assertIn("inspector", resp.json())
+        self._sin_escribir(recepcion)
+        # Una recepción ya cerrada no admite otra inspección.
+        self.assertEqual(self._auditoria(recepcion).status_code, 200)
+        resp = self._auditoria(recepcion)
+        self.assertEqual((resp.status_code, resp.json()), (400, {"estatus": "La recepción no está en espera de calidad."}))
+
+    def test_sin_casilla_todo_sigue_igual(self):
+        from compras.api.serializers import CalidadInspeccionInputSerializer
+
+        recepcion, renglon = self._recepcion_en_calidad(5)
+        # ``detalle`` sigue obligatorio sin la casilla, con el mensaje de DRF.
+        resp = self.api.post(f"{self.CALIDAD_URL}onboarding/", {
+            "recepcion": recepcion.pk, "inspector": self.inspectores["a"].pk}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content[:300])
+        self.assertEqual(resp.json(), {"detalle": [str(
+            CalidadInspeccionInputSerializer().fields["detalle"].error_messages["required"])]})
+        self._sin_escribir(recepcion)
+        # Con ``false`` explícito o sin mandarla, la inspección queda sin la marca y admite rechazos.
+        resp = self._inspeccionar(recepcion, renglon, 4, 1, "liberado")
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        self.assertIs(resp.json()["calidad_inspeccion"]["auditoria_externa"], False)
+
+    def test_mismas_consultas_que_capturar_los_renglones(self):
+        """Prioridad 1 (velocidad): sin renglones no agrega consultas al alta."""
+        manual, renglon = self._recepcion_en_calidad(6)
+        auditoria, _ = self._recepcion_en_calidad(6)
+        with CaptureQueriesContext(connection) as capturado_manual:
+            self.assertEqual(self._inspeccionar(manual, renglon, 6, 0, "liberado").status_code, 200)
+        with CaptureQueriesContext(connection) as capturado_auditoria:
+            self.assertEqual(self._auditoria(auditoria).status_code, 200)
+        self.assertLessEqual(len(capturado_auditoria), len(capturado_manual))
