@@ -4,7 +4,8 @@ como el de pickings (EC-921).
 
 Todo corre encima del alcance (``DespachoViewSet.get_queryset``) y los filtros sólo en
 el listado: en el detalle, ``cancelar/`` o ``entregar/`` un parámetro suelto daría 404
-sobre un despacho visible. ``estado`` y ``entregado`` siguen en la vista.
+sobre un despacho visible. ``estado`` y ``entregado`` siguen en la vista. El listado
+responde 400 ante un parámetro fuera de ``PARAMETROS_LISTADO`` (#1861).
 """
 
 from django.contrib.postgres.aggregates import ArrayAgg, JSONBAgg
@@ -17,7 +18,7 @@ from django.db.models.functions import Coalesce, Concat, JSONObject, NullIf, Tru
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter
 
-from nucleo.kpis import entero_param
+from nucleo.kpis import entero_param, vacio
 from nucleo.listados import (
     BusquedaSoloListadoFilter, OrdenamientoPorColumnas, booleano_param, decimal_param,
 )
@@ -164,6 +165,11 @@ PARAMETROS_OPENAPI = (
     )),
     OpenApiParameter("mes", OpenApiTypes.STR, description="Mes de alta `AAAA-MM`, en hora de México."),
     OpenApiParameter("cliente", OpenApiTypes.INT, description="Id del cliente del pedido."),
+    OpenApiParameter("packing", OpenApiTypes.INT, description=(
+        "Id del packing (#1861), entero mayor a 0. `packing_id` es su alias, como en `onboarding/`: "
+        "con los dos manda `packing`."
+    )),
+    OpenApiParameter("packing_id", OpenApiTypes.INT, description="Alias de `packing`."),
     OpenApiParameter("transporte", OpenApiTypes.STR, description=(
         "Uno o varios separados por coma: " + ", ".join(TRANSPORTES) + ". `PAQUETERIA` = con guía y sin "
         "paquetería."
@@ -180,6 +186,14 @@ PARAMETROS_OPENAPI = (
         "de la lista), el packing más reciente primero."
     )),
 )
+
+# Lo único que lee el ``list`` (#1861, ``ListadoEstrictoMixin``): otro parámetro → 400 en vez
+# de responder como si lo hubiera aplicado (``?packing=`` se ignoraba y devolvía todo). Cubre
+# lo que manda la tabla de Envíos del front; ``format`` siempre pasa.
+PARAMETROS_LISTADO = frozenset({
+    "vista", "limit", "offset", "search", "ordering", "estado", "entregado", "packing", "packing_id",
+    "mes", "cliente", "transporte", "con_guia", "piezas_min", "piezas_max",
+})
 
 
 class BusquedaDespachosFilter(BusquedaSoloListadoFilter):
@@ -268,8 +282,8 @@ def _filtrar_piezas(qs, minimo, maximo):
 
 def filtrar(request, qs):
     """Filtros de columna del listado: ``mes``, ``cliente``, ``transporte``, ``con_guia``,
-    ``piezas_min`` (inclusivo) y ``piezas_max`` (exclusivo). Inválidos → 400. ``qs`` ya
-    viene con el alcance aplicado (lo usa ``_filtrar_piezas``)."""
+    ``piezas_min`` (inclusivo) y ``piezas_max`` (exclusivo), y ``packing`` (#1861). Inválidos
+    → 400. ``qs`` ya viene con el alcance aplicado (lo usa ``_filtrar_piezas``)."""
     mes = mes_param(request, "mes")
     if mes:
         anio, numero_mes = mes
@@ -279,6 +293,13 @@ def filtrar(request, qs):
     cliente = entero_param(request, "cliente", positivo=True)
     if cliente is not None:
         qs = qs.filter(packing__pedido__cliente_id=cliente)
+
+    # ``packing`` o su alias ``packing_id``, como ``onboarding/``; uno vacío cuenta como ausente
+    # y el 400 lleva la clave que se mandó. Antes se ignoraba y respondía todo lo visible (#1861).
+    nombre = "packing_id" if vacio(request.query_params.get("packing")) else "packing"
+    packing = entero_param(request, nombre, positivo=True)
+    if packing is not None:
+        qs = qs.filter(packing_id=packing)
 
     transportes = _valores_param(request, "transporte", TRANSPORTES, "Transporte inexistente.")
     if transportes is not None:

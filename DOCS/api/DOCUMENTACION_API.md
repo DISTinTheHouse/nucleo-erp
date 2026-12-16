@@ -7630,6 +7630,7 @@ Fila de `vista=lista` (mismos nombres y valores que el detalle, más `piezas`):
   - `limit` (máx. 500) y `offset`: responde `{count, next, previous, results}`; `count` cuenta el conjunto filtrado. Sin `limit`, arreglo. `limit` u `offset` inválidos → `400`. **`vista` y `limit` no dependen uno del otro.**
   - `search`: contiene, en el folio del packing o del pedido, el nombre actual del cliente, la guía, la etiqueta de transporte o el nombre del chofer. Varias palabras: cada una debe coincidir en algún campo.
   - `ordering`: `id`, `packing_folio`, `fecha_creacion`, `cliente` (por `"{pedido_folio} {cliente_nombre}"`; los pedidos sin folio, al final en ambas direcciones), `transporte` (por `"{etiqueta} {chofer_nombre}"`), `guia` y `contenido` (por `piezas`, incluidos los cancelados); `-` para descendente y varios separados por coma. Los nulos van al final en ambas direcciones y el desempate es `id` en la dirección del primer campo (se acepta `-id` explícito). Un campo fuera de la lista se ignora; antes, `ordering=despacho_detalle` repetía el despacho por cada renglón.
+- **Listado estricto (#1861)**: un parámetro que el listado no soporta → `400 {"parametros": ["Parámetros no soportados: pedido. Soportados: cliente, con_guia, entregado, estado, limit, mes, offset, ordering, packing, packing_id, piezas_max, piezas_min, search, transporte, vista."]}`. Antes se ignoraba con `200` y la respuesta parecía filtrada (`?packing=` devolvía todos los despachos visibles). `format` siempre pasa. No aplica al detalle, a `filtros/`, a `onboarding/` ni a las acciones. Solo se validan los nombres: un valor que el filtro ignora (`estado=OTRO`, `vista=otra`) sigue igual.
 - **Costo**: con `vista=lista`, 1 consulta, o 2 con `limit`; la fila completa sigue en 2 (3 con `limit`). Un usuario que no es superusuario ni admin suma 1, la de sus permisos (las sucursales ya no cuestan una aparte).
 
 **Etiqueta de transporte** (búsqueda y orden) y su valor en `transporte` (filtro y opciones); gana la primera que se cumple:
@@ -7649,6 +7650,7 @@ Fila de `vista=lista` (mismos nombres y valores que el detalle, más `piezas`):
 | `entregado` | `true`/`false`: con o sin `fecha_entrega`; otro valor → `400` |
 | `mes` | `AAAA-MM`: mes de `fecha_creacion` en hora de México. Sin fecha, no entra en ningún mes |
 | `cliente` | Id del cliente del pedido |
+| `packing` | Id del packing (#1861). `packing_id` es su alias, como en `onboarding/`; con los dos manda `packing`. Entero mayor a 0: otro valor → `400 {"packing": ["Debe ser un entero válido."]}` o `{"packing": ["Debe ser un entero mayor a 0."]}` (con `packing_id`, esa clave). Se aplica después del alcance: un packing de otra empresa o de una sucursal no permitida → `[]`. Antes se ignoraba |
 | `transporte` | Uno o varios valores de la tabla anterior, separados por coma (mayúsculas) |
 | `con_guia` | `true`/`false`: la guía tiene texto o no (los espacios no cuentan) |
 | `piezas_min`, `piezas_max` | Mínimo **inclusivo** y máximo **exclusivo**, hasta 4 decimales. Con cualquiera de los dos no salen los cancelados |

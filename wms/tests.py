@@ -7904,6 +7904,102 @@ class DespachosListadoEC986Tests(_ListadoWmsEC986Mixin, TestCase):
             mes="", cliente="", transporte="", con_guia="", piezas_min="", piezas_max="",
         )
 
+    def test_packing_filtra_el_listado(self):
+        """#1861: ``?packing=`` (o su alias ``packing_id``, como ``onboarding/``) filtra por el
+        packing, en la fila completa y en la ligera. Antes se ignoraba y respondía todos los
+        despachos visibles: un script canceló despachos ajenos confiando en ese filtro."""
+        reenvio = _despacho_wms(self.d, self.cancelado.packing)  # otro despacho del mismo packing
+        for nombre in ("packing", "packing_id"):
+            with self.subTest(nombre=nombre):
+                self._assert_filtra({self.fedex}, **{nombre: self.fedex.packing_id})
+                self._assert_filtra({self.cancelado, reenvio}, **{nombre: self.cancelado.packing_id})
+                self._assert_filtra({reenvio}, estado="ACTIVO", **{nombre: self.cancelado.packing_id})
+                # Un packing sin despachos o inexistente: nada.
+                self._assert_filtra(set(), **{nombre: self.d["packing"].pk})
+                self._assert_filtra(set(), **{nombre: 2**63 - 1})
+        # Con los dos manda ``packing``; vacío (o sólo espacios) cuenta como ausente.
+        self._assert_filtra({self.fedex}, packing=self.fedex.packing_id, packing_id=self.local.packing_id)
+        self._assert_filtra({self.local}, packing="", packing_id=self.local.packing_id)
+        self._assert_filtra({self.local}, packing=" ", packing_id=self.local.packing_id)
+        self._assert_filtra(
+            {self.local, self.fedex, self.con_guia, self.sin_dato, self.cancelado, self.sin_fecha, reenvio},
+            packing="", packing_id=" ",
+        )
+
+    def test_packing_se_aplica_despues_del_alcance(self):
+        """#1861: el packing de otra empresa o de una sucursal no permitida responde ``[]``, también
+        al superusuario: el filtro no abre nada fuera del alcance."""
+        self._assert_filtra(set(), packing=self.ajeno.packing_id)
+        self.assertEqual(self._ids(self.ajena["usuario"], packing=self.ajeno.packing_id), [self.ajeno.pk])
+        superusuario = _usuario_wms(self.d["empresa"], self.d["sucursal"], "super-1861", is_superuser=True)
+        self.assertEqual(self._ids(superusuario, packing_id=self.ajeno.packing_id), [])
+        de_sucursal = _usuario_wms(self.d["empresa"], self.otra_sucursal, "sucursal-1861", "R-WMS-ENVIO")
+        self.assertEqual(self._ids(de_sucursal, packing=self.local.packing_id), [])
+        self.assertEqual(self._ids(de_sucursal, packing=self.sin_dato.packing_id), [self.sin_dato.pk])
+
+    def test_packing_invalido_es_400(self):
+        """#1861: entero mayor a 0 (``entero_param``, como ``cliente``); la clave del 400 es el
+        parámetro que se mandó."""
+        api = _api_de(self.d["usuario"])
+        for nombre in ("packing", "packing_id"):
+            for valor, mensaje in (
+                ("x", "Debe ser un entero válido."),
+                ("1.5", "Debe ser un entero válido."),
+                ("²", "Debe ser un entero válido."),
+                ("9" * 25, "Debe ser un entero válido."),
+                ("0", "Debe ser un entero mayor a 0."),
+                ("-1", "Debe ser un entero mayor a 0."),
+            ):
+                for params in ({nombre: valor}, {nombre: valor, "vista": "lista", "limit": 5}):
+                    with self.subTest(**params):
+                        resp = api.get(self.URL, params)
+                        self.assertEqual((resp.status_code, resp.json()), (400, {nombre: [mensaje]}))
+
+    SOPORTADOS_1861 = (
+        "cliente, con_guia, entregado, estado, limit, mes, offset, ordering, packing, packing_id, "
+        "piezas_max, piezas_min, search, transporte, vista"
+    )
+
+    def test_parametro_no_soportado_es_400(self):
+        """#1861: el listado responde 400 ante un parámetro que no lee, en vez de 200 como si lo
+        hubiera aplicado (``validar_parametros``, como los listados estrictos de #1748)."""
+        api = _api_de(self.d["usuario"])
+        for params, extra in (
+            ({"pedido": self.d["pedido"].pk}, "pedido"),
+            ({"vista": "lista", "limit": 5, "packing_folio": "PACK-D1"}, "packing_folio"),
+            ({"search": "pack", "rango_piezas": "1-50", "piezas": "1"}, "piezas, rango_piezas"),
+        ):
+            with self.subTest(params=params):
+                resp = api.get(self.URL, params)
+                self.assertEqual((resp.status_code, resp.json()), (400, {"parametros": [
+                    f"Parámetros no soportados: {extra}. Soportados: {self.SOPORTADOS_1861}."
+                ]}))
+        # ``format`` es de DRF y siempre pasa.
+        self.assertEqual(api.get(self.URL, {"format": "json", "vista": "lista"}).status_code, 200)
+        # Sin el código de lectura, el 403 va antes que el parámetro.
+        sin_codigo = _usuario_wms(self.d["empresa"], self.d["sucursal"], "sin-codigo-1861")
+        self.assertEqual(_api_de(sin_codigo).get(self.URL, {"pedido": 1}).status_code, 403)
+        # Sólo el listado es estricto: el detalle, ``filtros/`` y ``onboarding/`` no cambian.
+        for url in (f"{self.URL}{self.local.pk}/", f"{self.URL}filtros/", f"{self.URL}onboarding/"):
+            with self.subTest(url=url):
+                self.assertEqual(api.get(url, {"pedido": 1}).status_code, 200)
+
+    def test_admite_lo_que_lee_y_lo_que_manda_el_front(self):
+        """#1861: lo que manda la tabla de Envíos del front (``getShipmentsPage``: ``vista``,
+        ``limit``, ``offset``, ``search``, ``ordering`` y los filtros, ``rango_piezas`` ya
+        traducido a ``piezas_min``/``piezas_max``) y lo demás que lee el listado: 200, juntos."""
+        del_front = {  # ``_lista`` agrega ``vista=lista``
+            "limit": 50, "offset": 0, "search": "pack", "ordering": "-transporte,-id", "estado": "ACTIVO",
+            "mes": "2026-11", "cliente": self.cliente_2.pk, "transporte": "FEDEX", "con_guia": "true",
+            "piezas_min": 51, "piezas_max": 201,
+        }
+        self.assertEqual([f["id"] for f in self._lista(**del_front)["results"]], [self.fedex.pk])
+        otros = {
+            "entregado": "true", "packing": self.fedex.packing_id, "packing_id": self.fedex.packing_id,
+            "format": "json",
+        }
+        self.assertEqual([f["id"] for f in self._get(**otros)], [self.fedex.pk])
+
     def test_orden_por_cada_columna(self):
         filas = {f["id"]: f for f in self._lista()}
         for campo, valor in (
@@ -8101,6 +8197,9 @@ class DespachosListadoEC986Tests(_ListadoWmsEC986Mixin, TestCase):
                 "piezas_min": 0, "transporte": "LOCAL,SIN_DATO",
             }, 2),
             ({}, 2),  # el listado completo, con su precarga
+            # #1861: el filtro por packing va en la misma consulta.
+            ({"vista": "lista", "packing": self.local.packing_id}, 1),
+            ({"packing_id": self.local.packing_id}, 2),
         )
 
         def medir():
@@ -8116,6 +8215,7 @@ class DespachosListadoEC986Tests(_ListadoWmsEC986Mixin, TestCase):
                 {**self.d, "usuario": _usuario_wms(self.d["empresa"], self.d["sucursal"], f"u-{n}")},
                 _packing_wms(self.d, f"PACK-N{n}", [1, 2, 3]), tipo_envio="LOCAL", chofer=self.chofer,
             )
+            _despacho_wms(self.d, self.local.packing)  # más despachos del mismo packing
         medir()
 
     def test_filtros_en_una_consulta(self):
