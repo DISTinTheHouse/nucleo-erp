@@ -661,6 +661,11 @@ class CalidadInspeccion(models.Model):
     fecha = models.DateField()
     estado = models.CharField(max_length=20, choices=ESTADO_CHOICES, default='pendiente')
     observaciones = models.TextField(blank=True, null=True)
+    # Casilla «Auditoría externa» del onboarding: la auditó alguien de fuera y se
+    # aceptó toda la mercancía (lo recibido de cada renglón, ``liberado``). ``db_default``:
+    # el código anterior, que omite la columna, sigue dando de alta entre la migración y el
+    # deploy.
+    auditoria_externa = models.BooleanField(default=False, db_default=False)
     motivo_anulacion = models.TextField(blank=True, default='')
     fecha_anulacion = models.DateTimeField(null=True, blank=True)
     anulada_por = models.ForeignKey(

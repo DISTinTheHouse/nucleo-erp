@@ -940,6 +940,7 @@ class CalidadInspeccionSerializer(serializers.ModelSerializer):
             "estado",
             "estado_label",
             "observaciones",
+            "auditoria_externa",
             "detalles",
             "motivo_anulacion",
             "fecha_anulacion",
@@ -947,7 +948,7 @@ class CalidadInspeccionSerializer(serializers.ModelSerializer):
             "anulada_por_nombre",
             "tiene_devolucion_pendiente",
         ]
-        read_only_fields = ["motivo_anulacion", "fecha_anulacion", "anulada_por"]
+        read_only_fields = ["auditoria_externa", "motivo_anulacion", "fecha_anulacion", "anulada_por"]
 
     def get_anulada_por_nombre(self, obj):
         return _nombre_usuario(obj.anulada_por) if obj.anulada_por_id else None
@@ -974,7 +975,16 @@ class CalidadInspeccionInputSerializer(serializers.Serializer):
     inspector = serializers.IntegerField()
     fecha = serializers.DateField(required=False, allow_null=True)
     observaciones = serializers.CharField(required=False, allow_null=True, allow_blank=True)
-    detalle = CalidadInspeccionDetalleInputSerializer(many=True)
+    # Casilla «Auditoría externa»: se acepta toda la mercancía. Sin ``detalle`` (o vacío)
+    # la vista libera lo recibido de cada renglón; con él, todo debe ir así (lo valida la vista).
+    auditoria_externa = serializers.BooleanField(required=False, default=False)
+    detalle = CalidadInspeccionDetalleInputSerializer(many=True, required=False)
+
+    def validate(self, attrs):
+        # Sin la casilla ``detalle`` sigue obligatorio, con el mismo error de DRF.
+        if not attrs["auditoria_externa"] and attrs.get("detalle") is None:
+            raise serializers.ValidationError({"detalle": [self.fields["detalle"].error_messages["required"]]})
+        return attrs
 
 
 class RecepcionRFIDLecturaSerializer(serializers.ModelSerializer):

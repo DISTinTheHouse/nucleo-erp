@@ -3450,6 +3450,12 @@ Ya NO trae `movimiento_id`/`movimiento_inventario_id` — no hubo movimiento de 
 - Solo `cantidad_aprobada` (la que sea, en cualquier renglón) abona `Existencia` y genera `MovimientoInventario`. `cantidad_rechazada` no entra a almacén. Lo rechazado o en cuarentena (también la `cantidad_rechazada` de un renglón `liberado` o en concesión, p. ej. 5 aprobadas y 1 rechazada del mismo SKU) se puede devolver si la recepción tiene proveedor u OC (ver [Devolución a proveedor](#-compras---devolución-a-proveedor-rechazo--cuarentena-de-calidad)). No hay flujo de scrap.
 - Al terminar, la `Recepcion` pasa a `estatus = CERRADA` (5) siempre — sea que se aprobó todo, nada, o mixto.
 - `inspector` es un `id` de `hr.Empleado`, **no** el usuario autenticado — `Usuario` y `Empleado` no están ligados en este sistema. El frontend debe traer el selector de inspectores del catálogo de arriba, no asumir el usuario en sesión.
+- **Casilla «Auditoría externa»** (`auditoria_externa`, opcional, `false` por omisión): la mercancía la auditó alguien de fuera y se acepta completa.
+  - Sin `detalle` (o con `[]`), el backend libera lo recibido de cada renglón: `cantidad_aprobada` = `cantidad_recibida` (truncada a 2 decimales), `cantidad_rechazada` = 0, `resultado` = `liberado`. Todo entra al inventario y la inspección queda `aprobada`.
+  - Con `detalle`, cada renglón debe ir `liberado`, sin `cantidad_rechazada` y sumando lo recibido (la regla de siempre). Si no, `400 {"detalle": "Con auditoría externa se acepta toda la mercancía: el renglón 101 debe ir liberado y sin cantidad rechazada. Quita la casilla para rechazar."}` y nada se escribe.
+  - `inspector` sigue siendo obligatorio: el empleado que confirma la auditoría.
+  - Sin la casilla, todo igual que antes: `detalle` obligatorio (`400 {"detalle": ["Este campo es requerido."]}`).
+  - La respuesta, el detalle y el listado traen `auditoria_externa` (`true`/`false`).
 
 **Body (ejemplo)**
 
@@ -3462,6 +3468,12 @@ Ya NO trae `movimiento_id`/`movimiento_inventario_id` — no hubo movimiento de 
     { "recepcion_detalle": 101, "cantidad_aprobada": "0.00", "cantidad_rechazada": "1.00", "resultado": "rechazo", "motivo_rechazo": "mancha de aceite" }
   ]
 }
+```
+
+Con auditoría externa basta con:
+
+```json
+{ "recepcion": 34, "inspector": 5, "auditoria_externa": true }
 ```
 
 **Respuesta (resumen)**
@@ -3487,6 +3499,7 @@ Ya NO trae `movimiento_id`/`movimiento_inventario_id` — no hubo movimiento de 
     "estado": "rechazada",
     "estado_label": "Rechazada",
     "observaciones": "Lote con 1 pieza manchada",
+    "auditoria_externa": false,
     "motivo_anulacion": "",
     "fecha_anulacion": null,
     "anulada_por": null,
