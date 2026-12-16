@@ -1551,6 +1551,8 @@ Una categoría sin ninguna talla configurada rechaza el alta de variante por com
 
 Listado de direcciones registradas de los clientes, incluyendo información de ubicación y configuración.
 
+- **Permisos de escritura (#1907):** el alta (`POST terceros/direcciones-clientes/`) y la edición (`PUT`/`PATCH terceros/direcciones-clientes/{id}/`) exigen `E-CRM-CLIENTES`, y la baja (`DELETE terceros/direcciones-clientes/{id}/`, lógica), `D-CRM-CLIENTES`, como las escrituras de clientes (#1896). El alta pide `E-` y no `C-`: en el front agregar una dirección es una edición del registro del cliente, y "Agregar Dirección" se muestra con `E-CRM-CLIENTES`. Sin el código: `403 {"detail": "No tienes permiso para esta acción (E-CRM-CLIENTES)."}` (o `(D-CRM-CLIENTES)`), antes de leer el body o de buscar la dirección (también para un id de otra empresa o inexistente, o un alta con un cliente de otra empresa). Superusuario y admin de empresa pasan. Las lecturas siguen sin código.
+
 ### Obtener Listado
 
 - **Endpoint**: `GET terceros/direcciones-clientes/`

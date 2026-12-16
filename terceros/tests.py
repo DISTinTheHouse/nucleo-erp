@@ -1724,6 +1724,7 @@ class DireccionClienteTests(TestCase):
         propias = {self.direccion.pk, self.direccion_sin_asignar.pk}
         self.assertEqual(self._ids(self.vendedor), propias)
         self.assertEqual(self._ids(self.admin), propias)
+        _otorgar(self.vendedor, "E-CRM-CLIENTES")  # #1907: sin el código el alta y la edición son 403
         self.assertEqual(self._alta(self.vendedor, self.cliente_sin_asignar).status_code, 201)
         url = f"{DIRECCIONES_URL}{self.direccion_sin_asignar.pk}/"
         resp = self._api(self.vendedor).patch(url, {"cliente": self.cliente_sin_asignar.pk, "destinatario": "Nuevo"}, format="json")
@@ -1732,6 +1733,7 @@ class DireccionClienteTests(TestCase):
 
     def test_sin_empresa_no_ve_ni_crea(self):
         sin_empresa = Usuario.objects.create(username="x@x.test", email="x@x.test")
+        _otorgar(sin_empresa, "E-CRM-CLIENTES")  # #1907: sin el código sería 403 antes de esto
         self.assertEqual(self._ids(sin_empresa), set())
         resp = self._alta(sin_empresa, self.cliente)
         self.assertEqual(resp.status_code, 400)
@@ -1884,6 +1886,141 @@ class DireccionClienteTests(TestCase):
             self._listado(self.admin, cliente=self.cliente.pk, ordering="id"),
             [self.direccion.pk, segunda.pk, predeterminada.pk],
         )
+
+
+class DireccionClienteEscrituraExigeCodigo1907Tests(TestCase):
+    """#1907: el alta y la edición PUT/PATCH (``E-CRM-CLIENTES``) y la baja (``D-CRM-CLIENTES``)
+    de ``direcciones-clientes`` exigen su código en el servidor, como las de clientes (#1896),
+    antes de leer el body o de buscar la dirección. Superusuario y admin de empresa pasan.
+    El alta pide ``E-`` y no ``C-``: el front muestra "Agregar Dirección" con ``E-CRM-CLIENTES``."""
+
+    def setUp(self):
+        from terceros.models import DireccionCliente
+
+        self.empresa = Empresa.objects.create(codigo="dir-1907", razon_social="Dir 1907")
+        self.otra = Empresa.objects.create(codigo="otra-1907", razon_social="Otra 1907")
+        self.cliente = Cliente.objects.create(empresa=self.empresa, nombre="Cliente 1907")
+        self.ajeno = Cliente.objects.create(empresa=self.otra, nombre="Ajeno 1907")
+        datos = DireccionClienteTests._datos_modelo()
+        self.direccion = DireccionCliente.objects.create(cliente=self.cliente, empresa=self.empresa, **datos)
+        self.direccion_ajena = DireccionCliente.objects.create(cliente=self.ajeno, empresa=self.otra, **datos)
+        self._n = 0
+
+    def _usuario(self, *claves, **campos):
+        self._n += 1
+        user = Usuario.objects.create(
+            username=f"u{self._n}@dir-1907.test", email=f"u{self._n}@dir-1907.test", empresa=self.empresa, **campos,
+        )
+        _otorgar(user, *claves)
+        return user
+
+    def _api(self, user):
+        api = APIClient()
+        api.force_authenticate(user)
+        return api
+
+    @staticmethod
+    def _datos_alta(cliente):
+        return {"cliente": cliente.pk, **DireccionClienteTests._datos_modelo(destinatario="Alta 1907")}
+
+    def _acciones(self):
+        """(nombre, código que basta, llamada) de cada escritura protegida."""
+        detalle = f"{DIRECCIONES_URL}{self.direccion.pk}/"
+        alta = self._datos_alta(self.cliente)
+        completo = {"cliente": self.cliente.pk, **DireccionClienteTests._datos_modelo(destinatario="Editado 1907")}
+        return (
+            ("create", "E-CRM-CLIENTES", lambda api: api.post(DIRECCIONES_URL, alta, format="json")),
+            ("update", "E-CRM-CLIENTES", lambda api: api.put(detalle, completo, format="json")),
+            ("partial_update", "E-CRM-CLIENTES", lambda api: api.patch(detalle, {"destinatario": "Editado 1907"}, format="json")),
+            ("destroy", "D-CRM-CLIENTES", lambda api: api.delete(detalle)),
+        )
+
+    def _assert_403(self, resp, codigo):
+        self.assertEqual(resp.status_code, 403, getattr(resp, "data", resp))
+        self.assertEqual(str(resp.data["detail"]), f"No tienes permiso para esta acción ({codigo}).")
+
+    def _assert_sin_cambios(self):
+        from terceros.models import DireccionCliente
+
+        self.direccion.refresh_from_db()
+        self.assertEqual((self.direccion.destinatario, self.direccion.activo), ("Recibe", True))
+        self.assertFalse(DireccionCliente.objects.filter(destinatario="Alta 1907").exists())
+
+    def test_sin_el_codigo_responde_403_y_no_cambia_nada(self):
+        # Con lectura y los otros dos códigos: solo el de la acción cuenta.
+        todos = {"C-CRM-CLIENTES", "E-CRM-CLIENTES", "D-CRM-CLIENTES"}
+        for accion, codigo, llamar in self._acciones():
+            with self.subTest(accion=accion):
+                user = self._usuario("R-CRM-CLIENTES", *(todos - {codigo}))
+                self._assert_403(llamar(self._api(user)), codigo)
+        self._assert_sin_cambios()
+
+    def test_el_alta_pide_e_aunque_tenga_c_o_d(self):
+        """El alta pide ``E-CRM-CLIENTES``, el código con que el front muestra "Agregar
+        Dirección": ``C-CRM-CLIENTES`` (alta de clientes) o ``D-``, solos o juntos, no bastan."""
+        datos = self._datos_alta(self.cliente)
+        for claves in (("C-CRM-CLIENTES",), ("D-CRM-CLIENTES",), ("C-CRM-CLIENTES", "D-CRM-CLIENTES")):
+            with self.subTest(claves=claves):
+                resp = self._api(self._usuario("R-CRM-CLIENTES", *claves)).post(DIRECCIONES_URL, datos, format="json")
+                self._assert_403(resp, "E-CRM-CLIENTES")
+        self._assert_sin_cambios()
+
+    def test_con_el_codigo_pasa(self):
+        from terceros.models import DireccionCliente
+
+        esperado = {"create": 201, "update": 200, "partial_update": 200, "destroy": 204}
+        for accion, codigo, llamar in self._acciones():
+            with self.subTest(accion=accion):
+                resp = llamar(self._api(self._usuario(codigo)))
+                self.assertEqual(resp.status_code, esperado[accion], getattr(resp, "data", resp))
+        self.direccion.refresh_from_db()
+        self.assertEqual((self.direccion.destinatario, self.direccion.activo), ("Editado 1907", False))
+        self.assertEqual(DireccionCliente.objects.filter(cliente=self.cliente, destinatario="Alta 1907").count(), 1)
+
+    def test_superusuario_y_admin_de_empresa_pasan_sin_codigos(self):
+        from terceros.models import DireccionCliente
+
+        esperado = {"create": 201, "update": 200, "partial_update": 200, "destroy": 204}
+        for nombre, campos in (("superusuario", {"is_superuser": True}), ("admin de empresa", {"is_admin_empresa": True})):
+            for accion, _, llamar in self._acciones():
+                with self.subTest(user=nombre, accion=accion):
+                    DireccionCliente.objects.filter(pk=self.direccion.pk).update(activo=True)
+                    resp = llamar(self._api(self._usuario(**campos)))
+                    self.assertEqual(resp.status_code, esperado[accion], getattr(resp, "data", resp))
+
+    def test_el_codigo_va_antes_del_body_y_de_buscar_la_direccion(self):
+        api = self._api(self._usuario("R-CRM-CLIENTES"))
+        # Body inválido: 403, no 400.
+        url = f"{DIRECCIONES_URL}{self.direccion.pk}/"
+        self._assert_403(api.patch(url, {"codigo_postal": "1234"}, format="json"), "E-CRM-CLIENTES")
+        invalido = {"cliente": self.cliente.pk, "codigo_postal": "1234"}
+        self._assert_403(api.post(DIRECCIONES_URL, invalido, format="json"), "E-CRM-CLIENTES")
+        # Alta con un cliente de otra empresa: 403, no 400 (no delata si existe).
+        self._assert_403(api.post(DIRECCIONES_URL, self._datos_alta(self.ajeno), format="json"), "E-CRM-CLIENTES")
+        # Dirección de otra empresa o inexistente: 403, no 404 (no delata si existe).
+        for pk in (self.direccion_ajena.pk, 999999999):
+            with self.subTest(pk=pk):
+                self._assert_403(api.patch(f"{DIRECCIONES_URL}{pk}/", {"destinatario": "x"}, format="json"), "E-CRM-CLIENTES")
+                self._assert_403(api.delete(f"{DIRECCIONES_URL}{pk}/"), "D-CRM-CLIENTES")
+        self._assert_sin_cambios()
+        # Con el código, la de otra empresa sigue siendo 404 y el alta con su cliente, 400.
+        con_codigo = self._api(self._usuario("E-CRM-CLIENTES", "D-CRM-CLIENTES"))
+        ajena = f"{DIRECCIONES_URL}{self.direccion_ajena.pk}/"
+        self.assertEqual(con_codigo.patch(ajena, {"destinatario": "x"}, format="json").status_code, 404)
+        self.assertEqual(con_codigo.delete(ajena).status_code, 404)
+        resp = con_codigo.post(DIRECCIONES_URL, self._datos_alta(self.ajeno), format="json")
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(resp.data["cliente"][0].code, "does_not_exist")
+        self.direccion_ajena.refresh_from_db()
+        self.assertEqual((self.direccion_ajena.destinatario, self.direccion_ajena.activo), ("Recibe", True))
+        self.assertEqual(list(self.ajeno.direcciones.values_list("pk", flat=True)), [self.direccion_ajena.pk])
+
+    def test_las_lecturas_no_cambian(self):
+        """Solo las escrituras piden E-/D-: las lecturas siguen sin código, la cotización y
+        el pedido leen las direcciones del cliente."""
+        api = self._api(self._usuario())
+        self.assertEqual(api.get(DIRECCIONES_URL, {"cliente": self.cliente.pk}).status_code, 200)
+        self.assertEqual(api.get(f"{DIRECCIONES_URL}{self.direccion.pk}/").status_code, 200)
 
 
 class ClientesContabilidadTests(TestCase):
