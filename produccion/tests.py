@@ -5534,9 +5534,9 @@ class EstatusOPTests(TestCase):
         self.assertEqual(self._client(self.lector).get(self.url).status_code, 404)
 
     def test_produccion_no_cambia_estatus_de_op_de_otra_sucursal_de_su_empresa(self):
-        """#1134: el POST usa el mismo alcance. El usuario pasa los chequeos de hoy
-        (departamento Producción y R-PRODUCCION-OP, que ``estatus`` pide también en
-        el POST), así que el 404 viene del alcance por sucursal, no de un 400/403."""
+        """#1134: el POST usa el mismo alcance. El usuario pasa los chequeos del POST
+        (departamento Producción; ``R-PRODUCCION-OP`` ya no se pide al POST desde #1873),
+        así que el 404 viene del alcance por sucursal, no de un 400/403."""
         from seguridad.models import Rol, UsuarioRol
         from seguridad.role_identity import CLAVE_DEPARTAMENTO_PRODUCCION
 
@@ -14693,3 +14693,132 @@ class CrearOpSinSerieDeFolioTests(TestCase):
             with self.assertRaises(DjangoValidationError):
                 self._crear_op(pre)
         self._sin_op(pre)
+
+
+class EscriturasOpSinCodigoDeLecturaTests(TestCase):
+    """#1873: ``orden-produccion/{id}/estatus/`` (POST) y ``ruta-critica/`` (PATCH) ya no
+    piden el código de lectura ``R-PRODUCCION-OP``, sólo su propia regla: departamento
+    Producción (``_require_produccion``) y, para cancelar, ``D-PRODUCCION-OP``. El ``GET`` (y
+    el ``HEAD``, que también es lectura) lo sigue pidiendo, con el mismo ``403`` antes de
+    buscar la OP. Mismo arreglo que EC-1097 en el onboarding de OB, OR y OCM."""
+
+    E = OrdenProduccion.EstatusOrdenProduccion
+    LECTURA_403 = {"detail": "No tienes permiso para consultar esta información."}
+    PRODUCCION_400 = {"permiso": "Acción disponible solo para producción."}
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="i1873", razon_social="I1873 SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="MTY", nombre="Monterrey")
+
+        def usuario(nombre, claves=(), produccion=False):
+            user = Usuario.objects.create(
+                username=f"i1873-{nombre}", email=f"i1873-{nombre}@acme.test",
+                empresa=cls.empresa, sucursal_default=cls.sucursal,
+            )
+            if claves:
+                _conceder_permisos(user, cls.empresa, claves)
+            if produccion:
+                _departamento_produccion(user, cls.empresa)
+            return user
+
+        cls.lector = usuario("lector", ["R-PRODUCCION-OP"])  # lee, sin el departamento
+        cls.operador = usuario("operador", produccion=True)  # departamento, sin el R-
+        cls.cancelador = usuario("cancelador", ["D-PRODUCCION-OP"], produccion=True)
+        cls.nada = usuario("nada")
+
+    def setUp(self):
+        self.op = OrdenProduccion.objects.create(empresa=self.empresa, sucursal=self.sucursal, folio_op="OP-1873-1")
+        self.url_estatus = f"/api/v1/produccion/orden-produccion/{self.op.pk}/estatus/"
+        self.url_ruta = f"/api/v1/produccion/orden-produccion/{self.op.pk}/ruta-critica/"
+
+    def _cli(self, user):
+        client = APIClient()
+        client.force_authenticate(user=user)
+        return client
+
+    def _otra_op(self, url):
+        return url.replace(f"/{self.op.pk}/", f"/{self.op.pk + 1000}/")
+
+    # --- lectura -------------------------------------------------------------------------
+
+    def test_get_sin_codigo_de_lectura_responde_403_antes_de_buscar_la_op(self):
+        for url in (self.url_estatus, self.url_ruta):
+            for user in (self.operador, self.nada):
+                with self.subTest(url=url, user=user.username):
+                    resp = self._cli(user).get(url)
+                    self.assertEqual(resp.status_code, 403, resp.content)
+                    self.assertEqual(resp.json(), self.LECTURA_403)
+                    # Sin el ``R-``, 403 aunque la OP no exista, como con ``codigos_lectura``.
+                    self.assertEqual(self._cli(user).get(self._otra_op(url)).status_code, 403)
+            with self.subTest(url=url, user="lector"):
+                self.assertEqual(self._cli(self.lector).get(url).status_code, 200)
+                self.assertEqual(self._cli(self.lector).get(self._otra_op(url)).status_code, 404)
+
+    def test_head_es_lectura_pide_el_codigo_y_no_escribe(self):
+        for url in (self.url_estatus, self.url_ruta):
+            with self.subTest(url=url):
+                self.assertEqual(self._cli(self.operador).head(url).status_code, 403)
+                self.assertEqual(self._cli(self.lector).head(url).status_code, 200)
+        self.assertFalse(OrdenProduccionRutaCritica.objects.filter(op=self.op).exists())
+
+    # --- escritura -----------------------------------------------------------------------
+
+    def test_produccion_sin_codigo_de_lectura_cambia_estatus_y_ruta_critica(self):
+        """Antes: el ``403`` de lectura, aunque el departamento le permite escribir."""
+        cli = self._cli(self.operador)
+        resp = cli.post(self.url_estatus, {"estatus_op": int(self.E.PREPARACION)}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.op.refresh_from_db()
+        self.assertEqual(self.op.estatus_op, self.E.PREPARACION)
+
+        resp = cli.patch(self.url_ruta, {"corte_recibido": True}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertTrue(OrdenProduccionRutaCritica.objects.get(op=self.op).corte_recibido)
+
+        # El alcance de la escritura no cambia: la OP de otra empresa, o una que no existe, es 404.
+        otra = Empresa.objects.create(codigo="i1873-otra", razon_social="Otra SA")
+        ajena = OrdenProduccion.objects.create(
+            empresa=otra, sucursal=Sucursal.objects.create(empresa=otra, codigo="GDL", nombre="GDL"),
+            folio_op="OP-1873-X",
+        )
+        body = {"estatus_op": int(self.E.DETENIDO), "motivo": "Falta tela"}
+        for pk in (ajena.pk, self.op.pk + 1000):
+            with self.subTest(pk=pk):
+                base = f"/api/v1/produccion/orden-produccion/{pk}/"
+                self.assertEqual(cli.post(f"{base}estatus/", body, format="json").status_code, 404)
+                self.assertEqual(cli.patch(f"{base}ruta-critica/", {"kit_completo": True}, format="json").status_code, 404)
+        ajena.refresh_from_db()
+        self.assertEqual(ajena.estatus_op, self.E.PENDIENTE)
+        self.assertFalse(OrdenProduccionRutaCritica.objects.filter(op=ajena).exists())
+
+    def test_cancelar_sin_codigo_de_lectura_pide_solo_d_produccion_op(self):
+        body = {"estatus_op": int(self.E.CANCELADO), "motivo": "El cliente canceló"}
+        resp = self._cli(self.operador).post(self.url_estatus, body, format="json")
+        self.assertEqual(resp.status_code, 403, resp.content)
+        self.assertEqual(
+            resp.json(), {"detail": "No tienes permiso para cancelar órdenes de producción (D-PRODUCCION-OP)."},
+        )
+        self.op.refresh_from_db()
+        self.assertEqual(self.op.estatus_op, self.E.PENDIENTE)
+
+        resp = self._cli(self.cancelador).post(self.url_estatus, body, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.op.refresh_from_db()
+        self.assertEqual(self.op.estatus_op, self.E.CANCELADO)
+
+    def test_sin_el_departamento_sigue_el_400_de_produccion(self):
+        """Sin la regla de escritura, el ``400`` de ``_require_produccion`` con o sin el
+        ``R-`` (antes, sin el ``R-`` salía el ``403`` de lectura)."""
+        for user in (self.lector, self.nada):
+            for metodo, url, body in (
+                ("post", self.url_estatus, {"estatus_op": int(self.E.PREPARACION)}),
+                ("patch", self.url_ruta, {"corte_recibido": True}),
+            ):
+                with self.subTest(user=user.username, metodo=metodo):
+                    resp = getattr(self._cli(user), metodo)(url, body, format="json")
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(resp.json(), self.PRODUCCION_400)
+        self.op.refresh_from_db()
+        self.assertEqual(self.op.estatus_op, self.E.PENDIENTE)
+        self.assertFalse(OrdenProduccionRutaCritica.objects.filter(op=self.op).exists())

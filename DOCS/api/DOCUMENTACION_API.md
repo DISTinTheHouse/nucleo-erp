@@ -5360,9 +5360,9 @@ Siguen siendo baja lógica (`activo=false`), pensadas para errores de captura. A
 Seguimiento de los subprocesos de la OP (desarrollo de producto, telas & avíos, trazo, corte, producción). Compras queda pendiente hasta nuevo aviso. Es un renglón por OP (no por línea/variante), en tabla separada de `OrdenProduccion` para que el `GET`/`PATCH` sea barato — no toca el serializer pesado con BOM/detalles anidados.
 
 - **Endpoint**: `GET|PATCH /api/v1/produccion/orden-produccion/{op_id}/ruta-critica/`
-- **GET**: cualquier usuario con acceso a la OP (mismo scope multi-tenant). Si la OP no tiene ruta crítica capturada, devuelve los valores por defecto **sin crear nada** (`updated_at: null`); el renglón se crea en el primer `PATCH`.
+- **GET** (y `HEAD`): pide `R-PRODUCCION-OP`; sin él, `403 {"detail": "No tienes permiso para consultar esta información."}` antes de buscar la OP. Mismo alcance que el detalle de la OP (scope multi-tenant). Si la OP no tiene ruta crítica capturada, devuelve los valores por defecto **sin crear nada** (`updated_at: null`); el renglón se crea en el primer `PATCH`.
 - **Varias OPs**: `GET /api/v1/produccion/orden-produccion/ruta-critica/?op_id=1,2,3` → arreglo, una fila por OP (con `op_id`). Máx. 200 ids; ids de otra empresa o inexistentes se omiten; `op_id` faltante o no numérico → `400`.
-- **PATCH**: solo usuarios del departamento **Producción** (o superuser/admin_empresa). `400 {"permiso": "..."}` para el resto. OP Completada (5) o Cancelada (7) → `409 {"msg": "..."}`.
+- **PATCH**: solo usuarios del departamento **Producción** (o superuser/admin_empresa). `400 {"permiso": "Acción disponible solo para producción."}` para el resto. No pide `R-PRODUCCION-OP` (#1873): antes respondía `403` sin él aunque el usuario fuera de Producción. OP Completada (5) o Cancelada (7) → `409 {"msg": "..."}`.
 - Acepta `PATCH` parcial — solo manda los campos que cambian.
 - Los campos `fecha_existencia_*` y `fecha_kit_completo` son de solo lectura: el backend los sella con la fecha/hora actual al **marcar** su checkbox y los limpia (`null`) al **desmarcarlo**. Reenviar el mismo valor no los toca. La regla vive en el modelo, así que aplica también a escrituras fuera de la API; un renglón anterior con `kit_completo=true` y `fecha_kit_completo=null` se queda así hasta que se desmarque y vuelva a marcar. El PATCH bloquea la fila, y en OP completada/cancelada responde `409 {"msg": "La OP tiene estatus «Completado»: su ruta crítica ya no se puede editar."}`.
 - Toda respuesta incluye `op_id`.
@@ -5435,7 +5435,7 @@ Seguimiento de los subprocesos de la OP (desarrollo de producto, telas & avíos,
 - **Alcance**: mismo que list/detail de OP (empresa y sucursales del usuario). OP ajena o inexistente → `404`.
 - **Rendimiento**: fuera del prefetch de BOM; `GET` ≤ 3 queries, `POST` ≤ 9 (fijado en tests, no crece con el tamaño de la OP). Pensado para pedirse al hacer clic en el estatus, no en el listado (el listado ya trae `estatus_op` y `estatus_op_display`).
 
-**GET** (cualquier usuario con acceso a la OP): estatus actual y a dónde se puede pasar.
+**GET** (y `HEAD`; pide `R-PRODUCCION-OP`: sin él, `403 {"detail": "No tienes permiso para consultar esta información."}` antes de buscar la OP): estatus actual y a dónde se puede pasar.
 
 ```json
 {
@@ -5456,7 +5456,7 @@ Seguimiento de los subprocesos de la OP (desarrollo de producto, telas & avíos,
 
 Sugerencia de UI: pintar cada opción; si `permitido` es `false`, deshabilitarla y mostrar `bloqueos` (si `se_puede_forzar`, ofrecer "Forzar" con confirmación); si `requiere_motivo`, pedir un texto antes de enviar. Completado y Cancelado devuelven `opciones: []` (terminales).
 
-**POST** — solo Producción (o superuser/admin_empresa); el resto: `400 {"permiso": "..."}`.
+**POST** — solo Producción (o superuser/admin_empresa); el resto: `400 {"permiso": "Acción disponible solo para producción."}`. Cancelar (`7`) pide además `D-PRODUCCION-OP` (`403 {"detail": "No tienes permiso para cancelar órdenes de producción (D-PRODUCCION-OP)."}`). No pide `R-PRODUCCION-OP` (#1873): antes respondía `403` sin él aunque el usuario fuera de Producción.
 
 ```json
 {"estatus_op": 3, "motivo": "texto (obligatorio para 6 y 7)", "forzar": false}
@@ -5467,6 +5467,7 @@ Respuesta `200`: `{"msg": "Estatus actualizado", "op_id", "estatus_op", "estatus
 | Código | Cuándo |
 |---|---|
 | `400` | `estatus_op` ausente/no entero/inexistente; falta `motivo` para Detenido/Cancelado; sin permiso de Producción |
+| `403` | `GET` sin `R-PRODUCCION-OP`; cancelar (`7`) sin `D-PRODUCCION-OP` |
 | `404` | OP de otra empresa/sucursal o inexistente |
 | `409` | Transición no permitida (`{"msg", "estatus_op": <actual>}`), o faltan requisitos de ruta crítica (`{"msg", "bloqueos": [...], "se_puede_forzar"}`) |
 

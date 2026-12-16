@@ -1011,9 +1011,13 @@ class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
     queryset = OrdenProduccion.objects.all()
     serializer_class = OrdenProduccionSerializer
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
+    # ``ruta_critica`` y ``estatus`` piden ``R-PRODUCCION-OP`` sólo en su GET (y HEAD), dentro
+    # de la acción: declararlas aquí lo exigía también al PATCH/POST, que tienen su propia
+    # regla (departamento Producción y, para cancelar, ``D-PRODUCCION-OP``) (#1873, como EC-1097).
     codigos_lectura = _lectura(
-        CODIGOS_PRODUCCION_OP, "onboarding", "ruta_critica_bulk", "ruta_critica", "estatus", "kpis", "resumen",
+        CODIGOS_PRODUCCION_OP, "onboarding", "ruta_critica_bulk", "kpis", "resumen",
     )
+    acciones_sin_codigo = ("ruta_critica", "estatus")
     # EC-1063: listado en modo servidor. Sin estos parámetros, la respuesta de siempre
     # (arreglo plano; ``{count, results}`` sólo con ``page``/``page_size``).
     filter_backends = [DjangoFilterBackend, BusquedaSoloListadoFilter, OrdenamientoDeVista]
@@ -1532,6 +1536,11 @@ class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
         # (mismo criterio IDOR que ``get_op_detalle``): 404, no 403, para no
         # revelar la existencia de la OP a otra empresa. Mismo alcance que el
         # detalle: sucursales permitidas y solo OPs activas.
+        # Leer (GET y HEAD) pide ``R-PRODUCCION-OP`` aquí, antes de buscar la OP, con el
+        # mismo 403 de ``LecturaPorCodigo``; el PATCH sólo su propia regla (#1873).
+        lectura = request.method in SAFE_METHODS
+        if lectura and not any(c in permisos_de_la_peticion(request) for c in CODIGOS_PRODUCCION_OP):
+            raise PermissionDenied(LecturaPorCodigo.message)
         empresa = getattr(request.user, 'empresa', None)
         op = (
             ordenes_produccion_visibles(OrdenProduccion.objects.all(), request.user)
@@ -1541,7 +1550,7 @@ class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
         if op is None:
             return Response({'msg': 'Orden de producción no encontrada'}, status=status.HTTP_404_NOT_FOUND)
 
-        if request.method == 'GET':
+        if lectura:
             # Leer no escribe: sin renglón aún se devuelven los valores por
             # defecto sin persistirlos; el renglón nace en el primer PATCH.
             instance = (
@@ -1578,13 +1587,18 @@ class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
         abrir el menú de estatus cueste 1-2 queries; el alcance es el mismo
         que list/detail: solo la empresa activa (#507). 404 si la OP es de
         otra empresa."""
+        # Leer (GET y HEAD) pide ``R-PRODUCCION-OP`` aquí, antes de buscar la OP, con el
+        # mismo 403 de ``LecturaPorCodigo``; el POST sólo su propia regla (#1873).
+        lectura = request.method in SAFE_METHODS
+        if lectura and not any(c in permisos_de_la_peticion(request) for c in CODIGOS_PRODUCCION_OP):
+            raise PermissionDenied(LecturaPorCodigo.message)
         empresa = getattr(request.user, 'empresa', None)
         visibles = (
             ordenes_produccion_visibles(OrdenProduccion.objects.all(), request.user).filter(activo=True)
             if empresa else OrdenProduccion.objects.none()
         )
 
-        if request.method == 'GET':
+        if lectura:
             op = visibles.only('op_id', 'folio_op', 'estatus_op').filter(pk=pk).first()
             if op is None:
                 return Response({'msg': 'Orden de producción no encontrada'}, status=status.HTTP_404_NOT_FOUND)
