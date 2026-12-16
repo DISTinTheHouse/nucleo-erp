@@ -17,7 +17,7 @@ sigue siendo `POST /api/v1/wms/despachos/{id}/entregar/`.
 |---|---|---|
 | `DHL_API_KEY` | vacía | Key global (una sola cuenta). Vacía: el endpoint responde "no configurado". |
 | `DHL_BASE_URL` | `https://api-eu.dhl.com/track/shipments` | **URL completa del endpoint**, con `/track/shipments`; se usa tal cual (sin la `/` final). Sandbox: `https://api-sandbox.dhl.com/track/shipments`. |
-| `DHL_TIMEOUT` | `3` | Segundos por llamada. Corto a propósito (ver abajo). |
+| `DHL_TIMEOUT` | `3` | Tope total en segundos por llamada (conectar + headers + cuerpo). Corto a propósito (ver abajo). |
 | `DHL_IDIOMA` | `es` | Parámetro `language`. DHL lo toma como preferencia; el idioma real llega en `Content-Language` y se guarda en `RastreoGuia.idioma`. |
 | `DHL_LIMITE_DIARIO` | `250` | Tope de llamadas por día (UTC). |
 | `DHL_INTERVALO_SEGUNDOS` | `5` | Mínimo entre dos llamadas. |
@@ -68,8 +68,21 @@ el límite, DHL responde `429`. Por eso:
 
 ### Timeout y el front
 
-`DHL_TIMEOUT` es de 3 s: si DHL tarda, la petición corta pronto y regresa lo guardado
-(regla del repo: ningún endpoint debe sentirse lento). El costo es que una respuesta
+`DHL_TIMEOUT` es de 3 s y es un **tope total** de la llamada, no por fase: si DHL tarda,
+la petición corta pronto y regresa lo guardado (regla del repo: ningún endpoint debe
+sentirse lento). El timeout de `requests` aplica por fase (conectar, cada lectura), así
+que una respuesta que llega a goteo podía pasar de 3 s (en vivo tardó 6.1 s). Por eso
+`ClienteDHL` usa `urllib3.Timeout(total=...)` para conectar y esperar los headers, y lee
+el cuerpo por partes (`read1`, a lo más un `recv` cada una) con el socket ajustado al
+tiempo que queda; al vencer cierra la respuesta y la conexión (sin hilos ni sockets
+vivos) y se trata igual que un timeout (`RASTREO_TIMEOUT`: lo guardado o el error, y
+espera por guía). Pide `Accept-Encoding: identity` para que cada lectura sea un solo
+`recv` sin descompresión de por medio; las respuestas de DHL son de pocos KB.
+
+Lo único fuera del tope es la resolución DNS (`getaddrinfo` no respeta timeouts de
+socket); en la práctica está en caché del sistema.
+
+El costo es que una respuesta
 lenta pero válida de DHL se pierde y esa guía espera `RASTREO_REINTENTO_MINUTOS`. El
 front debe pedir `rastreo/` aparte del detalle del despacho (otra consulta, sin bloquear
 la apertura del diálogo), para que una DHL lenta nunca retrase abrir el envío.
@@ -138,6 +151,10 @@ Guías que se rastrean: una entrada por guía distinta de `DespachoGuia`, en ord
   con rastreo guardado, rastreo no configurado con rastreo guardado, guías pendientes).
 - `eventos[].fecha` va tal como la da DHL (ISO 8601; puede venir sin zona: es la hora
   local del evento). `ultimo_evento.fecha` va con zona.
+- `ultimo_evento.ubicacion`: la del estatus de DHL; si viene vacía o como código
+  (`SGSIN`, `MEX`), la legible del evento más reciente ("Singapore, SG").
+- Si DHL devuelve varios envíos para la guía, se usa el de `id` igual a la guía, luego el
+  que la trae en `details.references[].number` o `details.pieceIds`, y si ninguno el primero.
 - `vencido`: `true` si el rastreo guardado ya pasó el TTL o nunca se consultó.
 - `mensaje` (por guía): no encontrada, DHL ya no la devuelve, falló la última consulta
   (con la hora de reintento), pendiente de actualizar o historial purgado.

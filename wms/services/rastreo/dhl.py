@@ -7,11 +7,17 @@ valor: una llamada por guía. Un 404 (problem+json) es "no encontrada"; 429 es e
 límite del plan. Nunca se registra la key ni los headers de la petición.
 """
 
+import json
 import logging
 import re
+import time as reloj
+from dataclasses import replace
 from datetime import datetime, time
 
 import requests
+from urllib3.exceptions import HTTPError as Urllib3Error
+from urllib3.exceptions import ReadTimeoutError
+from urllib3.util import Timeout
 from django.conf import settings
 from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime
@@ -34,6 +40,14 @@ ESTATUS_DHL = {
     "failure": Estatus.INCIDENCIA,
     "unknown": Estatus.DESCONOCIDO,
 }
+
+# Ubicación que DHL a veces manda como código (UN/LOCODE "SGSIN", IATA "MEX") en vez de
+# un nombre legible.
+_UBICACION_CODIGO = re.compile(r"[A-Z]{2}[A-Z0-9]{3}|[A-Z]{3}")
+
+# Lectura del cuerpo por partes: cada ``read1`` es a lo más un ``recv`` del socket.
+_BLOQUE = 64 * 1024
+_SIN_JSON = object()
 
 # La spec documenta zonas como ``+2:00``; ``parse_datetime`` pide dos dígitos.
 _ZONA_UN_DIGITO = re.compile(r"([+-])(\d):(\d{2})$")
@@ -87,10 +101,30 @@ def _evento(dato):
     )
 
 
+def _es_codigo(ubicacion):
+    return not ubicacion or bool(_UBICACION_CODIGO.fullmatch(ubicacion))
+
+
+def _evento_mas_reciente(eventos):
+    """El de ``timestamp`` más reciente; DHL los manda del más nuevo al más viejo, así que
+    en empate (o sin fecha) gana el primero."""
+    con_fecha = [(parse_fecha(e.fecha), -i, e) for i, e in enumerate(eventos)]
+    con_fecha = [t for t in con_fecha if t[0] is not None]
+    if con_fecha:
+        return max(con_fecha, key=lambda t: (t[0], t[1]))[2]
+    return eventos[0] if eventos else None
+
+
 def normalizar_envio(envio, idioma=""):
     eventos = [_evento(e) for e in (envio.get("events") or []) if isinstance(e, dict)]
     actual = envio.get("status") if isinstance(envio.get("status"), dict) else None
     ultimo = _evento(actual) if actual else (eventos[0] if eventos else None)
+    if ultimo is not None and actual and _es_codigo(ultimo.ubicacion):
+        # El estatus a veces trae la ubicación como código ("SGSIN") y el evento más
+        # reciente la misma con nombre legible ("Singapore, SG").
+        reciente = _evento_mas_reciente(eventos)
+        if reciente is not None and not _es_codigo(reciente.ubicacion):
+            ultimo = replace(ultimo, ubicacion=reciente.ubicacion)
     if ultimo is None:
         return ResultadoRastreo(
             estatus=Estatus.DESCONOCIDO, codigo="", descripcion="", ubicacion="", fecha=None, idioma=idioma,
@@ -125,15 +159,20 @@ class ClienteDHL(ClienteRastreo):
     def consultar(self, guia):
         if not self.configurado():
             raise RastreoNoConfigurado()
+        # Tope total de ``DHL_TIMEOUT``: ``Timeout(total=...)`` cubre conectar + esperar los
+        # headers, y el cuerpo se lee por partes con el socket ajustado a lo que queda.
+        limite = reloj.monotonic() + self.timeout
         try:
             res = requests.get(
                 self.url,
                 params={"trackingNumber": guia, "language": self.idioma},
-                headers={"Accept": "application/json", "DHL-API-Key": self.api_key},
-                timeout=self.timeout,
+                headers={"Accept": "application/json", "Accept-Encoding": "identity",
+                         "DHL-API-Key": self.api_key},
+                timeout=Timeout(total=self.timeout),
+                stream=True,
             )
         except requests.Timeout:
-            raise RastreoError("DHL no respondió a tiempo.", code="RASTREO_TIMEOUT")
+            raise _timeout()
         except requests.ConnectionError:
             raise RastreoError("No se pudo conectar con DHL.", code="RASTREO_CONEXION")
         except requests.RequestException as exc:
@@ -141,9 +180,13 @@ class ClienteDHL(ClienteRastreo):
             raise RastreoError(
                 "Error al comunicarse con DHL.", code="RASTREO_ERROR", details=type(exc).__name__,
             )
-        return self._respuesta(res, guia)
+        try:
+            cuerpo = _leer_cuerpo(res, limite)
+        finally:
+            res.close()
+        return self._respuesta(res, guia, _json(cuerpo))
 
-    def _respuesta(self, res, guia):
+    def _respuesta(self, res, guia, data):
         correlacion = res.headers.get("correlation-id", "")
         if res.status_code == 404:
             raise GuiaNoEncontrada()
@@ -161,11 +204,9 @@ class ClienteDHL(ClienteRastreo):
                 )
             raise RastreoError(
                 "DHL respondió con un error.", code="RASTREO_API_ERROR", status_code=res.status_code,
-                details=_problema(res),
+                details=_problema(data),
             )
-        try:
-            data = res.json()
-        except ValueError:
+        if data is _SIN_JSON:
             raise RastreoError("DHL respondió algo que no es JSON.", code="RASTREO_API_ERROR",
                                status_code=res.status_code)
         # "No encontrada" solo con 404 o con ``shipments`` bien formado y vacío; un cuerpo
@@ -177,17 +218,73 @@ class ClienteDHL(ClienteRastreo):
                                status_code=res.status_code)
         if not envios:
             raise GuiaNoEncontrada(status_code=res.status_code)
-        # DHL también busca la guía como pieza o referencia: preferir el envío con ese id.
-        envio = next((e for e in envios if str(e.get("id") or "").strip() == guia), envios[0])
+        envio = _envio_de_la_guia(envios, guia)
         return normalizar_envio(envio, idioma=res.headers.get("Content-Language", "") or "")
 
 
-def _problema(res):
-    """Campos públicos del problem+json (RFC 7807), sin el resto del cuerpo."""
+def _envio_de_la_guia(envios, guia):
+    """DHL también busca la guía como pieza o referencia y puede devolver varios envíos:
+    primero el de ``id`` igual a la guía, luego el que la trae en ``details.references`` o
+    ``details.pieceIds``; si ninguno, el primero."""
+    guia = (guia or "").strip()
+
+    def texto(valor):
+        return str(valor or "").strip()
+
+    def la_menciona(envio):
+        detalles = envio.get("details") if isinstance(envio.get("details"), dict) else {}
+        referencias = detalles.get("references") if isinstance(detalles.get("references"), list) else []
+        piezas = detalles.get("pieceIds") if isinstance(detalles.get("pieceIds"), list) else []
+        return (any(isinstance(r, dict) and texto(r.get("number")) == guia for r in referencias)
+                or any(texto(p) == guia for p in piezas))
+
+    return (next((e for e in envios if texto(e.get("id")) == guia), None)
+            or next((e for e in envios if la_menciona(e)), None)
+            or envios[0])
+
+
+def _timeout():
+    return RastreoError("DHL no respondió a tiempo.", code="RASTREO_TIMEOUT")
+
+
+def _leer_cuerpo(res, limite):
+    """Lee el cuerpo sin pasar de ``limite`` (``time.monotonic``). Antes de cada lectura el
+    socket queda con el tiempo restante, así un ``recv`` lento no rebasa el tope; al
+    vencer se corta (el llamador cierra la respuesta y la conexión)."""
+    partes = []
     try:
-        data = res.json()
+        while True:
+            restante = limite - reloj.monotonic()
+            if restante <= 0:
+                raise _timeout()
+            _ajustar_socket(res, restante)
+            parte = res.raw.read1(_BLOQUE, decode_content=True)
+            if not parte:
+                return b"".join(partes)
+            partes.append(parte)
+    except ReadTimeoutError:
+        raise _timeout()
+    except (Urllib3Error, OSError):
+        if reloj.monotonic() >= limite:
+            raise _timeout()
+        raise RastreoError("No se pudo conectar con DHL.", code="RASTREO_CONEXION")
+
+
+def _ajustar_socket(res, segundos):
+    sock = getattr(getattr(res.raw, "connection", None), "sock", None)
+    if sock is not None:
+        sock.settimeout(segundos)
+
+
+def _json(cuerpo):
+    try:
+        return json.loads(cuerpo)
     except ValueError:
-        return None
+        return _SIN_JSON
+
+
+def _problema(data):
+    """Campos públicos del problem+json (RFC 7807), sin el resto del cuerpo."""
     if not isinstance(data, dict):
         return None
     return {k: data[k] for k in ("title", "status", "detail") if k in data} or None

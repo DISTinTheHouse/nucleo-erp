@@ -11199,23 +11199,66 @@ class WmsAccionesIdempotentes1850Tests(_SurtidoPorEmpacarTestCase):
         self.assertEqual(self._escrito(), antes)
 
 
-class _RespuestaDHL:
-    """Respuesta HTTP mínima para simular ``requests.get`` (sin MagicMock: se serializa
-    con ``--parallel``)."""
+class _CuerpoDHL:
+    """``raw`` de la respuesta: sirve el cuerpo por ``read1``. Con ``reloj``/``paso`` cada
+    lectura adelanta un reloj falso (respuesta lenta); con ``sin_fin`` nunca termina."""
 
-    def __init__(self, status_code=200, data=None, headers=None):
+    def __init__(self, cuerpo=b"", bloque=None, reloj=None, paso=0, sin_fin=False):
+        self._cuerpo = cuerpo
+        self._pos = 0
+        self._bloque = bloque
+        self._reloj = reloj
+        self._paso = paso
+        self._sin_fin = sin_fin
+        self.lecturas = 0
+        self.connection = None
+
+    def read1(self, amt, decode_content=True):
+        self.lecturas += 1
+        if self._reloj is not None:
+            self._reloj.ahora += self._paso
+        if self._sin_fin:
+            return b" "
+        n = min(amt, self._bloque or amt)
+        parte = self._cuerpo[self._pos:self._pos + n]
+        self._pos += n
+        return parte
+
+
+class _RespuestaDHL:
+    """Respuesta HTTP mínima para simular ``requests.get(..., stream=True)`` (sin MagicMock:
+    se serializa con ``--parallel``)."""
+
+    def __init__(self, status_code=200, data=None, headers=None, raw=None):
+        import json
+
         self.status_code = status_code
-        self._data = data
         self.headers = headers or {}
+        self.raw = raw or _CuerpoDHL(b"" if data is None else json.dumps(data).encode())
+        self.cerrada = False
 
     @property
     def ok(self):
         return self.status_code < 400
 
-    def json(self):
-        if self._data is None:
-            raise ValueError("sin cuerpo")
-        return self._data
+    def close(self):
+        self.cerrada = True
+
+
+class _RelojFalso:
+    def __init__(self):
+        self.ahora = 1000.0
+
+    def monotonic(self):
+        return self.ahora
+
+
+class _SocketFalso:
+    def __init__(self):
+        self.timeouts = []
+
+    def settimeout(self, segundos):
+        self.timeouts.append(segundos)
 
 
 def _envio_dhl(guia, codigo="transit", descripcion="Llegó a la instalación de DHL", fecha="2026-12-15T10:30:00-06:00"):
@@ -11318,7 +11361,7 @@ class RastreoDespachoDhlEC1120Tests(TestCase):
         self.assertEqual(get.call_args.args[0], "https://api-eu.dhl.com/track/shipments")
         self.assertEqual(kwargs["params"], {"trackingNumber": "1234567890", "language": "es"})
         self.assertEqual(kwargs["headers"]["DHL-API-Key"], "clave-falsa-de-prueba")
-        self.assertEqual(kwargs["timeout"], 3)
+        self.assertEqual((kwargs["timeout"].total, kwargs["stream"]), (3, True))
         data = resp.json()
         self.assertEqual((data["paqueteria"], data["atribucion"], data["mensaje"]),
                          ("DHL", "Delivered by Deutsche Post DHL Group", None))
@@ -11472,6 +11515,54 @@ class RastreoDespachoDhlEC1120Tests(TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(resp.json()["guias"][0]["vencido"])
         self.assertIn("no respondió a tiempo", resp.json()["mensaje"])
+
+    def test_tope_total_corta_una_respuesta_lenta_y_usa_lo_guardado(self):
+        """Cada lectura llega a tiempo, pero la suma pasa de ``DHL_TIMEOUT``: se corta en el
+        tope, se cierra la respuesta y aplica el mismo respaldo que un timeout."""
+        from wms.models import RastreoGuia
+
+        self._snapshot(self.unica, "1234567890", hace=timedelta(hours=2))
+        reloj = _RelojFalso()
+        cuerpo = _CuerpoDHL(reloj=reloj, paso=1, sin_fin=True)
+        cuerpo.connection = type("Conexion", (), {})()
+        cuerpo.connection.sock = _SocketFalso()
+        respuesta = _RespuestaDHL(200, raw=cuerpo)
+        with patch("wms.services.rastreo.dhl.reloj", reloj), patch(self.GET, return_value=respuesta):
+            resp = self.api.get(self._url(self.unica))
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertIn("no respondió a tiempo", resp.json()["mensaje"])
+        self.assertTrue(resp.json()["guias"][0]["vencido"])
+        self.assertEqual(resp.json()["guias"][0]["descripcion"], "Guardado")
+        # 3 s de tope y 1 s por lectura: tres lecturas, ni una más, y la conexión cerrada.
+        self.assertEqual(cuerpo.lecturas, 3)
+        self.assertEqual(reloj.ahora, 1003.0)
+        self.assertTrue(respuesta.cerrada)
+        # El socket solo espera lo que queda del tope.
+        self.assertEqual(cuerpo.connection.sock.timeouts, [3.0, 2.0, 1.0])
+        self.assertIsNotNone(RastreoGuia.objects.get(despacho=self.unica).reintentar_desde)
+
+    def test_tope_total_sin_rastreo_guardado_es_timeout(self):
+        reloj = _RelojFalso()
+        cuerpo = _CuerpoDHL(reloj=reloj, paso=2, sin_fin=True)
+        with patch("wms.services.rastreo.dhl.reloj", reloj), \
+                patch(self.GET, return_value=_RespuestaDHL(200, raw=cuerpo)):
+            resp = self.api.get(self._url(self.unica))
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(resp.json()["error"], "RASTREO_TIMEOUT")
+        self.assertEqual(cuerpo.lecturas, 2)
+
+    def test_respuesta_por_partes_dentro_del_tope(self):
+        import json
+
+        reloj = _RelojFalso()
+        cuerpo = _CuerpoDHL(json.dumps(_envio_dhl("1234567890")).encode(), bloque=100, reloj=reloj, paso=0.01)
+        with patch("wms.services.rastreo.dhl.reloj", reloj), \
+                patch(self.GET, return_value=_RespuestaDHL(200, raw=cuerpo)):
+            resp = self.api.get(self._url(self.unica))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json()["guias"][0]["estatus"], "EN_TRANSITO")
+        self.assertGreater(cuerpo.lecturas, 5)
 
     def test_5xx_sin_rastreo_guardado(self):
         with patch(self.GET, return_value=_RespuestaDHL(500, {"title": "Internal", "status": 500, "extra": "x"})):
@@ -11816,5 +11907,58 @@ class EstatusRastreoDhlEC1120Tests(SimpleTestCase):
             {"id": "OTRA", "status": {"statusCode": "failure", "timestamp": "2026-01-01"}},
             {"id": "ABC", "status": {"statusCode": "transit", "status": "PROCESSED", "timestamp": "2026-01-02"}},
         ]}
-        resultado = ClienteDHL.__new__(ClienteDHL)._respuesta(_RespuestaDHL(200, data), "ABC")
+        resultado = ClienteDHL.__new__(ClienteDHL)._respuesta(_RespuestaDHL(200), "ABC", data)
         self.assertEqual((resultado.estatus, resultado.descripcion), ("EN_TRANSITO", "PROCESSED"))
+
+    def test_elige_el_envio_que_menciona_la_guia_aunque_no_sea_el_primero(self):
+        from wms.services.rastreo.dhl import ClienteDHL
+
+        cliente = ClienteDHL.__new__(ClienteDHL)
+        otro = {"id": "X1", "service": "dgf", "status": {"statusCode": "failure"}}
+        por_referencia = {"id": "Y2", "service": "dgf", "status": {"statusCode": "delivered"},
+                          "details": {"references": [{"number": "OTRA", "type": "customer-reference"},
+                                                     {"number": "ABC123", "type": "shipper-reference"}]}}
+        por_pieza = {"id": "Z3", "service": "express", "status": {"statusCode": "transit"},
+                     "details": {"pieceIds": ["P-1", "ABC123"]}}
+        casos = [
+            ([otro, por_referencia], "ENTREGADO"),
+            ([otro, por_pieza], "EN_TRANSITO"),
+            ([otro, por_pieza, {"id": "ABC123", "status": {"statusCode": "pre-transit"}}], "PREPARACION"),
+            ([otro, {"id": "Q", "status": {"statusCode": "transit"}}], "INCIDENCIA"),  # sin coincidencia: el primero
+        ]
+        for envios, estatus in casos:
+            with self.subTest(estatus=estatus):
+                resultado = cliente._respuesta(_RespuestaDHL(200), "ABC123", {"shipments": envios})
+                self.assertEqual(resultado.estatus, estatus)
+
+    def test_ubicacion_del_estatus_como_codigo_usa_la_del_ultimo_evento(self):
+        """Forma real (servicio dgf): el estatus trae ``SGSIN`` y el evento "Singapore"."""
+        from wms.services.rastreo.dhl import normalizar_envio
+
+        envio = {
+            "id": "7000000001", "service": "dgf",
+            "status": {"timestamp": "2026-07-21T17:33:00+08:00",
+                       "location": {"address": {"addressLocality": "SGSIN"}},
+                       "statusCode": "delivered", "description": "Shipment Delivered"},
+            "events": [
+                {"timestamp": "2026-07-20T08:00:00+08:00",
+                 "location": {"address": {"addressLocality": "Hong Kong", "countryCode": "HK"}},
+                 "statusCode": "transit", "description": "Departed"},
+                {"timestamp": "2026-07-21T17:33:00+08:00",
+                 "location": {"address": {"addressLocality": "Singapore", "countryCode": "SG"}},
+                 "statusCode": "delivered", "description": "Shipment Delivered"},
+            ],
+        }
+        resultado = normalizar_envio(envio)
+        self.assertEqual(resultado.ubicacion, "Singapore, SG")
+        self.assertEqual(resultado.eventos[0].ubicacion, "Hong Kong, HK")
+
+        sin_ubicacion = {**envio, "status": {**envio["status"], "location": None}}
+        self.assertEqual(normalizar_envio(sin_ubicacion).ubicacion, "Singapore, SG")
+        # Una ubicación legible del estatus se respeta.
+        legible = {**envio, "status": {**envio["status"],
+                                       "location": {"address": {"addressLocality": "Changi"}}}}
+        self.assertEqual(normalizar_envio(legible).ubicacion, "Changi")
+        # Sin eventos legibles queda el código.
+        solo_codigo = {**envio, "events": []}
+        self.assertEqual(normalizar_envio(solo_codigo).ubicacion, "SGSIN")
