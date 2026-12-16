@@ -83,15 +83,22 @@ class TransferenciaDetalleSerializer(serializers.ModelSerializer):
 
 def _renglones_de_producto_terminado_con_fraccion(renglones):
     """Índices de los renglones de producto terminado con cantidad fraccionaria (#1858,
-    #1860). El producto es el del renglón o el de su ``producto_variante`` (su
-    ``producto_id`` ya viene en la variante): una sola consulta para todos los renglones
-    y ninguna si todas las cantidades son enteras."""
+    #1860). El producto es el de la existencia que mueve la TR, en el orden de su llave
+    (``ExistenciaService._key_filters``): el ``producto_base`` de la muestra
+    (``variante_produccion``) si lo tiene, si no el de la ``producto_variante``, si no el
+    ``producto`` del renglón (los ids ya vienen en las instancias): una sola consulta para
+    todos los renglones y ninguna si todas las cantidades son enteras."""
     producto_por_renglon = {}
     for idx, row in enumerate(renglones):
         if es_pieza_entera(row.get("cantidad")):
             continue
-        producto, variante = row.get("producto"), row.get("producto_variante")
-        producto_id = producto.pk if producto is not None else getattr(variante, "producto_id", None)
+        producto, variante, muestra = row.get("producto"), row.get("producto_variante"), row.get("variante_produccion")
+        if muestra is not None and muestra.producto_base_id is not None:
+            producto_id = muestra.producto_base_id
+        elif variante is not None:
+            producto_id = variante.producto_id
+        else:
+            producto_id = getattr(producto, "pk", None)
         if producto_id is not None:
             producto_por_renglon[idx] = producto_id
     if not producto_por_renglon:

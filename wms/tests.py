@@ -10522,6 +10522,40 @@ class TransferenciaPiezasEnterasProductoTerminadoTests(TestCase):
         }})
         self.assertEqual(self._escrito(), antes)
 
+    def test_la_muestra_va_por_el_tipo_de_su_producto_base(self):
+        """La TR mueve la existencia de la muestra (``variante_produccion`` manda en la llave
+        de existencia), así que cuenta el tipo de su ``producto_base`` aunque el renglón
+        traiga otro ``producto`` o ``producto_variante``. Sin producto base, el del renglón."""
+        from catalogo.models import Color, VarianteProductoProduccion
+        from inventarios.models import Existencia
+
+        color = Color.objects.create(nombre="ROJO TR-PZA", codigo="ROJ", codigo_hex="#FF0000")
+        muestra_pt = VarianteProductoProduccion.objects.create(
+            empresa=self.empresa, nombre="Muestra PT", sku="TPZA-MUE-PT", color=color, producto_base=self.playera,
+        )
+        muestra_sin_base = VarianteProductoProduccion.objects.create(
+            empresa=self.empresa, nombre="Muestra sin base", sku="TPZA-MUE-0", color=color,
+        )
+        for muestra in (muestra_pt, muestra_sin_base):
+            Existencia.objects.create(almacen=self.origen, stock=10, cantidad=Decimal("10"), variante_produccion=muestra)
+        antes = self._escrito()
+        for renglon in (
+            {"variante_produccion": muestra_pt.pk, "producto": self.tela.pk, "cantidad": "0.5"},
+            {"variante_produccion": muestra_pt.pk, "producto_variante": self.tela_marino.pk, "cantidad": "0.5"},
+            {"variante_produccion": muestra_sin_base.pk, "producto": self.playera.pk, "cantidad": "0.5"},
+        ):
+            with self.subTest(renglon=renglon):
+                resp = self._post(renglon)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(resp.json(), {"transferencia_detalle": {"0": {"cantidad": [self.MENSAJE]}}})
+        self.assertEqual(self._escrito(), antes)
+        resp = self._post({"variante_produccion": muestra_pt.pk, "producto": self.playera.pk, "cantidad": "2"})
+        self.assertEqual(resp.status_code, 201, resp.content)
+        resp = self._post({"variante_produccion": muestra_sin_base.pk, "producto": self.tela.pk, "cantidad": "0.5"})
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(self._saldo(self.origen, variante_produccion=muestra_pt), (Decimal("8"), 8))
+        self.assertEqual(self._saldo(self.origen, variante_produccion=muestra_sin_base), (Decimal("9.5"), 9))
+
     def test_la_fraccion_y_la_ubicacion_ajena_salen_en_la_misma_respuesta(self):
         antes = self._escrito()
         resp = self._post(
