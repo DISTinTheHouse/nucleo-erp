@@ -14479,3 +14479,217 @@ class BomCantidadNoNegativaTests(_BomTenantBase, TestCase):
         self.assertEqual(resp.status_code, 200, resp.content)
         detalle.refresh_from_db()
         self.assertEqual(detalle.cantidad, Decimal("0"))
+
+
+def _mensaje_sin_serie(documento):
+    """Texto de ``SerieFolio.consumir_siguiente_folio`` sin serie activa (#1900)."""
+    return (
+        f"No se encontró una serie de folio activa para {documento} en la empresa y sucursal "
+        "indicadas. Configure la serie antes de generar el documento."
+    )
+
+
+class AltaOrdenServicioSinSerieDeFolioTests(TestCase):
+    """#1900: el alta de OB, OR y OCM (``POST orden-*/`` y ``POST orden-*/onboarding/``) sin
+    serie de folio activa de su tipo en la sucursal, o con su rango agotado, respondía 500:
+    nadie atrapaba la ``ValidationError`` de Django de ``SerieFolio.consumir_siguiente_folio``.
+    Ahora responde ``400 {"serie_folio": [<el mensaje de la serie>]}`` sin crear nada, como
+    Finanzas (EC-1115). Fixture de ``OnboardingPostProgramacionTests``."""
+
+    #: (destino, colección, modelo, renglón, ``tipo_documento`` de ``SERIES``, documento del mensaje).
+    TIPOS = (
+        ("BORDADO", "/api/v1/produccion/orden-bordado/", OrdenesBordado, OrdenBordadoDetalle,
+         "ORDEN_BORDADO", "Orden de Bordado"),
+        ("REFLEJANTE", "/api/v1/produccion/orden-reflejante/", OrdenesReflejante, OrdenReflejanteDetalle,
+         "ORDEN_REFLEJANTE", "Orden de Reflejante"),
+        ("CORTE_MANGA", "/api/v1/produccion/orden-corte-manga/", OrdenesCorteManga, OrdenCorteMangaDetalle,
+         "ORDEN_CORTE_MANGA", "Orden de Corte de Manga"),
+    )
+    #: Campo del folio de cada modelo.
+    FOLIO = {OrdenesBordado: "folio_bordado", OrdenesReflejante: "folio_reflejante", OrdenesCorteManga: "folio_ocm"}
+    #: ``create`` y ``onboarding``: el mismo ``save`` del servicio.
+    ALTAS = ("", "onboarding/")
+
+    setUpTestData = classmethod(OnboardingPostProgramacionTests.setUpTestData.__func__)
+    _pedido = OnboardingPostProgramacionTests._pedido
+    _post = OnboardingPostProgramacionTests._post
+
+    def _serie(self, tipo_documento):
+        return SerieFolio.objects.get(sucursal=self.sucursal, tipo_documento=tipo_documento)
+
+    def _programado(self, destino):
+        pedido = self._pedido()
+        _programar(pedido, (destino,))
+        return pedido
+
+    @staticmethod
+    def _conteos(modelo, detalle_model):
+        from auditoria.models import AuditoriaEvento, BitacoraDocumento
+
+        return [m.objects.count() for m in (modelo, detalle_model, AuditoriaEvento, BitacoraDocumento)]
+
+    def _rechazada_sin_rastro(self, destino, url, modelo, detalle_model, mensaje):
+        pedido = self._programado(destino)
+        antes = self._conteos(modelo, detalle_model)
+
+        resp = self._post(url, pedido)
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"serie_folio": [mensaje]})
+        self.assertEqual(self._conteos(modelo, detalle_model), antes)
+        self.assertFalse(modelo.objects.filter(pedido=pedido).exists())
+
+    def test_sin_serie_activa_responde_400_serie_folio_sin_crear_nada(self):
+        for destino, url, modelo, detalle_model, tipo_documento, documento in self.TIPOS:
+            SerieFolio.objects.filter(pk=self._serie(tipo_documento).pk).update(activo=False)
+            for alta in self.ALTAS:
+                with self.subTest(destino=destino, alta=alta or "create"):
+                    self._rechazada_sin_rastro(
+                        destino, url + alta, modelo, detalle_model, _mensaje_sin_serie(documento),
+                    )
+
+    def test_rango_agotado_responde_400_serie_folio_sin_consumirla(self):
+        for destino, url, modelo, detalle_model, tipo_documento, _ in self.TIPOS:
+            serie = self._serie(tipo_documento)
+            SerieFolio.objects.filter(pk=serie.pk).update(folio_actual=5, folio_final=5)
+            for alta in self.ALTAS:
+                with self.subTest(destino=destino, alta=alta or "create"):
+                    self._rechazada_sin_rastro(destino, url + alta, modelo, detalle_model, "Rango de folios agotado")
+                    serie.refresh_from_db()
+                    self.assertEqual(serie.folio_actual, 5)
+
+    def test_con_serie_responde_201_como_hoy(self):
+        for destino, url, modelo, _, tipo_documento, _ in self.TIPOS:
+            serie = self._serie(tipo_documento)
+            for alta in self.ALTAS:
+                with self.subTest(destino=destino, alta=alta or "create"):
+                    pedido = self._programado(destino)
+
+                    resp = self._post(url + alta, pedido)
+
+                    self.assertEqual(resp.status_code, 201, resp.content)
+                    orden = modelo.objects.get(pedido=pedido)
+                    self.assertEqual(orden.detalles.count(), 1)
+                    serie.refresh_from_db()
+                    self.assertEqual(getattr(orden, self.FOLIO[modelo]), f"{serie.serie}-{serie.folio_actual:06d}")
+
+    def test_otra_validation_error_de_django_sigue_siendo_500(self):
+        """Sólo se traduce la del folio: una ``ValidationError`` de Django de otro paso
+        (p. ej. un ``Model.clean()`` roto) es un fallo interno y sigue saliendo como 500."""
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        pedido = self._programado("BORDADO")
+        with mock.patch(
+            "produccion.services.orden_bordado_service.crear_orden_con_guardia_duplicado",
+            side_effect=DjangoValidationError("clean roto"),
+        ):
+            with self.assertRaises(DjangoValidationError):
+                self._post("/api/v1/produccion/orden-bordado/", pedido)
+        self.assertFalse(OrdenesBordado.objects.filter(pedido=pedido).exists())
+
+
+class CrearOpSinSerieDeFolioTests(TestCase):
+    """#1900: ``pre-ordenes/{id}/crear-op/`` (la única alta viva de OP) sin serie de folio
+    activa de OP en la sucursal de la pre-orden, o con su rango agotado, respondía 500.
+    Ahora responde ``400 {"serie_folio": [<el mensaje de la serie>]}`` y se revierte toda
+    la transacción: ni OP, renglones, consumos, movimientos de inventario o auditoría, y la
+    pre-orden sigue Lista sin OP. Fixture de ``PreOrdenCrearOpRetencionTests`` más un SKU
+    fabricado (BOM y existencias), para que el alta sí consuma material."""
+
+    URL = PreOrdenCrearOpRetencionTests.URL
+    _pre = PreOrdenCrearOpRetencionTests._pre
+    _crear_op = PreOrdenCrearOpRetencionTests._crear_op
+    _sin_op = PreOrdenCrearOpRetencionTests._sin_op
+
+    @classmethod
+    def setUpTestData(cls):
+        PreOrdenCrearOpRetencionTests.setUpTestData.__func__(cls)
+        cls.serie = SerieFolio.objects.get(sucursal=cls.sucursal, tipo_documento="Orden de Produccion")
+        pz = UnidadMedida.objects.get(clave="pz")
+        playera = Producto.objects.create(tipo=_tipo_producto(), empresa=cls.empresa, nombre="Playera 1900")
+        cls.variante = ProductoVariante.objects.create(
+            producto=playera, empresa=cls.empresa, sku="I1900-M", precio_base="1",
+            color=Color.objects.create(nombre="Azul", codigo="AZU", codigo_hex="#0000FF"),
+            talla=Talla.objects.create(nombre="M"),
+        )
+        cls.tela = Producto.objects.create(tipo=_tipo_producto(), empresa=cls.empresa, nombre="Tela 1900")
+        bom = ListaMaterialBom.objects.create(empresa=cls.empresa, producto_variante=cls.variante)
+        BomDetalle.objects.create(bom=bom, componente=cls.tela, cantidad=Decimal("1.5"), unidad=pz)
+        almacen = Almacen.objects.create(empresa=cls.empresa, sucursal=cls.sucursal, codigo="A1900", nombre="A")
+        cls.existencia = Existencia.objects.create(almacen=almacen, producto=cls.tela, cantidad=Decimal("100"))
+
+    def _resurtido_fabricado(self):
+        """Resurtido Lista con 10 piezas del SKU fabricado (15 m de tela)."""
+        from produccion.models import PreOrdenProduccion, PreOrdenProduccionDetalle
+
+        pre = self._pre(origen=PreOrdenProduccion.Origen.RESURTIDO)
+        PreOrdenProduccionDetalle.objects.create(
+            pre_orden=pre, producto_variante=self.variante, tipo_linea="fabricado", cantidad=Decimal("10"),
+        )
+        return pre
+
+    @staticmethod
+    def _conteos():
+        from auditoria.models import AuditoriaEvento, BitacoraDocumento
+        from produccion.models import PreOrdenEvento
+
+        return [
+            m.objects.count() for m in (
+                OrdenProduccion, OrdenProduccionDetalle, OrdenProduccionPedido, ConsumoProduccion,
+                ConsumoProduccionDetalle, MovimientoInventario, MovimientoInventarioDetalle, AuditoriaEvento,
+                BitacoraDocumento, PreOrdenEvento,
+            )
+        ]
+
+    def _rechazada_sin_rastro(self, mensaje):
+        pre = self._resurtido_fabricado()
+        antes = self._conteos()
+
+        resp = self._crear_op(pre)
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"serie_folio": [mensaje]})
+        self.assertEqual(self._conteos(), antes)
+        self._sin_op(pre)
+        self.existencia.refresh_from_db()
+        self.assertEqual(self.existencia.cantidad, Decimal("100"))
+
+    def test_sin_serie_activa_responde_400_serie_folio_sin_crear_nada(self):
+        SerieFolio.objects.filter(pk=self.serie.pk).update(activo=False)
+        self._rechazada_sin_rastro(_mensaje_sin_serie("Orden de Produccion"))
+
+    def test_rango_agotado_responde_400_serie_folio_sin_consumirla(self):
+        SerieFolio.objects.filter(pk=self.serie.pk).update(folio_actual=5, folio_final=5)
+        self._rechazada_sin_rastro("Rango de folios agotado")
+        self.serie.refresh_from_db()
+        self.assertEqual(self.serie.folio_actual, 5)
+
+    def test_con_serie_crea_la_op_y_consume_como_hoy(self):
+        from produccion.models import PreOrdenProduccion
+
+        pre = self._resurtido_fabricado()
+
+        resp = self._crear_op(pre)
+
+        self.assertEqual(resp.status_code, 201, resp.content)
+        op = OrdenProduccion.objects.get(pk=resp.json()["op_id"])
+        self.assertEqual(op.folio_op, "OP-000001")
+        self.assertEqual(op.orden_produccion_detalle.count(), 1)
+        self.assertTrue(ConsumoProduccion.objects.filter(op=op).exists())
+        self.assertTrue(MovimientoInventario.objects.filter(op=op).exists())
+        pre.refresh_from_db()
+        self.assertEqual((pre.estatus, pre.op_id), (PreOrdenProduccion.Estatus.CONVERTIDA, op.pk))
+        self.existencia.refresh_from_db()
+        self.assertEqual(self.existencia.cantidad, Decimal("85"))
+
+    def test_otra_validation_error_de_django_sigue_siendo_500(self):
+        """Sólo se traduce la del folio: una de otro paso del alta sigue saliendo como 500."""
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        pre = self._resurtido_fabricado()
+        with mock.patch.object(
+            OrdenProduccionService, "_discount_existencias", side_effect=DjangoValidationError("clean roto"),
+        ):
+            with self.assertRaises(DjangoValidationError):
+                self._crear_op(pre)
+        self._sin_op(pre)

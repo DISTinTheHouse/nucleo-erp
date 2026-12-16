@@ -5295,6 +5295,7 @@ Siguen siendo baja lógica (`activo=false`), pensadas para errores de captura. A
   - registra `MovimientoInventario` y `MovimientoInventarioDetalle`
   - registra `AuditoriaEvento`
 - Si no hay inventario suficiente o el BOM está incompleto, responde `400` y no confirma la operación.
+- **Sin serie de folio de OP (#1900)**: sin serie activa de Orden de Produccion en la sucursal (en `pre-ordenes/{id}/crear-op/`, la de la pre-orden), o con su rango agotado → `400 {"serie_folio": ["<motivo>"]}` con el mensaje de la serie, p. ej. `"No se encontró una serie de folio activa para Orden de Produccion en la empresa y sucursal indicadas. Configure la serie antes de generar el documento."` o `"Rango de folios agotado"`. No crea nada (ni OP, renglones, consumos, movimientos de inventario o auditoría) y la pre-orden sigue Lista para producir, sin OP. Antes respondía `500`.
 
 **Body (sin cambios para frontend)**
 
@@ -5641,6 +5642,7 @@ Respuesta `200`: `{"msg": "Estatus actualizado", "op_id", "estatus_op", "estatus
 - **Body opcional para selección de cantidades** (el ajuste nuevo): `detalles_override[]`. Si se envía, cada objeto del arreglo selecciona qué líneas y qué cantidades incluir en la OB.
 - **Sin `detalles_override[]` (backwards compatible)**: comportamiento actual, se crean todas las líneas con 100% de su cantidad.
 - **Con `detalles_override[]`**: solo se incluyen las líneas enviadas, con la cantidad solicitada. Nunca puede exceder `cantidad_pedido` (SSoT de `PedidoDetalleTalla.cantidad`).
+- **Sin serie de folio (#1900; igual en OR y OCM)**: sin serie activa del tipo (Orden de Bordado, de Reflejante o de Corte de Manga) en la sucursal del pedido, o con su rango agotado, `POST orden-*/` y `POST orden-*/onboarding/` responden `400 {"serie_folio": ["<motivo>"]}` con el mensaje de la serie (p. ej. `"No se encontró una serie de folio activa para Orden de Bordado en la empresa y sucursal indicadas. Configure la serie antes de generar el documento."` o `"Rango de folios agotado"`), sin crear la orden ni consumir folio. Antes respondían `500`.
 
 Ejemplo body con selección parcial:
 
