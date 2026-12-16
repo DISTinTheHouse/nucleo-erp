@@ -310,7 +310,10 @@ def _copiar_renglones_cotizacion_a_pedido(cotizacion, pedido, claves_sat_servici
 
     La cotización no guarda claves SAT de sus servicios: ``claves_sat_servicios``
     trae las ``(sat_prodserv_id, sat_unidad_id)`` que tenía el pedido, por
-    posición (orden por ``id``, como ``_save_pedido_servicios_extras``) (EC-791)."""
+    posición (orden por ``id``, como ``_save_pedido_servicios_extras``) (EC-791).
+
+    Al final recalcula los importes por renglón (#1121) y el encabezado del pedido
+    (#1832): el ``subtotal`` y el ``gran_total`` copiados de la cotización no cuentan."""
     detalles = list(_cotizacion_detalles_prefetch_qs(cotizacion))
     pedido_detalles = PedidoDetalle.objects.bulk_create(
         [
@@ -372,6 +375,7 @@ def _copiar_renglones_cotizacion_a_pedido(cotizacion, pedido, claves_sat_servici
         )
     PedidoServicioExtra.objects.bulk_create(servicios)
     subtotales.recalcular_pedido(pedido)  # #1121
+    subtotales.recalcular_totales_pedido(pedido)  # #1832
 
 
 class PedidoConDependencias(APIException):
@@ -3331,6 +3335,9 @@ class PedidoViewSet(viewsets.ModelViewSet):
             ),
         )
         _save_servicios_extras(cotizacion, servicios_extras_data)
+        # #1832: sus totales, recalculados de sus renglones; el anticipo ya se revisó en
+        # el pedido con los mismos importes.
+        subtotales.recalcular_totales_cotizacion(cotizacion, revisar_anticipo=False)
 
     def _get_bloqueos_edicion_estricta(self, pedido):
         """Bloqueos de la edición estricta de mesa de control, en UNA consulta sobre
@@ -3739,6 +3746,8 @@ class PedidoViewSet(viewsets.ModelViewSet):
         empresa = self.request.user.empresa
         with transaction.atomic():
             pedido = serializer.save(empresa=empresa)
+            # #1832: ``subtotal`` y ``gran_total`` del servidor (sin renglones: los cargos).
+            subtotales.recalcular_totales_pedido(pedido)
             self._asignar_folio(pedido, empresa)
             self._snapshot_facturacion(pedido)
 
@@ -3762,7 +3771,14 @@ class PedidoViewSet(viewsets.ModelViewSet):
         self._validar_vaciado_confirmacion(serializer.instance, serializer.validated_data)
         nuevo_cliente = serializer.validated_data.get("cliente")
         cambio_cliente = nuevo_cliente is not None and nuevo_cliente.pk != serializer.instance.cliente_id
-        pedido = serializer.save()
+        with transaction.atomic():
+            pedido = serializer.save()
+            # #1832: como en la cotización. El anticipo contra el total sólo si el PATCH
+            # trae montos (EC-571).
+            subtotales.recalcular_totales_pedido(
+                pedido,
+                revisar_anticipo=not subtotales.CAMPOS_QUE_REVISAN_ANTICIPO.isdisjoint(serializer.validated_data),
+            )
         if cambio_cliente:
             _vaciar_foto_cliente(pedido)
             self._snapshot_facturacion(pedido)
@@ -4297,8 +4313,9 @@ class PedidoViewSet(viewsets.ModelViewSet):
                     status=status.HTTP_409_CONFLICT,
                 )
 
-            # ``documento_actual``: el header no trae ``instance``; si el payload
-            # omite ``anticipo`` o ``gran_total`` se compara contra lo guardado (EC-571).
+            # ``documento_actual``: el header no trae ``instance``; da los montos que el
+            # payload omite para las reglas de no negativos. Los topes de anticipo y
+            # descuento los revisa el recálculo contra los totales recalculados (#1832).
             serializer = PedidoMesaControlUpdateSerializer(
                 data=request.data,
                 context={**self.get_serializer_context(), "documento_actual": pedido},
@@ -4346,6 +4363,12 @@ class PedidoViewSet(viewsets.ModelViewSet):
                         }
                     )
             _save_pedido_servicios_extras(pedido, servicios_extras_data)
+            # #1832: el encabezado sale de los renglones y servicios recién guardados, no
+            # del payload; sus 400 van en ``pedido``, como los del serializer.
+            try:
+                subtotales.recalcular_totales_pedido(pedido)
+            except ValidationError as exc:
+                raise ValidationError({"pedido": exc.detail}) from exc
             self._aplicar_pedido_a_cotizacion(
                 pedido, cotizacion, detalle_data, servicios_extras_data
             )
@@ -5243,10 +5266,30 @@ class PedidoViewSet(viewsets.ModelViewSet):
         }
 
 
+def _guardar_renglon_y_recalcular(serializer, pedido_de, campo_importe):
+    """#1832: alta o edición de un renglón suelto (``/pedido-detalle/``,
+    ``/pedido-detalle-talla/``). Como en los demás caminos, se recalculan los importes por
+    renglón (#1121) y el encabezado del pedido, también el del anterior si el renglón
+    cambió de pedido. Sin revisar el anticipo: estos endpoints nunca lo compararon."""
+    anterior = pedido_de(serializer.instance) if serializer.instance is not None else None
+    with transaction.atomic():
+        renglon = serializer.save()
+        for pedido in {p.pk: p for p in (anterior, pedido_de(renglon)) if p is not None}.values():
+            subtotales.recalcular_pedido(pedido)
+            subtotales.recalcular_totales_pedido(pedido, revisar_anticipo=False)
+    renglon.refresh_from_db(fields=[campo_importe])  # la respuesta, con su importe nuevo
+
+
 class PedidoDetalleViewSet(viewsets.ModelViewSet):
     queryset = PedidoDetalle.objects.all()
     serializer_class = PedidoDetalleSerializer
     http_method_names = ["get", "post", "patch"]
+
+    def perform_create(self, serializer):
+        _guardar_renglon_y_recalcular(serializer, lambda detalle: detalle.pedido, "subtotal_linea")
+
+    def perform_update(self, serializer):
+        _guardar_renglon_y_recalcular(serializer, lambda detalle: detalle.pedido, "subtotal_linea")
 
     def get_queryset(self):
         # Aislamiento multi-tenant vía la FK ``pedido`` -> ``Pedido.empresa``.
@@ -5271,6 +5314,12 @@ class PedidoDetalleTallaViewSet(viewsets.ModelViewSet):
     queryset = PedidoDetalleTalla.objects.all()
     serializer_class = PedidoDetalleTallaSerializer
     http_method_names = ["get", "post", "patch"]
+
+    def perform_create(self, serializer):
+        _guardar_renglon_y_recalcular(serializer, lambda talla: talla.pedido_detalle.pedido, "subtotal_talla")
+
+    def perform_update(self, serializer):
+        _guardar_renglon_y_recalcular(serializer, lambda talla: talla.pedido_detalle.pedido, "subtotal_talla")
 
     def get_queryset(self):
         # Aislamiento multi-tenant vía ``pedido_detalle`` -> ``pedido`` ->

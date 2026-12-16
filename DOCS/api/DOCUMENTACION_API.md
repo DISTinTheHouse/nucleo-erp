@@ -1735,7 +1735,7 @@ El vendedor realiza el onboarding desde **Cotizaciones**. Al guardar la cotizaci
 - Si una talla viene con `lleva_serigrafia=true`, entonces `serigrafia_config` es requerido y se guarda en `CotizacionDetalleTalla.serigrafia_config`.
 - `precio_unitario` es editable por el vendedor; `precio_lista` queda como referencia del precio base al momento de cotizar.
 - `servicios_extras` es opcional y permite agregar cargos ilimitados con control de visibilidad en factura (`visible_en_factura`).
-- **Totales**: los calcula el servidor al guardar (alta, edición por onboarding o `PATCH`, y recompra); los `subtotal`/`gran_total` que mande el cliente se ignoran. `subtotal` = Σ `subtotal_linea` (bruto) y `gran_total` = (`subtotal` − `descuento_global` + Σ servicios extra `monto × cantidad` + `flete` + `seguros` + `ieps` + `envio` + `programa_bordados` + `bordado_pantalones_extras` + `serigrafia` + `reflejante`) × (1 + `iva`/100), a centavos con medio centavo hacia arriba. Desde #1838 esos seis cargos del encabezado (IEPS incluido, que va antes del IVA) entran siempre a la base; antes, con alguno distinto de 0 se conservaba el `gran_total` del cliente. Como `flete` y `seguros`, no aceptan negativos: `400 {"envio": ["Debe ser mayor o igual a 0"]}` (en el onboarding, dentro de `cotizacion`). Un `anticipo` mayor a ese total → `400 {"anticipo": ["El anticipo no puede ser mayor al total"]}` (en el onboarding, dentro de `cotizacion`).
+- **Totales**: los calcula el servidor al guardar (alta, edición por onboarding o `PATCH`, recompra y, desde #1832, la copia del pedido que hace `editar-mesa-control/`); los `subtotal`/`gran_total` que mande el cliente se ignoran. El pedido usa la misma cuenta (#1832, ver "Pedidos" › **Totales**). `subtotal` = Σ `subtotal_linea` (bruto) y `gran_total` = (`subtotal` − `descuento_global` + Σ servicios extra `monto × cantidad` + `flete` + `seguros` + `ieps` + `envio` + `programa_bordados` + `bordado_pantalones_extras` + `serigrafia` + `reflejante`) × (1 + `iva`/100), a centavos con medio centavo hacia arriba. Desde #1838 esos seis cargos del encabezado (IEPS incluido, que va antes del IVA) entran siempre a la base; antes, con alguno distinto de 0 se conservaba el `gran_total` del cliente. Como `flete` y `seguros`, no aceptan negativos: `400 {"envio": ["Debe ser mayor o igual a 0"]}` (en el onboarding, dentro de `cotizacion`). Un `anticipo` mayor a ese total → `400 {"anticipo": ["El anticipo no puede ser mayor al total"]}` (en el onboarding, dentro de `cotizacion`).
 - La cotización queda en `estatus=Por Autorizar (2)` para que mesa de control valide.
 - **Código postal de envío (`codigo_postal`, EC-570, #1816)**: 5 dígitos, con la regla de clientes: si el cliente (el del body o, si no viene, el que la cotización ya tiene) es extranjero (`XEXX010101000`) se acepta el CP de su país; sin cliente, la regla general. Aplica en el alta y la edición por onboarding, en `POST /cotizaciones/`, en `POST /mesa-control/` y en `PATCH /cotizaciones/{id}/`, solo si `codigo_postal` viene en el body: un `PATCH` sin él no falla por el valor guardado. Inválido → `400 {"codigo_postal": ["El código postal debe tener exactamente 5 dígitos."]}` (en el onboarding, dentro de `cotizacion`). Desde #1816 `""` (o solo espacios) se guarda como `null`, también en el pedido (`PATCH /pedidos/{id}/` y `pedidos/{id}/editar-mesa-control/`, que copia el `codigo_postal` del pedido a la cotización), así que esa copia tampoco deja `""`. Lo ya guardado no se limpia.
 
@@ -2002,6 +2002,12 @@ Valores de los filtros de encabezado, en el estilo de `existencias/por-almacen/r
   - **Filtros de columna, exportación, KPIs de Mesa de Control y opciones de filtros**: ver "Modo servidor de Mesa de Control y Compras › Pedidos (EC-782)" arriba.
   - **Orden**: por defecto, más reciente primero (`created_at` descendente, desempate por `id` descendente). `?ordering=` acepta la lista blanca de pedidos, con `id` como desempate; un campo fuera de ella se ignora y queda el orden por defecto (EC-757, ver "Mismo modo servidor en ventas y clientes"). Desde EC-782 incluye `piezas`, `piezas_programadas`, `piezas_surtidas`, `vendedor_nombre` y, solo para quien ve importes, `subtotal`/`gran_total`.
 - **Detalle**: `GET /api/v1/ventas/pedidos/{id}/`
+- **Totales (#1832)**: `subtotal` y `gran_total` los calcula el servidor con la regla de la cotización (ver "Crear cotización" › **Totales**): `subtotal` = Σ `subtotal_linea` (bruto) y `gran_total` = (`subtotal` − `descuento_global` + Σ servicios extra `monto × cantidad` + `flete` + `seguros` + `ieps` + `envio` + `programa_bordados` + `bordado_pantalones_extras` + `serigrafia` + `reflejante`) × (1 + `iva`/100), a centavos con medio centavo hacia arriba. Se recalculan en cada guardado: `POST`/`PATCH`/`PUT /pedidos/`, autorizar y aceptar cambios de la cotización, `editar-mesa-control/` y los renglones sueltos (`POST`/`PATCH` de `/pedido-detalle/` y `/pedido-detalle-talla/`, que además recalculan el importe del renglón, #1121). Los `subtotal`/`gran_total` que mande el cliente, o los de la cotización, se ignoran sin error: los buenos son los de la respuesta (antes se guardaban tal como llegaban). Reglas, contra los importes recalculados; un `400` no guarda nada:
+  - `anticipo` mayor al `gran_total` → `400 {"anticipo": ["El anticipo no puede ser mayor al total"]}`. En `PATCH` sólo se revisa si el body trae `anticipo`, `descuento_global`, `flete`, `seguros`, `iva` o alguno de los seis cargos (EC-571: un `PATCH` sin montos no se rechaza por lo guardado). Los renglones sueltos no lo revisan.
+  - `descuento_global` mayor al `subtotal` → `400 {"descuento_global": ["El descuento global no puede ser mayor al subtotal"]}`, en cualquier guardado; negativo → `400 {"descuento_global": ["Debe ser mayor o igual a 0"]}`.
+  - `ieps`, `envio`, `programa_bordados`, `bordado_pantalones_extras`, `serigrafia` y `reflejante` no aceptan negativos, como `flete` y `seguros`: `400 {"envio": ["Debe ser mayor o igual a 0"]}`.
+  - En `editar-mesa-control/` estos errores van dentro de `pedido` (`{"pedido": {"anticipo": ["El anticipo no puede ser mayor al total"]}}`); en los demás caminos, en la raíz.
+  - Los pedidos existentes no se migran: se recalculan la próxima vez que se guardan por cualquiera de estos caminos, también con un `PATCH` sólo de `clasificacion` o `fecha_confirmacion`.
 - **Cancelar**: `POST /api/v1/ventas/pedidos/{id}/cancelar/` con `{"motivo": "..."}`. Solo mesa de control / admin. En una transacción:
   - devuelve al inventario lo que el pedido descontó al autorizar (movimiento `ENTRADA` + auditoría);
   - libera sus reservas `ACTIVA`;
@@ -2426,6 +2432,7 @@ Por SKU: cuánto hay, cuánto está comprometido y cuánto viene en camino. **So
     - detalle (productos/tallas) + precios snapshot (`precio_lista` / `precio_unitario`)
     - servicios por talla (bordado/serigrafía + configs)
     - servicios extras ilimitados (`servicios_extras`)
+    - encabezado: `subtotal` y `gran_total` del pedido salen de sus renglones con la regla de totales (#1832, ver "Pedidos" › **Totales**), no se copian de la cotización. Si el `anticipo` o el `descuento_global` no caben en esos importes → `400 {"anticipo": ["El anticipo no puede ser mayor al total"]}` o `400 {"descuento_global": ["El descuento global no puede ser mayor al subtotal"]}`, sin crear el pedido ni gastar folio; la cotización sigue en `Por Autorizar (2)`.
     - **no mueve inventario** (#704): las prendas se mueven con las transferencias (TR) de la orden de surtido (picking). `aceptar-cambios` tampoco.
     - cancelar un pedido viejo que sí tuvo `SALIDA` al autorizar la sigue devolviendo.
     - se marca la cotización como `Autorizada (3)` y se guarda un `aprobado_snapshot` del estado aprobado.
@@ -2454,7 +2461,7 @@ Por SKU: cuánto hay, cuánto está comprometido y cuánto viene en camino. **So
   - La cotización expone además `motivo_rechazo` (solo lectura): el último motivo de rechazo.
 - Aceptar cambios:
   - **Endpoint**: `POST /api/v1/ventas/cotizaciones/{id}/aceptar-cambios/`
-  - Efecto: se **aplican** los cambios de la cotización al `Pedido` ya existente (detalle + `servicios_extras`) y la cotización vuelve a `Autorizada (3)` con `aprobado_snapshot` actualizado.
+  - Efecto: se **aplican** los cambios de la cotización al `Pedido` ya existente (detalle + `servicios_extras`) y la cotización vuelve a `Autorizada (3)` con `aprobado_snapshot` actualizado. El encabezado del pedido (`subtotal`, `gran_total`) se recalcula de los renglones copiados (#1832), con los mismos `400` que autorizar y sin tocar nada si falla.
   - Si cambian cantidades:
     - el backend descuenta inventario adicional cuando el nuevo pedido aumenta cantidades
     - el backend regresa inventario cuando el nuevo pedido reduce cantidades
@@ -2513,9 +2520,7 @@ Por SKU: cuánto hay, cuánto está comprometido y cuánto viene en camino. **So
         "metodo_pago": "PUE",
         "uso_cfdi": "G03",
         "direccion_envio": "Calle Entrega 456",
-        "subtotal": "250.00",
-        "iva": 16,
-        "gran_total": "290.00"
+        "iva": 16
       },
       "detalle": [
         {
@@ -2548,7 +2553,8 @@ Por SKU: cuánto hay, cuánto está comprometido y cuánto viene en camino. **So
   - Efecto:
     - actualiza el `Pedido` completo sin regenerar el folio
     - actualiza el encabezado y **edita sobre los mismos renglones existentes** del pedido cuando éstos se identifican por `id`
-    - refleja esos mismos cambios a la `Cotizacion` relacionada para que ambos documentos queden con match; sus tallas quedan con el precio que tiene cada talla del pedido (#1836). Al editarse aquí, el pedido pone en cada talla el `precio_unitario` de su renglón
+    - recalcula `subtotal` y `gran_total` del pedido desde los renglones y servicios extra guardados (#1832, ver "Pedidos" › **Totales**); si el body los trae, se ignoran sin error. Lee los de la respuesta
+    - refleja esos mismos cambios a la `Cotizacion` relacionada para que ambos documentos queden con match; sus tallas quedan con el precio que tiene cada talla del pedido (#1836). Al editarse aquí, el pedido pone en cada talla el `precio_unitario` de su renglón. La cotización queda con sus totales recalculados de sus renglones, con la misma cuenta (#1832)
     - actualiza `aprobado_snapshot` de la cotización
     - **no toca inventario**, no genera `MovimientoInventario` y no requiere `aceptar-cambios`
     - responde `200` con `pedido`, `cotizacion`, `sincronizado=true` y `modo="estricto_contable_operativo"`
@@ -2558,6 +2564,7 @@ Por SKU: cuánto hay, cuánto está comprometido y cuánto viene en camino. **So
     - si el pedido tiene documentos contables, operativos o logísticos ligados, responde error **`409 Conflict`** con payload amigable para frontend
     - si se intenta **quitar** renglones/tallas/servicios extras ya existentes desde este endpoint, responde error `400`
     - si las tallas nuevas suman menos piezas que lo ya programado en `programacion_conf`, responde `400 {"detalle": "El pedido quedaría con N piezas y tiene M programadas. Ajusta la programación primero."}` y no guarda nada; primero se baja la programación con `PATCH .../programar/` (#918)
+    - contra los importes recalculados (#1832), sin guardar nada: `anticipo` mayor al `gran_total` → `400 {"pedido": {"anticipo": ["El anticipo no puede ser mayor al total"]}}`; `descuento_global` mayor al `subtotal` → `400 {"pedido": {"descuento_global": ["El descuento global no puede ser mayor al subtotal"]}}`; `descuento_global` o un cargo (`ieps`, `envio`, `programa_bordados`, `bordado_pantalones_extras`, `serigrafia`, `reflejante`, además de `flete`, `seguros` y `anticipo`) negativo → `400 {"pedido": {"envio": ["Debe ser mayor o igual a 0"]}}`
   - Ejemplo de bloqueo (`409`):
 
     ```json
@@ -2740,7 +2747,7 @@ Mismo `PATCH /api/v1/ventas/pedidos/{id}/` y mismo `DELETE` de siempre; solo cam
 - `5` CANCELADO es terminal: cualquier otro estatus → `400 {"estatus"}`.
 - Pedido CANCELADO: crear picking → `400 {"pedido"}`; facturar (`onboarding`, `desde-pedido`) → `400 {"pedido"}`.
 - `activo` ya no se escribe por PATCH (se ignora). La baja es `DELETE`, solo mesa de control → `400 {"permiso"}` para el resto.
-- Totales y snapshot fiscal siguen editables por PATCH: el backend aún no los recalcula desde los renglones.
+- El snapshot fiscal sigue editable por PATCH. `subtotal` y `gran_total` ya no: el servidor los recalcula desde los renglones en cada guardado e ignora los del body (#1832, ver **Totales** arriba).
 
 #### Cancelar: pre-orden y OC ligadas — `POST /api/v1/ventas/pedidos/{id}/cancelar/`
 
@@ -2762,6 +2769,7 @@ Los **dos únicos campos manuales** que llena mesa de control directamente sobre
   - `clasificacion`: uno de `A`, `B`, `C`, `D`, `E`, `F`, `X` (`Pedido.Clasificacion`). Se puede mandar solo.
   - `fecha_confirmacion`: datetime ISO, 100% manual — el backend no la calcula ni la infiere. También se puede mandar solo, sin tocar `clasificacion`.
 - **Permiso**: si el body incluye `clasificacion` y/o `fecha_confirmacion`, el usuario debe ser `is_superuser`, `is_admin_empresa` o tener rol activo de Mesa de Control — si no, **todo el PATCH se rechaza** (`400 {"permiso": "Acción disponible solo para mesa de control."}`), incluido cualquier otro campo que hayas mandado junto en el mismo body. El resto de campos del pedido (sin estos dos) sigue editable normal por cualquiera con acceso al pedido — el gate solo mira estas dos claves.
+- **Totales (#1832)**: como todo guardado, este `PATCH` recalcula `subtotal` y `gran_total` (ver "Pedidos" › **Totales**): en un pedido guardado antes de #1832 pueden cambiar, y la respuesta trae los nuevos. No revisa el `anticipo` guardado (el body no trae montos), pero sí el tope del descuento: si el `descuento_global` guardado ya es mayor al subtotal de los renglones, responde `400 {"descuento_global": ["El descuento global no puede ser mayor al subtotal"]}` y no guarda la clasificación.
 - **Respuesta** (`200`): el detalle completo del pedido de siempre, que ya incluye:
   ```json
   {
