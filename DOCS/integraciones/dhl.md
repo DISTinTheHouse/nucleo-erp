@@ -19,6 +19,7 @@ sigue siendo `POST /api/v1/wms/despachos/{id}/entregar/`.
 | `DHL_BASE_URL` | `https://api-eu.dhl.com/track/shipments` | **URL completa del endpoint**, con `/track/shipments`; se usa tal cual (sin la `/` final). Sandbox: `https://api-sandbox.dhl.com/track/shipments`. |
 | `DHL_TIMEOUT` | `3` | Tope total en segundos por llamada (conectar + headers + cuerpo). Corto a propósito (ver abajo). |
 | `DHL_IDIOMA` | `es` | Parámetro `language`. DHL lo toma como preferencia; el idioma real llega en `Content-Language` y se guarda en `RastreoGuia.idioma`. |
+| `DHL_PAIS_ORIGEN` | `MX` | País de origen (ISO 3166-1 alfa-2): se manda como `originCountryCode` y es el único país cuyas referencias se aceptan (ver "Coincidencia de la guía"). |
 | `DHL_LIMITE_DIARIO` | `250` | Tope de llamadas por día (UTC). |
 | `DHL_INTERVALO_SEGUNDOS` | `5` | Mínimo entre dos llamadas. |
 | `RASTREO_TTL_MINUTOS` | `60` | Vigencia de un rastreo guardado. |
@@ -153,8 +154,26 @@ Guías que se rastrean: una entrada por guía distinta de `DespachoGuia`, en ord
   local del evento). `ultimo_evento.fecha` va con zona.
 - `ultimo_evento.ubicacion`: la del estatus de DHL; si viene vacía o como código
   (`SGSIN`, `MEX`), la legible del evento más reciente ("Singapore, SG").
-- Si DHL devuelve varios envíos para la guía, se usa el de `id` igual a la guía, luego el
-  que la trae en `details.references[].number` o `details.pieceIds`, y si ninguno el primero.
+- Solo se muestra un envío que de verdad es la guía (ver "Coincidencia de la guía").
+
+### Coincidencia de la guía
+
+DHL busca el número también como pieza o referencia de **cualquier** envío del mundo. En
+vivo, una guía de Lazzar devolvió 4 envíos de Tailandia, Suecia y Turquía que la traían
+solo como referencia, y otra un envío `dgf` de Singapur. Mostrarlos sería enseñar el envío
+de otro cliente de DHL, así que la coincidencia es estricta:
+
+- Cada consulta manda `originCountryCode=DHL_PAIS_ORIGEN` (`MX`). La spec lo describe
+  como un dato opcional que "califica" la guía: ayuda, pero no garantiza el filtro.
+- Comparando la guía sin espacios y sin distinguir mayúsculas, un envío se acepta solo si:
+  1. su `id` es la guía, o
+  2. la guía está en `details.pieceIds`, o
+  3. la guía está en `details.references[].number` **y** `origin.address.countryCode` es
+     `DHL_PAIS_ORIGEN`.
+- Con varios aceptados gana el de `id`, luego el de pieza, luego la referencia de México.
+- Si DHL devuelve envíos pero ninguno se acepta, es lo mismo que un `404`: la guía queda
+  `NO_ENCONTRADA`, o conserva su historial con el aviso "DHL ya no devuelve esta guía" si
+  ya tenía datos. Nunca se toma el primer envío ni se guarda nada de uno no aceptado.
 - `vencido`: `true` si el rastreo guardado ya pasó el TTL o nunca se consultó.
 - `mensaje` (por guía): no encontrada, DHL ya no la devuelve, falló la última consulta
   (con la hora de reintento), pendiente de actualizar o historial purgado.

@@ -150,6 +150,7 @@ class ClienteDHL(ClienteRastreo):
         self.url = settings.DHL_BASE_URL.strip().rstrip("/")
         self.timeout = int(settings.DHL_TIMEOUT)
         self.idioma = settings.DHL_IDIOMA
+        self.pais_origen = (settings.DHL_PAIS_ORIGEN or "").strip().upper()
         self.limite_diario = int(settings.DHL_LIMITE_DIARIO)
         self.intervalo_segundos = int(settings.DHL_INTERVALO_SEGUNDOS)
 
@@ -165,7 +166,7 @@ class ClienteDHL(ClienteRastreo):
         try:
             res = requests.get(
                 self.url,
-                params={"trackingNumber": guia, "language": self.idioma},
+                params={"trackingNumber": guia, "language": self.idioma, "originCountryCode": self.pais_origen},
                 headers={"Accept": "application/json", "Accept-Encoding": "identity",
                          "DHL-API-Key": self.api_key},
                 timeout=Timeout(total=self.timeout),
@@ -218,29 +219,59 @@ class ClienteDHL(ClienteRastreo):
                                status_code=res.status_code)
         if not envios:
             raise GuiaNoEncontrada(status_code=res.status_code)
-        envio = _envio_de_la_guia(envios, guia)
+        envio = _envio_de_la_guia(envios, guia, self.pais_origen)
+        if envio is None:
+            # DHL también busca la guía en referencias de envíos de otros clientes (en
+            # vivo devolvió envíos de Tailandia, Suecia y Turquía): nunca se muestran.
+            logger.info("Rastreo DHL: %s envío(s) sin coincidencia con la guía (correlation-id %s)",
+                        len(envios), correlacion or "-")
+            raise GuiaNoEncontrada(status_code=res.status_code)
         return normalizar_envio(envio, idioma=res.headers.get("Content-Language", "") or "")
 
 
-def _envio_de_la_guia(envios, guia):
-    """DHL también busca la guía como pieza o referencia y puede devolver varios envíos:
-    primero el de ``id`` igual a la guía, luego el que la trae en ``details.references`` o
-    ``details.pieceIds``; si ninguno, el primero."""
-    guia = (guia or "").strip()
+def _envio_de_la_guia(envios, guia, pais_origen):
+    """El envío que es de verdad esta guía, o ``None``. DHL busca el número también como
+    pieza o referencia de cualquier envío del mundo, así que solo se acepta (guía sin
+    espacios y sin distinguir mayúsculas), en este orden de preferencia:
 
-    def texto(valor):
-        return str(valor or "").strip()
+    1. ``id`` igual a la guía;
+    2. la guía en ``details.pieceIds``;
+    3. la guía en ``details.references[].number`` y el envío sale de ``pais_origen``
+       (``origin.address.countryCode``).
 
-    def la_menciona(envio):
-        detalles = envio.get("details") if isinstance(envio.get("details"), dict) else {}
-        referencias = detalles.get("references") if isinstance(detalles.get("references"), list) else []
-        piezas = detalles.get("pieceIds") if isinstance(detalles.get("pieceIds"), list) else []
-        return (any(isinstance(r, dict) and texto(r.get("number")) == guia for r in referencias)
-                or any(texto(p) == guia for p in piezas))
+    Nunca se cae al primer envío."""
+    guia = _normal(guia)
+    if not guia:
+        return None
 
-    return (next((e for e in envios if texto(e.get("id")) == guia), None)
-            or next((e for e in envios if la_menciona(e)), None)
-            or envios[0])
+    def detalles(envio):
+        return envio.get("details") if isinstance(envio.get("details"), dict) else {}
+
+    def lista(valor):
+        return valor if isinstance(valor, list) else []
+
+    def por_id(envio):
+        return _normal(envio.get("id")) == guia
+
+    def por_pieza(envio):
+        return any(_normal(p) == guia for p in lista(detalles(envio).get("pieceIds")))
+
+    def por_referencia_del_pais(envio):
+        origen = envio.get("origin") if isinstance(envio.get("origin"), dict) else {}
+        direccion = origen.get("address") if isinstance(origen.get("address"), dict) else {}
+        return (bool(pais_origen) and _normal(direccion.get("countryCode")) == _normal(pais_origen)
+                and any(isinstance(r, dict) and _normal(r.get("number")) == guia
+                        for r in lista(detalles(envio).get("references"))))
+
+    for regla in (por_id, por_pieza, por_referencia_del_pais):
+        envio = next((e for e in envios if regla(e)), None)
+        if envio is not None:
+            return envio
+    return None
+
+
+def _normal(valor):
+    return str(valor or "").strip().upper()
 
 
 def _timeout():

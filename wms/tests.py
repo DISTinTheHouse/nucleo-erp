@@ -11359,7 +11359,8 @@ class RastreoDespachoDhlEC1120Tests(TestCase):
         get.assert_called_once()
         _, kwargs = get.call_args
         self.assertEqual(get.call_args.args[0], "https://api-eu.dhl.com/track/shipments")
-        self.assertEqual(kwargs["params"], {"trackingNumber": "1234567890", "language": "es"})
+        self.assertEqual(kwargs["params"],
+                         {"trackingNumber": "1234567890", "language": "es", "originCountryCode": "MX"})
         self.assertEqual(kwargs["headers"]["DHL-API-Key"], "clave-falsa-de-prueba")
         self.assertEqual((kwargs["timeout"].total, kwargs["stream"]), (3, True))
         data = resp.json()
@@ -11475,6 +11476,40 @@ class RastreoDespachoDhlEC1120Tests(TestCase):
         guia = resp.json()["guias"][0]
         self.assertEqual((guia["estatus"], guia["vencido"]), ("NO_ENCONTRADA", False))
         self.assertIn("no reconoce", guia["mensaje"])
+
+    def _envios_ajenos(self, guia):
+        """Forma de la respuesta real del despacho 98: varios envíos de otros países que
+        traen la guía solo como referencia."""
+        def ajeno(id_, servicio, pais, codigo):
+            return {"id": id_, "service": servicio, "status": {"statusCode": codigo, "timestamp": "2026-09-23T16:00:48+07:00",
+                                                               "location": {"address": {"countryCode": pais}}},
+                    "origin": {"address": {"countryCode": pais}},
+                    "details": {"references": [{"number": guia, "type": "customer-reference"}]}}
+        return {"shipments": [ajeno("TH1", "ecommerce-apac", "TH", "failure"), ajeno("SE1", "freight", "SE", "delivered"),
+                              ajeno("SE2", "freight", "SE", "delivered"), ajeno("TR1", "freight", "TR", "delivered")]}
+
+    def test_envios_ajenos_que_solo_mencionan_la_guia_son_no_encontrada(self):
+        from wms.models import RastreoGuia
+
+        with patch(self.GET, return_value=_RespuestaDHL(200, self._envios_ajenos("1234567890"))):
+            resp = self.api.get(self._url(self.unica))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        (guia,) = resp.json()["guias"]
+        self.assertEqual((guia["estatus"], guia["codigo_paqueteria"], guia["eventos"]), ("NO_ENCONTRADA", "", []))
+        self.assertIsNone(guia["ultimo_evento"])
+        rastreo = RastreoGuia.objects.get(despacho=self.unica)
+        self.assertEqual((rastreo.estatus, rastreo.ubicacion, rastreo.eventos), ("NO_ENCONTRADA", "", []))
+
+    def test_envios_ajenos_con_historial_lo_conservan(self):
+        previo = self._snapshot(self.unica, "1234567890", hace=timedelta(hours=2), ubicacion="MONTERREY, MX")
+        with patch(self.GET, return_value=_RespuestaDHL(200, self._envios_ajenos("1234567890"))):
+            resp = self.api.get(self._url(self.unica))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        (guia,) = resp.json()["guias"]
+        self.assertEqual((guia["estatus"], guia["descripcion"]), ("EN_TRANSITO", "Guardado"))
+        self.assertIn("ya no devuelve", guia["mensaje"])
+        previo.refresh_from_db()
+        self.assertEqual(previo.ubicacion, "MONTERREY, MX")
 
     def test_429_con_rastreo_guardado_lo_muestra_vencido(self):
         self._snapshot(self.unica, "1234567890", hace=timedelta(hours=2))
@@ -11900,36 +11935,66 @@ class EstatusRastreoDhlEC1120Tests(SimpleTestCase):
         self.assertIsNone(parse_fecha("no es fecha"))
         self.assertIsNone(parse_fecha(""))
 
-    def test_descripcion_cae_a_status_y_prefiere_el_id_exacto(self):
+    def _cliente(self):
         from wms.services.rastreo.dhl import ClienteDHL
 
+        with override_settings(DHL_API_KEY="clave-falsa-de-prueba", DHL_PAIS_ORIGEN="MX"):
+            return ClienteDHL()
+
+    def _elegir(self, envios, guia="ABC123"):
+        return self._cliente()._respuesta(_RespuestaDHL(200), guia, {"shipments": envios})
+
+    def test_descripcion_cae_a_status_y_prefiere_el_id_exacto(self):
         data = {"shipments": [
             {"id": "OTRA", "status": {"statusCode": "failure", "timestamp": "2026-01-01"}},
             {"id": "ABC", "status": {"statusCode": "transit", "status": "PROCESSED", "timestamp": "2026-01-02"}},
         ]}
-        resultado = ClienteDHL.__new__(ClienteDHL)._respuesta(_RespuestaDHL(200), "ABC", data)
+        resultado = self._cliente()._respuesta(_RespuestaDHL(200), "ABC", data)
         self.assertEqual((resultado.estatus, resultado.descripcion), ("EN_TRANSITO", "PROCESSED"))
 
-    def test_elige_el_envio_que_menciona_la_guia_aunque_no_sea_el_primero(self):
-        from wms.services.rastreo.dhl import ClienteDHL
+    def test_coincidencia_estricta_por_id_pieza_o_referencia_de_mexico(self):
+        from wms.services.rastreo.exceptions import GuiaNoEncontrada
 
-        cliente = ClienteDHL.__new__(ClienteDHL)
-        otro = {"id": "X1", "service": "dgf", "status": {"statusCode": "failure"}}
-        por_referencia = {"id": "Y2", "service": "dgf", "status": {"statusCode": "delivered"},
-                          "details": {"references": [{"number": "OTRA", "type": "customer-reference"},
-                                                     {"number": "ABC123", "type": "shipper-reference"}]}}
-        por_pieza = {"id": "Z3", "service": "express", "status": {"statusCode": "transit"},
-                     "details": {"pieceIds": ["P-1", "ABC123"]}}
-        casos = [
-            ([otro, por_referencia], "ENTREGADO"),
-            ([otro, por_pieza], "EN_TRANSITO"),
-            ([otro, por_pieza, {"id": "ABC123", "status": {"statusCode": "pre-transit"}}], "PREPARACION"),
-            ([otro, {"id": "Q", "status": {"statusCode": "transit"}}], "INCIDENCIA"),  # sin coincidencia: el primero
-        ]
-        for envios, estatus in casos:
-            with self.subTest(estatus=estatus):
-                resultado = cliente._respuesta(_RespuestaDHL(200), "ABC123", {"shipments": envios})
-                self.assertEqual(resultado.estatus, estatus)
+        ajeno = {"id": "X1", "service": "freight", "status": {"statusCode": "failure"}}
+        por_id = {"id": " abc123 ", "status": {"statusCode": "pre-transit"}}  # sin espacios ni mayúsculas
+        por_pieza = {"id": "Z3", "status": {"statusCode": "transit"}, "details": {"pieceIds": ["P-1", "abc123"]}}
+        ref_mx = {"id": "Y2", "status": {"statusCode": "delivered"},
+                  "origin": {"address": {"addressLocality": "MONTERREY", "countryCode": "mx"}},
+                  "details": {"references": [{"number": "OTRA"}, {"number": "ABC123", "type": "shipper-reference"}]}}
+        ref_ajena = {**ref_mx, "id": "Y9", "status": {"statusCode": "failure"},
+                     "origin": {"address": {"countryCode": "TH"}}}
+        casos = {
+            "id": ([ajeno, por_id], "PREPARACION"),
+            "pieza": ([ajeno, por_pieza], "EN_TRANSITO"),
+            "referencia MX": ([ajeno, ref_mx], "ENTREGADO"),
+            # Preferencia: id, luego pieza, luego referencia de México.
+            "id antes que pieza y referencia": ([ref_mx, por_pieza, por_id], "PREPARACION"),
+            "pieza antes que referencia": ([ref_mx, ajeno, por_pieza], "EN_TRANSITO"),
+            "referencia MX antes que la ajena": ([ref_ajena, ref_mx], "ENTREGADO"),
+        }
+        for caso, (envios, estatus) in casos.items():
+            with self.subTest(caso=caso):
+                self.assertEqual(self._elegir(envios).estatus, estatus)
+
+        rechazos = {
+            "referencia de otro país": [ref_ajena],
+            "referencia sin origen": [{**ref_mx, "origin": None}],
+            "nada coincide (antes se tomaba el primero)": [ajeno, {"id": "Q", "status": {"statusCode": "transit"}}],
+        }
+        for caso, envios in rechazos.items():
+            with self.subTest(caso=caso), self.assertRaises(GuiaNoEncontrada):
+                self._elegir(envios)
+
+    @override_settings(DHL_PAIS_ORIGEN="")
+    def test_sin_pais_de_origen_ninguna_referencia_se_acepta(self):
+        from wms.services.rastreo.exceptions import GuiaNoEncontrada
+
+        ref_mx = {"id": "Y2", "origin": {"address": {"countryCode": "MX"}},
+                  "details": {"references": [{"number": "ABC123"}]}}
+        with self.assertRaises(GuiaNoEncontrada):
+            from wms.services.rastreo.dhl import ClienteDHL
+
+            ClienteDHL()._respuesta(_RespuestaDHL(200), "ABC123", {"shipments": [ref_mx]})
 
     def test_ubicacion_del_estatus_como_codigo_usa_la_del_ultimo_evento(self):
         """Forma real (servicio dgf): el estatus trae ``SGSIN`` y el evento "Singapore"."""
