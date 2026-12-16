@@ -16,7 +16,7 @@ sigue siendo `POST /api/v1/wms/despachos/{id}/entregar/`.
 | Variable | Default | Uso |
 |---|---|---|
 | `DHL_API_KEY` | vacía | Key global (una sola cuenta). Vacía: el endpoint responde "no configurado". |
-| `DHL_BASE_URL` | `https://api-eu.dhl.com/track` | Sandbox: `https://api-sandbox.dhl.com/track`. |
+| `DHL_BASE_URL` | `https://api-eu.dhl.com/track/shipments` | **URL completa del endpoint**, con `/track/shipments`; se usa tal cual (sin la `/` final). Sandbox: `https://api-sandbox.dhl.com/track/shipments`. |
 | `DHL_TIMEOUT` | `3` | Segundos por llamada. Corto a propósito (ver abajo). |
 | `DHL_IDIOMA` | `es` | Parámetro `language`. DHL lo toma como preferencia; el idioma real llega en `Content-Language` y se guarda en `RastreoGuia.idioma`. |
 | `DHL_LIMITE_DIARIO` | `250` | Tope de llamadas por día (UTC). |
@@ -25,6 +25,9 @@ sigue siendo `POST /api/v1/wms/despachos/{id}/entregar/`.
 | `RASTREO_REINTENTO_MINUTOS` | `15` | Espera de una guía que falló sola antes de reintentarla. |
 | `RASTREO_PAUSA_LIMITE_MINUTOS` | `15` | Pausa global tras un `429` de DHL. |
 | `RASTREO_PAUSA_CREDENCIAL_MINUTOS` | `60` | Pausa global tras un `401`/`403` de DHL. |
+
+`DHL_API_SECRET` no lo usa esta integración (Shipment Tracking – Unified solo pide la key
+en `DHL-API-Key`): aunque el entorno lo defina, el código no lo lee.
 
 La key nunca va en el código, en logs ni en la respuesta. Los logs solo registran el
 código HTTP y el `correlation-id` de DHL.

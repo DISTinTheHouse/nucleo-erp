@@ -224,7 +224,8 @@ FACTURAMA_EMPRESA_CODIGO = config('FACTURAMA_EMPRESA_CODIGO', default='')
 # ella el endpoint de rastreo responde "no configurado" (DOCS/integraciones/dhl.md). El
 # plan inicial de DHL da 250 llamadas al día y una cada 5 s.
 DHL_API_KEY = config('DHL_API_KEY', default='')
-DHL_BASE_URL = config('DHL_BASE_URL', default='https://api-eu.dhl.com/track')
+# URL completa del endpoint, con /track/shipments (así la definen Vercel y Oracle).
+DHL_BASE_URL = config('DHL_BASE_URL', default='https://api-eu.dhl.com/track/shipments')
 # Corto a propósito: si DHL tarda, el endpoint regresa el rastreo guardado (CLAUDE.md,
 # prioridad 1: velocidad).
 DHL_TIMEOUT = config('DHL_TIMEOUT', default=3, cast=int)

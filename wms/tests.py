@@ -11335,6 +11335,27 @@ class RastreoDespachoDhlEC1120Tests(TestCase):
         rastreo = RastreoGuia.objects.get(despacho=self.unica)
         self.assertEqual((rastreo.guia, rastreo.estatus, rastreo.idioma), ("1234567890", "EN_TRANSITO", "es"))
 
+    def test_url_final_con_el_default_y_con_el_valor_desplegado(self):
+        """``DHL_BASE_URL`` es la URL completa: una sola ``/track/shipments``."""
+        from django.conf import settings
+
+        from wms.services.rastreo.dhl import ClienteDHL
+
+        casos = {
+            None: "https://api-eu.dhl.com/track/shipments",  # default de settings.py
+            "https://api-eu.dhl.com/track/shipments": "https://api-eu.dhl.com/track/shipments",
+            "https://api-eu.dhl.com/track/shipments/": "https://api-eu.dhl.com/track/shipments",
+        }
+        for valor, esperada in casos.items():
+            with self.subTest(valor=valor):
+                ajustes = {} if valor is None else {"DHL_BASE_URL": valor}
+                with override_settings(**ajustes), \
+                        patch(self.GET, return_value=_RespuestaDHL(200, _envio_dhl("1234567890"))) as get:
+                    ClienteDHL().consultar("1234567890")
+                self.assertEqual(get.call_args.args[0], esperada)
+                if valor is None:
+                    self.assertEqual(settings.DHL_BASE_URL, esperada)
+
     def test_vigente_no_consulta_y_vencido_si(self):
         snapshot = self._snapshot(self.unica, "1234567890", hace=timedelta(minutes=30))
         with patch(self.GET) as get:

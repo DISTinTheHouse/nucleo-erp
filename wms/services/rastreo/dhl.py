@@ -1,6 +1,7 @@
 """Cliente de DHL Shipment Tracking - Unified (EC-1120).
 
-``GET {DHL_BASE_URL}/shipments?trackingNumber=...&language=...`` con el header
+``GET {DHL_BASE_URL}?trackingNumber=...&language=...`` (``DHL_BASE_URL`` es la URL completa,
+``https://api-eu.dhl.com/track/shipments``) con el header
 ``DHL-API-Key`` (spec v1.5.8 de developer.dhl.com). ``trackingNumber`` es un solo
 valor: una llamada por guía. Un 404 (problem+json) es "no encontrada"; 429 es el
 límite del plan. Nunca se registra la key ni los headers de la petición.
@@ -111,7 +112,8 @@ class ClienteDHL(ClienteRastreo):
 
     def __init__(self):
         self.api_key = (settings.DHL_API_KEY or "").strip()
-        self.base_url = settings.DHL_BASE_URL.rstrip("/")
+        # URL completa del endpoint (``.../track/shipments``): se usa tal cual, sin la "/" final.
+        self.url = settings.DHL_BASE_URL.strip().rstrip("/")
         self.timeout = int(settings.DHL_TIMEOUT)
         self.idioma = settings.DHL_IDIOMA
         self.limite_diario = int(settings.DHL_LIMITE_DIARIO)
@@ -125,7 +127,7 @@ class ClienteDHL(ClienteRastreo):
             raise RastreoNoConfigurado()
         try:
             res = requests.get(
-                f"{self.base_url}/shipments",
+                self.url,
                 params={"trackingNumber": guia, "language": self.idioma},
                 headers={"Accept": "application/json", "DHL-API-Key": self.api_key},
                 timeout=self.timeout,
