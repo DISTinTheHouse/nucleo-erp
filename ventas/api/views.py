@@ -645,10 +645,13 @@ class CotizacionViewSet(
     # #1020: lecturas con código R-*; el detalle también desde ``/orders/[id]``.
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
     # Lecturas sin código R-* a propósito; cualquier otra no declarada se niega (#1108).
-    acciones_sin_codigo = ("onboarding", "opciones", "tablero", "comentarios")
+    acciones_sin_codigo = ("onboarding", "comentarios")
     codigos_lectura = {
         "list": CODIGOS_COTIZACIONES,
         "kpis": CODIGOS_COTIZACIONES,
+        # #1811: los catálogos de los filtros y el tablero del listado, con su código.
+        "opciones": CODIGOS_COTIZACIONES,
+        "tablero": CODIGOS_COTIZACIONES,
         "retrieve": CODIGOS_COTIZACIONES + CODIGOS_PEDIDO_NEUTRO,
     }
     queryset = cotizaciones_base()
@@ -2927,7 +2930,8 @@ class CotizacionViewSet(
             "`{\"cliente\": [{value, label, nombre}], \"vendedor\": [{value, label}], "
             "\"moneda\": [{value, label}]}` sobre las cotizaciones que el usuario ve, sin "
             "reaccionar a filtros. Cada `value` es el parámetro del listado; `sin_cliente` y "
-            "`sin_moneda` van al final sólo si existen. Cualquier parámetro → 400."
+            "`sin_moneda` van al final sólo si existen. Mismo permiso de lectura que el "
+            "listado (#1811). Cualquier parámetro → 400."
         ),
         responses=OpenApiTypes.OBJECT,
     )
@@ -5308,11 +5312,10 @@ class MesaControlViewSet(CotizacionViewSet):
     # ``/mesa-control/onboarding/`` cae en el detalle → 404, y POST → 405.
     onboarding = None
 
-    # ``opciones/`` con el mismo código que el listado, como ``kpis/``. En
-    # ``CotizacionViewSet`` va sin código (``acciones_sin_codigo``), acotada al
-    # vendedor; aquí ve toda la empresa, y un operador del departamento MESACONTROL
-    # sin código de lectura recibiría los catálogos de la empresa mientras el
-    # listado le responde 403. ``codigos_lectura`` manda sobre ``acciones_sin_codigo``.
+    # ``opciones/`` con el mismo código que el listado, como ``kpis/``. Desde #1811
+    # ``CotizacionViewSet`` también lo exige; aquí se deja explícito porque ve toda la
+    # empresa: sin él, un operador del departamento MESACONTROL sin código de lectura
+    # recibiría los catálogos de la empresa mientras el listado le responde 403.
     codigos_lectura = {**CotizacionViewSet.codigos_lectura, "opciones": CODIGOS_COTIZACIONES}
 
     def get_queryset(self):

@@ -13368,9 +13368,91 @@ class CotizacionTableroTests(_CotizacionesModoServidorBase, TestCase):
         )
         self.assertEqual(sum(c["total"] for c in self._tablero({"cliente": self.acme.pk}, self.admin_b)["columnas"]), 0)
         self.assertNotIn("Secreto", str(self._tablero()))
-        with self.assertNumQueries(0):
+        # La única consulta es la del código de lectura (#1811): sin empresa el alcance
+        # sale vacío sin consultar.
+        with self.assertNumQueries(1):
             nada = self._tablero({"estatus": "9"}, self.sin_empresa)
         self.assertEqual([(c["total"], c["results"]) for c in nada["columnas"]], [(0, [])] * 5)
+
+
+class CotizacionOpcionesTableroCodigoLecturaTests(_CotizacionesModoServidorBase, TestCase):
+    """#1811: ``opciones/`` y ``tablero/`` piden el código de lectura del listado
+    (``CODIGOS_COTIZACIONES``), como ``kpis/`` (#1020). Iban sin código: quien no lee el
+    listado recibía sus catálogos y su tablero. En el front solo los pide
+    ``/sales/quotes`` (``R-CRM-COTIZACIONES``), que en la misma pantalla ya lee el
+    listado y ``kpis/``."""
+
+    ACCIONES = ("opciones/", "tablero/")
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        # Vendedor de la empresa A con una cotización propia y solo el código de pedidos,
+        # que no abre el listado de cotizaciones.
+        cls.sin_codigo = Usuario.objects.create(username="nc@1811.test", email="nc@1811.test", empresa=cls.empresa)
+        _lectura_pedidos(cls.sin_codigo)
+        cls.propia = cls._cotizacion(cls.empresa, cls.sin_codigo, cls.acme, cls.mxn, 1, "1.00", cls.base)
+
+    def _con_codigo(self, clave):
+        usuario = Usuario.objects.create(
+            username=f"{clave.lower()}@1811.test", email=f"{clave.lower()}@1811.test", empresa=self.empresa,
+        )
+        _lectura_pedidos(usuario, clave=clave)
+        return usuario
+
+    def test_sin_codigo_misma_respuesta_que_el_listado(self):
+        listado = self._get(COTIZACIONES_URL, user=self.sin_codigo)
+        self.assertEqual(listado.status_code, 403)
+        self.assertEqual(listado.json(), {"detail": "No tienes permiso para consultar esta información."})
+        for accion in self.ACCIONES:
+            with self.subTest(accion=accion):
+                resp = self._get(f"{COTIZACIONES_URL}{accion}", user=self.sin_codigo)
+                self.assertEqual((resp.status_code, resp.json()), (403, listado.json()))
+
+    def test_cualquiera_de_los_codigos_del_listado_basta(self):
+        from nucleo.permisos import CODIGOS_COTIZACIONES
+
+        for clave in CODIGOS_COTIZACIONES:
+            usuario = self._con_codigo(clave)
+            for accion in ("", "kpis/", *self.ACCIONES):
+                with self.subTest(clave=clave, accion=accion):
+                    self.assertEqual(self._get(f"{COTIZACIONES_URL}{accion}", user=usuario).status_code, 200)
+
+    def test_admin_y_superusuario_pasan_sin_codigo(self):
+        superusuario = Usuario.objects.create(
+            username="su@1811.test", email="su@1811.test", is_superuser=True, empresa=self.empresa,
+        )
+        for user in (self.admin, superusuario):
+            for accion in self.ACCIONES:
+                with self.subTest(user=user.username, accion=accion):
+                    self.assertEqual(self._get(f"{COTIZACIONES_URL}{accion}", user=user).status_code, 200)
+
+    def test_el_codigo_no_amplia_el_alcance(self):
+        """Con el código, el vendedor sigue viendo solo sus cotizaciones (la empresa
+        entera es del admin) y nunca otra empresa."""
+        _lectura_pedidos(self.sin_codigo, clave="R-CRM-COTIZACIONES")
+        opciones = self._get(f"{COTIZACIONES_URL}opciones/", user=self.sin_codigo).json()
+        self.assertEqual([o["value"] for o in opciones["cliente"]], [self.acme.pk])
+        self.assertEqual([o["value"] for o in opciones["vendedor"]], [self.sin_codigo.pk])
+        tablero = self._get(f"{COTIZACIONES_URL}tablero/", user=self.sin_codigo).json()
+        self.assertEqual([f["id"] for c in tablero["columnas"] for f in c["results"]], [self.propia.pk])
+        self.assertNotIn("Secreto", str(opciones) + str(tablero))
+
+    def test_el_codigo_cuesta_una_consulta_que_no_crece_con_las_filas(self):
+        """``LecturaPorCodigo`` resuelve los permisos en una consulta (0 para admin y
+        superusuario): el vendedor paga 2 en ``opciones/`` y 3 en ``tablero/``, con una
+        cotización o con once."""
+        usuario = self._con_codigo("R-CRM-COTIZACIONES")
+        self._cotizacion(self.empresa, usuario, self.acme, self.mxn, 1, "1.00", self.base)
+        for _ in range(2):
+            for accion, consultas in (("opciones/", 2), ("tablero/", 3)):
+                with self.subTest(accion=accion), self.assertNumQueries(consultas):
+                    self.assertEqual(self._get(f"{COTIZACIONES_URL}{accion}", user=usuario).status_code, 200)
+            for i in range(10):
+                otro = Cliente.objects.create(empresa=self.empresa, nombre=f"Otro 1811 {i}")
+                self._cotizacion(self.empresa, usuario, otro, self.usd, (i % 5) + 1, "1.00", self.base)
+        tablero = self._get(f"{COTIZACIONES_URL}tablero/", user=usuario).json()
+        self.assertEqual(sum(c["total"] for c in tablero["columnas"]), 21)
 
 
 class MesaControlSinAccionesModoServidorTests(_CotizacionesModoServidorBase, TestCase):
@@ -14123,6 +14205,7 @@ class CotizacionOpcionesDeduplicadasTests(_CotizacionesModoServidorBase, TestCas
 
     def test_solo_sin_cliente(self):
         solo = Usuario.objects.create(username="solo@811.test", email="solo@811.test", empresa=self.empresa)
+        _lectura_pedidos(solo, clave="R-CRM-COTIZACIONES")  # opciones/ pide el código del listado (#1811)
         self._cotizacion(self.empresa, solo, None, self.mxn, 1, "1.00", self.base)
         self._cotizacion(self.empresa, solo, None, self.mxn, 1, "1.00", self.base)
         self.assertEqual(self._get(user=solo).json()["cliente"], [{"value": "sin_cliente", "label": "Sin cliente"}])

@@ -1638,6 +1638,7 @@ El vendedor realiza el onboarding desde **Cotizaciones**. Al guardar la cotizaci
 - **Scope**:
   - Vendedor (usuario normal): solo sus cotizaciones (`vendedor = request.user`)
   - Mesa de control (`is_admin_empresa`) / `is_superuser`: todas las cotizaciones de la empresa
+- **Permisos de lectura (#1020, #1811)**: el listado, `kpis/`, `opciones/` y `tablero/` piden uno de `R-CRM`, `R-CRM-COTIZACIONES`, `R-MESACONTROL` o `R-MESACONTROL-COTI` (`CODIGOS_COTIZACIONES`); el detalle `{id}/` acepta además los de `/orders/[id]`. Sin el código: `403 {"detail": "No tienes permiso para consultar esta información."}`. Superusuario y admin de empresa pasan; el código no cambia el alcance. `opciones/` y `tablero/` iban sin código hasta #1811; `onboarding/` (GET) y `{id}/comentarios/` siguen sin código `R-*`.
 - **Query Params (opcionales)**:
   - `q`: busca por `oc`, `cliente.nombre`, `cliente.razon_social`, `cliente.rfc` o `id` (si es numérico)
   - `estatus`: uno o varios separados por coma (ej: `2` o `2,5`)
