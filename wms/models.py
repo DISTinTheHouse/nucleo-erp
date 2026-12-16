@@ -469,6 +469,77 @@ class DespachoGuia(models.Model):
         return f"{self.despacho_id}-{self.caja_id}: {self.guia}"
 
 
+class RastreoGuia(models.Model):
+    """EC-1120: el último rastreo que dio la paquetería para una guía de un despacho.
+
+    Solo informativo: nunca cambia el despacho (``entregar`` sigue siendo manual). Cuelga
+    del despacho y del texto de la guía, no de ``DespachoGuia``, porque el despacho con
+    una sola guía la guarda solo en ``Despacho.guia``. Hereda el alcance del despacho
+    (empresa y sucursal de su packing) y solo se lee por ``despachos/{id}/rastreo/``.
+    """
+
+    class Estatus(models.TextChoices):
+        PREPARACION = "PREPARACION", "En preparación"
+        EN_TRANSITO = "EN_TRANSITO", "En tránsito"
+        ENTREGADO = "ENTREGADO", "Entregado"
+        INCIDENCIA = "INCIDENCIA", "Incidencia"
+        DESCONOCIDO = "DESCONOCIDO", "Sin clasificar"
+        NO_ENCONTRADA = "NO_ENCONTRADA", "No encontrada en la paquetería"
+
+    despacho = models.ForeignKey(Despacho, on_delete=models.CASCADE, related_name="rastreos")
+    guia = models.CharField(max_length=100)
+    paqueteria = models.CharField(max_length=15)
+    estatus = models.CharField(max_length=15, choices=Estatus.choices)
+    # El código tal como lo manda la paquetería (DHL: ``statusCode``).
+    codigo_paqueteria = models.CharField(max_length=40, blank=True, default="")
+    descripcion = models.TextField(blank=True, default="")
+    ubicacion = models.CharField(max_length=200, blank=True, default="")
+    fecha_estatus = models.DateTimeField(null=True, blank=True)
+    # [{fecha, estatus, codigo, descripcion, ubicacion}], el más reciente primero.
+    eventos = models.JSONField(default=list, blank=True)
+    idioma = models.CharField(max_length=10, blank=True, default="")
+    consultado_en = models.DateTimeField()
+    # Términos de DHL: los datos de rastreo se borran 30 días después de la entrega.
+    eventos_purgados_en = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "rastreo_guias"
+        verbose_name = "Rastreo de guía"
+        verbose_name_plural = "Rastreos de guías"
+        constraints = [
+            models.UniqueConstraint(fields=["despacho", "guia"], name="rastreo_guia_despacho_guia_unica"),
+        ]
+
+    def __str__(self):
+        return f"{self.despacho_id}-{self.guia}: {self.estatus}"
+
+
+class CuotaRastreo(models.Model):
+    """EC-1120: llamadas hechas a la API de rastreo de una paquetería por día (UTC).
+
+    Freno global para el plan de la paquetería (DHL: 250 al día, una cada 5 s): vive en
+    la base porque en Vercel cada instancia tiene su propia caché.
+    """
+
+    paqueteria = models.CharField(max_length=15)
+    fecha = models.DateField()
+    llamadas = models.PositiveIntegerField(default=0)
+    ultima_llamada = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "rastreo_cuotas"
+        verbose_name = "Cuota de rastreo"
+        verbose_name_plural = "Cuotas de rastreo"
+        constraints = [
+            models.UniqueConstraint(fields=["paqueteria", "fecha"], name="rastreo_cuota_paqueteria_fecha_unica"),
+        ]
+
+    def __str__(self):
+        return f"{self.paqueteria} {self.fecha}: {self.llamadas}"
+
+
 class DespachoDetalle(models.Model):
     despacho = models.ForeignKey(
         Despacho, on_delete=models.CASCADE, related_name="despacho_detalle"

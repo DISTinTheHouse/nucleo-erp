@@ -108,6 +108,8 @@ GOOGLE_DRIVE_REDIRECT_URI=
 SYNCFY_BASE_URL=
 SYNCFY_APIKEY=
 SYNCFY_WEBHOOK_SIGNATURE_KEY=
+# Rastreo DHL (EC-1120, DOCS/integraciones/dhl.md); vacía = "rastreo no configurado".
+DHL_API_KEY=
 
 # --- correo (2FA por email) ---
 EMAIL_HOST=smtp.gmail.com

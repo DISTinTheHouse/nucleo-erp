@@ -5,15 +5,18 @@ global): el pre-chequeo del serializer (400) y la red de seguridad del service
 (409), más el bucle acotado de regeneración para EPC generados por backend.
 """
 
+import io
 import json
 import re
+from datetime import timedelta
+from datetime import timezone as dt_timezone
 from decimal import Decimal
 from unittest.mock import patch
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, connections, transaction
 from django.db.transaction import TransactionManagementError
-from django.test import TestCase, TransactionTestCase
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from rest_framework.exceptions import ValidationError
 from rest_framework.test import APIClient
 
@@ -11194,3 +11197,385 @@ class WmsAccionesIdempotentes1850Tests(_SurtidoPorEmpacarTestCase):
         self.assertEqual(repetido.status_code, 201, repetido.content)
         self.assertEqual((repetido.json()["id"], repetido.json()["estado"]), (primero.json()["id"], "CANCELADO"))
         self.assertEqual(self._escrito(), antes)
+
+
+class _RespuestaDHL:
+    """Respuesta HTTP mínima para simular ``requests.get`` (sin MagicMock: se serializa
+    con ``--parallel``)."""
+
+    def __init__(self, status_code=200, data=None, headers=None):
+        self.status_code = status_code
+        self._data = data
+        self.headers = headers or {}
+
+    @property
+    def ok(self):
+        return self.status_code < 400
+
+    def json(self):
+        if self._data is None:
+            raise ValueError("sin cuerpo")
+        return self._data
+
+
+def _envio_dhl(guia, codigo="transit", descripcion="Llegó a la instalación de DHL", fecha="2026-12-15T10:30:00-06:00"):
+    """Forma de ``TrackingShipments`` de la spec v1.5.8 (ejemplo ``trackingShipments``)."""
+    return {
+        "url": f"/track/shipments?trackingNumber={guia}",
+        "shipments": [{
+            "id": guia,
+            "service": "express",
+            "origin": {"address": {"addressLocality": "MONTERREY - MEXICO"}},
+            "destination": {"address": {"addressLocality": "GUADALAJARA - MEXICO"}},
+            "status": {
+                "timestamp": fecha,
+                "location": {"address": {"addressLocality": "GUADALAJARA - MEXICO"}},
+                "statusCode": codigo,
+                "status": codigo,
+                "description": descripcion,
+            },
+            "events": [
+                {
+                    "timestamp": fecha,
+                    "location": {"address": {"addressLocality": "GUADALAJARA - MEXICO"}},
+                    "statusCode": codigo,
+                    "status": codigo,
+                    "description": descripcion,
+                },
+                {
+                    "timestamp": "2026-12-14T18:00:00",
+                    "location": {"address": {"addressLocality": "MONTERREY", "countryCode": "MX"}},
+                    "statusCode": "pre-transit",
+                    "description": "Envío recolectado",
+                },
+            ],
+        }],
+    }
+
+
+_PROBLEMA_404 = {"title": "No result found", "status": 404, "detail": "No shipment with given tracking number found."}
+
+
+@override_settings(DHL_API_KEY="clave-falsa-de-prueba", RASTREO_TTL_MINUTOS=60, DHL_INTERVALO_SEGUNDOS=5,
+                   DHL_LIMITE_DIARIO=250)
+class RastreoDespachoDhlEC1120Tests(TestCase):
+    """EC-1120: ``GET despachos/{id}/rastreo/`` consulta DHL bajo demanda, guarda el último
+    rastreo por guía y nunca toca el despacho."""
+
+    GET = "wms.services.rastreo.dhl.requests.get"
+
+    @classmethod
+    def setUpTestData(cls):
+        from wms.models import Despacho, DespachoGuia, PackingCaja
+
+        cls.d = _documentos_wms("RA")
+        cls.packing = cls.d["packing"]
+        cls.caja1 = PackingCaja.objects.create(packing=cls.packing, numero=1)
+        cls.caja2 = PackingCaja.objects.create(packing=cls.packing, numero=2)
+        cls.unica = _despacho_wms(cls.d, cls.packing, tipo_envio="PAQUETERIA", paqueteria="DHL", guia="1234567890")
+        cls.por_caja = _despacho_wms(cls.d, cls.packing, tipo_envio="PAQUETERIA", paqueteria="DHL", guia="111")
+        DespachoGuia.objects.create(despacho=cls.por_caja, caja=cls.caja1, guia="111")
+        DespachoGuia.objects.create(despacho=cls.por_caja, caja=cls.caja2, guia="222")
+        cls.fedex = _despacho_wms(cls.d, cls.packing, tipo_envio="PAQUETERIA", paqueteria="FEDEX", guia="F1")
+        cls.local = _despacho_wms(cls.d, cls.packing, tipo_envio="LOCAL")
+        cls.cancelado = _despacho_wms(
+            cls.d, cls.packing, tipo_envio="PAQUETERIA", paqueteria="DHL", guia="999", estado=Despacho.Estado.CANCELADO,
+        )
+        cls.otra = _documentos_wms("RB")
+        cls.ajeno = _despacho_wms(cls.otra, cls.otra["packing"], tipo_envio="PAQUETERIA", paqueteria="DHL", guia="555")
+
+    def setUp(self):
+        self.api = _api_de(self.d["usuario"])
+
+    def _url(self, despacho):
+        return f"/api/v1/wms/despachos/{despacho.pk}/rastreo/"
+
+    def _snapshot(self, despacho, guia, estatus="EN_TRANSITO", hace=timedelta(minutes=5), **campos):
+        from django.utils import timezone
+        from wms.models import RastreoGuia
+
+        return RastreoGuia.objects.create(
+            despacho=despacho, guia=guia, paqueteria="DHL", estatus=estatus, descripcion="Guardado",
+            consultado_en=timezone.now() - hace, **campos,
+        )
+
+    def _liberar_intervalo(self):
+        from django.utils import timezone
+        from wms.models import CuotaRastreo
+
+        CuotaRastreo.objects.update(ultima_llamada=timezone.now() - timedelta(seconds=10))
+
+    def test_guia_unica_consulta_dhl_en_espanol_y_guarda_el_rastreo(self):
+        from wms.models import RastreoGuia
+
+        with patch(self.GET, return_value=_RespuestaDHL(200, _envio_dhl("1234567890"),
+                                                        {"Content-Language": "es"})) as get:
+            resp = self.api.get(self._url(self.unica))
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        get.assert_called_once()
+        _, kwargs = get.call_args
+        self.assertEqual(get.call_args.args[0], "https://api-eu.dhl.com/track/shipments")
+        self.assertEqual(kwargs["params"], {"trackingNumber": "1234567890", "language": "es"})
+        self.assertEqual(kwargs["headers"]["DHL-API-Key"], "clave-falsa-de-prueba")
+        self.assertEqual(kwargs["timeout"], 10)
+        data = resp.json()
+        self.assertEqual((data["paqueteria"], data["atribucion"], data["mensaje"]),
+                         ("DHL", "Delivered by Deutsche Post DHL Group", None))
+        (guia,) = data["guias"]
+        self.assertEqual((guia["guia"], guia["caja"], guia["caja_numero"]), ("1234567890", None, None))
+        self.assertEqual((guia["estatus"], guia["estatus_display"], guia["codigo_paqueteria"]),
+                         ("EN_TRANSITO", "En tránsito", "transit"))
+        self.assertEqual(guia["descripcion"], "Llegó a la instalación de DHL")
+        self.assertEqual(guia["ultimo_evento"]["ubicacion"], "GUADALAJARA - MEXICO")
+        self.assertEqual(guia["ultimo_evento"]["fecha"], "2026-12-15T10:30:00-06:00")
+        self.assertEqual([e["estatus"] for e in guia["eventos"]], ["EN_TRANSITO", "PREPARACION"])
+        self.assertEqual(guia["eventos"][1]["ubicacion"], "MONTERREY, MX")
+        self.assertFalse(guia["vencido"])
+        rastreo = RastreoGuia.objects.get(despacho=self.unica)
+        self.assertEqual((rastreo.guia, rastreo.estatus, rastreo.idioma), ("1234567890", "EN_TRANSITO", "es"))
+
+    def test_vigente_no_consulta_y_vencido_si(self):
+        snapshot = self._snapshot(self.unica, "1234567890", hace=timedelta(minutes=30))
+        with patch(self.GET) as get:
+            resp = self.api.get(self._url(self.unica))
+        self.assertEqual(resp.status_code, 200)
+        get.assert_not_called()
+        self.assertFalse(resp.json()["guias"][0]["vencido"])
+
+        type(snapshot).objects.filter(pk=snapshot.pk).update(consultado_en=snapshot.consultado_en - timedelta(hours=1))
+        with patch(self.GET, return_value=_RespuestaDHL(200, _envio_dhl("1234567890"))) as get:
+            resp = self.api.get(self._url(self.unica))
+        get.assert_called_once()
+        self.assertEqual(resp.json()["guias"][0]["descripcion"], "Llegó a la instalación de DHL")
+
+    def test_entregada_nunca_se_vuelve_a_consultar_ni_toca_el_despacho(self):
+        with patch(self.GET, return_value=_RespuestaDHL(200, _envio_dhl("1234567890", "delivered", "Entregado"))):
+            resp = self.api.get(self._url(self.unica))
+        self.assertEqual(resp.json()["guias"][0]["estatus"], "ENTREGADO")
+        self.unica.refresh_from_db()
+        self.assertIsNone(self.unica.fecha_entrega)  # informativo: no llama a ``entregar``
+        self.assertEqual((self.unica.recibio, self.unica.entregado_por_id), ("", None))
+
+        from wms.models import RastreoGuia
+
+        RastreoGuia.objects.update(consultado_en=RastreoGuia.objects.get().consultado_en - timedelta(days=3))
+        self._liberar_intervalo()
+        with patch(self.GET) as get:
+            resp = self.api.get(self._url(self.unica))
+        get.assert_not_called()
+        self.assertFalse(resp.json()["guias"][0]["vencido"])
+
+    def test_una_llamada_por_peticion_con_varias_guias(self):
+        """DHL recibe una guía por llamada y una llamada cada 5 s: cada petición actualiza
+        a lo más una guía; las demás esperan a la siguiente consulta."""
+        with patch(self.GET, side_effect=lambda url, params, **kw: _RespuestaDHL(
+                200, _envio_dhl(params["trackingNumber"]))) as get:
+            primera = self.api.get(self._url(self.por_caja)).json()
+            self.assertEqual(get.call_count, 1)
+            self.assertEqual([g["estatus"] for g in primera["guias"]], ["EN_TRANSITO", "SIN_CONSULTAR"])
+            self.assertEqual([g["caja_numero"] for g in primera["guias"]], [1, 2])
+            self.assertEqual(primera["guias"][1]["caja"], self.caja2.pk)
+            self.assertIn("pendientes", primera["mensaje"])
+
+            # Antes de 5 s no se llama otra vez.
+            segunda = self.api.get(self._url(self.por_caja)).json()
+            self.assertEqual(get.call_count, 1)
+            self.assertIn("hace unos segundos", segunda["mensaje"])
+
+            self._liberar_intervalo()
+            tercera = self.api.get(self._url(self.por_caja)).json()
+            self.assertEqual(get.call_count, 2)
+            self.assertEqual(get.call_args.kwargs["params"]["trackingNumber"], "222")
+            self.assertEqual([g["estatus"] for g in tercera["guias"]], ["EN_TRANSITO", "EN_TRANSITO"])
+            self.assertIsNone(tercera["mensaje"])
+
+    def test_tope_diario_no_llama(self):
+        from django.utils import timezone
+        from wms.models import CuotaRastreo
+
+        hoy = timezone.now().astimezone(dt_timezone.utc).date()
+        CuotaRastreo.objects.create(paqueteria="DHL", fecha=hoy, llamadas=250)
+        self._snapshot(self.unica, "1234567890", hace=timedelta(hours=3))
+        with patch(self.GET) as get:
+            resp = self.api.get(self._url(self.unica))
+        get.assert_not_called()
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("límite diario", resp.json()["mensaje"])
+        self.assertTrue(resp.json()["guias"][0]["vencido"])
+
+    def test_guia_no_encontrada_es_estado_de_la_guia(self):
+        with patch(self.GET, return_value=_RespuestaDHL(404, _PROBLEMA_404)):
+            resp = self.api.get(self._url(self.unica))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        guia = resp.json()["guias"][0]
+        self.assertEqual((guia["estatus"], guia["vencido"]), ("NO_ENCONTRADA", False))
+        self.assertIn("no reconoce", guia["mensaje"])
+
+    def test_429_con_rastreo_guardado_lo_muestra_vencido(self):
+        self._snapshot(self.unica, "1234567890", hace=timedelta(hours=2))
+        with patch(self.GET, return_value=_RespuestaDHL(429, {"title": "Too Many Requests", "status": 429})):
+            resp = self.api.get(self._url(self.unica))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        data = resp.json()
+        self.assertIn("límite de consultas de DHL", data["mensaje"])
+        self.assertEqual((data["guias"][0]["descripcion"], data["guias"][0]["vencido"]), ("Guardado", True))
+
+    def test_429_sin_rastreo_guardado_es_error(self):
+        with patch(self.GET, return_value=_RespuestaDHL(429, {"title": "Too Many Requests", "status": 429})):
+            resp = self.api.get(self._url(self.unica))
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(resp.json()["error"], "RASTREO_LIMITE")
+        self.assertIn("límite", resp.json()["detail"])
+
+    def test_timeout(self):
+        import requests
+
+        with patch(self.GET, side_effect=requests.Timeout()):
+            resp = self.api.get(self._url(self.unica))
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(resp.json()["error"], "RASTREO_TIMEOUT")
+        self.assertEqual(resp.json()["detail"], "DHL no respondió a tiempo.")
+
+        self._snapshot(self.unica, "1234567890", hace=timedelta(hours=2))
+        self._liberar_intervalo()
+        with patch(self.GET, side_effect=requests.Timeout()):
+            resp = self.api.get(self._url(self.unica))
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.json()["guias"][0]["vencido"])
+        self.assertIn("no respondió a tiempo", resp.json()["mensaje"])
+
+    def test_5xx_sin_rastreo_guardado(self):
+        with patch(self.GET, return_value=_RespuestaDHL(500, {"title": "Internal", "status": 500, "extra": "x"})):
+            resp = self.api.get(self._url(self.unica))
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(resp.json()["details"], {"title": "Internal", "status": 500})
+
+    @override_settings(DHL_API_KEY="")
+    def test_sin_key_no_configurado(self):
+        with patch(self.GET) as get:
+            resp = self.api.get(self._url(self.unica))
+        get.assert_not_called()
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(resp.json()["error"], "RASTREO_NO_CONFIGURADO")
+        self.assertIn("no está configurado", resp.json()["detail"])
+
+        self._snapshot(self.unica, "1234567890", hace=timedelta(hours=2))
+        with patch(self.GET) as get:
+            resp = self.api.get(self._url(self.unica))
+        get.assert_not_called()
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("no está configurado", resp.json()["mensaje"])
+
+    def test_solo_paqueteria_dhl_activa_con_guia(self):
+        from wms.models import Despacho
+
+        sin_guia = _despacho_wms(self.d, self.packing, tipo_envio="PAQUETERIA", paqueteria="DHL")
+        casos = {
+            self.fedex: "solo está disponible para envíos por paquetería DHL",
+            self.local: "solo está disponible para envíos por paquetería DHL",
+            self.cancelado: "cancelado",
+            sin_guia: "no tiene guía",
+        }
+        self.assertEqual(self.cancelado.estado, Despacho.Estado.CANCELADO)
+        with patch(self.GET) as get:
+            for despacho, texto in casos.items():
+                with self.subTest(despacho=despacho.pk):
+                    resp = self.api.get(self._url(despacho))
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertIn(texto, resp.json()["detail"])
+        get.assert_not_called()
+
+    def test_otra_empresa_404_y_permiso(self):
+        with patch(self.GET, return_value=_RespuestaDHL(200, _envio_dhl("555"))) as get:
+            self.assertEqual(self.api.get(self._url(self.ajeno)).status_code, 404)
+            sin = _usuario_wms(self.d["empresa"], self.d["sucursal"], "rastreo-sin", "R-WMS")
+            self.assertEqual(_api_de(sin).get(self._url(self.unica)).status_code, 403)
+            con = _usuario_wms(self.d["empresa"], self.d["sucursal"], "rastreo-con", "R-WMS-ENVIO")
+            self.assertEqual(_api_de(con).get(self._url(self.unica)).status_code, 200)
+        self.assertEqual(get.call_count, 1)
+
+    def test_consultas_no_crecen_con_las_guias(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        self._snapshot(self.unica, "1234567890")
+        self._snapshot(self.por_caja, "111")
+        self._snapshot(self.por_caja, "222")
+        conteos = {}
+        with patch(self.GET) as get:
+            for despacho in (self.unica, self.por_caja):
+                with CaptureQueriesContext(connection) as ctx:
+                    self.assertEqual(self.api.get(self._url(despacho)).status_code, 200)
+                conteos[despacho.pk] = len(ctx.captured_queries)
+        get.assert_not_called()
+        self.assertEqual(conteos[self.unica.pk], conteos[self.por_caja.pk], conteos)
+
+    def test_listado_y_detalle_nunca_llaman_a_dhl(self):
+        with patch(self.GET) as get:
+            for url in ("/api/v1/wms/despachos/", "/api/v1/wms/despachos/?vista=lista&limit=5",
+                        "/api/v1/wms/despachos/filtros/", f"/api/v1/wms/despachos/{self.unica.pk}/"):
+                with self.subTest(url=url):
+                    self.assertEqual(self.api.get(url).status_code, 200)
+        get.assert_not_called()
+
+    def test_purga_30_dias_despues_de_la_entrega(self):
+        from django.core.management import call_command
+        from django.utils import timezone
+        from wms.models import RastreoGuia
+
+        viejo = self._snapshot(self.unica, "1234567890", estatus="ENTREGADO",
+                               fecha_estatus=timezone.now() - timedelta(days=31),
+                               eventos=[{"fecha": "x", "estatus": "ENTREGADO", "codigo": "delivered",
+                                         "descripcion": "Entregado", "ubicacion": "GDL"}])
+        reciente = self._snapshot(self.por_caja, "111", estatus="ENTREGADO",
+                                  fecha_estatus=timezone.now() - timedelta(days=5), eventos=[{"fecha": "x"}])
+        with patch(self.GET) as get:
+            guia = self.api.get(self._url(self.unica)).json()["guias"][0]
+        get.assert_not_called()
+        self.assertEqual((guia["estatus"], guia["eventos"], guia["descripcion"]), ("ENTREGADO", [], ""))
+        self.assertIn("30 días", guia["mensaje"])
+        reciente.refresh_from_db()
+        self.assertEqual(reciente.eventos, [{"fecha": "x"}])
+
+        RastreoGuia.objects.filter(pk=reciente.pk).update(fecha_estatus=timezone.now() - timedelta(days=40))
+        call_command("purgar_rastreo_paqueteria", stdout=io.StringIO())
+        reciente.refresh_from_db()
+        viejo.refresh_from_db()
+        self.assertEqual((reciente.eventos, viejo.estatus), ([], "ENTREGADO"))
+        self.assertIsNotNone(reciente.eventos_purgados_en)
+
+
+class EstatusRastreoDhlEC1120Tests(SimpleTestCase):
+    def test_mapeo_de_status_code(self):
+        from wms.services.rastreo.dhl import estatus_de
+
+        esperado = {
+            "pre-transit": "PREPARACION", "transit": "EN_TRANSITO", "delivered": "ENTREGADO",
+            "failure": "INCIDENCIA", "unknown": "DESCONOCIDO",
+            # La spec avisa que el enum puede crecer: lo nuevo es no definido.
+            "returned": "DESCONOCIDO", "": "DESCONOCIDO", None: "DESCONOCIDO",
+        }
+        for codigo, estatus in esperado.items():
+            with self.subTest(codigo=codigo):
+                self.assertEqual(estatus_de(codigo), estatus)
+
+    def test_fechas_de_la_spec(self):
+        from wms.services.rastreo.dhl import parse_fecha
+
+        self.assertEqual(parse_fecha("2017-06-21T14:07:17+2:00").utcoffset(), timedelta(hours=2))
+        self.assertEqual(parse_fecha("2017-06-21T14:07:00Z").utcoffset(), timedelta(0))
+        self.assertIsNotNone(parse_fecha("2017-06-21T14:07:17").tzinfo)
+        self.assertEqual(parse_fecha("2017-06-21").hour, 0)
+        self.assertIsNone(parse_fecha("no es fecha"))
+        self.assertIsNone(parse_fecha(""))
+
+    def test_descripcion_cae_a_status_y_prefiere_el_id_exacto(self):
+        from wms.services.rastreo.dhl import ClienteDHL
+
+        data = {"shipments": [
+            {"id": "OTRA", "status": {"statusCode": "failure", "timestamp": "2026-01-01"}},
+            {"id": "ABC", "status": {"statusCode": "transit", "status": "PROCESSED", "timestamp": "2026-01-02"}},
+        ]}
+        resultado = ClienteDHL.__new__(ClienteDHL)._respuesta(_RespuestaDHL(200, data), "ABC")
+        self.assertEqual((resultado.estatus, resultado.descripcion), ("EN_TRANSITO", "PROCESSED"))

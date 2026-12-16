@@ -81,6 +81,8 @@ from wms.api import (
 from wms.scope import documentos_wms_visibles
 from wms.services.picking_pipeline.context import parse_pk_estricto
 from wms.services import cancelacion_service
+from wms.services.rastreo import service as rastreo_service
+from wms.services.rastreo.exceptions import RastreoError
 from wms.services.despacho_service import DespachoService
 from wms.services.rfid_scan_service import (
     lector_desde_request,
@@ -812,6 +814,7 @@ class DespachoViewSet(
         "list": CODIGOS_WMS_ENVIO,
         despachos_listado.ACCION_FILTROS: CODIGOS_WMS_ENVIO,
         "retrieve": CODIGOS_WMS_ENVIO,
+        "rastreo": CODIGOS_WMS_ENVIO,
     }
     # Sin código de lectura: la acción exige el del alta (``_exigir_codigo``).
     acciones_sin_codigo = ("onboarding",)
@@ -835,7 +838,17 @@ class DespachoViewSet(
 
     def get_queryset(self):
         user = self.request.user
-        qs = (
+        if self.action == "rastreo":
+            # EC-1120: el rastreo no lee renglones ni relaciones; mismo alcance de abajo.
+            qs = super().get_queryset()
+        else:
+            qs = self._queryset_completo()
+        if _vista_lista(self):
+            qs = despachos_listado.ligero(qs)
+        return self._acotar(qs, user)
+
+    def _queryset_completo(self):
+        return (
             super()
             .get_queryset()
             .select_related(
@@ -875,9 +888,8 @@ class DespachoViewSet(
             # Guías por caja como JSON en la misma consulta (listado y detalle).
             .annotate(guias_json=despachos_listado.GUIAS)
         )
-        if _vista_lista(self):
-            qs = despachos_listado.ligero(qs)
 
+    def _acotar(self, qs, user):
         # Superusuario incluido: solo su empresa activa (EC-798, #1148). Por id, sin
         # consultar la empresa.
         empresa_ids = empresa_ids_lectura(user)
@@ -990,6 +1002,31 @@ class DespachoViewSet(
         recibio = request.data.get("recibio") if hasattr(request.data, "get") else ""
         cancelacion_service.entregar_despacho(despacho, request, str(recibio or "").strip(), fecha)
         return Response(DespachoSerializer(self.get_queryset().get(pk=despacho.pk)).data)
+
+    @extend_schema(
+        summary="Rastreo del envío en la paquetería (EC-1120)",
+        description=(
+            "Solo envíos por paquetería DHL. Una entrada por guía (por caja o la del despacho) con el "
+            "último rastreo guardado; a lo más una guía vencida se vuelve a consultar por petición. "
+            "Solo informativo: no marca el envío como entregado. Contrato en "
+            "`DOCS/integraciones/dhl.md`. 400 si el envío no se rastrea; 502/503 si la paquetería "
+            "falla o no está configurada y no hay rastreo guardado que mostrar."
+        ),
+        responses=OpenApiTypes.OBJECT,
+    )
+    @action(detail=True, methods=["get"], url_path="rastreo", url_name="rastreo")
+    def rastreo(self, request, pk=None):
+        despacho = self.get_object()
+        try:
+            return Response(rastreo_service.rastrear_despacho(despacho))
+        except RastreoError as exc:
+            # ``detail`` es lo que el front muestra; ``error``/``message``/``details``
+            # como en Facturama.
+            estatus = 503 if exc.code in ("RASTREO_NO_CONFIGURADO", "RASTREO_LIMITE") else 502
+            return Response(
+                {"detail": exc.message, "error": exc.code, "message": exc.message, "details": exc.details},
+                status=estatus,
+            )
 
 
 TOPE_CONTEO_STATS = 10000
