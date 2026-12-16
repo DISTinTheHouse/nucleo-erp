@@ -590,13 +590,19 @@ Gestión de almacenes y ubicaciones para operaciones de inventario.
       "codigo": "ALM-MTY-01",
       "nombre": "Almacén Principal Monterrey",
       "estatus": "ACTIVO",
+      "tipo_almacen": "PT",
       "permite_entrada": true,
+      "permite_salida": true,
+      "permite_transferencia": true,
+      "requiere_ubicacion": false,
       "created_at": "2024-01-15T10:00:00Z",
       "updated_at": "2024-01-15T10:00:00Z"
     }
   ]
   ```
-- `permite_entrada` es de solo lectura: se ignora si se envía al crear o editar.
+- **Tipo y flags (#1859)**: `tipo_almacen` (`MP` por omisión, `PT`, `PROCESO`, `CUARENTENA`, `DEVOLUCION`, `TRANSITO`) y los booleanos `permite_entrada`, `permite_salida`, `permite_transferencia` y `requiere_ubicacion` (`false` por omisión) se capturan en el alta y la edición y viajan en la respuesta; antes se descartaban sin error. Un valor inválido es `400` con el error de DRF y no guarda nada: `{"tipo_almacen": ["\"EMBARQUE\" no es una elección válida."]}`, `{"permite_salida": ["Debe ser un booleano válido."]}`. Un `PUT` o `PATCH` que no los manda los deja como estaban.
+  - Qué controlan: `permite_entrada`, el destino del picking y del traslado (WMS); `permite_salida`, el origen del picking y de lo que se vende; `requiere_ubicacion`, la recepción a ese almacén exige `ubicacion` por renglón; `tipo_almacen`, la categoría en reportes y stock (`PT`, `PROCESO`, `TRANSITO`).
+  - **Almacén de embarque (#1842)**: el WMS lo identifica por `nombre` `EMBARQUE` (sin distinguir mayúsculas); para sugerirlo y aceptarlo como destino del picking y del traslado debe estar `ACTIVO` y con `permite_entrada: true`. `EMBARQUE` no es un `tipo_almacen`.
 - **Detalle**: `GET /api/v1/inventarios/almacenes/{id_almacen}/`
 - **Crear**: `POST /api/v1/inventarios/almacenes/`
 - **Editar**: `PATCH /api/v1/inventarios/almacenes/{id_almacen}/`

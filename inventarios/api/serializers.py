@@ -21,10 +21,13 @@ class AlmacenSerializer(serializers.ModelSerializer):
         model = Almacen
         fields = [
             'id_almacen', 'empresa', 'sucursal', 'codigo', 'nombre', 'estatus',
-            'permite_entrada', 'created_at', 'updated_at'
+            'tipo_almacen', 'permite_entrada', 'permite_salida', 'permite_transferencia',
+            'requiere_ubicacion', 'created_at', 'updated_at'
         ]
-        # permite_entrada se lee (selector del traslado de picking) pero no se edita aquí.
-        read_only_fields = ['id_almacen', 'created_at', 'updated_at', 'empresa', 'permite_entrada']
+        # El tipo y los flags se capturan en el alta y la edición (#1859): fuera de
+        # ``fields`` DRF los descartaba sin error. El WMS identifica EMBARQUE por nombre
+        # y como destino lo exige ``ACTIVO`` y con ``permite_entrada`` (#1842).
+        read_only_fields = ['id_almacen', 'created_at', 'updated_at', 'empresa']
 
     def validate(self, attrs):
         request = self.context.get('request')

@@ -1178,8 +1178,8 @@ class DetallesMovimientoFormalTests(TestCase):
 
 
 class AlmacenPermiteEntradaTests(TestCase):
-    """EC-607: ``permite_entrada`` se lee en ``/inventarios/almacenes/`` pero no se
-    edita por esta API (el selector del traslado de picking filtra con ella)."""
+    """EC-607: ``permite_entrada`` se lee en ``/inventarios/almacenes/`` (el selector
+    del traslado de picking filtra con ella). Desde #1859 también se edita aquí."""
 
     @classmethod
     def setUpTestData(cls):
@@ -1213,25 +1213,158 @@ class AlmacenPermiteEntradaTests(TestCase):
         resp = self.api.get(f"/api/v1/inventarios/almacenes/{self.sin_entrada.pk}/")
         self.assertIs(resp.json()["permite_entrada"], False)
 
-    def test_patch_no_cambia_permite_entrada(self):
+    def test_patch_cambia_permite_entrada(self):
         resp = self.api.patch(
             f"/api/v1/inventarios/almacenes/{self.sin_entrada.pk}/",
             {"permite_entrada": True, "nombre": "Terminado 2"},
             format="json",
         )
         self.assertEqual(resp.status_code, 200, resp.content)
-        self.assertIs(resp.json()["permite_entrada"], False)
+        self.assertIs(resp.json()["permite_entrada"], True)
         self.sin_entrada.refresh_from_db()
-        self.assertEqual((self.sin_entrada.nombre, self.sin_entrada.permite_entrada), ("Terminado 2", False))
+        self.assertEqual((self.sin_entrada.nombre, self.sin_entrada.permite_entrada), ("Terminado 2", True))
 
-    def test_alta_ignora_permite_entrada(self):
+    def test_alta_guarda_permite_entrada(self):
         resp = self.api.post(
             "/api/v1/inventarios/almacenes/",
             {"sucursal": self.sucursal.pk, "codigo": "NUEVO", "nombre": "Nuevo", "permite_entrada": True},
             format="json",
         )
         self.assertEqual(resp.status_code, 201, resp.content)
-        self.assertIs(Almacen.objects.get(pk=resp.json()["id_almacen"]).permite_entrada, False)
+        self.assertIs(Almacen.objects.get(pk=resp.json()["id_almacen"]).permite_entrada, True)
+
+
+class AlmacenConfiguracionEscrituraTests(TestCase):
+    """#1859: el alta y la edición de almacenes guardan y devuelven ``tipo_almacen``,
+    ``permite_entrada``, ``permite_salida``, ``permite_transferencia`` y
+    ``requiere_ubicacion`` (antes DRF los descartaba sin error y el almacén quedaba
+    con los valores por omisión), con la misma validación de alcance."""
+
+    URL = "/api/v1/inventarios/almacenes/"
+    CONFIG = {
+        "tipo_almacen": TipoAlmacen.PRODUCTO_TERMINADO, "permite_entrada": True, "permite_salida": True,
+        "permite_transferencia": True, "requiere_ubicacion": True,
+    }
+    POR_OMISION = {
+        "tipo_almacen": TipoAlmacen.MATERIA_PRIMA, "permite_entrada": False, "permite_salida": False,
+        "permite_transferencia": False, "requiere_ubicacion": False,
+    }
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="alm-1859", razon_social="Almacenes 1859 SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="MTZ", nombre="Matriz")
+        otra = Empresa.objects.create(codigo="alm-1859-otra", razon_social="Otra 1859 SA")
+        cls.ajena = Sucursal.objects.create(empresa=otra, codigo="AJE", nombre="Ajena")
+        cls.almacen_ajeno = Almacen.objects.create(empresa=otra, sucursal=cls.ajena, codigo="AJE", nombre="Ajeno")
+        cls.admin = Usuario.objects.create(
+            username="alm-1859", email="alm-1859@x.test", empresa=cls.empresa, sucursal_default=cls.sucursal,
+            is_admin_empresa=True,  # escribir almacenes lo exige
+        )
+        cls.almacen = Almacen.objects.create(empresa=cls.empresa, sucursal=cls.sucursal, codigo="ALM-1", nombre="Uno")
+
+    def setUp(self):
+        self.api = APIClient()
+        self.api.force_authenticate(self.admin)
+
+    def _config(self, almacen_id):
+        return Almacen.objects.filter(pk=almacen_id).values(*self.CONFIG).get()
+
+    def _alta(self, **extra):
+        return self.api.post(
+            self.URL, {"sucursal": self.sucursal.pk, "codigo": "ALM-2", "nombre": "Dos", **extra}, format="json",
+        )
+
+    def test_alta_guarda_y_devuelve_la_configuracion(self):
+        resp = self._alta(**self.CONFIG)
+        self.assertEqual(resp.status_code, 201, resp.content)
+        datos = resp.json()
+        self.assertEqual({campo: datos[campo] for campo in self.CONFIG}, self.CONFIG)
+        self.assertEqual(self._config(datos["id_almacen"]), self.CONFIG)
+        self.assertEqual(datos["empresa"], self.empresa.pk)
+
+    def test_alta_sin_la_configuracion_usa_los_valores_por_omision(self):
+        resp = self._alta()
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual({campo: resp.json()[campo] for campo in self.POR_OMISION}, self.POR_OMISION)
+        self.assertEqual(self._config(resp.json()["id_almacen"]), self.POR_OMISION)
+
+    def test_patch_y_put_guardan_la_configuracion(self):
+        url = f"{self.URL}{self.almacen.pk}/"
+        resp = self.api.patch(url, self.CONFIG, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual({campo: resp.json()[campo] for campo in self.CONFIG}, self.CONFIG)
+        self.assertEqual(self._config(self.almacen.pk), self.CONFIG)
+        # El front edita con PUT.
+        resp = self.api.put(
+            url, {"sucursal": self.sucursal.pk, "codigo": "ALM-1", "nombre": "Uno", **self.POR_OMISION}, format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual({campo: resp.json()[campo] for campo in self.POR_OMISION}, self.POR_OMISION)
+        self.assertEqual(self._config(self.almacen.pk), self.POR_OMISION)
+
+    def test_put_sin_la_configuracion_la_conserva(self):
+        # El formulario de hoy manda solo sucursal, código y nombre: no apaga nada.
+        Almacen.objects.filter(pk=self.almacen.pk).update(**self.CONFIG)
+        resp = self.api.put(
+            f"{self.URL}{self.almacen.pk}/",
+            {"sucursal": self.sucursal.pk, "codigo": "ALM-1", "nombre": "Uno bis"}, format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(self._config(self.almacen.pk), self.CONFIG)
+
+    def test_valor_invalido_es_400_sin_escribir(self):
+        # EMBARQUE no es un tipo: el almacén de embarque se reconoce por su nombre (#1842).
+        resp = self._alta(**{**self.CONFIG, "tipo_almacen": "EMBARQUE"})
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"tipo_almacen": ['"EMBARQUE" no es una elección válida.']})
+        self.assertFalse(Almacen.objects.filter(codigo="ALM-2").exists())
+        resp = self.api.patch(
+            f"{self.URL}{self.almacen.pk}/", {"tipo_almacen": "PT", "permite_salida": "quizá"}, format="json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"permite_salida": ["Debe ser un booleano válido."]})
+        self.assertEqual(self._config(self.almacen.pk), self.POR_OMISION)
+
+    def test_almacen_embarque_desde_configuracion(self):
+        """#1842: el WMS reconoce el almacén de embarque por su nombre, ``ACTIVO`` y con
+        ``permite_entrada``; ya se puede dejar así desde este alta."""
+        from wms.services.picking_pipeline.catalogs import almacenes_por_destino_de_sucursales
+
+        resp = self.api.post(self.URL, {
+            "sucursal": self.sucursal.pk, "codigo": "EMB", "nombre": "EMBARQUE",
+            "tipo_almacen": "PT", "permite_entrada": True, "permite_salida": True,
+        }, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        por_destino = almacenes_por_destino_de_sucursales(self.empresa.pk, {self.sucursal.pk})[self.sucursal.pk]
+        self.assertEqual(por_destino["EMBARQUE"].pk, resp.json()["id_almacen"])
+
+    def test_alcance_igual_con_la_configuracion(self):
+        resp = self.api.post(
+            self.URL, {"sucursal": self.ajena.pk, "codigo": "X-1859", "nombre": "X", **self.CONFIG}, format="json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"empresa": ["No tiene acceso a esta empresa"]})
+        self.assertFalse(Almacen.objects.filter(codigo="X-1859").exists())
+        resp = self.api.patch(f"{self.URL}{self.almacen_ajeno.pk}/", self.CONFIG, format="json")
+        self.assertEqual(resp.status_code, 404, resp.content)
+        self.assertEqual(self._config(self.almacen_ajeno.pk), self.POR_OMISION)
+
+    def test_listado_con_la_configuracion_no_crece_en_consultas(self):
+        def consultas():
+            with CaptureQueriesContext(connection) as ctx:
+                resp = self.api.get(self.URL)
+            self.assertEqual(resp.status_code, 200, resp.content)
+            for fila in resp.json():
+                self.assertLessEqual(set(self.CONFIG), set(fila))
+            return len(resp.json()), len(ctx.captured_queries)
+
+        filas, pocas = consultas()
+        Almacen.objects.bulk_create([
+            Almacen(empresa=self.empresa, sucursal=self.sucursal, codigo=f"BULK-{i}", nombre=f"Bulk {i}", **self.CONFIG)
+            for i in range(20)
+        ])
+        self.assertEqual(consultas(), (filas + 20, pocas))
 
 
 class AlmacenUbicacionEscrituraAlcanceTests(TestCase):
