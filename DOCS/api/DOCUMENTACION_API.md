@@ -3207,6 +3207,7 @@ Seguimiento **informativo** de la OC: la fecha en que compras supo que llegó la
   - `vista=lista` (EC-987): las mismas OC y OP, sin `detalle`, y `salidas_maquila: []` sin consultarlas. Sirve para elegir la orden. Nueva Recepción usa la vista completa. Otro valor se ignora.
 - **Topes (EC-987)**: hasta 50 OC, 50 OP y 200 SM. `busqueda.ordenes_compra_truncado`, `ordenes_produccion_truncado` y `salidas_maquila_truncado` son `true` si quedaron filas fuera. Con `vista=lista`, el de SM siempre es `false`.
 - **Qué OP salen**: las que tienen algo por recibir, directo o con una SM. Se filtran en la consulta, **antes** del tope (EC-987). Las OC no se filtran por pendiente (#1540).
+- **Almacenes (EC-1123)**: cada `catalogos.almacenes[]` trae `id_almacen`, `codigo`, `nombre`, `sucursal_id`, `requiere_ubicacion`, `tipo_almacen` (`MP`, `PT`, `PROCESO`, `CUARENTENA`, `DEVOLUCION`, `TRANSITO`) y `es_producto_terminado` (`true` solo en el `ALM-00` de cada sucursal). Para una OC con `tipo_compra = PT` filtra con `es_producto_terminado`, no con `tipo_almacen`: APARTADOS, EMBARQUE, etc. también son `PT`. Sale de la misma consulta, sin consultas extra.
 - **Listado `GET /api/v1/compras/recepciones/`**: cada fila trae el folio del origen, `orden_compra_folio` (`null` si es de OP o si la OC no tiene folio) y `op_folio` (`OrdenProduccion.folio_op`; `null` si es de OC). Ambas llaves vienen siempre (EC-879). Sin consultas extra.
 - **Búsqueda, filtros y conteos del listado (EC-1017)**. Solo en el listado (no afectan el detalle), se combinan con los demás y no repiten filas ni alteran `count`. Vacíos cuentan como ausentes; inválidos → `400 {"<parámetro>": ["..."]}`. Sin empresa, lista vacía sin `400` (el superusuario: sin empresa activa nadie más tiene el código de lectura, #1510).
   - `?tipo_origen=OC|OP|SM`: origen de la recepción; `SM` también incluye las de OP recibidas con salida a maquila. Como los demás, solo en el listado: el detalle y `cancelar/` lo ignoran (antes respondían `404` si no coincidía, #1536).
@@ -3295,6 +3296,7 @@ Seguimiento **informativo** de la OC: la fecha en que compras supo que llegó la
 - Para `OC`, el backend toma el `producto` desde `OrdenCompraDetalle`.
 - Para `OP`, el backend toma `producto` y `producto_variante` desde `OrdenProduccionDetalle`.
 - Si el almacén requiere ubicación, `ubicacion` es obligatoria.
+- **Compras de producto terminado solo en PRODUCTO TERMINADO (EC-1123)**: una OC con `tipo_compra = PT` solo se recibe en el `ALM-00` de su sucursal (`es_producto_terminado` del `GET`). Si no → `400 {"almacen": ["Las compras de producto terminado solo se reciben en el almacén PRODUCTO TERMINADO."]}`, después de validar empresa y sucursal del almacén y antes de crear nada o consumir folio. Las OC de materia prima (`MP`), las OP y las SM no cambian.
 - La recepción genera folio con series como `RC`, `RT` o `RZ`.
 - Nace en `estatus = 4 (EN_CALIDAD)` siempre — ya no en `RECIBIDA`/`PARCIAL`. No toca `Existencia`, no genera `MovimientoInventario`, no genera auditoría de inventario (eso se movió a Calidad).
 - `OrdenCompra.estatus`/cierre de `OrdenProduccion` (`cerrar_orden`) SÍ se actualizan aquí, basados en el conteo físico — son independientes de que Calidad ya haya liberado o no.
@@ -3614,7 +3616,7 @@ Mismo payload y parámetros que `recepciones/onboarding/` (reusa la lógica, no 
   "remision": "REM-001"
 }
 ```
-Manda `orden_compra` **u** `op` (nunca ambos). `empresa`/`sucursal`/`proveedor`/`usuario` los pone el backend. Sin empresa (superusuario incluido) → `400 {"empresa"}`; `almacen` de otra empresa → `400 {"almacen"}` (#875).
+Manda `orden_compra` **u** `op` (nunca ambos). `empresa`/`sucursal`/`proveedor`/`usuario` los pone el backend. Sin empresa (superusuario incluido) → `400 {"empresa"}`; `almacen` de otra empresa → `400 {"almacen"}` (#875). Una OC con `tipo_compra = PT` solo se encuadra en el `ALM-00` de su sucursal, como al recibirla (EC-1123): si no → `400 {"almacen": "Las compras de producto terminado solo se reciben en el almacén PRODUCTO TERMINADO."}`, sin crear el encuadre (antes se creaba y al recibir fallaba con «El encuadre es de otro almacén.»).
 
 **2) Escanear una pieza** — `POST /api/v1/compras/recepcion-rfid-encuadres/{id}/lecturas/`
 
