@@ -9839,6 +9839,25 @@ class MontosCotizacionPedidoTests(TestCase):
         # Cero sigue permitido.
         self.assertEqual(self._patch(self._url_cot(), anticipo="0", flete="0", seguros="0").status_code, 200)
 
+    OTROS_CARGOS = ("ieps", "envio", "programa_bordados", "bordado_pantalones_extras", "serigrafia", "reflejante")
+
+    def test_otros_cargos_negativos_rechazados_en_la_cotizacion(self):
+        """#1838: entran a la base del IVA como ``flete`` y ``seguros``; uno negativo
+        descontaría sin el tope de ``descuento_global``. El pedido no cambia (#1832)."""
+        antes = Cotizacion.objects.filter(pk=self.borrador.pk).values(*self.OTROS_CARGOS, "gran_total").get()
+        resp = self._patch(self._url_cot(), **dict.fromkeys(self.OTROS_CARGOS, "-0.01"))
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(
+            {k: [str(m) for m in v] for k, v in resp.data.items()},
+            {campo: [self.NEGATIVO] for campo in self.OTROS_CARGOS},
+        )
+        self.assertEqual(
+            Cotizacion.objects.filter(pk=self.borrador.pk).values(*self.OTROS_CARGOS, "gran_total").get(), antes,
+        )
+        self.assertEqual(self._patch(self._url_cot(), **dict.fromkeys(self.OTROS_CARGOS, "0")).status_code, 200)
+        resp = self._patch(self._url_ped(), envio="-1.00")
+        self.assertNotIn("envio", resp.data if resp.status_code == 400 else {})
+
     def test_anticipo_contra_gran_total_del_payload_y_guardado(self):
         # Sólo el pedido: en la cotización el ``gran_total`` del cliente se ignora y el
         # anticipo se compara contra el recalculado (``TotalesCotizacionDesdeRenglonesTests``).

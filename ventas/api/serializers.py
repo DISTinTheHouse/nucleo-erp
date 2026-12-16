@@ -15,7 +15,7 @@ from ventas.models import (
     PedidoServicioExtra,
 )
 from ventas.services.subtotales import (
-    MSJ_ANTICIPO_MAYOR_AL_TOTAL, MSJ_DESCUENTO_MAYOR_AL_SUBTOTAL, MSJ_MONTO_NEGATIVO,
+    MSJ_ANTICIPO_MAYOR_AL_TOTAL, MSJ_DESCUENTO_MAYOR_AL_SUBTOTAL, MSJ_MONTO_NEGATIVO, OTROS_CARGOS,
 )
 from ventas.services.sku_produccion_service import (
     cargar_variantes_produccion,
@@ -169,9 +169,14 @@ class _ImportesIvaMixin:
 # En la cotización el serializer tampoco compara ``anticipo`` contra ``gran_total``
 # (``compara_total=False``): el ``gran_total`` del cliente se ignora y la regla la
 # revisa ``recalcular_totales_cotizacion`` contra el recalculado.
+#
+# ``OTROS_CARGOS`` (#1838) entran a la base del IVA de la cotización como ``flete`` y
+# ``seguros``, así que tampoco aceptan negativos: uno negativo descontaría sin el tope de
+# ``descuento_global``. Sólo en la cotización: el encabezado del pedido no los recalcula
+# (#1832).
 CAMPOS_MONTO_NO_NEGATIVO = ("anticipo", "flete", "seguros")
 CAMPOS_MONTO = (*CAMPOS_MONTO_NO_NEGATIVO, "gran_total")
-CAMPOS_MONTO_COTIZACION = (*CAMPOS_MONTO, "descuento_global")
+CAMPOS_MONTO_COTIZACION = (*CAMPOS_MONTO, "descuento_global", *OTROS_CARGOS)
 
 
 def errores_montos(valores, campos=CAMPOS_MONTO, compara_total=True):
@@ -182,7 +187,7 @@ def errores_montos(valores, campos=CAMPOS_MONTO, compara_total=True):
     sin montos no se rechaza por lo que ya estaba guardado.
     """
     errores = {}
-    for campo in CAMPOS_MONTO_NO_NEGATIVO:
+    for campo in (*CAMPOS_MONTO_NO_NEGATIVO, *OTROS_CARGOS):
         if campo in campos and (valores.get(campo) or 0) < 0:
             errores[campo] = [MSJ_MONTO_NEGATIVO]
     revisa_total = compara_total and ("anticipo" in campos or "gran_total" in campos)
