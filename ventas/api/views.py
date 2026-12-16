@@ -32,6 +32,7 @@ from django.conf import settings
 from auditoria.models import AuditoriaEvento
 from inventarios.services import costeo
 from inventarios.models import (
+    ALMACEN_SURTIDO as ALMACEN_PRODUCTO_TERMINADO,
     Existencia,
     MovimientoInventario,
     MovimientoInventarioDetalle,
@@ -4482,7 +4483,7 @@ class PedidoViewSet(viewsets.ModelViewSet):
         )
 
     # Las prendas siempre salen de PRODUCTO TERMINADO hacia el destino (#694).
-    ALMACEN_SURTIDO = "ALM-00"
+    ALMACEN_SURTIDO = ALMACEN_PRODUCTO_TERMINADO
 
     def _cobertura_alm00(self, pedido, pantalla=False):
         """Tallas del pedido en orden de captura (línea, ``id``) y lo que cubre de cada una

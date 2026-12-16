@@ -66,14 +66,11 @@ from django.db.models.functions import Coalesce, Greatest
 from compras.models import (
     CalidadInspeccion, CalidadInspeccionDetalle, OrdenCompra, OrdenCompraDetalle, Recepcion, RecepcionDetalle,
 )
-from inventarios.models import Existencia, TipoAlmacen
+from inventarios.models import ALMACEN_SURTIDO, Existencia, TipoAlmacen
 from produccion.models import OrdenProduccion, OrdenProduccionDetalle
 from ventas.models import Pedido, PedidoDetalleTalla
 from ventas.services.clasificacion_service import rango_fecha_entrega
 from wms.api.surtido import _picking_vivo, _suma
-
-#: Almacén del que sale todo pedido (#694), el de ``PedidoViewSet.ALMACEN_SURTIDO``.
-ALMACEN_SURTIDO = "ALM-00"
 
 ESTATUS_PEDIDO_COMPROMETEN = (Pedido.ESTATUS_AUTORIZADA, Pedido.ESTATUS_EN_PROCESO)
 _EOP = OrdenProduccion.EstatusOrdenProduccion
