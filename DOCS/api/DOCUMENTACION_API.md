@@ -3296,6 +3296,7 @@ Seguimiento **informativo** de la OC: la fecha en que compras supo que llegó la
 - Para `OC`, el backend toma el `producto` desde `OrdenCompraDetalle`.
 - Para `OP`, el backend toma `producto` y `producto_variante` desde `OrdenProduccionDetalle`.
 - Si el almacén requiere ubicación, `ubicacion` es obligatoria.
+- **Almacén activo**: un almacén `INACTIVO` → `400 {"almacen": ["El almacén está inactivo."]}` (OC, OP y SM con OP), después de validar empresa y sucursal y antes de crear nada o consumir folio. Antes se aceptaba.
 - **Compras de producto terminado solo en PRODUCTO TERMINADO (EC-1123)**: una OC con `tipo_compra = PT` solo se recibe en el `ALM-00` de su sucursal (`es_producto_terminado` del `GET`). Si no → `400 {"almacen": ["Las compras de producto terminado solo se reciben en el almacén PRODUCTO TERMINADO."]}`, después de validar empresa y sucursal del almacén y antes de crear nada o consumir folio. Las OC de materia prima (`MP`), las OP y las SM no cambian.
 - La recepción genera folio con series como `RC`, `RT` o `RZ`.
 - Nace en `estatus = 4 (EN_CALIDAD)` siempre — ya no en `RECIBIDA`/`PARCIAL`. No toca `Existencia`, no genera `MovimientoInventario`, no genera auditoría de inventario (eso se movió a Calidad).
@@ -3616,7 +3617,7 @@ Mismo payload y parámetros que `recepciones/onboarding/` (reusa la lógica, no 
   "remision": "REM-001"
 }
 ```
-Manda `orden_compra` **u** `op` (nunca ambos). `empresa`/`sucursal`/`proveedor`/`usuario` los pone el backend. Sin empresa (superusuario incluido) → `400 {"empresa"}`; `almacen` de otra empresa → `400 {"almacen"}` (#875). Una OC con `tipo_compra = PT` solo se encuadra en el `ALM-00` de su sucursal, como al recibirla (EC-1123): si no → `400 {"almacen": "Las compras de producto terminado solo se reciben en el almacén PRODUCTO TERMINADO."}`, sin crear el encuadre (antes se creaba y al recibir fallaba con «El encuadre es de otro almacén.»).
+Manda `orden_compra` **u** `op` (nunca ambos). `empresa`/`sucursal`/`proveedor`/`usuario` los pone el backend. Sin empresa (superusuario incluido) → `400 {"empresa"}`; `almacen` de otra empresa → `400 {"almacen"}` (#875); sin sucursal o de otra sucursal → `400 {"almacen": "Debe pertenecer a la misma sucursal de la orden."}` (antes un almacén sin sucursal pasaba y luego no se podía ligar a la recepción); `INACTIVO` → `400 {"almacen": "El almacén está inactivo."}`. Una OC con `tipo_compra = PT` solo se encuadra en el `ALM-00` de su sucursal, como al recibirla (EC-1123): si no → `400 {"almacen": "Las compras de producto terminado solo se reciben en el almacén PRODUCTO TERMINADO."}`, sin crear el encuadre (antes se creaba y al recibir fallaba con «El encuadre es de otro almacén.»).
 
 **2) Escanear una pieza** — `POST /api/v1/compras/recepcion-rfid-encuadres/{id}/lecturas/`
 

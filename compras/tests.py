@@ -526,6 +526,13 @@ class RecepcionOnboardingAlmacenScopeTests(TestCase):
         # Una sola consulta a ``almacenes``: los campos nuevos salen del mismo ``.values()``.
         self.assertEqual(sum('FROM "almacenes"' in q["sql"] for q in ctx.captured_queries), 1)
 
+    def test_almacen_inactivo_es_rechazado_sin_folio(self):
+        # Antes se recibía en un almacén dado de baja (el GET solo ofrece activos).
+        inactivo = Almacen.objects.create(
+            empresa=self.empresa, sucursal=self.suc_1, codigo="IN", nombre="Inactivo", estatus="INACTIVO",
+        )
+        self._assert_rechazo_sin_escrituras(self.usuario, inactivo, "almacen", "El almacén está inactivo.")
+
     # --- quién puede recibir ---------------------------------------------------
 
     def test_usuario_sin_empresa_es_rechazado(self):
@@ -3670,6 +3677,30 @@ class OrdenCompraVariantesPTTests(TestCase):
                 self.assertEqual(resp.json(), {
                     "almacen": "Las compras de producto terminado solo se reciben en el almacén PRODUCTO TERMINADO."})
         self.assertFalse(RecepcionRFIDEncuadre.objects.filter(orden_compra_id=oc_id).exists())
+
+    def test_encuadre_en_almacen_sin_sucursal_o_inactivo_es_400(self):
+        # Antes ambos pasaban y luego la recepción no podía ligar el encuadre.
+        sin_sucursal = Almacen.objects.create(empresa=self.empresa, codigo="SS", nombre="Sin sucursal")
+        inactivo = Almacen.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, codigo="IN", nombre="Inactivo", estatus="INACTIVO",
+        )
+        oc = OrdenCompra.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, proveedor=self.proveedor, moneda=self.proveedor.moneda,
+            usuario=self.usuario, fecha_oc=timezone.localdate(), tipo_compra="MP",
+        )
+        casos = {
+            "sin sucursal": (sin_sucursal, "Debe pertenecer a la misma sucursal de la orden."),
+            "inactivo": (inactivo, "El almacén está inactivo."),
+        }
+        for caso, (almacen, mensaje) in casos.items():
+            with self.subTest(caso=caso):
+                resp = self.api.post(
+                    self.URL_ENCUADRES, {"tipo_origen": "OC", "orden_compra": oc.pk, "almacen": almacen.pk},
+                    format="json",
+                )
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(resp.json(), {"almacen": mensaje})
+        self.assertFalse(RecepcionRFIDEncuadre.objects.filter(orden_compra=oc).exists())
 
     def test_encuadre_de_compra_mp_no_cambia(self):
         oc = OrdenCompra.objects.create(

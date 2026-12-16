@@ -3081,6 +3081,9 @@ class RecepcionViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelViewS
                     raise _error_detalle({"almacen": "El almacén no pertenece a la empresa de la orden."})
                 if almacen.sucursal_id is None or almacen.sucursal_id != sucursal_origen.pk:
                     raise _error_detalle({"almacen": "El almacén no pertenece a la sucursal de la orden."})
+                # Mismo mensaje que ``_validar_almacen_oc``; el GET solo ofrece activos.
+                if almacen.estatus != "ACTIVO":
+                    raise _error_detalle({"almacen": "El almacén está inactivo."})
                 # Antes de foliar y de escribir: un rechazo no consume folio (EC-1123).
                 if _almacen_no_admite_compra(oc, almacen):
                     raise _error_detalle({"almacen": MENSAJE_ALMACEN_COMPRA_PT})
@@ -4903,8 +4906,11 @@ class RecepcionRFIDEncuadreViewSet(viewsets.ModelViewSet):
         # empresa pasaba la guarda de abajo.
         if almacen.empresa_id != empresa.pk:
             raise ValidationError({"almacen": "El almacén no pertenece a tu empresa."})
-        if almacen.sucursal_id and origen.sucursal_id != almacen.sucursal_id:
+        # Sin sucursal ya no pasa: la recepción lo rechaza y el encuadre quedaba sin poder ligarse.
+        if almacen.sucursal_id is None or origen.sucursal_id != almacen.sucursal_id:
             raise ValidationError({"almacen": "Debe pertenecer a la misma sucursal de la orden."})
+        if almacen.estatus != "ACTIVO":
+            raise ValidationError({"almacen": "El almacén está inactivo."})
         # Sin esto el encuadre se creaba y luego no se podía ligar a la recepción
         # («El encuadre es de otro almacén.») sin decir por qué (EC-1123).
         if _almacen_no_admite_compra(oc, almacen):
