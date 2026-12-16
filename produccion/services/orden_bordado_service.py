@@ -1,5 +1,6 @@
 import math
 
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.db.models import Sum, F
 from rest_framework.exceptions import ValidationError, APIException
@@ -499,7 +500,11 @@ class OrdenBordadoService:
         )
 
         # Las muestras con SKU de producción sí generan OB: el detalle admite producto nulo.
-        folio_bordado = generate_ob_folio(pedido.empresa_id, pedido.sucursal_id)
+        # Sin serie activa o con su rango agotado: 400 ``serie_folio``, no 500 (#1900).
+        try:
+            folio_bordado = generate_ob_folio(pedido.empresa_id, pedido.sucursal_id)
+        except DjangoValidationError as exc:
+            raise ValidationError({"serie_folio": exc.messages})
 
         orden_bordado = crear_orden_con_guardia_duplicado(
             OrdenesBordado,

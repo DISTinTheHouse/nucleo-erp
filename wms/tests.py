@@ -7904,6 +7904,102 @@ class DespachosListadoEC986Tests(_ListadoWmsEC986Mixin, TestCase):
             mes="", cliente="", transporte="", con_guia="", piezas_min="", piezas_max="",
         )
 
+    def test_packing_filtra_el_listado(self):
+        """#1861: ``?packing=`` (o su alias ``packing_id``, como ``onboarding/``) filtra por el
+        packing, en la fila completa y en la ligera. Antes se ignoraba y respondía todos los
+        despachos visibles: un script canceló despachos ajenos confiando en ese filtro."""
+        reenvio = _despacho_wms(self.d, self.cancelado.packing)  # otro despacho del mismo packing
+        for nombre in ("packing", "packing_id"):
+            with self.subTest(nombre=nombre):
+                self._assert_filtra({self.fedex}, **{nombre: self.fedex.packing_id})
+                self._assert_filtra({self.cancelado, reenvio}, **{nombre: self.cancelado.packing_id})
+                self._assert_filtra({reenvio}, estado="ACTIVO", **{nombre: self.cancelado.packing_id})
+                # Un packing sin despachos o inexistente: nada.
+                self._assert_filtra(set(), **{nombre: self.d["packing"].pk})
+                self._assert_filtra(set(), **{nombre: 2**63 - 1})
+        # Con los dos manda ``packing``; vacío (o sólo espacios) cuenta como ausente.
+        self._assert_filtra({self.fedex}, packing=self.fedex.packing_id, packing_id=self.local.packing_id)
+        self._assert_filtra({self.local}, packing="", packing_id=self.local.packing_id)
+        self._assert_filtra({self.local}, packing=" ", packing_id=self.local.packing_id)
+        self._assert_filtra(
+            {self.local, self.fedex, self.con_guia, self.sin_dato, self.cancelado, self.sin_fecha, reenvio},
+            packing="", packing_id=" ",
+        )
+
+    def test_packing_se_aplica_despues_del_alcance(self):
+        """#1861: el packing de otra empresa o de una sucursal no permitida responde ``[]``, también
+        al superusuario: el filtro no abre nada fuera del alcance."""
+        self._assert_filtra(set(), packing=self.ajeno.packing_id)
+        self.assertEqual(self._ids(self.ajena["usuario"], packing=self.ajeno.packing_id), [self.ajeno.pk])
+        superusuario = _usuario_wms(self.d["empresa"], self.d["sucursal"], "super-1861", is_superuser=True)
+        self.assertEqual(self._ids(superusuario, packing_id=self.ajeno.packing_id), [])
+        de_sucursal = _usuario_wms(self.d["empresa"], self.otra_sucursal, "sucursal-1861", "R-WMS-ENVIO")
+        self.assertEqual(self._ids(de_sucursal, packing=self.local.packing_id), [])
+        self.assertEqual(self._ids(de_sucursal, packing=self.sin_dato.packing_id), [self.sin_dato.pk])
+
+    def test_packing_invalido_es_400(self):
+        """#1861: entero mayor a 0 (``entero_param``, como ``cliente``); la clave del 400 es el
+        parámetro que se mandó."""
+        api = _api_de(self.d["usuario"])
+        for nombre in ("packing", "packing_id"):
+            for valor, mensaje in (
+                ("x", "Debe ser un entero válido."),
+                ("1.5", "Debe ser un entero válido."),
+                ("²", "Debe ser un entero válido."),
+                ("9" * 25, "Debe ser un entero válido."),
+                ("0", "Debe ser un entero mayor a 0."),
+                ("-1", "Debe ser un entero mayor a 0."),
+            ):
+                for params in ({nombre: valor}, {nombre: valor, "vista": "lista", "limit": 5}):
+                    with self.subTest(**params):
+                        resp = api.get(self.URL, params)
+                        self.assertEqual((resp.status_code, resp.json()), (400, {nombre: [mensaje]}))
+
+    SOPORTADOS_1861 = (
+        "cliente, con_guia, entregado, estado, limit, mes, offset, ordering, packing, packing_id, "
+        "piezas_max, piezas_min, search, transporte, vista"
+    )
+
+    def test_parametro_no_soportado_es_400(self):
+        """#1861: el listado responde 400 ante un parámetro que no lee, en vez de 200 como si lo
+        hubiera aplicado (``validar_parametros``, como los listados estrictos de #1748)."""
+        api = _api_de(self.d["usuario"])
+        for params, extra in (
+            ({"pedido": self.d["pedido"].pk}, "pedido"),
+            ({"vista": "lista", "limit": 5, "packing_folio": "PACK-D1"}, "packing_folio"),
+            ({"search": "pack", "rango_piezas": "1-50", "piezas": "1"}, "piezas, rango_piezas"),
+        ):
+            with self.subTest(params=params):
+                resp = api.get(self.URL, params)
+                self.assertEqual((resp.status_code, resp.json()), (400, {"parametros": [
+                    f"Parámetros no soportados: {extra}. Soportados: {self.SOPORTADOS_1861}."
+                ]}))
+        # ``format`` es de DRF y siempre pasa.
+        self.assertEqual(api.get(self.URL, {"format": "json", "vista": "lista"}).status_code, 200)
+        # Sin el código de lectura, el 403 va antes que el parámetro.
+        sin_codigo = _usuario_wms(self.d["empresa"], self.d["sucursal"], "sin-codigo-1861")
+        self.assertEqual(_api_de(sin_codigo).get(self.URL, {"pedido": 1}).status_code, 403)
+        # Sólo el listado es estricto: el detalle, ``filtros/`` y ``onboarding/`` no cambian.
+        for url in (f"{self.URL}{self.local.pk}/", f"{self.URL}filtros/", f"{self.URL}onboarding/"):
+            with self.subTest(url=url):
+                self.assertEqual(api.get(url, {"pedido": 1}).status_code, 200)
+
+    def test_admite_lo_que_lee_y_lo_que_manda_el_front(self):
+        """#1861: lo que manda la tabla de Envíos del front (``getShipmentsPage``: ``vista``,
+        ``limit``, ``offset``, ``search``, ``ordering`` y los filtros, ``rango_piezas`` ya
+        traducido a ``piezas_min``/``piezas_max``) y lo demás que lee el listado: 200, juntos."""
+        del_front = {  # ``_lista`` agrega ``vista=lista``
+            "limit": 50, "offset": 0, "search": "pack", "ordering": "-transporte,-id", "estado": "ACTIVO",
+            "mes": "2026-11", "cliente": self.cliente_2.pk, "transporte": "FEDEX", "con_guia": "true",
+            "piezas_min": 51, "piezas_max": 201,
+        }
+        self.assertEqual([f["id"] for f in self._lista(**del_front)["results"]], [self.fedex.pk])
+        otros = {
+            "entregado": "true", "packing": self.fedex.packing_id, "packing_id": self.fedex.packing_id,
+            "format": "json",
+        }
+        self.assertEqual([f["id"] for f in self._get(**otros)], [self.fedex.pk])
+
     def test_orden_por_cada_columna(self):
         filas = {f["id"]: f for f in self._lista()}
         for campo, valor in (
@@ -8101,6 +8197,9 @@ class DespachosListadoEC986Tests(_ListadoWmsEC986Mixin, TestCase):
                 "piezas_min": 0, "transporte": "LOCAL,SIN_DATO",
             }, 2),
             ({}, 2),  # el listado completo, con su precarga
+            # #1861: el filtro por packing va en la misma consulta.
+            ({"vista": "lista", "packing": self.local.packing_id}, 1),
+            ({"packing_id": self.local.packing_id}, 2),
         )
 
         def medir():
@@ -8116,6 +8215,7 @@ class DespachosListadoEC986Tests(_ListadoWmsEC986Mixin, TestCase):
                 {**self.d, "usuario": _usuario_wms(self.d["empresa"], self.d["sucursal"], f"u-{n}")},
                 _packing_wms(self.d, f"PACK-N{n}", [1, 2, 3]), tipo_envio="LOCAL", chofer=self.chofer,
             )
+            _despacho_wms(self.d, self.local.packing)  # más despachos del mismo packing
         medir()
 
     def test_filtros_en_una_consulta(self):
@@ -10195,6 +10295,183 @@ class HotfixGoLiveEmpaqueTests(_SurtidoPorEmpacarTestCase):
         self.assertEqual(espejo_al_dia(), antes)
 
 
+class PackingPendienteFraccionario1830Tests(_SurtidoPorEmpacarTestCase):
+    """#1830: un surtido anterior a #1814 con pendiente de empacar fraccionario (2.5) se
+    empaca completo. La fracción pasa solo si la línea suma exactamente ese pendiente
+    fraccionario; lo demás sigue en piezas enteras, con los mismos mensajes y rutas."""
+
+    PACKINGS = "/api/v1/wms/packings/"
+    MSG = "Solo se aceptan piezas enteras."
+
+    def setUp(self):
+        from wms.models import PickingDetalle
+
+        super().setUp()
+        # Surtido heredado: antes de #1814 el alta aceptaba 2.5 piezas (aquí, por ORM).
+        PickingDetalle.objects.filter(pk=self.linea_m.pk).update(
+            cantidad_asignada=Decimal("2.5"), cantidad_surtida=Decimal("2.5")
+        )
+
+    def _cajas(self, *cajas, api=None):
+        """Alta por ``cajas``; cada caja, una tupla de ``(línea, cantidad)``."""
+        return (api or self.api).post(self.PACKINGS, {"picking": self.picking.pk, "cajas": [
+            {"numero": n, "peso": "1.000", "contenido": [
+                {"picking_detalle": linea.pk, "cantidad": str(cantidad)} for linea, cantidad in filas
+            ]}
+            for n, filas in enumerate(cajas, start=1)
+        ]}, format="json")
+
+    def _empacado(self, resp):
+        """``[(picking_detalle, cantidad_empacada)]`` del packing creado."""
+        self.assertEqual(resp.status_code, 201, resp.content)
+        return sorted((d["picking_detalle"], Decimal(d["cantidad_empacada"])) for d in resp.json()["packing_detalle"])
+
+    @staticmethod
+    def _escrito():
+        from wms.models import Packing, PackingCaja, PackingDetalle
+
+        return Packing.objects.count(), PackingCaja.objects.count(), PackingDetalle.objects.count()
+
+    def _assert_400(self, resp, esperado):
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), esperado)
+
+    def _error_caja(self, *rutas):
+        """Error de piezas enteras en ``cajas[caja].contenido[renglón].cantidad``, la forma
+        de DRF 3.18 (solo lo que falla, índices desde 0)."""
+        errores = {}
+        for caja, renglon in rutas:
+            errores.setdefault(str(caja), {"contenido": {}})["contenido"][str(renglon)] = {"cantidad": [self.MSG]}
+        return {"cajas": errores}
+
+    def _error_renglon(self, renglon=0):
+        return {"packing_detalle": {str(renglon): {"cantidad_empacada": [self.MSG]}}}
+
+    def test_con_cajas_el_pendiente_fraccionario_se_empaca_completo(self):
+        resp = self._cajas([(self.linea_m, "2.5"), (self.linea_g, 2)])
+        self.assertEqual(self._empacado(resp), [(self.linea_m.pk, Decimal("2.5")), (self.linea_g.pk, Decimal("2"))])
+        # Completa: ya no queda nada de la línea.
+        resp = self._cajas([(self.linea_m, 1)])
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("ya no tiene cantidad pendiente", json.dumps(resp.json(), ensure_ascii=False))
+
+    def test_sin_cajas_el_pendiente_fraccionario_se_empaca_completo(self):
+        # Con los ceros de relleno con que lo devuelve el onboarding.
+        self.assertEqual(
+            self._empacado(self._empacar((self.linea_m, "2.5000"))), [(self.linea_m.pk, Decimal("2.5"))]
+        )
+
+    def test_repartido_en_cajas_cuenta_la_suma_de_la_linea(self):
+        resp = self._cajas([(self.linea_m, 2)], [(self.linea_m, "0.5"), (self.linea_g, 2)])
+        self.assertEqual(
+            self._empacado(resp),
+            [(self.linea_m.pk, Decimal("0.5")), (self.linea_m.pk, Decimal("2")), (self.linea_g.pk, Decimal("2"))],
+        )
+
+    def test_el_residuo_fraccionario_se_empaca_despues_de_la_parte_entera(self):
+        # Sin cajas se puede empacar menos que lo pendiente, en piezas enteras (como hoy);
+        # el 0.5 que queda ya es todo el pendiente y se empaca completo, también por cajas.
+        self.assertEqual(self._empacado(self._empacar((self.linea_m, 2))), [(self.linea_m.pk, Decimal("2"))])
+        self.assertEqual(self._empacado(self._cajas([(self.linea_m, "0.5")])), [(self.linea_m.pk, Decimal("0.5"))])
+
+    def test_otra_fraccion_en_la_linea_fraccionaria_es_400_sin_escrituras(self):
+        antes = self._escrito()
+        for cantidad in ("0.5", "2.4", "1.5", "3.5"):
+            with self.subTest(cantidad=cantidad):
+                self._assert_400(self._cajas([(self.linea_m, cantidad)]), self._error_caja((0, 0)))
+                self._assert_400(self._empacar((self.linea_m, cantidad)), self._error_renglon())
+        # 2 + 0.4 no completa la línea: el error va en el renglón fraccionario.
+        self._assert_400(self._cajas([(self.linea_g, 2), (self.linea_m, 2)], [(self.linea_m, "0.4")]),
+                         self._error_caja((1, 0)))
+        self._assert_400(self._empacar((self.linea_g, 1), (self.linea_m, "0.4")), self._error_renglon(1))
+        self.assertEqual(self._escrito(), antes)
+
+    def test_fraccion_en_linea_con_pendiente_entero_sigue_siendo_400(self):
+        antes = self._escrito()
+        self._assert_400(self._cajas([(self.linea_g, "1.5")]), self._error_caja((0, 0)))
+        self._assert_400(self._empacar((self.linea_g, "1.5")), self._error_renglon())
+        # Aunque las fracciones sumen el pendiente entero (2): solo pasa un pendiente fraccionario.
+        self._assert_400(self._cajas([(self.linea_g, "1.5")], [(self.linea_g, "0.5")]),
+                         self._error_caja((0, 0), (1, 0)))
+        self.assertEqual(self._escrito(), antes)
+
+    def test_piezas_enteras_en_la_linea_fraccionaria_siguen_como_hoy(self):
+        # Con cajas la línea va completa (2 de 2.5 no alcanza); sin cajas, 2 pasa.
+        resp = self._cajas([(self.linea_m, 2)])
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"cajas": [
+            f"picking_detalle {self.linea_m.pk}: las cajas suman 2.0000 y lo pendiente de empacar es 2.5000."]})
+        self.assertEqual(self._empacado(self._empacar((self.linea_m, 2))), [(self.linea_m.pk, Decimal("2"))])
+
+    def test_el_servicio_repite_la_regla(self):
+        """Sin pasar por el serializer, como otros llamadores del servicio."""
+        from wms.models import Picking
+        from wms.services.packing_service import PackingService
+
+        def alta(cantidad, cajas=False):
+            filas = [{"picking_detalle": self.linea_m.pk, "cantidad": Decimal(cantidad)}]
+            data = {"picking": Picking.objects.get(pk=self.picking.pk)}
+            if cajas:
+                data["cajas"] = [{"numero": 1, "peso": Decimal("1"), "contenido": filas}]
+            else:
+                data["packing_detalle"] = [{"picking_detalle": f["picking_detalle"], "cantidad_empacada": f["cantidad"]}
+                                           for f in filas]
+            return PackingService.handle_store(data, self.usuario)
+
+        antes = self._escrito()
+        for cantidad, cajas, campo in (("0.5", True, "cajas"), ("2.4", False, "packing_detalle")):
+            with self.subTest(cantidad=cantidad, cajas=cajas):
+                with self.assertRaises(ValidationError) as ctx:
+                    alta(cantidad, cajas)
+                self.assertEqual(ctx.exception.detail, {campo: f"{self.MSG} (cantidad_empacada)"})
+        self.assertEqual(self._escrito(), antes)
+        packing = alta("2.5", cajas=True)
+        self.assertEqual(list(packing.packing_detalle.values_list("cantidad_empacada", flat=True)), [Decimal("2.5")])
+
+    def test_un_picking_ajeno_no_revela_su_pendiente_fraccionario(self):
+        # El serializer no acota ``picking``; el servicio rechaza después el de otra empresa.
+        # La fracción exacta responde como cualquier otra (piezas enteras en el renglón): el
+        # pendiente de un picking ajeno no se descubre probando cantidades.
+        otra = Empresa.objects.create(codigo="wms-1830-otra", razon_social="Otra 1830 SA")
+        ajeno = _api_de(_usuario_wms(
+            otra, Sucursal.objects.create(empresa=otra, codigo="B", nombre="B"), "wms-1830-ajeno",
+            is_admin_empresa=True,
+        ))
+        antes = self._escrito()
+        for cantidad in ("2.5", "0.5"):
+            with self.subTest(cantidad=cantidad):
+                self._assert_400(self._cajas([(self.linea_m, cantidad)], api=ajeno), self._error_caja((0, 0)))
+        resp = self._cajas([(self.linea_g, 2)], api=ajeno)
+        self.assertEqual((resp.status_code, resp.json()), (400, ["El picking no pertenece a la empresa del usuario."]))
+        self.assertEqual(self._escrito(), antes)
+
+    def test_lo_empacado_fraccionario_se_despacha_completo(self):
+        """El despacho manda renglones completos de packing (sin cantidad propia): sale lo
+        empacado, 2.5, y el inventario de EMBARQUE baja eso; al cancelarlo, regresa."""
+        from inventarios.models import Existencia, MovimientoInventarioDetalle
+
+        def en_embarque():
+            filas = list(Existencia.objects.filter(almacen=self.destino).values_list("cantidad", "stock"))
+            self.assertEqual([s for _, s in filas], [max(int(c), 0) for c, _ in filas])  # espejo al día
+            return sum((c for c, _ in filas), Decimal("0"))
+
+        packing = self._cajas([(self.linea_m, "2.5")])
+        self.assertEqual(packing.status_code, 201, packing.content)
+        antes = en_embarque()
+
+        resp = self._despachar(packing.json())
+
+        self.assertEqual(resp.status_code, 201, resp.content)
+        salida = MovimientoInventarioDetalle.objects.get(movimiento_inventario__despacho_id=resp.json()["id"])
+        self.assertEqual(salida.cantidad, Decimal("2.5"))
+        self.assertEqual(en_embarque(), antes - Decimal("2.5"))
+        cancelado = self.api.post(
+            f"/api/v1/wms/despachos/{resp.json()['id']}/cancelar/", {"motivo": "Prueba #1830"}, format="json"
+        )
+        self.assertEqual(cancelado.status_code, 200, cancelado.content)
+        self.assertEqual(en_embarque(), antes)
+
+
 class HotfixGoLiveTransferenciaTests(TestCase):
     """Hotfix go-live: la TR manual no acepta cantidades en cero ni negativas ni saca más
     de lo que hay en el origen (2B), acepta ``Idempotency-Key`` (sección 3) y deja
@@ -10294,6 +10571,221 @@ class HotfixGoLiveTransferenciaTests(TestCase):
         Existencia.objects.filter(producto=self.producto, almacen=self.origen).update(stock=0)  # espejo desfasado
         self.assertEqual(self._post("2").status_code, 201)
         self.assertEqual(self._saldos(), {self.origen.pk: [(Decimal("3"), 3)], self.destino.pk: [(Decimal("2"), 2)]})
+
+
+class TransferenciaPiezasEnterasProductoTerminadoTests(TestCase):
+    """#1858 y #1860: en el alta manual de TR, un renglón de producto terminado (el
+    ``producto`` del renglón o el de su ``producto_variante``, con ``tipo.codigo`` PT) sólo
+    acepta piezas enteras, como surtido y embarque (#1814): 400 en
+    ``transferencia_detalle[i].cantidad`` y no se mueve nada. Antes respondía 201 y la
+    existencia quedaba con ``cantidad`` fraccionaria y ``stock`` truncado. Materia prima,
+    los demás tipos y los productos sin tipo siguen aceptando fracciones (metro o kilo)."""
+
+    URL = "/api/v1/wms/transferencias/"
+    MENSAJE = "Solo se aceptan piezas enteras."
+
+    @classmethod
+    def setUpTestData(cls):
+        from catalogo.models import Color, ProductoVariante, Talla
+        from inventarios.models import Almacen, Existencia, Ubicacion
+        from nucleo.models import SerieFolio
+
+        cls.empresa = Empresa.objects.create(codigo="tr-pza", razon_social="TR Piezas SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="MTZ", nombre="Matriz")
+        cls.admin = Usuario.objects.create(
+            username="tr-pza-admin", email="tr-pza-admin@example.com",
+            empresa=cls.empresa, sucursal_default=cls.sucursal, is_admin_empresa=True,
+        )
+        SerieFolio.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, tipo_documento="Transferencia", serie="A", prefijo="TR",
+        )
+        kw = dict(empresa=cls.empresa, sucursal=cls.sucursal, permite_salida=True, permite_entrada=True)
+        cls.origen = Almacen.objects.create(codigo="ALM-00", nombre="Producto terminado", **kw)
+        cls.destino = Almacen.objects.create(codigo="APT", nombre="Apartados", **kw)
+        cls.ubicacion_destino = Ubicacion.objects.create(almacen=cls.destino, pasillo="D1")
+        color = Color.objects.create(nombre="MARINO TR-PZA", codigo="MAR", codigo_hex="#000080")
+        materia_prima = TipoProducto.objects.get_or_create(codigo="MP", defaults={"nombre": "Materia prima"})[0]
+        cls.playera = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=cls.empresa, nombre="Playera", codigo="TPZA"
+        )
+        cls.playera_m = ProductoVariante.objects.create(
+            producto=cls.playera, empresa=cls.empresa, color=color, talla=Talla.objects.create(nombre="M-TR-PZA"),
+            sku="TPZA-MAR-M", precio_base=Decimal("100"),
+        )
+        cls.tela = Producto.objects.create(tipo=materia_prima, empresa=cls.empresa, nombre="Tela", codigo="TELA")
+        # Materia prima por color y sin talla (el onboarding de variante sólo exige talla en PT).
+        cls.tela_marino = ProductoVariante.objects.create(
+            producto=cls.tela, empresa=cls.empresa, color=color, sku="TELA-MAR", precio_base=Decimal("50"),
+        )
+        cls.hilo_sin_tipo = Producto.objects.create(empresa=cls.empresa, nombre="Hilo", codigo="HILO")
+        for campo, articulo in (
+            ("producto", cls.playera), ("producto_variante", cls.playera_m), ("producto", cls.tela),
+            ("producto_variante", cls.tela_marino), ("producto", cls.hilo_sin_tipo),
+        ):
+            Existencia.objects.create(almacen=cls.origen, stock=100, cantidad=Decimal("100"), **{campo: articulo})
+
+    def _post(self, *renglones):
+        return _api_de(self.admin).post(self.URL, {
+            "almacen_origen": self.origen.pk, "almacen_destino": self.destino.pk,
+            "transferencia_detalle": list(renglones),
+        }, format="json")
+
+    def _escrito(self):
+        from inventarios.models import Existencia, MovimientoInventario
+        from wms.models import Transferencia, TransferenciaDetalle
+
+        return (
+            [Transferencia.objects.count(), TransferenciaDetalle.objects.count(), MovimientoInventario.objects.count()],
+            list(Existencia.objects.filter(almacen__in=(self.origen, self.destino)).order_by("pk")
+                 .values_list("pk", "cantidad", "stock")),
+        )
+
+    def _saldo(self, almacen, **articulo):
+        """``(cantidad, stock)`` del artículo en el almacén (``None`` si no hay fila)."""
+        from inventarios.models import Existencia
+
+        return Existencia.objects.filter(almacen=almacen, **articulo).values_list("cantidad", "stock").first()
+
+    def test_prenda_con_fraccion_responde_400_en_el_renglon_y_no_mueve_nada(self):
+        antes = self._escrito()
+        for renglon in (
+            {"producto_variante": self.playera_m.pk, "cantidad": "0.5"},
+            {"producto": self.playera.pk, "cantidad": "1.5"},
+            {"producto_variante": self.playera_m.pk, "cantidad": "2.0001"},
+        ):
+            with self.subTest(renglon=renglon):
+                resp = self._post(renglon)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(resp.json(), {"transferencia_detalle": {"0": {"cantidad": [self.MENSAJE]}}})
+        self.assertEqual(self._escrito(), antes)
+
+    def test_prenda_con_piezas_enteras_se_traspasa(self):
+        # Un entero con decimales en cero sigue siendo entero.
+        for renglon in (
+            {"producto_variante": self.playera_m.pk, "cantidad": "2"},
+            {"producto_variante": self.playera_m.pk, "cantidad": "2.0000"},
+            {"producto": self.playera.pk, "cantidad": 3},
+        ):
+            with self.subTest(renglon=renglon):
+                self.assertEqual(self._post(renglon).status_code, 201)
+        self.assertEqual(self._saldo(self.origen, producto_variante=self.playera_m), (Decimal("96"), 96))
+        self.assertEqual(self._saldo(self.destino, producto_variante=self.playera_m), (Decimal("4"), 4))
+        self.assertEqual(self._saldo(self.destino, producto=self.playera), (Decimal("3"), 3))
+
+    def test_materia_prima_y_sin_tipo_siguen_aceptando_fracciones(self):
+        for articulo in (
+            {"producto": self.tela}, {"producto_variante": self.tela_marino}, {"producto": self.hilo_sin_tipo},
+        ):
+            campo, valor = next(iter(articulo.items()))
+            with self.subTest(articulo=valor):
+                resp = self._post({campo: valor.pk, "cantidad": "0.5"})
+                self.assertEqual(resp.status_code, 201, resp.content)
+                self.assertEqual(self._saldo(self.origen, **articulo), (Decimal("99.5"), 99))
+                self.assertEqual(self._saldo(self.destino, **articulo), (Decimal("0.5"), 0))
+
+    def test_renglones_mezclados_solo_marcan_las_prendas_con_fraccion_y_no_guardan_nada(self):
+        antes = self._escrito()
+        resp = self._post(
+            {"producto": self.tela.pk, "cantidad": "0.5"},
+            {"producto_variante": self.playera_m.pk, "cantidad": "2"},
+            {"producto_variante": self.playera_m.pk, "cantidad": "0.5"},
+            {"producto_variante": self.tela_marino.pk, "cantidad": "1.25"},
+            {"producto": self.playera.pk, "cantidad": "1.75"},
+            {"producto": self.hilo_sin_tipo.pk, "cantidad": "0.3"},
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"transferencia_detalle": {
+            "2": {"cantidad": [self.MENSAJE]}, "4": {"cantidad": [self.MENSAJE]},
+        }})
+        self.assertEqual(self._escrito(), antes)
+
+    def test_la_muestra_va_por_el_tipo_de_su_producto_base(self):
+        """La TR mueve la existencia de la muestra (``variante_produccion`` manda en la llave
+        de existencia), así que cuenta el tipo de su ``producto_base`` aunque el renglón
+        traiga otro ``producto`` o ``producto_variante``. Sin producto base, el del renglón."""
+        from catalogo.models import Color, VarianteProductoProduccion
+        from inventarios.models import Existencia
+
+        color = Color.objects.create(nombre="ROJO TR-PZA", codigo="ROJ", codigo_hex="#FF0000")
+        muestra_pt = VarianteProductoProduccion.objects.create(
+            empresa=self.empresa, nombre="Muestra PT", sku="TPZA-MUE-PT", color=color, producto_base=self.playera,
+        )
+        muestra_sin_base = VarianteProductoProduccion.objects.create(
+            empresa=self.empresa, nombre="Muestra sin base", sku="TPZA-MUE-0", color=color,
+        )
+        for muestra in (muestra_pt, muestra_sin_base):
+            Existencia.objects.create(almacen=self.origen, stock=10, cantidad=Decimal("10"), variante_produccion=muestra)
+        antes = self._escrito()
+        for renglon in (
+            {"variante_produccion": muestra_pt.pk, "producto": self.tela.pk, "cantidad": "0.5"},
+            {"variante_produccion": muestra_pt.pk, "producto_variante": self.tela_marino.pk, "cantidad": "0.5"},
+            {"variante_produccion": muestra_sin_base.pk, "producto": self.playera.pk, "cantidad": "0.5"},
+        ):
+            with self.subTest(renglon=renglon):
+                resp = self._post(renglon)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(resp.json(), {"transferencia_detalle": {"0": {"cantidad": [self.MENSAJE]}}})
+        self.assertEqual(self._escrito(), antes)
+        resp = self._post({"variante_produccion": muestra_pt.pk, "producto": self.playera.pk, "cantidad": "2"})
+        self.assertEqual(resp.status_code, 201, resp.content)
+        resp = self._post({"variante_produccion": muestra_sin_base.pk, "producto": self.tela.pk, "cantidad": "0.5"})
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(self._saldo(self.origen, variante_produccion=muestra_pt), (Decimal("8"), 8))
+        self.assertEqual(self._saldo(self.origen, variante_produccion=muestra_sin_base), (Decimal("9.5"), 9))
+
+    def test_la_fraccion_y_la_ubicacion_ajena_salen_en_la_misma_respuesta(self):
+        antes = self._escrito()
+        resp = self._post(
+            {"producto": self.tela.pk, "cantidad": "1", "ubicacion_origen": self.ubicacion_destino.pk},
+            {"producto_variante": self.playera_m.pk, "cantidad": "0.5", "ubicacion_destino": self.ubicacion_destino.pk},
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"transferencia_detalle": {
+            "0": {"ubicacion_origen": ["La ubicación no pertenece al almacén de origen."]},
+            "1": {"cantidad": [self.MENSAJE]},
+        }})
+        self.assertEqual(self._escrito(), antes)
+
+    def test_los_tipos_salen_en_una_consulta_sin_importar_los_renglones(self):
+        """Los tipos de todos los renglones se leen en una sola consulta, y en ninguna si
+        todas las cantidades son enteras: el costo de la regla no crece con los renglones."""
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        articulos = (
+            {"producto": self.tela.pk}, {"producto_variante": self.tela_marino.pk}, {"producto": self.hilo_sin_tipo.pk},
+        )
+
+        def consultas(cantidad, renglones):
+            with CaptureQueriesContext(connection) as ctx:
+                resp = self._post(*[{**articulos[i % len(articulos)], "cantidad": cantidad} for i in range(renglones)])
+            self.assertEqual(resp.status_code, 201, resp.content)
+            return len(ctx.captured_queries), sum('"tipo_producto"' in q["sql"] for q in ctx.captured_queries)
+
+        consultas("1", len(articulos))  # calienta: filas destino y lo que se lee una vez por proceso
+        for renglones in (1, 9):
+            with self.subTest(renglones=renglones):
+                total_enteras, tipos_enteras = consultas("1", renglones)
+                total_fracciones, tipos_fracciones = consultas("0.5", renglones)
+                self.assertEqual((tipos_enteras, tipos_fracciones), (0, 1))
+                self.assertEqual(total_fracciones, total_enteras + 1)
+
+    def test_la_reversa_de_una_tr_historica_con_fraccion_sigue_valiendo(self):
+        """Las TR de prendas con fracción que ya existen (antes de #1858) se pueden revertir:
+        la reversa la arma el servidor con las cantidades de la original, sin este serializer."""
+        from wms.models import Transferencia
+        from wms.services.transferencia_service import TransferenciaService
+
+        historica = TransferenciaService.handle_store({
+            "almacen_origen": self.origen, "almacen_destino": self.destino,
+            "transferencia_detalle": [{"producto_variante": self.playera_m, "cantidad": Decimal("0.5")}],
+        }, self.admin)
+        resp = _api_de(self.admin).post(f"{self.URL}{historica.pk}/revertir/", {"motivo": "Prueba #1858"}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        historica.refresh_from_db()
+        self.assertEqual(historica.status, Transferencia.TransferenciaStatus.CANCELADA)
+        self.assertEqual(self._saldo(self.origen, producto_variante=self.playera_m), (Decimal("100"), 100))
+        self.assertEqual(self._saldo(self.destino, producto_variante=self.playera_m), (Decimal("0"), 0))
 
 
 class HotfixGoLivePickingConcurrenciaTests(TransactionTestCase):

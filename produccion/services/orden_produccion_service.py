@@ -1,6 +1,7 @@
 from nucleo.middleware import ip_auditoria
 from decimal import Decimal, ROUND_HALF_UP
 
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import models, transaction
 from rest_framework.exceptions import ValidationError
 
@@ -305,7 +306,13 @@ class OrdenProduccionService:
         sucursal = validated_data["sucursal"]
         plan = OrdenProduccionService._build_consumption_plan(op_rows, empresa)
 
-        folio_op = generate_op_folio(empresa, sucursal)
+        # #1900: sin serie de OP activa en la sucursal, o con su rango agotado, el 400 de
+        # Finanzas (EC-1115) en vez del 500. Sólo esta ``ValidationError`` de Django: la de
+        # DRF revierte el alta completa, también el cambio de estatus de la pre-orden.
+        try:
+            folio_op = generate_op_folio(empresa, sucursal)
+        except DjangoValidationError as exc:
+            raise ValidationError({"serie_folio": exc.messages})
         op = OrdenProduccion.objects.create(
             folio_op=folio_op,
             usuario_asignado=user,

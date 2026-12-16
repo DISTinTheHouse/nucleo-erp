@@ -15,7 +15,7 @@ from ventas.models import (
     PedidoServicioExtra,
 )
 from ventas.services.subtotales import (
-    MSJ_ANTICIPO_MAYOR_AL_TOTAL, MSJ_DESCUENTO_MAYOR_AL_SUBTOTAL, MSJ_MONTO_NEGATIVO,
+    MSJ_ANTICIPO_MAYOR_AL_TOTAL, MSJ_DESCUENTO_MAYOR_AL_SUBTOTAL, MSJ_MONTO_NEGATIVO, OTROS_CARGOS,
 )
 from ventas.services.sku_produccion_service import (
     cargar_variantes_produccion,
@@ -103,11 +103,12 @@ def importes_iva(documento):
     misma cuenta y siempre suman ``gran_total``. ``importe_sin_iva`` es ``Decimal``
     (contrato previo); ``importe_iva`` es texto con dos decimales, como ``gran_total``.
 
-    En la cotización ``gran_total`` lo calcula el servidor al guardar (salvo con
-    ``CARGOS_SIN_REGLA``, ver ``ventas.services.subtotales.recalcular_totales_cotizacion``) como
+    En la cotización ``gran_total`` lo calcula el servidor al guardar (ver
+    ``ventas.services.subtotales.recalcular_totales_cotizacion``) como
     ``round(base × (1 + iva/100))``; el error de ese redondeo es menor a medio
     centavo, así que ``importe_sin_iva`` recupera la base exacta (subtotal −
-    descuento_global + cargos) e ``importe_iva`` el IVA de esa base. En el pedido
+    descuento_global + servicios extra, flete, seguros y ``OTROS_CARGOS``) e
+    ``importe_iva`` el IVA de esa base. En el pedido
     ``gran_total`` sigue siendo el que guardó el cliente o el copiado de la cotización.
     """
     gran_total = getattr(documento, "gran_total", None)
@@ -168,9 +169,14 @@ class _ImportesIvaMixin:
 # En la cotización el serializer tampoco compara ``anticipo`` contra ``gran_total``
 # (``compara_total=False``): el ``gran_total`` del cliente se ignora y la regla la
 # revisa ``recalcular_totales_cotizacion`` contra el recalculado.
+#
+# ``OTROS_CARGOS`` (#1838) entran a la base del IVA de la cotización como ``flete`` y
+# ``seguros``, así que tampoco aceptan negativos: uno negativo descontaría sin el tope de
+# ``descuento_global``. Sólo en la cotización: el encabezado del pedido no los recalcula
+# (#1832).
 CAMPOS_MONTO_NO_NEGATIVO = ("anticipo", "flete", "seguros")
 CAMPOS_MONTO = (*CAMPOS_MONTO_NO_NEGATIVO, "gran_total")
-CAMPOS_MONTO_COTIZACION = (*CAMPOS_MONTO, "descuento_global")
+CAMPOS_MONTO_COTIZACION = (*CAMPOS_MONTO, "descuento_global", *OTROS_CARGOS)
 
 
 def errores_montos(valores, campos=CAMPOS_MONTO, compara_total=True):
@@ -181,7 +187,7 @@ def errores_montos(valores, campos=CAMPOS_MONTO, compara_total=True):
     sin montos no se rechaza por lo que ya estaba guardado.
     """
     errores = {}
-    for campo in CAMPOS_MONTO_NO_NEGATIVO:
+    for campo in (*CAMPOS_MONTO_NO_NEGATIVO, *OTROS_CARGOS):
         if campo in campos and (valores.get(campo) or 0) < 0:
             errores[campo] = [MSJ_MONTO_NEGATIVO]
     revisa_total = compara_total and ("anticipo" in campos or "gran_total" in campos)
@@ -1374,6 +1380,10 @@ class PedidoProgramarSerializer(serializers.Serializer):
 class CotizacionOnboardingTallaInputSerializer(serializers.Serializer):
     talla = serializers.IntegerField()
     cantidad = serializers.IntegerField(min_value=1)
+    # Precio propio de la talla (#1836), con las mismas reglas que el del renglón. Sin él,
+    # la talla conserva el que tenía (al editar, mismo renglón y mismo precio de renglón)
+    # o toma el del renglón (``_save_cotizacion_detalle``).
+    precio_unitario = serializers.DecimalField(max_digits=10, decimal_places=2, required=False)
     lleva_bordado = serializers.BooleanField(required=False, default=False)
     bordado_config = serializers.JSONField(required=False, allow_null=True)
     lleva_reflejante = serializers.BooleanField(required=False, default=False)

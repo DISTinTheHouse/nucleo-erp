@@ -590,13 +590,20 @@ Gestión de almacenes y ubicaciones para operaciones de inventario.
       "codigo": "ALM-MTY-01",
       "nombre": "Almacén Principal Monterrey",
       "estatus": "ACTIVO",
+      "tipo_almacen": "PT",
       "permite_entrada": true,
+      "permite_salida": true,
+      "permite_transferencia": true,
+      "requiere_ubicacion": false,
       "created_at": "2024-01-15T10:00:00Z",
       "updated_at": "2024-01-15T10:00:00Z"
     }
   ]
   ```
-- `permite_entrada` es de solo lectura: se ignora si se envía al crear o editar.
+- **Tipo y flags (#1859)**: `tipo_almacen` (`MP` por omisión, `PT`, `PROCESO`, `CUARENTENA`, `DEVOLUCION`, `TRANSITO`) y los booleanos `permite_entrada`, `permite_salida`, `permite_transferencia` y `requiere_ubicacion` (`false` por omisión) se capturan en el alta y la edición y viajan en la respuesta; antes se descartaban sin error. Un valor inválido es `400` con el error de DRF y no guarda nada: `{"tipo_almacen": ["\"EMBARQUE\" no es una elección válida."]}`, `{"permite_salida": ["Debe ser un booleano válido."]}`. Con JSON, un `PUT` o `PATCH` que no los manda los deja como estaban (en multipart o form, un `PUT` sin los booleanos los guarda en `false`).
+  - Qué controlan: `permite_entrada`, el destino del picking y del traslado (WMS); `permite_salida`, el origen del picking y de lo que se vende; `requiere_ubicacion`, la recepción a ese almacén exige `ubicacion` por renglón; `tipo_almacen`, la categoría en reportes y stock (`PT`, `PROCESO`, `TRANSITO`).
+  - **Almacén de embarque (#1842)**: el WMS lo identifica por `nombre` `EMBARQUE` (sin distinguir mayúsculas); para sugerirlo y aceptarlo como destino del picking y del traslado debe estar `ACTIVO` y con `permite_entrada: true`. `EMBARQUE` no es un `tipo_almacen`. Déjenlo (igual que `APARTADOS`) con `permite_salida: false`: ventas toma existencias de todo almacén `ACTIVO` con ese flag y ahí está lo ya surtido.
+- **Alcance**: la sucursal debe ser de la empresa activa del usuario, superusuario incluido; si no, `400` `{"empresa": ["No tiene acceso a esta empresa"]}` sin guardar nada (antes el superusuario recibía `403` pero el almacén quedaba creado en la otra empresa).
 - **Detalle**: `GET /api/v1/inventarios/almacenes/{id_almacen}/`
 - **Crear**: `POST /api/v1/inventarios/almacenes/`
 - **Editar**: `PATCH /api/v1/inventarios/almacenes/{id_almacen}/`
@@ -1719,12 +1726,14 @@ El vendedor realiza el onboarding desde **Cotizaciones**. Al guardar la cotizaci
 
 **Reglas del flujo**
 
-- El backend crea **1 `CotizacionDetalle` por producto** (aunque se repita el producto en el payload).
-- Las tallas repetidas se consolidan sumando `cantidad`.
+- Los renglones idénticos (mismo producto o `producto_nombre_externo`, color, categoría, dirección, tallas y `precio_unitario`) se juntan en **1 `CotizacionDetalle`**; con `precio_unitario` distinto quedan separados (#1836).
+- Las tallas repetidas de un renglón se consolidan sumando `cantidad`, salvo las que traen `precio_unitario` propio distinto: cada una conserva el suyo (#1836).
+- **Precio por talla (#1836)**: `detalle[].tallas[].precio_unitario` es opcional, con las reglas del `precio_unitario` del renglón (hasta 10 dígitos y 2 decimales; `null` no se acepta, se omite). Cada talla guarda: (1) el suyo, si viene; (2) si no, al editar (`cotizacion_id`), el que ya tenía esa talla en el mismo renglón (mismo producto o `producto_nombre_externo` y color) mientras el `precio_unitario` del renglón no cambie; (3) si no, el del renglón. Así, guardar sin tocar precios conserva los de cada talla (p. ej. los de una recompra) y cambiar el precio del renglón se lo aplica a todas sus tallas, salvo a las que traen el suyo. `subtotal_talla`, `subtotal_linea`, `subtotal` y `gran_total` salen de esos precios. Valor inválido → `400` sin guardar nada, en la ruta del renglón y la talla: `{"detalle": {"0": {"tallas": {"1": {"precio_unitario": ["Se requiere un número válido."]}}}}}` (o `"Asegúrese de que no haya más de 10 dígitos en total."`, `"Asegúrese de que no haya más de 2 decimales."`, `"Este campo no puede ser nulo."`). La copia que hace la edición de Mesa de Control a la cotización lleva los precios por talla que quedaron en el pedido.
 - Si una talla viene con `lleva_bordado=true`, entonces `bordado_config` es requerido y se guarda en `CotizacionDetalleTalla.bordado_config`.
 - Si una talla viene con `lleva_serigrafia=true`, entonces `serigrafia_config` es requerido y se guarda en `CotizacionDetalleTalla.serigrafia_config`.
 - `precio_unitario` es editable por el vendedor; `precio_lista` queda como referencia del precio base al momento de cotizar.
 - `servicios_extras` es opcional y permite agregar cargos ilimitados con control de visibilidad en factura (`visible_en_factura`).
+- **Totales**: los calcula el servidor al guardar (alta, edición por onboarding o `PATCH`, y recompra); los `subtotal`/`gran_total` que mande el cliente se ignoran. `subtotal` = Σ `subtotal_linea` (bruto) y `gran_total` = (`subtotal` − `descuento_global` + Σ servicios extra `monto × cantidad` + `flete` + `seguros` + `ieps` + `envio` + `programa_bordados` + `bordado_pantalones_extras` + `serigrafia` + `reflejante`) × (1 + `iva`/100), a centavos con medio centavo hacia arriba. Desde #1838 esos seis cargos del encabezado (IEPS incluido, que va antes del IVA) entran siempre a la base; antes, con alguno distinto de 0 se conservaba el `gran_total` del cliente. Como `flete` y `seguros`, no aceptan negativos: `400 {"envio": ["Debe ser mayor o igual a 0"]}` (en el onboarding, dentro de `cotizacion`). Un `anticipo` mayor a ese total → `400 {"anticipo": ["El anticipo no puede ser mayor al total"]}` (en el onboarding, dentro de `cotizacion`).
 - La cotización queda en `estatus=Por Autorizar (2)` para que mesa de control valide.
 
 **Línea de muestra (sin SKU de catálogo)**: en vez de `producto`, se manda `producto_nombre_externo` (texto libre, obligatorio para este caso). Dos campos opcionales que el vendedor puede sugerir en esta misma línea:
@@ -2166,7 +2175,7 @@ Botón "Recompra" en el detalle del pedido: crea una **Cotización nueva** (no u
 - No requiere body.
 - Efecto:
   - Crea una `Cotizacion` en estatus `BORRADOR (1)`, con `recompra: true` y `vendedor` = el usuario que hizo la petición.
-  - Copia la cabecera del pedido (cliente, sucursal, moneda, forma/método de pago, uso CFDI, condiciones de pago, datos de envío, subtotal/iva/gran_total, etc.).
+  - Copia la cabecera del pedido (cliente, sucursal, moneda, forma/método de pago, uso CFDI, condiciones de pago, datos de envío, cargos, descuento e IVA, etc.). `subtotal` y `gran_total` no se copian: salen de los renglones con la regla de totales de la cotización (ver "Crear cotización", #1838).
   - Clona cada renglón (`PedidoDetalle` + tallas, incluyendo `bordado_config`/`reflejante_config`/`corte_manga_config`) y cada servicio extra a sus equivalentes de Cotización.
   - **No modifica el pedido original** — es solo lectura sobre él.
 - **Respuesta** (`201`): mismo shape que `POST /api/v1/ventas/cotizaciones/onboarding/`, para reusar la misma pantalla de edición de cotización:
@@ -2536,7 +2545,7 @@ Por SKU: cuánto hay, cuánto está comprometido y cuánto viene en camino. **So
   - Efecto:
     - actualiza el `Pedido` completo sin regenerar el folio
     - actualiza el encabezado y **edita sobre los mismos renglones existentes** del pedido cuando éstos se identifican por `id`
-    - refleja esos mismos cambios a la `Cotizacion` relacionada para que ambos documentos queden con match
+    - refleja esos mismos cambios a la `Cotizacion` relacionada para que ambos documentos queden con match; sus tallas quedan con el precio que tiene cada talla del pedido (#1836). Al editarse aquí, el pedido pone en cada talla el `precio_unitario` de su renglón
     - actualiza `aprobado_snapshot` de la cotización
     - **no toca inventario**, no genera `MovimientoInventario` y no requiere `aceptar-cambios`
     - responde `200` con `pedido`, `cotizacion`, `sincronizado=true` y `modo="estricto_contable_operativo"`
@@ -4575,6 +4584,7 @@ No mandes `pago` dentro de `pago_detalles`: mismo caso.
    - `POST /facturas/desde-pedido/` factura **todo lo que quede pendiente** del pedido; 400 en `pedido` si ya no hay piezas pendientes.
    - `pedido`, `serie_folio` y `pedido_detalle_talla` solo aceptan registros de tu empresa: uno de otra empresa responde igual que un id inexistente (`400` por campo). `cantidad` es obligatoria por renglón.
    - Sin serie de folio activa de Factura en la empresa/sucursal → `400 {"serie_folio": [...]}` en `onboarding` y `desde-pedido`, sin crear nada.
+   - **Folio sin repetir en la empresa (#1904).** El folio que sale de la serie (aquí y en `registrar-pendiente-cobro/` sin `folio`) salta los que ya tiene otra factura activa de la empresa, cancelada incluida (una eliminada no cuenta): uno capturado a mano o el de otra sucursal con la misma serie. La serie queda consumida hasta el folio libre, así que el consecutivo puede tener huecos. Sin folio libre en el rango de la serie → `400 {"serie_folio": ["Rango de folios agotado"]}`; con 1000 o más ocupados seguidos → `400 {"serie_folio": ["La serie de facturas choca con folios ya usados en la empresa; ajusta su folio actual."]}`. En los dos casos no se guarda nada. Las altas de la empresa toman el folio una a la vez (candado por empresa dentro de su transacción): dos simultáneas no repiten folio.
    - `POST /facturas/` y `PUT /facturas/{id}/` → `405`: el alta va por `onboarding/`, `desde-pedido/` o `registrar-pendiente-cobro/`; la edición, por `PATCH`.
    - En el alta, `serie_folio`, `activo` y `fecha_emision` se ignoran: la serie es la de la que sale el folio, la factura nace activa y `fecha_emision` es el día local.
    - `PATCH /facturas/{id}/` solo cambia `fecha_vencimiento` y `observaciones` (`fecha_emision` se ignora). Cambiar `pedido`, `serie_folio`, `activo` o mandar `factura_detalles` → `400`. Una factura `Cancelada` no se edita (`400`).
@@ -4651,7 +4661,7 @@ Endpoint directo para registrar una factura manual pendiente de cobro para un cl
 - `moneda`: obligatorio, debe estar activa y disponible para la empresa.
 - `tipo_cambio`: pesos por unidad (`> 0`). **Obligatorio si la moneda no es MXN**, si no `400 {"tipo_cambio": [...]}` (#668). En MXN no se guarda, pero si se manda debe ser válido (`> 0`, hasta 6 decimales), igual que en `PATCH`; lo más simple es no mandarlo (#676).
 - `pedido`: opcional; si se envía, debe pertenecer a la empresa, coincidir con el mismo cliente y moneda y no estar CANCELADO (`400 {"pedido": [...]}`, como `desde-pedido/`; EC-1115).
-- `folio`: opcional; si no se envía, el backend toma el siguiente de la serie de facturas activa de la sucursal por defecto del usuario (no la del pedido, ver #1798) y la factura guarda esa serie en `serie_folio` (como las altas por piezas, #341); con `folio` capturado no se consume serie y `serie_folio` queda `null`. Sin `folio` y sin serie de facturas activa, o con su rango agotado: `400 {"serie_folio": [...]}` con el motivo, sin guardar nada (EC-1115; antes, 500). El folio se consume dentro de la misma transacción del alta: si el alta falla, el consecutivo no se pierde.
+- `folio`: opcional; si no se envía, el backend toma el siguiente de la serie de facturas activa de la sucursal por defecto del usuario (no la del pedido, ver #1798) y la factura guarda esa serie en `serie_folio` (como las altas por piezas, #341); con `folio` capturado no se consume serie y `serie_folio` queda `null`. Sin `folio` y sin serie de facturas activa, o con su rango agotado: `400 {"serie_folio": [...]}` con el motivo, sin guardar nada (EC-1115; antes, 500). El folio se consume dentro de la misma transacción del alta: si el alta falla, el consecutivo no se pierde. El generado salta los folios de otras facturas activas de la empresa (#1904, ver «Folio sin repetir en la empresa»). El capturado se revisa dentro de esa transacción, con el candado de folios de factura de la empresa: de dos altas simultáneas con el mismo `folio`, la segunda espera a la primera y responde `400 {"folio": "Ya existe una factura activa con ese folio."}` (antes podían pasar las dos).
 - `fecha_vencimiento`: opcional.
 - `subtotal`: obligatorio.
 - `descuento`: opcional, default `0.00`.
@@ -5295,6 +5305,7 @@ Siguen siendo baja lógica (`activo=false`), pensadas para errores de captura. A
   - registra `MovimientoInventario` y `MovimientoInventarioDetalle`
   - registra `AuditoriaEvento`
 - Si no hay inventario suficiente o el BOM está incompleto, responde `400` y no confirma la operación.
+- **Sin serie de folio de OP (#1900)**: sin serie activa de Orden de Produccion en la sucursal (en `pre-ordenes/{id}/crear-op/`, la de la pre-orden), o con su rango agotado → `400 {"serie_folio": ["<motivo>"]}` con el mensaje de la serie, p. ej. `"No se encontró una serie de folio activa para Orden de Produccion en la empresa y sucursal indicadas. Configure la serie antes de generar el documento."` o `"Rango de folios agotado"`. No crea nada (ni OP, renglones, consumos, movimientos de inventario o auditoría) y la pre-orden sigue Lista para producir, sin OP. Antes respondía `500`.
 
 **Body (sin cambios para frontend)**
 
@@ -5359,9 +5370,9 @@ Siguen siendo baja lógica (`activo=false`), pensadas para errores de captura. A
 Seguimiento de los subprocesos de la OP (desarrollo de producto, telas & avíos, trazo, corte, producción). Compras queda pendiente hasta nuevo aviso. Es un renglón por OP (no por línea/variante), en tabla separada de `OrdenProduccion` para que el `GET`/`PATCH` sea barato — no toca el serializer pesado con BOM/detalles anidados.
 
 - **Endpoint**: `GET|PATCH /api/v1/produccion/orden-produccion/{op_id}/ruta-critica/`
-- **GET**: cualquier usuario con acceso a la OP (mismo scope multi-tenant). Si la OP no tiene ruta crítica capturada, devuelve los valores por defecto **sin crear nada** (`updated_at: null`); el renglón se crea en el primer `PATCH`.
+- **GET** (y `HEAD`): pide `R-PRODUCCION-OP`; sin él, `403 {"detail": "No tienes permiso para consultar esta información."}` antes de buscar la OP. Mismo alcance que el detalle de la OP (scope multi-tenant). Si la OP no tiene ruta crítica capturada, devuelve los valores por defecto **sin crear nada** (`updated_at: null`); el renglón se crea en el primer `PATCH`.
 - **Varias OPs**: `GET /api/v1/produccion/orden-produccion/ruta-critica/?op_id=1,2,3` → arreglo, una fila por OP (con `op_id`). Máx. 200 ids; ids de otra empresa o inexistentes se omiten; `op_id` faltante o no numérico → `400`.
-- **PATCH**: solo usuarios del departamento **Producción** (o superuser/admin_empresa). `400 {"permiso": "..."}` para el resto. OP Completada (5) o Cancelada (7) → `409 {"msg": "..."}`.
+- **PATCH**: solo usuarios del departamento **Producción** (o superuser/admin_empresa). `400 {"permiso": "Acción disponible solo para producción."}` para el resto. No pide `R-PRODUCCION-OP` (#1873): antes respondía `403` sin él aunque el usuario fuera de Producción. OP Completada (5) o Cancelada (7) → `409 {"msg": "..."}`.
 - Acepta `PATCH` parcial — solo manda los campos que cambian.
 - Los campos `fecha_existencia_*` y `fecha_kit_completo` son de solo lectura: el backend los sella con la fecha/hora actual al **marcar** su checkbox y los limpia (`null`) al **desmarcarlo**. Reenviar el mismo valor no los toca. La regla vive en el modelo, así que aplica también a escrituras fuera de la API; un renglón anterior con `kit_completo=true` y `fecha_kit_completo=null` se queda así hasta que se desmarque y vuelva a marcar. El PATCH bloquea la fila, y en OP completada/cancelada responde `409 {"msg": "La OP tiene estatus «Completado»: su ruta crítica ya no se puede editar."}`.
 - Toda respuesta incluye `op_id`.
@@ -5434,7 +5445,7 @@ Seguimiento de los subprocesos de la OP (desarrollo de producto, telas & avíos,
 - **Alcance**: mismo que list/detail de OP (empresa y sucursales del usuario). OP ajena o inexistente → `404`.
 - **Rendimiento**: fuera del prefetch de BOM; `GET` ≤ 3 queries, `POST` ≤ 9 (fijado en tests, no crece con el tamaño de la OP). Pensado para pedirse al hacer clic en el estatus, no en el listado (el listado ya trae `estatus_op` y `estatus_op_display`).
 
-**GET** (cualquier usuario con acceso a la OP): estatus actual y a dónde se puede pasar.
+**GET** (y `HEAD`; pide `R-PRODUCCION-OP`: sin él, `403 {"detail": "No tienes permiso para consultar esta información."}` antes de buscar la OP): estatus actual y a dónde se puede pasar.
 
 ```json
 {
@@ -5455,7 +5466,7 @@ Seguimiento de los subprocesos de la OP (desarrollo de producto, telas & avíos,
 
 Sugerencia de UI: pintar cada opción; si `permitido` es `false`, deshabilitarla y mostrar `bloqueos` (si `se_puede_forzar`, ofrecer "Forzar" con confirmación); si `requiere_motivo`, pedir un texto antes de enviar. Completado y Cancelado devuelven `opciones: []` (terminales).
 
-**POST** — solo Producción (o superuser/admin_empresa); el resto: `400 {"permiso": "..."}`.
+**POST** — solo Producción (o superuser/admin_empresa); el resto: `400 {"permiso": "Acción disponible solo para producción."}`. Cancelar (`7`) pide además `D-PRODUCCION-OP` (`403 {"detail": "No tienes permiso para cancelar órdenes de producción (D-PRODUCCION-OP)."}`). No pide `R-PRODUCCION-OP` (#1873): antes respondía `403` sin él aunque el usuario fuera de Producción.
 
 ```json
 {"estatus_op": 3, "motivo": "texto (obligatorio para 6 y 7)", "forzar": false}
@@ -5466,6 +5477,7 @@ Respuesta `200`: `{"msg": "Estatus actualizado", "op_id", "estatus_op", "estatus
 | Código | Cuándo |
 |---|---|
 | `400` | `estatus_op` ausente/no entero/inexistente; falta `motivo` para Detenido/Cancelado; sin permiso de Producción |
+| `403` | `GET` sin `R-PRODUCCION-OP`; cancelar (`7`) sin `D-PRODUCCION-OP` |
 | `404` | OP de otra empresa/sucursal o inexistente |
 | `409` | Transición no permitida (`{"msg", "estatus_op": <actual>}`), o faltan requisitos de ruta crítica (`{"msg", "bloqueos": [...], "se_puede_forzar"}`) |
 
@@ -5641,6 +5653,7 @@ Respuesta `200`: `{"msg": "Estatus actualizado", "op_id", "estatus_op", "estatus
 - **Body opcional para selección de cantidades** (el ajuste nuevo): `detalles_override[]`. Si se envía, cada objeto del arreglo selecciona qué líneas y qué cantidades incluir en la OB.
 - **Sin `detalles_override[]` (backwards compatible)**: comportamiento actual, se crean todas las líneas con 100% de su cantidad.
 - **Con `detalles_override[]`**: solo se incluyen las líneas enviadas, con la cantidad solicitada. Nunca puede exceder `cantidad_pedido` (SSoT de `PedidoDetalleTalla.cantidad`).
+- **Sin serie de folio (#1900; igual en OR y OCM)**: sin serie activa del tipo (Orden de Bordado, de Reflejante o de Corte de Manga) en la sucursal del pedido, o con su rango agotado, `POST orden-*/` y `POST orden-*/onboarding/` responden `400 {"serie_folio": ["<motivo>"]}` con el mensaje de la serie (p. ej. `"No se encontró una serie de folio activa para Orden de Bordado en la empresa y sucursal indicadas. Configure la serie antes de generar el documento."` o `"Rango de folios agotado"`), sin crear la orden ni consumir folio. Antes respondían `500`.
 
 Ejemplo body con selección parcial:
 
@@ -7188,6 +7201,7 @@ GET /api/v1/wms/surtido-pedidos/?estatus=todos&completo=1&etapa=DESPACHADO
 - El usuario debe tener acceso a la sucursal del `picking`.
 - No se puede empacar un `picking` cancelado.
 - Cada línea debe incluir `picking_detalle` y `cantidad_empacada > 0`.
+- **Piezas enteras (#1814, #1830)**: `cantidad_empacada` (y `cajas[].contenido[].cantidad`) va entera (`3`, `"3.0000"`). La única fracción que pasa es la de una línea con pendiente de empacar fraccionario (surtido anterior a #1814; `cantidad_pendiente_empacar` del onboarding, p. ej. `"2.5000"`) cuyos renglones suman exactamente ese pendiente: la línea se empaca completa en una sola operación (con cajas, en una o varias, que suman exactamente el pendiente). Si un empaque anterior ya sacó la parte entera, el residuo (`0.5`) es todo el pendiente y se empaca igual. Si no → `400 {"packing_detalle": {"<i>": {"cantidad_empacada": ["Solo se aceptan piezas enteras."]}}}` (con cajas, `{"cajas": {"<c>": {"contenido": {"<i>": {"cantidad": ["Solo se aceptan piezas enteras."]}}}}}`) en cada renglón fraccionario, sin crear nada. Lo empacado así se despacha completo (el despacho manda renglones de packing, sin cantidad propia).
 - Cada `picking_detalle` debe pertenecer al `picking` seleccionado.
 - La suma enviada por línea no puede exceder la cantidad pendiente histórica.
 - El backend contabiliza como histórico todos los `packing_detalle` no cancelados del mismo `picking`.
@@ -7262,7 +7276,7 @@ GET /api/v1/wms/surtido-pedidos/?estatus=todos&completo=1&etapa=DESPACHADO
 
 - El backend crea las cajas (`PackingCaja`) y un renglón de `packing_detalle` por cada `contenido`, con su `caja`. Calcula `numero_cajas`, `peso_total` (kg, suma de cajas) y `volumen_total` (**m³**: suma de `largo×ancho×alto` de las cajas con medidas, en cm³, entre 1 000 000, con 6 decimales; #1499); lo que mande el cliente en esos campos se ignora. El `volumen` de cada caja sigue en cm³.
 - `largo`/`ancho`/`alto` (cm) son opcionales; `volumen` queda `null` si falta alguna.
-- 400 con mensaje en `cajas`: por cada `picking_detalle` enviado, la suma en todas las cajas debe ser **igual** a lo surtido pendiente de empacar; cada caja con al menos una pieza (`contenido` no vacío) y `peso > 0`; números consecutivos desde 1 sin repetir; no se puede mandar `cajas` y `packing_detalle` a la vez.
+- 400 con mensaje en `cajas`: por cada `picking_detalle` enviado, la suma en todas las cajas debe ser **igual** a lo surtido pendiente de empacar (con un pendiente fraccionario, ese pendiente exacto: ver piezas enteras arriba); cada caja con al menos una pieza (`contenido` no vacío) y `peso > 0`; números consecutivos desde 1 sin repetir; no se puede mandar `cajas` y `packing_detalle` a la vez.
 - El formato anterior (`packing_detalle` con `cantidad_empacada`, sin cajas) sigue funcionando; esos renglones quedan con `caja`/`caja_numero` en `null`.
 
 Lectura (list, retrieve y respuesta del alta): `cajas = [{id, numero, peso, largo, ancho, alto, volumen, piezas, contenido: [{picking_detalle, sku, producto_nombre, color_nombre, talla_nombre, cantidad}]}]` y `caja_numero` en cada renglón de `packing_detalle`. Costo fijo: 3 consultas en list/retrieve sin importar cajas ni renglones.
@@ -7356,6 +7370,7 @@ Fila de `vista=lista` (mismos nombres y valores que el detalle, más `piezas`):
 - **Alcance (EC-882)**: la empresa activa (`user.empresa`), superusuario incluido; dentro de ella el superusuario y el admin ven todas las sucursales y el resto `sucursales_permitidas()`. Otra empresa → `404` en el detalle, `[]` en el listado.
 - **Renglones (EC-882)**: además de `producto`, `producto_variante`, sus nombres, `cantidad`, ubicaciones, `lote` y `serie`, cada renglón trae `variante_produccion`, `sku_muestra`, `sku`, `color_id`, `color_nombre`, `talla_id` y `talla_nombre`, con la misma regla que picking, salvo que la transferencia no tiene talla de pedido: una línea sin variante deja `sku`, `color_*` y `talla_*` en `null`. La transferencia que crea un picking de una talla con SKU de muestra lleva la línea con `variante_produccion` y `producto_nombre` = nombre de la muestra (antes llegaba con producto, variante y nombres en `null`).
 - **Ubicaciones en el alta (#1716)**: `POST /api/v1/wms/transferencias/` aplica a la existencia las ubicaciones de cada renglón. Con `ubicacion_origen`, las piezas salen primero de esa ubicación y, si no alcanza, se completan con las demás filas del almacén (en orden de id); con `ubicacion_destino`, llegan a la fila de esa ubicación (o a una nueva con ella). Sin ubicaciones, igual que antes: salen en orden de id y llegan a la fila más antigua del artículo en el almacén destino. La reversa (`revertir/`) intercambia las ubicaciones y sigue la misma regla. Cada ubicación debe ser de su almacén: si no, `400 {"transferencia_detalle": {"<i>": {"ubicacion_origen": ["La ubicación no pertenece al almacén de origen."]}}}` (o `ubicacion_destino`) y no se mueve nada.
+- **Piezas enteras en producto terminado (#1858, #1860)**: en `POST /api/v1/wms/transferencias/`, un renglón cuyo producto es de tipo `PT` va por piezas enteras. El producto es el de la existencia que se mueve: el `producto_base` de la muestra si el renglón trae `variante_produccion` (y ese producto base existe), si no el de su `producto_variante`, si no su `producto`. Enteros: `2` o `"2.0000"`, como en surtido y embarque. Con fracción → `400 {"transferencia_detalle": {"<i>": {"cantidad": ["Solo se aceptan piezas enteras."]}}}`, sólo en esos renglones (junto con los de ubicación, si los hay), y no se mueve nada. Materia prima, otros tipos y productos sin tipo siguen aceptando fracciones (hasta 4 decimales). Las TR que arma el servidor (surtido, `trasladar/`, retorno por cancelación y `revertir/`) no cambian: la reversa de una TR anterior con fracción sigue procediendo. Una consulta más, sólo si algún renglón trae fracción.
 
 ---
 
@@ -7620,6 +7635,7 @@ Fila de `vista=lista` (mismos nombres y valores que el detalle, más `piezas`):
   - `limit` (máx. 500) y `offset`: responde `{count, next, previous, results}`; `count` cuenta el conjunto filtrado. Sin `limit`, arreglo. `limit` u `offset` inválidos → `400`. **`vista` y `limit` no dependen uno del otro.**
   - `search`: contiene, en el folio del packing o del pedido, el nombre actual del cliente, la guía, la etiqueta de transporte o el nombre del chofer. Varias palabras: cada una debe coincidir en algún campo.
   - `ordering`: `id`, `packing_folio`, `fecha_creacion`, `cliente` (por `"{pedido_folio} {cliente_nombre}"`; los pedidos sin folio, al final en ambas direcciones), `transporte` (por `"{etiqueta} {chofer_nombre}"`), `guia` y `contenido` (por `piezas`, incluidos los cancelados); `-` para descendente y varios separados por coma. Los nulos van al final en ambas direcciones y el desempate es `id` en la dirección del primer campo (se acepta `-id` explícito). Un campo fuera de la lista se ignora; antes, `ordering=despacho_detalle` repetía el despacho por cada renglón.
+- **Listado estricto (#1861)**: un parámetro que el listado no soporta → `400 {"parametros": ["Parámetros no soportados: pedido. Soportados: cliente, con_guia, entregado, estado, limit, mes, offset, ordering, packing, packing_id, piezas_max, piezas_min, search, transporte, vista."]}`. Antes se ignoraba con `200` y la respuesta parecía filtrada (`?packing=` devolvía todos los despachos visibles). `format` siempre pasa. No aplica al detalle, a `filtros/`, a `onboarding/` ni a las acciones. Solo se validan los nombres: un valor que el filtro ignora (`estado=OTRO`, `vista=otra`) sigue igual.
 - **Costo**: con `vista=lista`, 1 consulta, o 2 con `limit`; la fila completa sigue en 2 (3 con `limit`). Un usuario que no es superusuario ni admin suma 1, la de sus permisos (las sucursales ya no cuestan una aparte).
 
 **Etiqueta de transporte** (búsqueda y orden) y su valor en `transporte` (filtro y opciones); gana la primera que se cumple:
@@ -7639,6 +7655,7 @@ Fila de `vista=lista` (mismos nombres y valores que el detalle, más `piezas`):
 | `entregado` | `true`/`false`: con o sin `fecha_entrega`; otro valor → `400` |
 | `mes` | `AAAA-MM`: mes de `fecha_creacion` en hora de México. Sin fecha, no entra en ningún mes |
 | `cliente` | Id del cliente del pedido |
+| `packing` | Id del packing (#1861). `packing_id` es su alias, como en `onboarding/`; con los dos manda `packing`. Entero mayor a 0: otro valor → `400 {"packing": ["Debe ser un entero válido."]}` o `{"packing": ["Debe ser un entero mayor a 0."]}` (con `packing_id`, esa clave). Se aplica después del alcance: un packing de otra empresa o de una sucursal no permitida → `[]`. Antes se ignoraba |
 | `transporte` | Uno o varios valores de la tabla anterior, separados por coma (mayúsculas) |
 | `con_guia` | `true`/`false`: la guía tiene texto o no (los espacios no cuentan) |
 | `piezas_min`, `piezas_max` | Mínimo **inclusivo** y máximo **exclusivo**, hasta 4 decimales. Con cualquiera de los dos no salen los cancelados |

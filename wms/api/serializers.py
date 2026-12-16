@@ -5,6 +5,7 @@ from wms.utils.decimales import MENSAJE_PIEZAS_ENTERAS, es_pieza_entera, normali
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
+from catalogo.api.views import CODIGO_PRODUCTO_TERMINADO
 from catalogo.models import Producto, ProductoVariante
 from inventarios.models import Almacen
 from logistica.models import Envio
@@ -25,6 +26,7 @@ from wms.models import (
     TransferenciaDetalle,
 )
 from ventas.services.pedido_vinculado import armar_pedido_vinculado
+from wms.services.packing_service import PackingService
 from wms.services.rfid_label_service import MAX_CANTIDAD_ETIQUETAS, zpl_rfid_vigente
 
 
@@ -47,7 +49,10 @@ class TransferenciaDetalleSerializer(serializers.ModelSerializer):
         read_only_fields = ["transferencia"]
 
     def validate_cantidad(self, value):
-        """Hotfix go-live (2B): mayor a cero; las fracciones siguen valiendo."""
+        """Hotfix go-live (2B): mayor a cero. Las fracciones valen salvo en producto
+        terminado, que va por piezas enteras (#1858, #1860): esa regla necesita el tipo
+        del producto y la aplica ``TransferenciaSerializer.validate``, con una sola
+        consulta para todos los renglones."""
         if value is None or value <= 0:
             raise serializers.ValidationError("Debe ser mayor a cero.")
         return value
@@ -77,6 +82,36 @@ class TransferenciaDetalleSerializer(serializers.ModelSerializer):
         return attrs
 
 
+def _renglones_de_producto_terminado_con_fraccion(renglones):
+    """Índices de los renglones de producto terminado con cantidad fraccionaria (#1858,
+    #1860). El producto es el de la existencia que mueve la TR, en el orden de su llave
+    (``ExistenciaService._key_filters``): el ``producto_base`` de la muestra
+    (``variante_produccion``) si lo tiene, si no el de la ``producto_variante``, si no el
+    ``producto`` del renglón (los ids ya vienen en las instancias): una sola consulta para
+    todos los renglones y ninguna si todas las cantidades son enteras."""
+    producto_por_renglon = {}
+    for idx, row in enumerate(renglones):
+        if es_pieza_entera(row.get("cantidad")):
+            continue
+        producto, variante, muestra = row.get("producto"), row.get("producto_variante"), row.get("variante_produccion")
+        if muestra is not None and muestra.producto_base_id is not None:
+            producto_id = muestra.producto_base_id
+        elif variante is not None:
+            producto_id = variante.producto_id
+        else:
+            producto_id = getattr(producto, "pk", None)
+        if producto_id is not None:
+            producto_por_renglon[idx] = producto_id
+    if not producto_por_renglon:
+        return set()
+    terminados = set(
+        Producto.objects.filter(
+            pk__in=set(producto_por_renglon.values()), tipo__codigo=CODIGO_PRODUCTO_TERMINADO
+        ).values_list("pk", flat=True)
+    )
+    return {idx for idx, producto_id in producto_por_renglon.items() if producto_id in terminados}
+
+
 class TransferenciaSerializer(serializers.ModelSerializer):
     transferencia_detalle = TransferenciaDetalleSerializer(many=True)
 
@@ -102,8 +137,12 @@ class TransferenciaSerializer(serializers.ModelSerializer):
 
         # #1716: cada ubicación del renglón debe ser de su almacén; la TR la aplica a
         # la existencia (sale de ``ubicacion_origen``, llega a ``ubicacion_destino``).
+        # #1858, #1860: el producto terminado se traspasa por piezas enteras, como en
+        # surtido y embarque; materia prima, otros tipos y sin tipo admiten fracciones.
+        renglones = attrs.get("transferencia_detalle") or []
+        terminados_con_fraccion = _renglones_de_producto_terminado_con_fraccion(renglones)
         errores = {}
-        for idx, row in enumerate(attrs.get("transferencia_detalle") or []):
+        for idx, row in enumerate(renglones):
             error = {}
             ubicacion_origen = row.get("ubicacion_origen")
             ubicacion_destino = row.get("ubicacion_destino")
@@ -111,6 +150,8 @@ class TransferenciaSerializer(serializers.ModelSerializer):
                 error["ubicacion_origen"] = "La ubicación no pertenece al almacén de origen."
             if ubicacion_destino is not None and ubicacion_destino.almacen_id != getattr(almacen_destino, "pk", None):
                 error["ubicacion_destino"] = "La ubicación no pertenece al almacén de destino."
+            if idx in terminados_con_fraccion:
+                error["cantidad"] = MENSAJE_PIEZAS_ENTERAS
             if error:
                 errores[idx] = error
         if errores:
@@ -849,13 +890,14 @@ class PackingCreateSerializer(serializers.ModelSerializer):
     evitar sobre-empaque.
     """
 
+    # Piezas enteras en ``cantidad_empacada`` y ``cajas[].contenido[].cantidad``: las revisa
+    # ``_validar_piezas_enteras_empaque``, que necesita el pendiente de la línea (#1830).
     class PackingCreateDetalleInputSerializer(serializers.Serializer):
         picking_detalle = serializers.IntegerField(min_value=1)
         cantidad_empacada = serializers.DecimalField(
             max_digits=18,
             decimal_places=4,
             min_value=Decimal("0.0001"),
-            validators=[_validar_piezas_enteras],
         )
         observaciones = serializers.CharField(required=False, allow_blank=True)
 
@@ -864,7 +906,6 @@ class PackingCreateSerializer(serializers.ModelSerializer):
             picking_detalle = serializers.IntegerField(min_value=1)
             cantidad = serializers.DecimalField(
                 max_digits=18, decimal_places=4, min_value=Decimal("0.0001"),
-                validators=[_validar_piezas_enteras],
             )
 
         numero = serializers.IntegerField(min_value=1)
@@ -884,7 +925,55 @@ class PackingCreateSerializer(serializers.ModelSerializer):
     packing_detalle = PackingCreateDetalleInputSerializer(many=True, required=False)
     cajas = PackingCreateCajaInputSerializer(many=True, required=False, allow_empty=False)
 
+    def _lineas_fraccionarias_completas(self, picking, pares):
+        """Las de ``PackingService.lineas_fraccionarias_completas`` si el usuario puede
+        empacar ``picking``; si no, ninguna: el 400 queda como antes y no revela el pendiente
+        de un picking ajeno (el servicio rechaza después ese picking)."""
+        try:
+            PackingService._validate_context(picking, getattr(self.context.get("request"), "user", None))
+        except serializers.ValidationError:
+            return set()
+        return PackingService.lineas_fraccionarias_completas(picking, pares)
+
+    def _validar_piezas_enteras_empaque(self, attrs):
+        """Embarque en piezas enteras (hotfix go-live), con la ruta y el mensaje de siempre
+        en el renglón. #1830: la única fracción que pasa es la de una línea con pendiente de
+        empacar fraccionario (surtido anterior a #1814) que se empaca completa. Sin
+        fracciones, ninguna consulta. El servicio repite la regla al guardar."""
+        errores = {}
+        detalle = attrs.get("packing_detalle") or []
+        if any(not es_pieza_entera(f["cantidad_empacada"]) for f in detalle):
+            completas = self._lineas_fraccionarias_completas(
+                attrs.get("picking"), [(f["picking_detalle"], f["cantidad_empacada"]) for f in detalle]
+            )
+            por_renglon = {
+                i: {"cantidad_empacada": MENSAJE_PIEZAS_ENTERAS} for i, f in enumerate(detalle)
+                if not es_pieza_entera(f["cantidad_empacada"]) and f["picking_detalle"] not in completas
+            }
+            if por_renglon:
+                errores["packing_detalle"] = errores_por_renglon(por_renglon)
+        cajas = attrs.get("cajas") or []
+        contenido = [f for caja in cajas for f in caja["contenido"]]
+        if any(not es_pieza_entera(f["cantidad"]) for f in contenido):
+            completas = self._lineas_fraccionarias_completas(
+                attrs.get("picking"), [(f["picking_detalle"], f["cantidad"]) for f in contenido]
+            )
+            por_caja = {}
+            for i, caja in enumerate(cajas):
+                por_renglon = {
+                    j: {"cantidad": MENSAJE_PIEZAS_ENTERAS} for j, f in enumerate(caja["contenido"])
+                    if not es_pieza_entera(f["cantidad"]) and f["picking_detalle"] not in completas
+                }
+                if por_renglon:
+                    por_caja[i] = {"contenido": errores_por_renglon(por_renglon)}
+            if por_caja:
+                errores["cajas"] = por_caja
+        if errores:
+            raise serializers.ValidationError(errores)
+
     def validate(self, attrs):
+        # Primero, como cuando era validación de campo (antes que las reglas de abajo).
+        self._validar_piezas_enteras_empaque(attrs)
         if attrs.get("cajas") and attrs.get("packing_detalle"):
             raise serializers.ValidationError(
                 {"cajas": "Envía cajas o packing_detalle, no ambos."}

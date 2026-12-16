@@ -28,7 +28,8 @@ def es_pieza_entera(value):
 
     Surtido (picking) y embarque (packing) mueven prendas: las tallas del pedido son
     enteras (``PedidoDetalleTalla.cantidad``) y 0.5 o 1.5 piezas no existen (hotfix
-    go-live). Las TR manuales y el resto del inventario siguen aceptando fracciones
-    (materia prima por metro o kilo)."""
+    go-live). La TR manual lo exige en los renglones de producto terminado (#1858,
+    #1860); sus renglones de materia prima, de otro tipo o sin tipo, y el resto del
+    inventario, siguen aceptando fracciones (materia prima por metro o kilo)."""
     valor = normalizar_decimal(value)
     return valor == valor.to_integral_value()

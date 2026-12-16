@@ -21,10 +21,13 @@ class AlmacenSerializer(serializers.ModelSerializer):
         model = Almacen
         fields = [
             'id_almacen', 'empresa', 'sucursal', 'codigo', 'nombre', 'estatus',
-            'permite_entrada', 'created_at', 'updated_at'
+            'tipo_almacen', 'permite_entrada', 'permite_salida', 'permite_transferencia',
+            'requiere_ubicacion', 'created_at', 'updated_at'
         ]
-        # permite_entrada se lee (selector del traslado de picking) pero no se edita aquí.
-        read_only_fields = ['id_almacen', 'created_at', 'updated_at', 'empresa', 'permite_entrada']
+        # El tipo y los flags se capturan en el alta y la edición (#1859): fuera de
+        # ``fields`` DRF los descartaba sin error. El WMS identifica EMBARQUE por nombre
+        # y como destino lo exige ``ACTIVO`` y con ``permite_entrada`` (#1842).
+        read_only_fields = ['id_almacen', 'created_at', 'updated_at', 'empresa']
 
     def validate(self, attrs):
         request = self.context.get('request')
@@ -38,9 +41,11 @@ class AlmacenSerializer(serializers.ModelSerializer):
         if sucursal:
             attrs['empresa'] = sucursal.empresa
 
-        # Si no es superuser, validar alcance
-        if user and not user.is_superuser and sucursal:
-            # Usuario debe tener acceso a la sucursal
+        # Alcance antes de guardar, superusuario incluido: solo su empresa activa (EC-816).
+        # Antes el superusuario se revisaba en ``perform_create`` después de guardar, así
+        # que el 403 dejaba el almacén creado en la otra empresa, y su PATCH lo movía.
+        if user and sucursal:
+            # Usuario debe tener acceso a la sucursal (superusuario y admin: todas)
             if not sucursal_en_alcance(user, sucursal.pk):
                 raise serializers.ValidationError({'sucursal': 'No tiene acceso a esta sucursal'})
             # Usuario debe tener acceso a la empresa

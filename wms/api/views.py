@@ -57,7 +57,7 @@ from wms.models import (
     TransferenciaDetalle,
 )
 from nucleo.kpis import entero_param, error_de_parametro
-from nucleo.listados import PaginacionOpcionalLimitOffset, respuesta_listado_paginable
+from nucleo.listados import ListadoEstrictoMixin, PaginacionOpcionalLimitOffset, respuesta_listado_paginable
 from nucleo.permisos import (
     CODIGO_WMS_ENVIO_ALTA,
     CODIGO_WMS_PACKING_ALTA,
@@ -798,13 +798,15 @@ class PackingViewSet(
     responses=respuesta_listado_paginable("Despachos", DespachoSerializer, DespachoListSerializer),
 ))
 class DespachoViewSet(
-    _AltaWmsIdempotenteMixin, _ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet,
+    ListadoEstrictoMixin, _AltaWmsIdempotenteMixin, _ReleerAltaMixin, mixins.ListModelMixin,
+    mixins.RetrieveModelMixin, GenericViewSet,
 ):
     """EC-986: ``?limit=&offset=`` pagina (sin ``limit``, la lista completa como antes) y
     ``?vista=lista`` regresa filas ligeras; no dependen uno del otro. Búsqueda, orden y
     filtros en servidor, y ``filtros/`` con sus opciones
     (``wms/api/despachos_listado.py``). Las respuestas del detalle, el alta,
-    ``cancelar/`` y ``entregar/`` no cambian; el alta exige ``C-WMS-ENVIO``."""
+    ``cancelar/`` y ``entregar/`` no cambian; el alta exige ``C-WMS-ENVIO``. #1861: el
+    listado filtra por ``?packing=`` y responde 400 ante un parámetro que no lee."""
 
     # EC-986: ninguna otra pantalla abre el detalle de un despacho.
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
@@ -832,6 +834,9 @@ class DespachoViewSet(
     ]
     search_fields = list(despachos_listado.CAMPOS_BUSQUEDA)
     ordering_fields = list(despachos_listado.CAMPOS_ORDEN)
+    # #1861: sólo el ``list`` es estricto (``ListadoEstrictoMixin``); el detalle, ``filtros/``,
+    # ``onboarding/`` y las acciones conservan su contrato.
+    parametros_listado = despachos_listado.PARAMETROS_LISTADO
 
     def get_queryset(self):
         user = self.request.user

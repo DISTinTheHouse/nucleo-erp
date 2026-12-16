@@ -5534,9 +5534,9 @@ class EstatusOPTests(TestCase):
         self.assertEqual(self._client(self.lector).get(self.url).status_code, 404)
 
     def test_produccion_no_cambia_estatus_de_op_de_otra_sucursal_de_su_empresa(self):
-        """#1134: el POST usa el mismo alcance. El usuario pasa los chequeos de hoy
-        (departamento Producción y R-PRODUCCION-OP, que ``estatus`` pide también en
-        el POST), así que el 404 viene del alcance por sucursal, no de un 400/403."""
+        """#1134: el POST usa el mismo alcance. El usuario pasa los chequeos del POST
+        (departamento Producción; ``R-PRODUCCION-OP`` ya no se pide al POST desde #1873),
+        así que el 404 viene del alcance por sucursal, no de un 400/403."""
         from seguridad.models import Rol, UsuarioRol
         from seguridad.role_identity import CLAVE_DEPARTAMENTO_PRODUCCION
 
@@ -14479,3 +14479,346 @@ class BomCantidadNoNegativaTests(_BomTenantBase, TestCase):
         self.assertEqual(resp.status_code, 200, resp.content)
         detalle.refresh_from_db()
         self.assertEqual(detalle.cantidad, Decimal("0"))
+
+
+def _mensaje_sin_serie(documento):
+    """Texto de ``SerieFolio.consumir_siguiente_folio`` sin serie activa (#1900)."""
+    return (
+        f"No se encontró una serie de folio activa para {documento} en la empresa y sucursal "
+        "indicadas. Configure la serie antes de generar el documento."
+    )
+
+
+class AltaOrdenServicioSinSerieDeFolioTests(TestCase):
+    """#1900: el alta de OB, OR y OCM (``POST orden-*/`` y ``POST orden-*/onboarding/``) sin
+    serie de folio activa de su tipo en la sucursal, o con su rango agotado, respondía 500:
+    nadie atrapaba la ``ValidationError`` de Django de ``SerieFolio.consumir_siguiente_folio``.
+    Ahora responde ``400 {"serie_folio": [<el mensaje de la serie>]}`` sin crear nada, como
+    Finanzas (EC-1115). Fixture de ``OnboardingPostProgramacionTests``."""
+
+    #: (destino, colección, modelo, renglón, ``tipo_documento`` de ``SERIES``, documento del mensaje).
+    TIPOS = (
+        ("BORDADO", "/api/v1/produccion/orden-bordado/", OrdenesBordado, OrdenBordadoDetalle,
+         "ORDEN_BORDADO", "Orden de Bordado"),
+        ("REFLEJANTE", "/api/v1/produccion/orden-reflejante/", OrdenesReflejante, OrdenReflejanteDetalle,
+         "ORDEN_REFLEJANTE", "Orden de Reflejante"),
+        ("CORTE_MANGA", "/api/v1/produccion/orden-corte-manga/", OrdenesCorteManga, OrdenCorteMangaDetalle,
+         "ORDEN_CORTE_MANGA", "Orden de Corte de Manga"),
+    )
+    #: Campo del folio de cada modelo.
+    FOLIO = {OrdenesBordado: "folio_bordado", OrdenesReflejante: "folio_reflejante", OrdenesCorteManga: "folio_ocm"}
+    #: ``create`` y ``onboarding``: el mismo ``save`` del servicio.
+    ALTAS = ("", "onboarding/")
+
+    setUpTestData = classmethod(OnboardingPostProgramacionTests.setUpTestData.__func__)
+    _pedido = OnboardingPostProgramacionTests._pedido
+    _post = OnboardingPostProgramacionTests._post
+
+    def _serie(self, tipo_documento):
+        return SerieFolio.objects.get(sucursal=self.sucursal, tipo_documento=tipo_documento)
+
+    def _programado(self, destino):
+        pedido = self._pedido()
+        _programar(pedido, (destino,))
+        return pedido
+
+    @staticmethod
+    def _conteos(modelo, detalle_model):
+        from auditoria.models import AuditoriaEvento, BitacoraDocumento
+
+        return [m.objects.count() for m in (modelo, detalle_model, AuditoriaEvento, BitacoraDocumento)]
+
+    def _rechazada_sin_rastro(self, destino, url, modelo, detalle_model, mensaje):
+        pedido = self._programado(destino)
+        antes = self._conteos(modelo, detalle_model)
+
+        resp = self._post(url, pedido)
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"serie_folio": [mensaje]})
+        self.assertEqual(self._conteos(modelo, detalle_model), antes)
+        self.assertFalse(modelo.objects.filter(pedido=pedido).exists())
+
+    def test_sin_serie_activa_responde_400_serie_folio_sin_crear_nada(self):
+        for destino, url, modelo, detalle_model, tipo_documento, documento in self.TIPOS:
+            SerieFolio.objects.filter(pk=self._serie(tipo_documento).pk).update(activo=False)
+            for alta in self.ALTAS:
+                with self.subTest(destino=destino, alta=alta or "create"):
+                    self._rechazada_sin_rastro(
+                        destino, url + alta, modelo, detalle_model, _mensaje_sin_serie(documento),
+                    )
+
+    def test_rango_agotado_responde_400_serie_folio_sin_consumirla(self):
+        for destino, url, modelo, detalle_model, tipo_documento, _ in self.TIPOS:
+            serie = self._serie(tipo_documento)
+            SerieFolio.objects.filter(pk=serie.pk).update(folio_actual=5, folio_final=5)
+            for alta in self.ALTAS:
+                with self.subTest(destino=destino, alta=alta or "create"):
+                    self._rechazada_sin_rastro(destino, url + alta, modelo, detalle_model, "Rango de folios agotado")
+                    serie.refresh_from_db()
+                    self.assertEqual(serie.folio_actual, 5)
+
+    def test_con_serie_responde_201_como_hoy(self):
+        for destino, url, modelo, _, tipo_documento, _ in self.TIPOS:
+            serie = self._serie(tipo_documento)
+            for alta in self.ALTAS:
+                with self.subTest(destino=destino, alta=alta or "create"):
+                    pedido = self._programado(destino)
+
+                    resp = self._post(url + alta, pedido)
+
+                    self.assertEqual(resp.status_code, 201, resp.content)
+                    orden = modelo.objects.get(pedido=pedido)
+                    self.assertEqual(orden.detalles.count(), 1)
+                    serie.refresh_from_db()
+                    self.assertEqual(getattr(orden, self.FOLIO[modelo]), f"{serie.serie}-{serie.folio_actual:06d}")
+
+    def test_otra_validation_error_de_django_sigue_siendo_500(self):
+        """Sólo se traduce la del folio: una ``ValidationError`` de Django de otro paso
+        (p. ej. un ``Model.clean()`` roto) es un fallo interno y sigue saliendo como 500."""
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        pedido = self._programado("BORDADO")
+        with mock.patch(
+            "produccion.services.orden_bordado_service.crear_orden_con_guardia_duplicado",
+            side_effect=DjangoValidationError("clean roto"),
+        ):
+            with self.assertRaises(DjangoValidationError):
+                self._post("/api/v1/produccion/orden-bordado/", pedido)
+        self.assertFalse(OrdenesBordado.objects.filter(pedido=pedido).exists())
+
+
+class CrearOpSinSerieDeFolioTests(TestCase):
+    """#1900: ``pre-ordenes/{id}/crear-op/`` (la única alta viva de OP) sin serie de folio
+    activa de OP en la sucursal de la pre-orden, o con su rango agotado, respondía 500.
+    Ahora responde ``400 {"serie_folio": [<el mensaje de la serie>]}`` y se revierte toda
+    la transacción: ni OP, renglones, consumos, movimientos de inventario o auditoría, y la
+    pre-orden sigue Lista sin OP. Fixture de ``PreOrdenCrearOpRetencionTests`` más un SKU
+    fabricado (BOM y existencias), para que el alta sí consuma material."""
+
+    URL = PreOrdenCrearOpRetencionTests.URL
+    _pre = PreOrdenCrearOpRetencionTests._pre
+    _crear_op = PreOrdenCrearOpRetencionTests._crear_op
+    _sin_op = PreOrdenCrearOpRetencionTests._sin_op
+
+    @classmethod
+    def setUpTestData(cls):
+        PreOrdenCrearOpRetencionTests.setUpTestData.__func__(cls)
+        cls.serie = SerieFolio.objects.get(sucursal=cls.sucursal, tipo_documento="Orden de Produccion")
+        pz = UnidadMedida.objects.get(clave="pz")
+        playera = Producto.objects.create(tipo=_tipo_producto(), empresa=cls.empresa, nombre="Playera 1900")
+        cls.variante = ProductoVariante.objects.create(
+            producto=playera, empresa=cls.empresa, sku="I1900-M", precio_base="1",
+            color=Color.objects.create(nombre="Azul", codigo="AZU", codigo_hex="#0000FF"),
+            talla=Talla.objects.create(nombre="M"),
+        )
+        cls.tela = Producto.objects.create(tipo=_tipo_producto(), empresa=cls.empresa, nombre="Tela 1900")
+        bom = ListaMaterialBom.objects.create(empresa=cls.empresa, producto_variante=cls.variante)
+        BomDetalle.objects.create(bom=bom, componente=cls.tela, cantidad=Decimal("1.5"), unidad=pz)
+        almacen = Almacen.objects.create(empresa=cls.empresa, sucursal=cls.sucursal, codigo="A1900", nombre="A")
+        cls.existencia = Existencia.objects.create(almacen=almacen, producto=cls.tela, cantidad=Decimal("100"))
+
+    def _resurtido_fabricado(self):
+        """Resurtido Lista con 10 piezas del SKU fabricado (15 m de tela)."""
+        from produccion.models import PreOrdenProduccion, PreOrdenProduccionDetalle
+
+        pre = self._pre(origen=PreOrdenProduccion.Origen.RESURTIDO)
+        PreOrdenProduccionDetalle.objects.create(
+            pre_orden=pre, producto_variante=self.variante, tipo_linea="fabricado", cantidad=Decimal("10"),
+        )
+        return pre
+
+    @staticmethod
+    def _conteos():
+        from auditoria.models import AuditoriaEvento, BitacoraDocumento
+        from produccion.models import PreOrdenEvento
+
+        return [
+            m.objects.count() for m in (
+                OrdenProduccion, OrdenProduccionDetalle, OrdenProduccionPedido, ConsumoProduccion,
+                ConsumoProduccionDetalle, MovimientoInventario, MovimientoInventarioDetalle, AuditoriaEvento,
+                BitacoraDocumento, PreOrdenEvento,
+            )
+        ]
+
+    def _rechazada_sin_rastro(self, mensaje):
+        pre = self._resurtido_fabricado()
+        antes = self._conteos()
+
+        resp = self._crear_op(pre)
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"serie_folio": [mensaje]})
+        self.assertEqual(self._conteos(), antes)
+        self._sin_op(pre)
+        self.existencia.refresh_from_db()
+        self.assertEqual(self.existencia.cantidad, Decimal("100"))
+
+    def test_sin_serie_activa_responde_400_serie_folio_sin_crear_nada(self):
+        SerieFolio.objects.filter(pk=self.serie.pk).update(activo=False)
+        self._rechazada_sin_rastro(_mensaje_sin_serie("Orden de Produccion"))
+
+    def test_rango_agotado_responde_400_serie_folio_sin_consumirla(self):
+        SerieFolio.objects.filter(pk=self.serie.pk).update(folio_actual=5, folio_final=5)
+        self._rechazada_sin_rastro("Rango de folios agotado")
+        self.serie.refresh_from_db()
+        self.assertEqual(self.serie.folio_actual, 5)
+
+    def test_con_serie_crea_la_op_y_consume_como_hoy(self):
+        from produccion.models import PreOrdenProduccion
+
+        pre = self._resurtido_fabricado()
+
+        resp = self._crear_op(pre)
+
+        self.assertEqual(resp.status_code, 201, resp.content)
+        op = OrdenProduccion.objects.get(pk=resp.json()["op_id"])
+        self.assertEqual(op.folio_op, "OP-000001")
+        self.assertEqual(op.orden_produccion_detalle.count(), 1)
+        self.assertTrue(ConsumoProduccion.objects.filter(op=op).exists())
+        self.assertTrue(MovimientoInventario.objects.filter(op=op).exists())
+        pre.refresh_from_db()
+        self.assertEqual((pre.estatus, pre.op_id), (PreOrdenProduccion.Estatus.CONVERTIDA, op.pk))
+        self.existencia.refresh_from_db()
+        self.assertEqual(self.existencia.cantidad, Decimal("85"))
+
+    def test_otra_validation_error_de_django_sigue_siendo_500(self):
+        """Sólo se traduce la del folio: una de otro paso del alta sigue saliendo como 500."""
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        pre = self._resurtido_fabricado()
+        with mock.patch.object(
+            OrdenProduccionService, "_discount_existencias", side_effect=DjangoValidationError("clean roto"),
+        ):
+            with self.assertRaises(DjangoValidationError):
+                self._crear_op(pre)
+        self._sin_op(pre)
+
+
+class EscriturasOpSinCodigoDeLecturaTests(TestCase):
+    """#1873: ``orden-produccion/{id}/estatus/`` (POST) y ``ruta-critica/`` (PATCH) ya no
+    piden el código de lectura ``R-PRODUCCION-OP``, sólo su propia regla: departamento
+    Producción (``_require_produccion``) y, para cancelar, ``D-PRODUCCION-OP``. El ``GET`` (y
+    el ``HEAD``, que también es lectura) lo sigue pidiendo, con el mismo ``403`` antes de
+    buscar la OP. Mismo arreglo que EC-1097 en el onboarding de OB, OR y OCM."""
+
+    E = OrdenProduccion.EstatusOrdenProduccion
+    LECTURA_403 = {"detail": "No tienes permiso para consultar esta información."}
+    PRODUCCION_400 = {"permiso": "Acción disponible solo para producción."}
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="i1873", razon_social="I1873 SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="MTY", nombre="Monterrey")
+
+        def usuario(nombre, claves=(), produccion=False):
+            user = Usuario.objects.create(
+                username=f"i1873-{nombre}", email=f"i1873-{nombre}@acme.test",
+                empresa=cls.empresa, sucursal_default=cls.sucursal,
+            )
+            if claves:
+                _conceder_permisos(user, cls.empresa, claves)
+            if produccion:
+                _departamento_produccion(user, cls.empresa)
+            return user
+
+        cls.lector = usuario("lector", ["R-PRODUCCION-OP"])  # lee, sin el departamento
+        cls.operador = usuario("operador", produccion=True)  # departamento, sin el R-
+        cls.cancelador = usuario("cancelador", ["D-PRODUCCION-OP"], produccion=True)
+        cls.nada = usuario("nada")
+
+    def setUp(self):
+        self.op = OrdenProduccion.objects.create(empresa=self.empresa, sucursal=self.sucursal, folio_op="OP-1873-1")
+        self.url_estatus = f"/api/v1/produccion/orden-produccion/{self.op.pk}/estatus/"
+        self.url_ruta = f"/api/v1/produccion/orden-produccion/{self.op.pk}/ruta-critica/"
+
+    def _cli(self, user):
+        client = APIClient()
+        client.force_authenticate(user=user)
+        return client
+
+    def _otra_op(self, url):
+        return url.replace(f"/{self.op.pk}/", f"/{self.op.pk + 1000}/")
+
+    # --- lectura -------------------------------------------------------------------------
+
+    def test_get_sin_codigo_de_lectura_responde_403_antes_de_buscar_la_op(self):
+        for url in (self.url_estatus, self.url_ruta):
+            for user in (self.operador, self.nada):
+                with self.subTest(url=url, user=user.username):
+                    resp = self._cli(user).get(url)
+                    self.assertEqual(resp.status_code, 403, resp.content)
+                    self.assertEqual(resp.json(), self.LECTURA_403)
+                    # Sin el ``R-``, 403 aunque la OP no exista, como con ``codigos_lectura``.
+                    self.assertEqual(self._cli(user).get(self._otra_op(url)).status_code, 403)
+            with self.subTest(url=url, user="lector"):
+                self.assertEqual(self._cli(self.lector).get(url).status_code, 200)
+                self.assertEqual(self._cli(self.lector).get(self._otra_op(url)).status_code, 404)
+
+    def test_head_es_lectura_pide_el_codigo_y_no_escribe(self):
+        for url in (self.url_estatus, self.url_ruta):
+            with self.subTest(url=url):
+                self.assertEqual(self._cli(self.operador).head(url).status_code, 403)
+                self.assertEqual(self._cli(self.lector).head(url).status_code, 200)
+        self.assertFalse(OrdenProduccionRutaCritica.objects.filter(op=self.op).exists())
+
+    # --- escritura -----------------------------------------------------------------------
+
+    def test_produccion_sin_codigo_de_lectura_cambia_estatus_y_ruta_critica(self):
+        """Antes: el ``403`` de lectura, aunque el departamento le permite escribir."""
+        cli = self._cli(self.operador)
+        resp = cli.post(self.url_estatus, {"estatus_op": int(self.E.PREPARACION)}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.op.refresh_from_db()
+        self.assertEqual(self.op.estatus_op, self.E.PREPARACION)
+
+        resp = cli.patch(self.url_ruta, {"corte_recibido": True}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertTrue(OrdenProduccionRutaCritica.objects.get(op=self.op).corte_recibido)
+
+        # El alcance de la escritura no cambia: la OP de otra empresa, o una que no existe, es 404.
+        otra = Empresa.objects.create(codigo="i1873-otra", razon_social="Otra SA")
+        ajena = OrdenProduccion.objects.create(
+            empresa=otra, sucursal=Sucursal.objects.create(empresa=otra, codigo="GDL", nombre="GDL"),
+            folio_op="OP-1873-X",
+        )
+        body = {"estatus_op": int(self.E.DETENIDO), "motivo": "Falta tela"}
+        for pk in (ajena.pk, self.op.pk + 1000):
+            with self.subTest(pk=pk):
+                base = f"/api/v1/produccion/orden-produccion/{pk}/"
+                self.assertEqual(cli.post(f"{base}estatus/", body, format="json").status_code, 404)
+                self.assertEqual(cli.patch(f"{base}ruta-critica/", {"kit_completo": True}, format="json").status_code, 404)
+        ajena.refresh_from_db()
+        self.assertEqual(ajena.estatus_op, self.E.PENDIENTE)
+        self.assertFalse(OrdenProduccionRutaCritica.objects.filter(op=ajena).exists())
+
+    def test_cancelar_sin_codigo_de_lectura_pide_solo_d_produccion_op(self):
+        body = {"estatus_op": int(self.E.CANCELADO), "motivo": "El cliente canceló"}
+        resp = self._cli(self.operador).post(self.url_estatus, body, format="json")
+        self.assertEqual(resp.status_code, 403, resp.content)
+        self.assertEqual(
+            resp.json(), {"detail": "No tienes permiso para cancelar órdenes de producción (D-PRODUCCION-OP)."},
+        )
+        self.op.refresh_from_db()
+        self.assertEqual(self.op.estatus_op, self.E.PENDIENTE)
+
+        resp = self._cli(self.cancelador).post(self.url_estatus, body, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.op.refresh_from_db()
+        self.assertEqual(self.op.estatus_op, self.E.CANCELADO)
+
+    def test_sin_el_departamento_sigue_el_400_de_produccion(self):
+        """Sin la regla de escritura, el ``400`` de ``_require_produccion`` con o sin el
+        ``R-`` (antes, sin el ``R-`` salía el ``403`` de lectura)."""
+        for user in (self.lector, self.nada):
+            for metodo, url, body in (
+                ("post", self.url_estatus, {"estatus_op": int(self.E.PREPARACION)}),
+                ("patch", self.url_ruta, {"corte_recibido": True}),
+            ):
+                with self.subTest(user=user.username, metodo=metodo):
+                    resp = getattr(self._cli(user), metodo)(url, body, format="json")
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(resp.json(), self.PRODUCCION_400)
+        self.op.refresh_from_db()
+        self.assertEqual(self.op.estatus_op, self.E.PENDIENTE)
+        self.assertFalse(OrdenProduccionRutaCritica.objects.filter(op=self.op).exists())

@@ -9839,6 +9839,25 @@ class MontosCotizacionPedidoTests(TestCase):
         # Cero sigue permitido.
         self.assertEqual(self._patch(self._url_cot(), anticipo="0", flete="0", seguros="0").status_code, 200)
 
+    OTROS_CARGOS = ("ieps", "envio", "programa_bordados", "bordado_pantalones_extras", "serigrafia", "reflejante")
+
+    def test_otros_cargos_negativos_rechazados_en_la_cotizacion(self):
+        """#1838: entran a la base del IVA como ``flete`` y ``seguros``; uno negativo
+        descontaría sin el tope de ``descuento_global``. El pedido no cambia (#1832)."""
+        antes = Cotizacion.objects.filter(pk=self.borrador.pk).values(*self.OTROS_CARGOS, "gran_total").get()
+        resp = self._patch(self._url_cot(), **dict.fromkeys(self.OTROS_CARGOS, "-0.01"))
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(
+            {k: [str(m) for m in v] for k, v in resp.data.items()},
+            {campo: [self.NEGATIVO] for campo in self.OTROS_CARGOS},
+        )
+        self.assertEqual(
+            Cotizacion.objects.filter(pk=self.borrador.pk).values(*self.OTROS_CARGOS, "gran_total").get(), antes,
+        )
+        self.assertEqual(self._patch(self._url_cot(), **dict.fromkeys(self.OTROS_CARGOS, "0")).status_code, 200)
+        resp = self._patch(self._url_ped(), envio="-1.00")
+        self.assertNotIn("envio", resp.data if resp.status_code == 400 else {})
+
     def test_anticipo_contra_gran_total_del_payload_y_guardado(self):
         # Sólo el pedido: en la cotización el ``gran_total`` del cliente se ignora y el
         # anticipo se compara contra el recalculado (``TotalesCotizacionDesdeRenglonesTests``).
@@ -10016,7 +10035,8 @@ class MontosCotizacionPedidoTests(TestCase):
 class TotalesCotizacionDesdeRenglonesTests(TestCase):
     """Hotfix go-live (2D): ``subtotal`` y ``gran_total`` de la cotización los calcula el
     servidor en el alta y la edición (onboarding y PATCH); los del cliente se ignoran.
-    ``gran_total`` = (Σ renglones + Σ servicios extra + flete + seguros) × (1 + IVA)."""
+    ``gran_total`` = (Σ renglones − descuento + Σ servicios extra + flete + seguros + otros
+    cargos) × (1 + IVA)."""
 
     N_PRODUCTOS = 2
     N_TALLAS = 2
@@ -10079,17 +10099,54 @@ class TotalesCotizacionDesdeRenglonesTests(TestCase):
 
     DESCUENTO_MAYOR = "El descuento global no puede ser mayor al subtotal"
 
-    def test_con_cargos_sin_regla_solo_se_recalcula_el_subtotal(self):
-        """IEPS y los cargos viejos valen 0 en todas las cotizaciones: cómo entran al
-        total es decisión pendiente. Con alguno, el total queda el del cliente y sólo el
-        subtotal sale de los renglones, aunque también venga descuento."""
-        cotizacion = self._onboarding()
-        resp = self.api.patch(
-            f"{COTIZACIONES_URL}{cotizacion['id']}/",
-            {"subtotal": "5.00", "ieps": "5.00", "descuento_global": "10.00", "gran_total": "500.00"}, format="json",
+    OTROS_CARGOS = ("ieps", "envio", "programa_bordados", "bordado_pantalones_extras", "serigrafia", "reflejante")
+
+    def test_otros_cargos_entran_a_la_base_del_iva(self):
+        """#1838: IEPS y los cargos viejos del encabezado suman a la base antes del IVA,
+        como ``flete`` y ``seguros``; con ellos el ``gran_total`` del cliente también se
+        ignora (antes se conservaba)."""
+        # 120 − 10 + servicio 10 + flete 7 + seguros 3 + (1 + 2 + 3 + 4 + 5 + 6) = 151 × 1.16.
+        cotizacion = self._onboarding(
+            flete="7.00", seguros="3.00", descuento_global="10.00", ieps="1.00", envio="2.00",
+            programa_bordados="3.00", bordado_pantalones_extras="4.00", serigrafia="5.00", reflejante="6.00",
         )
+        self.assertEqual((cotizacion["subtotal"], cotizacion["gran_total"]), ("120.00", "175.16"))
+        self.assertEqual(self._guardado(cotizacion["id"]), ("120.00", "175.16"))
+        self.assertEqual(self._desglose(cotizacion["id"]), (Decimal("151.00"), Decimal("24.16"), Decimal("175.16")))
+        # Cada uno por separado, por PATCH: 120 − 10 + 10 + 7 + 3 + 10 = 140 × 1.16.
+        url = f"{COTIZACIONES_URL}{cotizacion['id']}/"
+        for campo in self.OTROS_CARGOS:
+            with self.subTest(campo=campo):
+                datos = {**dict.fromkeys(self.OTROS_CARGOS, "0.00"), campo: "10.00", "gran_total": "500.00"}
+                resp = self.api.patch(url, datos, format="json")
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertEqual((resp.json()["subtotal"], resp.json()["gran_total"]), ("120.00", "162.40"))
+                self.assertEqual(self._guardado(cotizacion["id"]), ("120.00", "162.40"))
+        # Todos en 0: la cuenta de siempre (120 − 10 + 10 + 7 + 3 = 130 × 1.16).
+        resp = self.api.patch(url, dict.fromkeys(self.OTROS_CARGOS, "0.00"), format="json")
         self.assertEqual(resp.status_code, 200, resp.content)
-        self.assertEqual((resp.json()["subtotal"], resp.json()["gran_total"]), ("120.00", "500.00"))
+        self.assertEqual((resp.json()["subtotal"], resp.json()["gran_total"]), ("120.00", "150.80"))
+
+    def test_otros_cargos_redondean_medio_centavo_hacia_arriba(self):
+        # 120 − 30 + servicio 10 + envío 0.15 = 100.15; × 1.10 = 110.165 → 110.17 (al par, 110.16).
+        cotizacion = self._onboarding(descuento_global="30.00", envio="0.15", iva=10)
+        self.assertEqual(cotizacion["gran_total"], "110.17")
+        self.assertEqual(self._desglose(cotizacion["id"]), (Decimal("100.15"), Decimal("10.02"), Decimal("110.17")))
+
+    def test_anticipo_contra_el_total_con_otros_cargos(self):
+        """Con un cargo, el anticipo se compara contra el total recalculado, no contra el del
+        cliente: 120 + servicio 10 + serigrafía 10 = 140 × 1.16 = 162.40."""
+        cotizacion = self._onboarding()
+        url = f"{COTIZACIONES_URL}{cotizacion['id']}/"
+        campos = ("anticipo", "serigrafia", "subtotal", "gran_total")
+        antes = Cotizacion.objects.filter(pk=cotizacion["id"]).values(*campos).get()
+        resp = self.api.patch(url, {"serigrafia": "10.00", "anticipo": "162.41", "gran_total": "500.00"}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual([str(m) for m in resp.data["anticipo"]], [MontosCotizacionPedidoTests.MAYOR])
+        self.assertEqual(Cotizacion.objects.filter(pk=cotizacion["id"]).values(*campos).get(), antes)
+        resp = self.api.patch(url, {"serigrafia": "10.00", "anticipo": "162.40", "gran_total": "1.00"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual((resp.json()["anticipo"], resp.json()["gran_total"]), ("162.40", "162.40"))
 
     def test_anticipo_contra_el_total_recalculado(self):
         """El anticipo se compara contra el ``gran_total`` del servidor, no contra el del
@@ -10297,6 +10354,8 @@ class RecompraTotalesTests(TestCase):
             ({"flete": "7.00"}, "158.92", "21.92"),
             # 120 − 20 + 10 + 7 = 117 × 1.16.
             ({"flete": "7.00", "descuento_global": "20.00"}, "135.72", "18.72"),
+            # #1838: los otros cargos del pedido también. 120 + 10 + 7 + envío 5 + IEPS 3 = 145 × 1.16.
+            ({"flete": "7.00", "envio": "5.00", "ieps": "3.00"}, "168.20", "23.20"),
         )
         for montos, gran_total, importe_iva in casos:
             with self.subTest(**montos):
@@ -10357,6 +10416,286 @@ class RecompraTotalesTests(TestCase):
 
         consultas(sin_recalculo=True)  # calienta la caché del orden de tallas (EC-1080)
         self.assertEqual(consultas(sin_recalculo=False) - consultas(sin_recalculo=True), 2)
+
+
+class PreciosPorTallaCotizacionTests(TestCase):
+    """#1836: el precio propio de cada talla de la cotización. En el onboarding manda el
+    ``precio_unitario`` de la talla si viene; si no, al editar, el que ya tenía esa talla
+    en el mismo renglón (producto, nombre externo y color, como ``sku_muestra``) mientras
+    el precio del renglón no cambie; si no, el del renglón. ``subtotal_talla``,
+    ``subtotal_linea``, ``subtotal`` y ``gran_total`` salen de esos precios."""
+
+    N_PRODUCTOS = 2
+    N_TALLAS = 2
+
+    @classmethod
+    def setUpTestData(cls):
+        RecompraTotalesTests.setUpTestData.__func__(cls)
+
+    _pedido = RecompraTotalesTests._pedido
+
+    def setUp(self):
+        self.api = APIClient()
+        self.api.force_authenticate(self.usuario)
+
+    def _renglon(self, producto, precio="10.00", cantidad=3, precios_talla=()):
+        """Renglón como lo manda el formulario: precio del renglón y una entrada por talla
+        de ``self.tallas``, con el precio propio de ``precios_talla`` (mismo orden) si lo hay."""
+        tallas = []
+        for talla, precio_talla in zip(self.tallas, (*precios_talla, *[None] * len(self.tallas))):
+            entrada = {"talla": talla.pk, "cantidad": cantidad}
+            if precio_talla is not None:
+                entrada["precio_unitario"] = precio_talla
+            tallas.append(entrada)
+        return {
+            "producto": producto.pk, "color": self.color.pk, "direccion_envio_cliente": self.direccion.pk,
+            "precio_unitario": precio, "tallas": tallas,
+        }
+
+    def _guardar(self, renglones, cotizacion_id=None):
+        """Onboarding con un servicio extra de 5.00 × 2."""
+        payload = {
+            "cotizacion": {"cliente": self.cliente.pk},
+            "detalle": renglones,
+            "servicios_extras": [{"nombre": "Bordado", "monto": "5.00", "cantidad": 2}],
+        }
+        if cotizacion_id:
+            payload["cotizacion_id"] = cotizacion_id
+        resp = self.api.post(COTIZACION_ONBOARDING_URL, payload, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        return resp.json()
+
+    def _tallas(self, cotizacion_id):
+        """``(producto, precio del renglón, talla, precio, cantidad, subtotal_talla)`` por
+        renglón y talla."""
+        return [
+            (producto, str(precio_renglon), talla, str(precio), cantidad, str(subtotal))
+            for producto, precio_renglon, talla, precio, cantidad, subtotal in CotizacionDetalleTalla.objects.filter(
+                cotizacion_detalle__cotizacion_id=cotizacion_id,
+            ).order_by("cotizacion_detalle_id", "talla_id", "id").values_list(
+                "cotizacion_detalle__producto_id", "cotizacion_detalle__precio_unitario", "talla_id",
+                "precio_unitario", "cantidad", "subtotal_talla",
+            )
+        ]
+
+    def _totales(self, cotizacion_id):
+        return tuple(
+            str(v) for v in Cotizacion.objects.filter(pk=cotizacion_id).values_list("subtotal", "gran_total").get()
+        )
+
+    def _cotizacion_de_recompra(self):
+        """Recompra de un pedido con precio por talla: Prod 0 a 10.00 con CH a 12.00 y M a
+        15.00 (81); Prod 1 a 10.00 en sus dos tallas (60). 141 + servicio 10 = 151 × 1.16."""
+        pedido = self._pedido()
+        p0, p1 = self.productos
+        for producto, precios in ((p0, ("12.00", "15.00")), (p1, ("10.00", "10.00"))):
+            for talla, precio in zip(self.tallas, precios):
+                PedidoDetalleTalla.objects.filter(
+                    pedido_detalle__pedido=pedido, pedido_detalle__producto=producto, talla=talla,
+                ).update(precio_unitario=precio)
+        resp = self.api.post(f"{PEDIDOS_URL}{pedido.pk}/recomprar/")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        cotizacion = resp.json()["cotizacion"]
+        self.assertEqual((cotizacion["subtotal"], cotizacion["gran_total"]), ("141.00", "175.16"))
+        return cotizacion
+
+    def test_editar_sin_tocar_precios_conserva_los_de_cada_talla(self):
+        """El caso del issue: guardar la cotización de una recompra tal como la manda el
+        formulario (precio del renglón, tallas sin precio) ya no aplana sus precios."""
+        cotizacion = self._cotizacion_de_recompra()
+        p0, p1 = self.productos
+        ch, m = (t.pk for t in self.tallas)
+        antes = self._tallas(cotizacion["id"])
+        self.assertEqual(antes, [
+            (p0.pk, "10.00", ch, "12.00", 3, "36.00"), (p0.pk, "10.00", m, "15.00", 3, "45.00"),
+            (p1.pk, "10.00", ch, "10.00", 3, "30.00"), (p1.pk, "10.00", m, "10.00", 3, "30.00"),
+        ])
+        data = self._guardar([self._renglon(p0), self._renglon(p1)], cotizacion_id=cotizacion["id"])
+        self.assertEqual(self._tallas(cotizacion["id"]), antes)
+        self.assertEqual(self._totales(cotizacion["id"]), ("141.00", "175.16"))
+        self.assertEqual((data["cotizacion"]["subtotal"], data["cotizacion"]["gran_total"]), ("141.00", "175.16"))
+        self.assertEqual(
+            sorted(d["subtotal_linea"] for d in data["detalles"]), ["60.00", "81.00"],
+        )
+        # Otras cantidades, mismos precios: 5 × (12 + 15) + 5 × 10 × 2 = 235; + 10 = 245 × 1.16.
+        self._guardar([self._renglon(p0, cantidad=5), self._renglon(p1, cantidad=5)], cotizacion_id=cotizacion["id"])
+        self.assertEqual([fila[3] for fila in self._tallas(cotizacion["id"])], ["12.00", "15.00", "10.00", "10.00"])
+        self.assertEqual(self._totales(cotizacion["id"]), ("235.00", "284.20"))
+
+    def test_cambiar_el_precio_del_renglon_lo_aplica_a_sus_tallas(self):
+        cotizacion = self._cotizacion_de_recompra()
+        p0, p1 = self.productos
+        # Prod 0 a 11.00: sus dos tallas lo toman (66) + Prod 1 (60) = 126; + 10 = 136 × 1.16.
+        self._guardar([self._renglon(p0, precio="11.00"), self._renglon(p1)], cotizacion_id=cotizacion["id"])
+        self.assertEqual([fila[3] for fila in self._tallas(cotizacion["id"])], ["11.00", "11.00", "10.00", "10.00"])
+        self.assertEqual(self._totales(cotizacion["id"]), ("126.00", "157.76"))
+        # Salvo la talla que trae su precio: CH a 13.00 y M al del renglón (12.00).
+        # 39 + 36 + 60 = 135; + 10 = 145 × 1.16.
+        self._guardar(
+            [self._renglon(p0, precio="12.00", precios_talla=("13.00",)), self._renglon(p1)],
+            cotizacion_id=cotizacion["id"],
+        )
+        self.assertEqual([fila[3] for fila in self._tallas(cotizacion["id"])], ["13.00", "12.00", "10.00", "10.00"])
+        self.assertEqual(self._totales(cotizacion["id"]), ("135.00", "168.20"))
+
+    def test_precio_propio_de_la_talla_en_alta_y_edicion(self):
+        p0, p1 = self.productos
+        ch, m = (t.pk for t in self.tallas)
+        # Alta: CH de Prod 0 a 12.50 y M al del renglón. 37.50 + 30 + 60 = 127.50; + 10 = 137.50 × 1.16.
+        data = self._guardar([self._renglon(p0, precios_talla=("12.50",)), self._renglon(p1)])
+        cot_id = data["cotizacion"]["id"]
+        self.assertEqual(
+            [(fila[3], fila[5]) for fila in self._tallas(cot_id)],
+            [("12.50", "37.50"), ("10.00", "30.00"), ("10.00", "30.00"), ("10.00", "30.00")],
+        )
+        self.assertEqual(self._totales(cot_id), ("127.50", "159.50"))
+        renglon = next(d for d in data["detalles"] if d["producto"] == p0.pk)
+        self.assertEqual({t["talla"]: t["precio_unitario"] for t in renglon["tallas"]}, {ch: "12.50", m: "10.00"})
+        # Edición: el precio que viene manda sobre el que tenía. 27 + 30 + 60 = 117; + 10 = 127 × 1.16.
+        self._guardar([self._renglon(p0, precios_talla=("9.00",)), self._renglon(p1)], cotizacion_id=cot_id)
+        self.assertEqual([fila[3] for fila in self._tallas(cot_id)], ["9.00", "10.00", "10.00", "10.00"])
+        self.assertEqual(self._totales(cot_id), ("117.00", "147.32"))
+        # Y sin precio en la siguiente edición se conserva (mismo renglón, mismo precio de renglón).
+        self._guardar([self._renglon(p0), self._renglon(p1)], cotizacion_id=cot_id)
+        self.assertEqual([fila[3] for fila in self._tallas(cot_id)], ["9.00", "10.00", "10.00", "10.00"])
+        self.assertEqual(self._totales(cot_id), ("117.00", "147.32"))
+
+    def test_precio_de_talla_invalido_es_400_sin_guardar(self):
+        p0 = self.productos[0]
+        antes = (Cotizacion.objects.count(), CotizacionDetalle.objects.count())
+        for precio in ("abc", "123456789.00", "1.234"):
+            with self.subTest(precio=precio):
+                resp = self.api.post(
+                    COTIZACION_ONBOARDING_URL,
+                    {"cotizacion": {"cliente": self.cliente.pk}, "detalle": [self._renglon(p0, precios_talla=(precio,))]},
+                    format="json",
+                )
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(set(resp.json()), {"detalle"})
+                self.assertEqual(list(resp.json()["detalle"]["0"]["tallas"]["0"]), ["precio_unitario"], resp.content)
+                self.assertEqual((Cotizacion.objects.count(), CotizacionDetalle.objects.count()), antes)
+
+    def test_renglones_iguales_con_precio_distinto_no_se_agrupan(self):
+        """``_merge_detalle`` junta renglones idénticos sumando sus cantidades; con precio
+        distinto ya no: antes se quedaba el del primero y el total cambiaba."""
+        p0 = self.productos[0]
+        ch = self.tallas[0].pk
+        # Mismo producto, color, dirección y tallas, a 10.00 y a 12.00: 60 + 72 = 132; + 10 = 142 × 1.16.
+        cot_id = self._guardar([self._renglon(p0), self._renglon(p0, precio="12.00")])["cotizacion"]["id"]
+        self.assertEqual(
+            sorted((fila[1], fila[3], fila[4]) for fila in self._tallas(cot_id)),
+            [("10.00", "10.00", 3)] * 2 + [("12.00", "12.00", 3)] * 2,
+        )
+        self.assertEqual(self._totales(cot_id), ("132.00", "164.72"))
+        # Iguales en todo, también en precio: se siguen agrupando (6 piezas por talla).
+        cot_id = self._guardar([self._renglon(p0), self._renglon(p0)])["cotizacion"]["id"]
+        self.assertEqual([(fila[3], fila[4]) for fila in self._tallas(cot_id)], [("10.00", 6), ("10.00", 6)])
+        # La misma talla repetida en un renglón se suma, pero no con otro precio propio:
+        # 6 piezas a 10.00 y 3 a 12.00 = 96; + 10 = 106 × 1.16.
+        renglon = self._renglon(p0)
+        renglon["tallas"] = [
+            {"talla": ch, "cantidad": 2, "precio_unitario": "10.00"},
+            {"talla": ch, "cantidad": 3, "precio_unitario": "12.00"},
+            {"talla": ch, "cantidad": 1},
+            {"talla": ch, "cantidad": 3},
+        ]
+        cot_id = self._guardar([renglon])["cotizacion"]["id"]
+        piezas_por_precio = {}
+        for fila in self._tallas(cot_id):
+            piezas_por_precio[fila[3]] = piezas_por_precio.get(fila[3], 0) + fila[4]
+        self.assertEqual(piezas_por_precio, {"10.00": 6, "12.00": 3})
+        self.assertEqual(self._totales(cot_id), ("96.00", "122.96"))
+
+    def _cotizacion_con_pedido(self):
+        """Cotización autorizada y su pedido, los dos con Prod 0 a 10.00, CH a 12.00 y M a
+        15.00 (3 piezas por talla)."""
+        p0 = self.productos[0]
+        cotizacion = Cotizacion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, cliente=self.cliente, moneda=self.moneda,
+            vendedor=self.usuario, estatus=3,
+        )
+        pedido = self._pedido()
+        PedidoDetalle.objects.filter(pedido=pedido).exclude(producto=p0).delete()
+        Pedido.objects.filter(pk=pedido.pk).update(cotizacion=cotizacion)
+        pedido.refresh_from_db()
+        detalle_pedido = PedidoDetalle.objects.get(pedido=pedido)
+        detalle_cotizacion = CotizacionDetalle.objects.create(
+            cotizacion=cotizacion, producto=p0, color=self.color, direccion_envio_cliente=self.direccion,
+            precio_unitario="10.00",
+        )
+        for talla, precio in zip(self.tallas, ("12.00", "15.00")):
+            PedidoDetalleTalla.objects.filter(pedido_detalle=detalle_pedido, talla=talla).update(precio_unitario=precio)
+            CotizacionDetalleTalla.objects.create(
+                cotizacion_detalle=detalle_cotizacion, talla=talla, cantidad=3, precio_unitario=precio,
+            )
+        return cotizacion, pedido, detalle_pedido
+
+    def _filas_mesa(self, detalle_pedido):
+        return [{
+            "id": detalle_pedido.pk, "producto": self.productos[0].pk, "color": self.color.pk,
+            "direccion_envio_cliente": self.direccion.pk, "precio_unitario": "10.00",
+            "tallas": [{"talla": t.pk, "cantidad": 3} for t in self.tallas],
+        }]
+
+    def _precios_de(self, modelo, **filtro):
+        return sorted(modelo.objects.filter(**filtro).values_list("talla_id", "precio_unitario"))
+
+    def test_copia_de_mesa_de_control_lleva_los_precios_del_pedido(self):
+        """``_aplicar_pedido_a_cotizacion`` copia a la cotización los precios por talla que
+        tiene el pedido, no los que tenía la cotización ni el del renglón."""
+        cotizacion, pedido, detalle_pedido = self._cotizacion_con_pedido()
+        for talla, precio in zip(self.tallas, ("13.00", "16.00")):
+            PedidoDetalleTalla.objects.filter(pedido_detalle=detalle_pedido, talla=talla).update(precio_unitario=precio)
+        filas = self._filas_mesa(detalle_pedido)
+        filas[0]["precio_unitario"] = Decimal("10.00")  # como lo deja el serializer
+        vista = PedidoViewSet()
+        vista.request = SimpleNamespace(user=self.usuario)
+        with transaction.atomic():
+            vista._aplicar_pedido_a_cotizacion(pedido, cotizacion, filas, [])
+        ch, m = (t.pk for t in self.tallas)
+        self.assertEqual(
+            self._precios_de(CotizacionDetalleTalla, cotizacion_detalle__cotizacion=cotizacion),
+            [(ch, Decimal("13.00")), (m, Decimal("16.00"))],
+        )
+        self.assertEqual(
+            list(CotizacionDetalle.objects.filter(cotizacion=cotizacion).values_list("subtotal_linea", flat=True)),
+            [Decimal("87.00")],
+        )
+
+    def test_editar_en_mesa_de_control_deja_la_cotizacion_como_el_pedido(self):
+        """Por el endpoint: la cotización termina con los precios por talla del pedido,
+        aunque antes tuviera otros (hoy ``_save_pedido_detalle`` pone el del renglón en
+        las tallas del pedido, y la cotización lo sigue)."""
+        cotizacion, pedido, detalle_pedido = self._cotizacion_con_pedido()
+        payload = {
+            "pedido": {
+                "sucursal": self.sucursal.pk, "cliente": self.cliente.pk, "moneda": self.moneda.pk,
+                "persona_pagos": "Pagos", "correo_facturas": "pagos@perf.test", "telefono_pagos": "8100000000",
+                "forma_pago": "03", "metodo_pago": "PUE", "uso_cfdi": "G03",
+                "codigo_postal": "64100", "cliente_codigo_postal": "64000",
+            },
+            "detalle": self._filas_mesa(detalle_pedido),
+        }
+        resp = self.api.post(pedido_editar_mesa_control_url(pedido.pk), payload, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(
+            self._precios_de(CotizacionDetalleTalla, cotizacion_detalle__cotizacion=cotizacion),
+            self._precios_de(PedidoDetalleTalla, pedido_detalle__pedido=pedido),
+        )
+
+    def test_consultas_de_la_edicion_no_crecen_con_los_renglones(self):
+        p0, p1 = self.productos
+
+        def consultas(renglones):
+            cot_id = self._guardar(renglones)["cotizacion"]["id"]
+            with CaptureQueriesContext(connection) as ctx:
+                self._guardar(renglones, cotizacion_id=cot_id)
+            return len(ctx)
+
+        consultas([self._renglon(p0)])  # calienta cachés
+        uno = consultas([self._renglon(p0, precios_talla=("12.00",))])
+        dos = consultas([self._renglon(p0, precios_talla=("12.00", "13.00")), self._renglon(p1, precios_talla=("11.00",))])
+        self.assertEqual(uno, dos)
 
 
 class MontosEnviarRevisionAutorizarTests(TestCase):

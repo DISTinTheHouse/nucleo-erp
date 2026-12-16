@@ -128,11 +128,15 @@ def _merge_detalle(rows):
         # N renglones de muestra colapsaban en UNO solo, perdiendo texto en
         # silencio. Para un renglón de catálogo vale ``None``, así que la relación
         # de agrupación entre renglones de catálogo no cambia.
+        # ``precio_unitario`` también (#1836): el grupo guarda un solo precio de renglón
+        # y, con precios distintos, el del primero se quedaba con todo en silencio. Los
+        # precios propios de las tallas ya van en la configuración (``default=str``: son
+        # ``Decimal``).
         import json
 
         tallas_raw = row.get("tallas") or []
         # Normalizamos tallas para que el orden no afecte, pero la config sí
-        tallas_config_str = json.dumps(tallas_raw, sort_keys=True)
+        tallas_config_str = json.dumps(tallas_raw, sort_keys=True, default=str)
 
         key = (
             producto_id,
@@ -141,6 +145,7 @@ def _merge_detalle(rows):
             categoria_producto_id,
             direccion_id,
             tallas_config_str,
+            row.get("precio_unitario"),
         )
         entry = agrupado.get(key)
         if not entry:
@@ -161,12 +166,13 @@ def _merge_detalle(rows):
     for entry in agrupado.values():
         by_talla = {}
         for t in entry["tallas"]:
-            talla_id = t["talla"]
             # Ahora, dentro de un mismo grupo (misma config base),
-            # si hay varias entradas de la misma talla, las sumamos.
-            agg = by_talla.get(talla_id)
+            # si hay varias entradas de la misma talla, las sumamos; con precios
+            # propios distintos no (#1836), cada una conserva el suyo.
+            clave = (t["talla"], t.get("precio_unitario"))
+            agg = by_talla.get(clave)
             if not agg:
-                by_talla[talla_id] = dict(t)
+                by_talla[clave] = dict(t)
                 continue
             agg["cantidad"] = int(agg["cantidad"]) + int(t["cantidad"])
         entry["tallas"] = list(by_talla.values())
@@ -209,9 +215,31 @@ def _sku_sin_variante(producto, color, talla):
     return "".join(claves) if all(claves) else None
 
 
-def _save_cotizacion_detalle(cotizacion_obj, rows, empresa, user, validar_matriz=True):
+def _precios_por_talla(tallas, fk):
+    """``{(producto, nombre externo, color, precio del renglón, talla): precio}`` de las
+    tallas con precio propio (#1836); ``fk`` es ``cotizacion_detalle`` o
+    ``pedido_detalle``. Con dos iguales gana la primera por id. Una consulta."""
+    precios = {}
+    for producto_id, nombre_externo, color_id, precio_renglon, talla_id, precio in (
+        tallas.filter(precio_unitario__isnull=False).order_by("id").values_list(
+            f"{fk}__producto_id", f"{fk}__producto_nombre_externo", f"{fk}__color_id",
+            f"{fk}__precio_unitario", "talla_id", "precio_unitario",
+        )
+    ):
+        precios.setdefault(
+            (producto_id, nombre_externo or None, color_id, precio_renglon, talla_id), precio
+        )
+    return precios
+
+
+def _save_cotizacion_detalle(
+    cotizacion_obj, rows, empresa, user, validar_matriz=True, precios_talla_previos=None
+):
     # ``validar_matriz``: al final se exige la matriz prenda/proceso (EC-575), dentro
     # de la transacción del llamador. Solo una copia del servidor la apaga.
+    # ``precios_talla_previos`` (#1836): los precios por talla que se conservan (ver
+    # ``_precios_por_talla``); sin él, los de la cotización. La copia de Mesa de
+    # Control pasa los del pedido.
     # Las líneas se recrean: el ``sku_muestra`` (lo escribe sólo
     # ``vincular-sku-muestra``) se arrastra por (nombre externo, color, talla)
     # para que no se pierda en cada edición.
@@ -238,6 +266,15 @@ def _save_cotizacion_detalle(cotizacion_obj, rows, empresa, user, validar_matriz
     # Un producto dado de baja solo se admite si la cotización ya lo tenía (#1738),
     # como la categoría (#429): Mesa de Control reenvía todas las líneas del pedido.
     productos_previos = {fila[0] for fila in previos if fila[0] is not None}
+    # #1836: una talla que llega sin precio propio conserva el que tenía si sigue en el
+    # mismo renglón (producto o nombre externo y color, como el ``sku_muestra``) y el
+    # precio del renglón no cambió; si no, toma el del renglón. En el alta no hay nada
+    # que conservar (sin consulta).
+    if precios_talla_previos is None:
+        precios_talla_previos = _precios_por_talla(
+            CotizacionDetalleTalla.objects.filter(cotizacion_detalle__cotizacion=cotizacion_obj),
+            "cotizacion_detalle",
+        ) if previos else {}
     CotizacionDetalle.objects.filter(cotizacion=cotizacion_obj).delete()
     # Antes de agrupar: ``_merge_detalle`` rellena la clave con ``None`` y ya no se
     # distinguiría "no vino" de "vino vacía".
@@ -475,11 +512,26 @@ def _save_cotizacion_detalle(cotizacion_obj, rows, empresa, user, validar_matriz
                     producto, color_obj, talla
                 )
 
+            # Precio de la talla (#1836): el propio de la fila; si no, el que tenía (ver
+            # ``precios_talla_previos``); si no, el del renglón.
+            precio_talla = t.get("precio_unitario")
+            if precio_talla is None:
+                precio_talla = precios_talla_previos.get(
+                    (
+                        getattr(producto, "pk", None),
+                        producto_nombre_externo or None,
+                        getattr(color_obj, "pk", None),
+                        precio_unitario,
+                        talla.pk,
+                    ),
+                    precio_unitario,
+                )
+
             tallas_nuevas.append(
                 CotizacionDetalleTalla(
                     talla=talla,
                     cantidad=t["cantidad"],
-                    precio_unitario=precio_unitario,
+                    precio_unitario=precio_talla,
                     subtotal_talla=0,
                     lleva_bordado=bool(t.get("lleva_bordado")),
                     bordado_config=t.get("bordado_config"),
