@@ -5203,7 +5203,11 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
     def _resolver_variantes(self, empresa, lineas_in):
         """Cada renglón trae ``variante`` (id), ``sku`` o ``producto`` (id, para
         productos sin variante). Devuelve ``(items_por_renglon, errores)`` con
-        ``ProductoVariante`` o ``Producto``; 3 consultas para toda la lista."""
+        ``ProductoVariante`` o ``Producto``; 3 consultas para toda la lista.
+
+        Solo variantes activas de un producto activo, la regla de
+        ``catalogo-resurtido``: la de un producto dado de baja da "Producto dado de
+        baja." en su renglón (#1725), con el producto que ya trae la consulta."""
         from catalogo.models import Producto, ProductoVariante
         ids, skus, prods = set(), set(), set()
         for t in lineas_in:
@@ -5236,10 +5240,14 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
                 v = por_id.get(int(t["variante"]))
                 if v is None:
                     errs[i]["variante"] = "Variante no encontrada."
+                elif not v.producto.activo:
+                    errs[i]["variante"], v = "Producto dado de baja.", None
             elif t.get("sku"):
                 encontradas = por_sku.get(str(t["sku"]).strip(), [])
                 if len(encontradas) == 1:
                     v = encontradas[0]
+                    if not v.producto.activo:
+                        errs[i]["sku"], v = "Producto dado de baja.", None
                 else:
                     errs[i]["sku"] = "SKU no encontrado." if not encontradas else "SKU repetido en el catálogo; usa la variante."
             elif str(t.get("producto") or "").isdigit():
@@ -5354,7 +5362,8 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
         """Alta de resurtido de planeación (sin pedido), muchos SKUs de una sucursal:
         ``{origen: "resurtido", sucursal, fecha_compromiso, lineas: [{variante | sku, cantidad}], notas?}``.
         Cada SKU se clasifica: con BOM → fabricado; sin BOM y de compra → compra;
-        si no, error en su renglón. Nace en Pendiente de aceptar. Requiere ``C-PRODUCCION-OP``."""
+        si no, error en su renglón. La variante de un producto dado de baja también es
+        error en su renglón (#1725). Nace en Pendiente de aceptar. Requiere ``C-PRODUCCION-OP``."""
         from datetime import date
         from nucleo.models import Sucursal
         from catalogo.models import ProductoVariante

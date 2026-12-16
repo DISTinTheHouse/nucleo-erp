@@ -5169,6 +5169,13 @@ Toda cancelación pide `motivo` y guarda en la orden `motivo_cancelacion`, `fech
   - `null`: no aplica (pre-orden de pedido, resurtido rechazado o cancelado sin haberse convertido).
 - El evento `op_creada` del historial (`historial/`) lista los omitidos: `"OP OP-000123. Pedidos omitidos: P-000045 (cancelado), #46 (dado de baja)."`. Si no caben en los 500 caracteres de la descripción, lista los que quepan y termina con `"y K más."`; la lista completa está en `pedidos_omitidos`.
 
+### Alta de resurtido: productos dados de baja (#1725)
+
+- `POST /pre-ordenes/` rechaza el renglón por `sku` o por `variante` cuya variante es de un producto dado de baja: `400 {"lineas": {"<i>": {"sku": ["Producto dado de baja."]}}}` (`"variante"` si el renglón vino por `variante`; `tallas` en vez de `lineas` si se mandó ese alias). Antes lo aceptaba y lo resurtía.
+- Es la regla de `catalogo-resurtido/?skus=`, que ya dejaba esos SKU en `no_encontrados`: catálogo y alta piden variante activa de un producto activo de la empresa.
+- Todo o nada: con un renglón así no se crea la pre-orden; los demás errores de renglón salen igual, por su índice.
+- Sin cambio: una variante inactiva sigue respondiendo `"SKU no encontrado."` / `"Variante no encontrada."`, y el renglón por `producto` ya exigía producto activo (`"Producto no encontrado."`). Las consultas no crecen con los renglones.
+
 ### Salida a maquila — permisos por origen y proveedor de la OB
 
 - **SM de OP:** se ven con `R-PRODUCCION-OP`. Generarlas y cancelarlas exige lo mismo que antes: departamento Producción, admin de empresa o superusuario.
