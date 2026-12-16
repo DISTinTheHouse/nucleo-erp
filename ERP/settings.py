@@ -220,6 +220,29 @@ FACTURAMA_TIMEOUT = config('FACTURAMA_TIMEOUT', default=30)
 # (ver finanzas/services/facturama/acceso.py).
 FACTURAMA_EMPRESA_CODIGO = config('FACTURAMA_EMPRESA_CODIGO', default='')
 
+# EC-1120: rastreo de envíos DHL (Shipment Tracking - Unified). Una sola key global; sin
+# ella el endpoint de rastreo responde "no configurado" (DOCS/integraciones/dhl.md). El
+# plan inicial de DHL da 250 llamadas al día y una cada 5 s.
+DHL_API_KEY = config('DHL_API_KEY', default='')
+# URL completa del endpoint, con /track/shipments (así la definen Vercel y Oracle).
+DHL_BASE_URL = config('DHL_BASE_URL', default='https://api-eu.dhl.com/track/shipments')
+# Corto a propósito: si DHL tarda, el endpoint regresa el rastreo guardado (CLAUDE.md,
+# prioridad 1: velocidad).
+DHL_TIMEOUT = config('DHL_TIMEOUT', default=2, cast=int)
+DHL_IDIOMA = config('DHL_IDIOMA', default='es')
+# País de origen de los envíos (ISO 3166-1 alfa-2): se manda como ``originCountryCode`` y
+# solo se aceptan envíos que salen de aquí (o un id exacto sin país de origen en la respuesta).
+DHL_PAIS_ORIGEN = config('DHL_PAIS_ORIGEN', default='MX')
+DHL_LIMITE_DIARIO = config('DHL_LIMITE_DIARIO', default=250, cast=int)
+DHL_INTERVALO_SEGUNDOS = config('DHL_INTERVALO_SEGUNDOS', default=5, cast=int)
+# Minutos que un snapshot de rastreo se considera vigente antes de volver a consultar.
+RASTREO_TTL_MINUTOS = config('RASTREO_TTL_MINUTOS', default=60, cast=int)
+# Espera antes de reintentar una guía que falló sola (timeout, 5xx, 400).
+RASTREO_REINTENTO_MINUTOS = config('RASTREO_REINTENTO_MINUTOS', default=15, cast=int)
+# Pausa global de la paquetería tras un 429 o una credencial rechazada (401/403).
+RASTREO_PAUSA_LIMITE_MINUTOS = config('RASTREO_PAUSA_LIMITE_MINUTOS', default=15, cast=int)
+RASTREO_PAUSA_CREDENCIAL_MINUTOS = config('RASTREO_PAUSA_CREDENCIAL_MINUTOS', default=60, cast=int)
+
 SYNCFY_BASE_URL = config('SYNCFY_BASE_URL', default='')
 SYNCFY_APIKEY = config('SYNCFY_APIKEY', default='')
 SYNCFY_WEBHOOK_SIGNATURE_KEY = config('SYNCFY_WEBHOOK_SIGNATURE_KEY', default='')
