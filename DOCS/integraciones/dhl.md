@@ -17,11 +17,14 @@ sigue siendo `POST /api/v1/wms/despachos/{id}/entregar/`.
 |---|---|---|
 | `DHL_API_KEY` | vacía | Key global (una sola cuenta). Vacía: el endpoint responde "no configurado". |
 | `DHL_BASE_URL` | `https://api-eu.dhl.com/track` | Sandbox: `https://api-sandbox.dhl.com/track`. |
-| `DHL_TIMEOUT` | `10` | Segundos por llamada. |
+| `DHL_TIMEOUT` | `3` | Segundos por llamada. Corto a propósito (ver abajo). |
 | `DHL_IDIOMA` | `es` | Parámetro `language`. DHL lo toma como preferencia; el idioma real llega en `Content-Language` y se guarda en `RastreoGuia.idioma`. |
 | `DHL_LIMITE_DIARIO` | `250` | Tope de llamadas por día (UTC). |
 | `DHL_INTERVALO_SEGUNDOS` | `5` | Mínimo entre dos llamadas. |
 | `RASTREO_TTL_MINUTOS` | `60` | Vigencia de un rastreo guardado. |
+| `RASTREO_REINTENTO_MINUTOS` | `15` | Espera de una guía que falló sola antes de reintentarla. |
+| `RASTREO_PAUSA_LIMITE_MINUTOS` | `15` | Pausa global tras un `429` de DHL. |
+| `RASTREO_PAUSA_CREDENCIAL_MINUTOS` | `60` | Pausa global tras un `401`/`403` de DHL. |
 
 La key nunca va en el código, en logs ni en la respuesta. Los logs solo registran el
 código HTTP y el `correlation-id` de DHL.
@@ -40,8 +43,33 @@ el límite, DHL responde `429`. Por eso:
 4. Antes de llamar se aparta la llamada en `CuotaRastreo` (fila por paquetería y día,
    con `select_for_update`): global entre instancias de Vercel. Si ya se llamó hace menos
    de 5 s o se llegó al tope del día, no se llama y la respuesta lo dice en `mensaje`.
+   Atómico: la fila se bloquea antes de leer pausa, tope e intervalo y se escribe en la
+   misma transacción, así que dos peticiones a la vez no pasan las dos (hay prueba con
+   dos hilos).
 5. Ni el listado, ni `filtros/`, ni el detalle del despacho llaman a DHL: solo
    `rastreo/`.
+
+### Fallas
+
+- **De una guía** (timeout, conexión, `5xx`, `400`, respuesta inválida): esa guía queda
+  en espera `RASTREO_REINTENTO_MINUTOS` (`RastreoGuia.reintentar_desde` y
+  `ultimo_error`) y la siguiente petición consulta otra guía pendiente. Su rastreo
+  guardado no se toca. Si nunca tuvo datos, queda guardada como `SIN_CONSULTAR`.
+- **De todas** (`429`, `401`/`403`): se pausa la paquetería en `CuotaRastreo`
+  (`pausado_hasta`, `pausa_motivo`); nadie llama a DHL hasta entonces y ninguna guía
+  queda castigada. Así una caída o una key revocada no gastan el tope diario.
+- Durante una espera o una pausa la respuesta trae lo guardado con `vencido: true` y el
+  motivo en `mensaje`.
+- Un `200` cuyo cuerpo no es un objeto con `shipments` en lista es una falla de DHL
+  (`RASTREO_API_ERROR`), no una guía no encontrada.
+
+### Timeout y el front
+
+`DHL_TIMEOUT` es de 3 s: si DHL tarda, la petición corta pronto y regresa lo guardado
+(regla del repo: ningún endpoint debe sentirse lento). El costo es que una respuesta
+lenta pero válida de DHL se pierde y esa guía espera `RASTREO_REINTENTO_MINUTOS`. El
+front debe pedir `rastreo/` aparte del detalle del despacho (otra consulta, sin bloquear
+la apertura del diálogo), para que una DHL lenta nunca retrase abrir el envío.
 
 ## Endpoint
 
@@ -52,8 +80,9 @@ GET /api/v1/wms/despachos/{id}/rastreo/
 Permiso `R-WMS-ENVIO` (superusuario y admin de empresa pasan). Mismo alcance que el
 detalle del despacho: otra empresa o sucursal no permitida -> `404`.
 
-Guías que se rastrean: las de `DespachoGuia` (una por caja, por número de caja) o, si el
-despacho no tiene guías por caja, `Despacho.guia`.
+Guías que se rastrean: una entrada por guía distinta de `DespachoGuia`, en orden de caja
+(la que se repite en varias cajas se consulta y guarda una sola vez y lista sus cajas en
+`cajas`), y al final `Despacho.guia`, sin caja, si no es ninguna de las de caja.
 
 ### 200
 
@@ -68,6 +97,7 @@ despacho no tiene guías por caja, `Despacho.guia`.
       "guia": "1234567890",
       "caja": 12,
       "caja_numero": 1,
+      "cajas": [{"caja": 12, "caja_numero": 1}, {"caja": 13, "caja_numero": 2}],
       "paqueteria": "DHL",
       "estatus": "EN_TRANSITO",
       "estatus_display": "En tránsito",
@@ -97,14 +127,17 @@ despacho no tiene guías por caja, `Despacho.guia`.
 }
 ```
 
-- `caja` / `caja_numero`: `null` cuando la guía es la del despacho (sin guías por caja).
+- `caja` / `caja_numero`: la primera caja de la guía; `null` cuando es la del despacho.
+- `cajas` (agregado en la revisión de EC-1120): todas las cajas que comparten la guía;
+  `[]` para la guía del despacho.
 - `atribucion`: leyenda que los términos de DHL piden mostrar junto a sus datos.
 - `mensaje` (general): por qué algo no se actualizó (intervalo, tope diario, DHL falló
   con rastreo guardado, rastreo no configurado con rastreo guardado, guías pendientes).
 - `eventos[].fecha` va tal como la da DHL (ISO 8601; puede venir sin zona: es la hora
   local del evento). `ultimo_evento.fecha` va con zona.
 - `vencido`: `true` si el rastreo guardado ya pasó el TTL o nunca se consultó.
-- `mensaje` (por guía): no encontrada, pendiente de actualizar o historial purgado.
+- `mensaje` (por guía): no encontrada, DHL ya no la devuelve, falló la última consulta
+  (con la hora de reintento), pendiente de actualizar o historial purgado.
 
 ### Errores
 
@@ -124,7 +157,9 @@ guardado, `vencido: true` y el motivo en `mensaje`.
 
 Una guía que DHL no conoce (`404` problem+json, o `200` sin `shipments`) es un estado de
 esa guía (`NO_ENCONTRADA`), no una falla de la respuesta; se vuelve a consultar al vencer
-el TTL.
+el TTL. Si la guía ya tenía rastreo, un `404` posterior no lo borra: se conserva estatus,
+descripción y eventos, se actualiza `consultado_en` y `mensaje` dice que DHL ya no la
+devuelve.
 
 ## Estatus
 
@@ -136,7 +171,7 @@ el TTL.
 | `failure` | `INCIDENCIA` | Incidencia |
 | `unknown` o cualquier valor nuevo | `DESCONOCIDO` | Sin clasificar |
 | (guía no encontrada) | `NO_ENCONTRADA` | No encontrada en la paquetería |
-| (nunca consultada, solo en la respuesta) | `SIN_CONSULTAR` | Sin consultar |
+| (sin datos todavía: nunca consultada o solo intentos fallidos) | `SIN_CONSULTAR` | Sin consultar |
 
 DHL avisa que su enum puede crecer: un valor que no conocemos se trata como no definido.
 La descripción es `description` de DHL; si no viene, `status` y luego `remark` (en
@@ -145,10 +180,11 @@ traducción: el texto viene en el idioma que DHL tenga disponible.
 
 ## Términos de DHL
 
-- Los datos de rastreo se borran **30 días después de la entrega**. El endpoint purga al
-  leer (vacía `eventos`, `descripcion` y `ubicacion`; deja el estatus) y
-  `python manage.py purgar_rastreo_paqueteria [--dry-run]` purga en bloque los que nadie
-  abre. La fecha de entrega es la del último estatus o, sin ella, la de la consulta.
+- Los datos de rastreo se borran **30 días después de la entrega**. Sin programador de
+  tareas, cada llamada a `rastreo/` purga en bloque todos los vencidos (un solo `UPDATE`
+  sobre el índice parcial `rastreo_guia_por_purgar`; vacía `eventos`, `descripcion` y
+  `ubicacion` y deja el estatus). `python manage.py purgar_rastreo_paqueteria [--dry-run]`
+  queda para uso manual. La fecha de entrega es la del último estatus o, sin ella, la de la consulta.
 - Mostrar `atribucion` ("Delivered by Deutsche Post DHL Group") junto a los datos.
 
 ## Otra paquetería

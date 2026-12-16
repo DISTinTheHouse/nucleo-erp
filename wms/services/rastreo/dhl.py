@@ -166,7 +166,13 @@ class ClienteDHL(ClienteRastreo):
         except ValueError:
             raise RastreoError("DHL respondió algo que no es JSON.", code="RASTREO_API_ERROR",
                                status_code=res.status_code)
-        envios = [e for e in (data.get("shipments") or []) if isinstance(e, dict)] if isinstance(data, dict) else []
+        # "No encontrada" solo con 404 o con ``shipments`` bien formado y vacío; un cuerpo
+        # que no es así es una falla de DHL (o de un proxy), no de la guía capturada.
+        envios = data.get("shipments") if isinstance(data, dict) else None
+        if not isinstance(envios, list) or not all(isinstance(e, dict) for e in envios):
+            logger.warning("Rastreo DHL: 200 sin 'shipments' válido (correlation-id %s)", correlacion or "-")
+            raise RastreoError("DHL respondió algo inesperado.", code="RASTREO_API_ERROR",
+                               status_code=res.status_code)
         if not envios:
             raise GuiaNoEncontrada(status_code=res.status_code)
         # DHL también busca la guía como pieza o referencia: preferir el envío con ese id.

@@ -225,12 +225,19 @@ FACTURAMA_EMPRESA_CODIGO = config('FACTURAMA_EMPRESA_CODIGO', default='')
 # plan inicial de DHL da 250 llamadas al día y una cada 5 s.
 DHL_API_KEY = config('DHL_API_KEY', default='')
 DHL_BASE_URL = config('DHL_BASE_URL', default='https://api-eu.dhl.com/track')
-DHL_TIMEOUT = config('DHL_TIMEOUT', default=10, cast=int)
+# Corto a propósito: si DHL tarda, el endpoint regresa el rastreo guardado (CLAUDE.md,
+# prioridad 1: velocidad).
+DHL_TIMEOUT = config('DHL_TIMEOUT', default=3, cast=int)
 DHL_IDIOMA = config('DHL_IDIOMA', default='es')
 DHL_LIMITE_DIARIO = config('DHL_LIMITE_DIARIO', default=250, cast=int)
 DHL_INTERVALO_SEGUNDOS = config('DHL_INTERVALO_SEGUNDOS', default=5, cast=int)
 # Minutos que un snapshot de rastreo se considera vigente antes de volver a consultar.
 RASTREO_TTL_MINUTOS = config('RASTREO_TTL_MINUTOS', default=60, cast=int)
+# Espera antes de reintentar una guía que falló sola (timeout, 5xx, 400).
+RASTREO_REINTENTO_MINUTOS = config('RASTREO_REINTENTO_MINUTOS', default=15, cast=int)
+# Pausa global de la paquetería tras un 429 o una credencial rechazada (401/403).
+RASTREO_PAUSA_LIMITE_MINUTOS = config('RASTREO_PAUSA_LIMITE_MINUTOS', default=15, cast=int)
+RASTREO_PAUSA_CREDENCIAL_MINUTOS = config('RASTREO_PAUSA_CREDENCIAL_MINUTOS', default=60, cast=int)
 
 SYNCFY_BASE_URL = config('SYNCFY_BASE_URL', default='')
 SYNCFY_APIKEY = config('SYNCFY_APIKEY', default='')

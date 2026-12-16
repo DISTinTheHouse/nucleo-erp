@@ -485,6 +485,8 @@ class RastreoGuia(models.Model):
         INCIDENCIA = "INCIDENCIA", "Incidencia"
         DESCONOCIDO = "DESCONOCIDO", "Sin clasificar"
         NO_ENCONTRADA = "NO_ENCONTRADA", "No encontrada en la paquetería"
+        # Solo intentos fallidos, sin datos de la paquetería todavía.
+        SIN_CONSULTAR = "SIN_CONSULTAR", "Sin consultar"
 
     despacho = models.ForeignKey(Despacho, on_delete=models.CASCADE, related_name="rastreos")
     guia = models.CharField(max_length=100)
@@ -498,7 +500,13 @@ class RastreoGuia(models.Model):
     # [{fecha, estatus, codigo, descripcion, ubicacion}], el más reciente primero.
     eventos = models.JSONField(default=list, blank=True)
     idioma = models.CharField(max_length=10, blank=True, default="")
+    # Última respuesta de la paquetería (en SIN_CONSULTAR, el último intento).
     consultado_en = models.DateTimeField()
+    # Falla propia de esta guía (timeout, 5xx...): no se reintenta antes de esta hora,
+    # para que la siguiente petición consulte otra guía pendiente.
+    reintentar_desde = models.DateTimeField(null=True, blank=True)
+    # Por qué el rastreo guardado no es el de la última consulta; vacío si lo es.
+    ultimo_error = models.CharField(max_length=300, blank=True, default="")
     # Términos de DHL: los datos de rastreo se borran 30 días después de la entrega.
     eventos_purgados_en = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -510,6 +518,13 @@ class RastreoGuia(models.Model):
         verbose_name_plural = "Rastreos de guías"
         constraints = [
             models.UniqueConstraint(fields=["despacho", "guia"], name="rastreo_guia_despacho_guia_unica"),
+        ]
+        indexes = [
+            # La purga de cada ``rastreo/`` solo recorre las entregadas aún sin purgar.
+            models.Index(
+                fields=["fecha_estatus", "consultado_en"], name="rastreo_guia_por_purgar",
+                condition=models.Q(estatus="ENTREGADO", eventos_purgados_en__isnull=True),
+            ),
         ]
 
     def __str__(self):
@@ -527,6 +542,10 @@ class CuotaRastreo(models.Model):
     fecha = models.DateField()
     llamadas = models.PositiveIntegerField(default=0)
     ultima_llamada = models.DateTimeField(null=True, blank=True)
+    # Falla que afecta a todas las guías (429, credencial rechazada): nadie llama a la
+    # paquetería hasta esta hora.
+    pausado_hasta = models.DateTimeField(null=True, blank=True)
+    pausa_motivo = models.CharField(max_length=300, blank=True, default="")
 
     class Meta:
         db_table = "rastreo_cuotas"

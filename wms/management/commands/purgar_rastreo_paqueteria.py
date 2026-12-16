@@ -8,8 +8,8 @@ from wms.services.rastreo import service
 class Command(BaseCommand):
     help = (
         "Borra eventos, descripción y ubicación de los rastreos de paquetería entregados hace "
-        "más de 30 días (términos de DHL, EC-1120); el estatus se queda. Idempotente. El "
-        "endpoint de rastreo ya purga al leer; esto cubre los despachos que nadie vuelve a abrir."
+        "más de 30 días (términos de DHL, EC-1120); el estatus se queda. Idempotente. Cada "
+        "llamada a rastreo/ ya purga todo en bloque; esto queda para uso manual."
     )
 
     def add_arguments(self, parser):
