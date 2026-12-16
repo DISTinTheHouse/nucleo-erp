@@ -1375,6 +1375,10 @@ class PedidoProgramarSerializer(serializers.Serializer):
 class CotizacionOnboardingTallaInputSerializer(serializers.Serializer):
     talla = serializers.IntegerField()
     cantidad = serializers.IntegerField(min_value=1)
+    # Precio propio de la talla (#1836), con las mismas reglas que el del renglón. Sin él,
+    # la talla conserva el que tenía (al editar, mismo renglón y mismo precio de renglón)
+    # o toma el del renglón (``_save_cotizacion_detalle``).
+    precio_unitario = serializers.DecimalField(max_digits=10, decimal_places=2, required=False)
     lleva_bordado = serializers.BooleanField(required=False, default=False)
     bordado_config = serializers.JSONField(required=False, allow_null=True)
     lleva_reflejante = serializers.BooleanField(required=False, default=False)

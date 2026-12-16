@@ -1726,8 +1726,9 @@ El vendedor realiza el onboarding desde **Cotizaciones**. Al guardar la cotizaci
 
 **Reglas del flujo**
 
-- El backend crea **1 `CotizacionDetalle` por producto** (aunque se repita el producto en el payload).
-- Las tallas repetidas se consolidan sumando `cantidad`.
+- Los renglones idénticos (mismo producto o `producto_nombre_externo`, color, categoría, dirección, tallas y `precio_unitario`) se juntan en **1 `CotizacionDetalle`**; con `precio_unitario` distinto quedan separados (#1836).
+- Las tallas repetidas de un renglón se consolidan sumando `cantidad`, salvo las que traen `precio_unitario` propio distinto: cada una conserva el suyo (#1836).
+- **Precio por talla (#1836)**: `detalle[].tallas[].precio_unitario` es opcional, con las reglas del `precio_unitario` del renglón (hasta 10 dígitos y 2 decimales; `null` no se acepta, se omite). Cada talla guarda: (1) el suyo, si viene; (2) si no, al editar (`cotizacion_id`), el que ya tenía esa talla en el mismo renglón (mismo producto o `producto_nombre_externo` y color) mientras el `precio_unitario` del renglón no cambie; (3) si no, el del renglón. Así, guardar sin tocar precios conserva los de cada talla (p. ej. los de una recompra) y cambiar el precio del renglón se lo aplica a todas sus tallas, salvo a las que traen el suyo. `subtotal_talla`, `subtotal_linea`, `subtotal` y `gran_total` salen de esos precios. Valor inválido → `400` sin guardar nada, en la ruta del renglón y la talla: `{"detalle": {"0": {"tallas": {"1": {"precio_unitario": ["Se requiere un número válido."]}}}}}` (o `"Asegúrese de que no haya más de 10 dígitos en total."`, `"Asegúrese de que no haya más de 2 decimales."`, `"Este campo no puede ser nulo."`). La copia que hace la edición de Mesa de Control a la cotización lleva los precios por talla que quedaron en el pedido.
 - Si una talla viene con `lleva_bordado=true`, entonces `bordado_config` es requerido y se guarda en `CotizacionDetalleTalla.bordado_config`.
 - Si una talla viene con `lleva_serigrafia=true`, entonces `serigrafia_config` es requerido y se guarda en `CotizacionDetalleTalla.serigrafia_config`.
 - `precio_unitario` es editable por el vendedor; `precio_lista` queda como referencia del precio base al momento de cotizar.
@@ -2544,7 +2545,7 @@ Por SKU: cuánto hay, cuánto está comprometido y cuánto viene en camino. **So
   - Efecto:
     - actualiza el `Pedido` completo sin regenerar el folio
     - actualiza el encabezado y **edita sobre los mismos renglones existentes** del pedido cuando éstos se identifican por `id`
-    - refleja esos mismos cambios a la `Cotizacion` relacionada para que ambos documentos queden con match
+    - refleja esos mismos cambios a la `Cotizacion` relacionada para que ambos documentos queden con match; sus tallas quedan con el precio que tiene cada talla del pedido (#1836). Al editarse aquí, el pedido pone en cada talla el `precio_unitario` de su renglón
     - actualiza `aprobado_snapshot` de la cotización
     - **no toca inventario**, no genera `MovimientoInventario` y no requiere `aceptar-cambios`
     - responde `200` con `pedido`, `cotizacion`, `sincronizado=true` y `modo="estricto_contable_operativo"`

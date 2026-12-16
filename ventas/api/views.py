@@ -110,6 +110,7 @@ from ventas.scope import (
     pedidos_visibles,
 )
 from ventas.utils.helpers import (
+    _precios_por_talla,
     _save_cotizacion_detalle,
     _save_servicios_extras,
     _save_pedido_detalle,
@@ -3316,9 +3317,13 @@ class PedidoViewSet(viewsets.ModelViewSet):
             + ["estatus", "cambios_solicitados_at", "updated_at"]
         )
         # Copia del pedido (ya validado en ``_save_pedido_detalle``) a la cotización:
-        # copia del servidor, fuera del alcance de la matriz (EC-575).
+        # copia del servidor, fuera del alcance de la matriz (EC-575). Las tallas llevan
+        # el precio que quedó en el pedido, no el que tenía la cotización (#1836).
         _save_cotizacion_detalle(
-            cotizacion, detalle_data, cotizacion.empresa, self.request.user, validar_matriz=False
+            cotizacion, detalle_data, cotizacion.empresa, self.request.user, validar_matriz=False,
+            precios_talla_previos=_precios_por_talla(
+                PedidoDetalleTalla.objects.filter(pedido_detalle__pedido=pedido), "pedido_detalle"
+            ),
         )
         _save_servicios_extras(cotizacion, servicios_extras_data)
 
