@@ -94,6 +94,14 @@ def _exigir_codigos_postales(serializer, attrs, campos):
     exigir_codigos_postales(attrs, campos, cliente_actual)
 
 
+def _cp_de_envio_vacio_a_null(attrs):
+    """#1816: sin CP de envío se guarda null, no ``""`` (el front manda ``""`` con el
+    campo vacío). Solo si viene en el body: lo ya guardado no se toca. También en el
+    pedido: la edición de Mesa de Control copia su ``codigo_postal`` a la cotización."""
+    if attrs.get("codigo_postal") == "":
+        attrs["codigo_postal"] = None
+
+
 def importes_iva(documento):
     """``(importe_sin_iva, importe_iva)`` de una cotización o pedido (EC-571, CO-08).
 
@@ -361,6 +369,7 @@ class CotizacionSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         _exigir_codigos_postales(self, attrs, CAMPOS_CP_COTIZACION)
+        _cp_de_envio_vacio_a_null(attrs)
         _exigir_montos(self, attrs, CAMPOS_MONTO_COTIZACION, compara_total=False)
         return attrs
 
@@ -963,6 +972,7 @@ class PedidoSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         _exigir_codigos_postales(self, attrs, CAMPOS_CP_PEDIDO)
+        _cp_de_envio_vacio_a_null(attrs)
         _exigir_montos(self, attrs)
         return attrs
 
@@ -1266,6 +1276,7 @@ class PedidoMesaControlHeaderSerializer(serializers.ModelSerializer):
         # cliente siempre viene en ``attrs`` (es obligatorio en ``Pedido``); los
         # montos que falten se toman del pedido (``context["documento_actual"]``).
         _exigir_codigos_postales(self, attrs, CAMPOS_CP_PEDIDO)
+        _cp_de_envio_vacio_a_null(attrs)
         _exigir_montos(self, attrs)
         return attrs
 

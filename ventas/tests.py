@@ -9747,6 +9747,75 @@ class CodigoPostalTelefonoVentasTests(TestCase):
         self.assertIn("telefono_envio", resp.data["cotizacion"])
         self.assertFalse(Cotizacion.objects.filter(codigo_postal="ABCDE123").exists())
 
+    def _onboarding_alta(self, **cotizacion):
+        return self.api.post(
+            COTIZACION_ONBOARDING_URL,
+            {"cotizacion": {"sucursal": self.sucursal.pk, "moneda": self.moneda.pk, **cotizacion}, "detalle": []},
+            format="json",
+        )
+
+    def test_1816_onboarding_alta_valida_el_cp_con_la_regla_de_clientes(self):
+        """El alta por onboarding (la del front) rechaza el CP inválido aunque no haya
+        otro error: 400 dentro de ``cotizacion`` y nada guardado. Sin cliente, la regla
+        por defecto; con cliente extranjero, el CP de su país, como en clientes."""
+        mensaje = {"cotizacion": {"codigo_postal": ["El código postal debe tener exactamente 5 dígitos."]}}
+        antes = Cotizacion.objects.count()
+        for cp in (*self.CP_INVALIDOS, "3400", "ABBBABB"):
+            with self.subTest(cp=cp):
+                resp = self._onboarding_alta(cliente=self.cliente.pk, codigo_postal=cp)
+                self.assertEqual((resp.status_code, resp.data), (400, mensaje))
+        self.assertEqual(self._onboarding_alta(codigo_postal="3400").data, mensaje)
+        self.assertEqual(Cotizacion.objects.count(), antes)
+        for cliente, cp in ((self.extranjero, "SW1A 1AA"), (self.cliente, "01234"), (None, "64000")):
+            with self.subTest(cliente=cliente, cp=cp):
+                resp = self._onboarding_alta(cliente=getattr(cliente, "pk", None), codigo_postal=cp)
+                self.assertEqual(resp.status_code, 201, resp.data)
+                self.assertEqual(Cotizacion.objects.get(pk=resp.data["cotizacion"]["id"]).codigo_postal, cp)
+
+    def test_1816_cp_vacio_se_guarda_como_null(self):
+        """``""`` (lo que manda el front sin CP) o solo espacios se guarda como null en el
+        alta y la edición por onboarding, el ``POST`` y el ``PATCH``, también con cliente
+        extranjero."""
+        resp = self._onboarding_alta(cliente=self.cliente.pk, codigo_postal="")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertIsNone(resp.data["cotizacion"]["codigo_postal"])
+        creada = Cotizacion.objects.get(pk=resp.data["cotizacion"]["id"])
+        self.assertIsNone(creada.codigo_postal)
+        Cotizacion.objects.filter(pk=creada.pk).update(codigo_postal="64000")
+        self.assertEqual(self._onboarding_edicion(creada, "   ").status_code, 201)
+        creada.refresh_from_db()
+        self.assertIsNone(creada.codigo_postal)
+        for cotizacion in (self.cotizacion_borrador, self.cotizacion_extranjero):
+            with self.subTest(cotizacion=cotizacion.pk):
+                Cotizacion.objects.filter(pk=cotizacion.pk).update(codigo_postal="64000")
+                resp = self._patch(self._cotizacion(cotizacion), codigo_postal="")
+                self.assertEqual(resp.status_code, 200, resp.data)
+                self.assertIsNone(resp.data["codigo_postal"])
+                cotizacion.refresh_from_db()
+                self.assertIsNone(cotizacion.codigo_postal)
+        resp = self.api.post(
+            COTIZACIONES_URL, {"sucursal": self.sucursal.pk, "cliente": self.cliente.pk, "codigo_postal": ""},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertIsNone(Cotizacion.objects.get(pk=resp.data["id"]).codigo_postal)
+
+    def test_1816_sin_cp_en_el_body_no_toca_el_guardado(self):
+        """No se limpian datos: el ``PATCH`` y la edición por onboarding sin
+        ``codigo_postal`` dejan el ``""`` o el valor viejo como están."""
+        for viejo in ("", "3400"):
+            with self.subTest(viejo=viejo):
+                Cotizacion.objects.filter(pk=self.cotizacion_borrador.pk).update(codigo_postal=viejo)
+                self.assertEqual(self._patch(self._cotizacion(), observaciones="Sin CP").status_code, 200)
+                resp = self.api.post(
+                    COTIZACION_ONBOARDING_URL,
+                    {"cotizacion_id": self.cotizacion_borrador.pk, "cotizacion": {"observaciones": "Sin CP"}, "detalle": []},
+                    format="json",
+                )
+                self.assertEqual(resp.status_code, 201, resp.data)
+                self.cotizacion_borrador.refresh_from_db()
+                self.assertEqual(self.cotizacion_borrador.codigo_postal, viejo)
+
     def test_pedido_cp_de_envio_y_fiscal(self):
         for campo in ("codigo_postal", "cliente_codigo_postal"):
             for cp in self.CP_INVALIDOS:
@@ -9787,6 +9856,32 @@ class CodigoPostalTelefonoVentasTests(TestCase):
         self.assertEqual(resp.status_code, 200, resp.data)
         self.pedido.refresh_from_db()
         self.assertEqual(self.pedido.cliente_codigo_postal, "1234")
+
+    def test_1816_cp_vacio_del_pedido_se_guarda_como_null_y_la_cotizacion_tambien(self):
+        """El ``""`` del pedido (``PATCH`` y editar-mesa-control, que manda ``""`` cuando el
+        CP está vacío) se guarda como null, así que la copia a la cotización tampoco deja
+        ``""``. Sin ``codigo_postal`` en el body, lo guardado no se toca."""
+        Pedido.objects.filter(pk=self.pedido.pk).update(codigo_postal="64000")
+        resp = self._patch(self._pedido(), codigo_postal="")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertIsNone(resp.data["codigo_postal"])
+        self.pedido.refresh_from_db()
+        self.assertIsNone(self.pedido.codigo_postal)
+
+        Pedido.objects.filter(pk=self.pedido.pk).update(codigo_postal="64000")
+        Cotizacion.objects.filter(pk=self.cotizacion.pk).update(codigo_postal="64000")
+        payload = self._payload()
+        payload["pedido"]["codigo_postal"] = "   "
+        resp = self.api.post(pedido_editar_mesa_control_url(self.pedido.pk), payload, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.pedido.refresh_from_db()
+        self.cotizacion.refresh_from_db()
+        self.assertEqual((self.pedido.codigo_postal, self.cotizacion.codigo_postal), (None, None))
+
+        Pedido.objects.filter(pk=self.pedido.pk).update(codigo_postal="")
+        self.assertEqual(self._patch(self._pedido(), observaciones="Sin CP").status_code, 200)
+        self.pedido.refresh_from_db()
+        self.assertEqual(self.pedido.codigo_postal, "")
 
 
 class MontosCotizacionPedidoTests(TestCase):
