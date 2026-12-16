@@ -10790,6 +10790,126 @@ class PreOrdenResurtidoErroresDeRenglonTests(TestCase):
         self.assertEqual(resp.json(), {"lineas": ["Indica al menos un SKU."]})
 
 
+class PreOrdenResurtidoProductoDadoDeBajaTests(TestCase):
+    """#1725: el alta de resurtido (``POST pre-ordenes/``) rechaza la variante de un
+    producto dado de baja, por ``sku`` o por ``variante``, con «Producto dado de baja.»
+    en su renglón: la regla de ``catalogo-resurtido/?skus=``, que ya la dejaba en
+    ``no_encontrados``. Antes el alta la aceptaba y la resurtía."""
+
+    URL = "/api/v1/produccion/pre-ordenes/"
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="res1725", razon_social="Resurtido 1725 SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="R25", nombre="Resurtido 1725")
+        cls.usuario = Usuario.objects.create(
+            username="res1725@example.com", email="res1725@example.com", empresa=cls.empresa,
+            is_admin_empresa=True,
+        )
+        unidad = UnidadMedida.objects.get_or_create(clave="PZA", defaults={"nombre": "Pieza"})[0]
+        mp = TipoProducto.objects.get_or_create(codigo="MP", defaults={"nombre": "Materia prima"})[0]
+        tela = Producto.objects.create(tipo=mp, empresa=cls.empresa, nombre="Tela 1725")
+        color = Color.objects.create(nombre="Marino 1725", codigo="472", codigo_hex="#000080")
+        tallas = [Talla.objects.create(nombre=n) for n in ("CH", "M", "G")]
+
+        def variantes(nombre, prefijo, activo=True):
+            # Variantes activas con BOM con materiales: sin la regla, se fabricarían.
+            p = Producto.objects.create(tipo=_tipo_producto(), empresa=cls.empresa, nombre=nombre, activo=activo)
+            out = []
+            for talla in tallas:
+                v = ProductoVariante.objects.create(
+                    producto=p, empresa=cls.empresa, color=color, talla=talla, sku=f"{prefijo}-{talla.nombre}",
+                    precio_base=1,
+                )
+                bom = ListaMaterialBom.objects.create(empresa=cls.empresa, producto_variante=v)
+                BomDetalle.objects.create(bom=bom, componente=tela, cantidad=1, unidad=unidad)
+                out.append(v)
+            return out
+
+        cls.vigentes = variantes("Camisola vigente 1725", "VIG1725")
+        cls.de_baja = variantes("Camisola de baja 1725", "BAJA1725", activo=False)
+
+    def _post(self, lineas):
+        client = APIClient()
+        client.force_authenticate(self.usuario)
+        return client.post(self.URL, {
+            "origen": "resurtido", "sucursal": self.sucursal.pk, "lineas": lineas,
+            "fecha_compromiso": (timezone.localdate() + timedelta(days=7)).isoformat(),
+        }, format="json")
+
+    def _sin_resurtidos(self):
+        from produccion.models import PreOrdenEvento, PreOrdenProduccion, PreOrdenProduccionDetalle
+        self.assertFalse(PreOrdenProduccion.objects.filter(empresa=self.empresa).exists())
+        self.assertFalse(PreOrdenProduccionDetalle.objects.filter(pre_orden__empresa=self.empresa).exists())
+        self.assertFalse(PreOrdenEvento.objects.filter(pre_orden__empresa=self.empresa).exists())
+
+    def test_por_sku_o_por_variante_responde_400_sin_crear_nada(self):
+        baja = self.de_baja[0]
+        for linea, campo in (({"sku": baja.sku}, "sku"), ({"variante": baja.pk}, "variante")):
+            with self.subTest(campo=campo):
+                resp = self._post([{**linea, "cantidad": 5}])
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(resp.json(), {"lineas": {"0": {campo: ["Producto dado de baja."]}}})
+        self._sin_resurtidos()
+
+    def test_solo_los_renglones_de_baja_llevan_el_error_y_es_todo_o_nada(self):
+        resp = self._post([
+            {"sku": self.vigentes[0].sku, "cantidad": 5},
+            {"variante": self.de_baja[1].pk, "cantidad": 0},
+            {"sku": self.de_baja[2].sku, "cantidad": 3},
+        ])
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"lineas": {
+            "1": {"variante": ["Producto dado de baja."], "cantidad": ["La cantidad debe ser mayor a 0."]},
+            "2": {"sku": ["Producto dado de baja."]},
+        }})
+        self._sin_resurtidos()
+
+    def test_variante_inactiva_sigue_sin_encontrarse(self):
+        # La baja de la variante manda sobre la del producto: el mensaje de siempre.
+        ProductoVariante.objects.filter(pk__in=[self.vigentes[2].pk, self.de_baja[2].pk]).update(activo=False)
+        for v in (self.vigentes[2], self.de_baja[2]):
+            with self.subTest(sku=v.sku):
+                resp = self._post([{"sku": v.sku, "cantidad": 1}, {"variante": v.pk, "cantidad": 1}])
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(resp.json(), {"lineas": {
+                    "0": {"sku": ["SKU no encontrado."]}, "1": {"variante": ["Variante no encontrada."]},
+                }})
+
+    def test_producto_vigente_se_resurte_como_antes(self):
+        from produccion.models import PreOrdenProduccion
+        resp = self._post([{"sku": self.vigentes[0].sku, "cantidad": 5}, {"variante": self.vigentes[1].pk, "cantidad": 2}])
+        self.assertEqual(resp.status_code, 201, resp.content)
+        pre = PreOrdenProduccion.objects.get(pk=resp.json()["id"])
+        self.assertEqual((pre.origen, pre.estatus), ("resurtido", PreOrdenProduccion.Estatus.PENDIENTE_ACEPTAR))
+        self.assertEqual(
+            sorted(pre.detalles.values_list("producto_variante__sku", "tipo_linea", "cantidad")),
+            [("VIG1725-CH", "fabricado", Decimal("5")), ("VIG1725-M", "fabricado", Decimal("2"))],
+        )
+
+    def test_misma_regla_que_catalogo_resurtido(self):
+        client = APIClient()
+        client.force_authenticate(self.usuario)
+        skus = [self.vigentes[0].sku, self.de_baja[0].sku]
+        catalogo = client.get(f"{self.URL}catalogo-resurtido/", {"skus": ",".join(skus)}).json()
+        self.assertEqual(catalogo["no_encontrados"], [self.de_baja[0].sku])
+        resp = self._post([{"sku": sku, "cantidad": 1} for sku in skus])
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"lineas": {"1": {"sku": ["Producto dado de baja."]}}})
+
+    def test_consultas_constantes_sin_importar_cuantos_renglones(self):
+        def consultas(n):
+            lineas = ([{"sku": v.sku, "cantidad": 1} for v in self.de_baja[:n]]
+                      + [{"variante": v.pk, "cantidad": 1} for v in self.vigentes[:n]])
+            with CaptureQueriesContext(connection) as ctx:
+                resp = self._post(lineas)
+            self.assertEqual(resp.status_code, 400, resp.content)
+            self.assertEqual(len(resp.json()["lineas"]), n)
+            return len(ctx.captured_queries)
+
+        self.assertEqual(consultas(1), consultas(3))
+
+
 class CatalogoResurtidoSkusTests(TestCase):
     """``GET pre-ordenes/catalogo-resurtido/?skus=``: los SKU pegados en el alta de
     resurtido se resuelven en una sola consulta, sin bajar el catálogo (EC-1035).

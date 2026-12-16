@@ -332,6 +332,12 @@ CODIGOS_PRODUCCION_ALTA_OP = ("C-PRODUCCION-OP",)
 # el módulo.
 CODIGOS_WMS_PACKING = ("R-WMS-PACKING",)
 CODIGOS_WMS_ENVIO = ("R-WMS-ENVIO",)
+# Avance de surtido por pedido (``/wms/surtido-pedidos/``, #1868): los códigos de las dos
+# pantallas del front que lo leen, Pedidos de almacén (``/wms/orders``: pestañas, detalle,
+# ``filtros/`` y ``resumen/``) y Avance de surtido (``/wms/order-fulfillment``: listado y
+# detalle). Uno basta para todas las lecturas: ``filtros/`` y ``resumen/`` no dan nada que
+# el listado no dé ya. Hasta #1868 bastaba la sesión.
+CODIGOS_WMS_SURTIDO_PEDIDOS = ("R-WMS-PEDIDOS", "R-WMS-PICKING")
 
 # Recepciones (#1510): lectura plana, con los códigos de las rutas del frontend que las
 # leen. La lista, sus filtros, el resumen por pestaña y los KPIs: Recepciones de WMS
@@ -359,6 +365,9 @@ CODIGOS_MOVIMIENTO_DETALLE = tuple(dict.fromkeys(
 CODIGOS_TRANSFERENCIA_DETALLE = tuple(dict.fromkeys(
     (*CODIGOS_CONFIGURACION, "R-WMS-PICKING", *CODIGOS_PEDIDO_NEUTRO, "R-CORE", "R-CORE-REPORTES")
 ))
+# Alta de traspaso manual (#1821): mueve inventario. El código con que el front muestra
+# "Nuevo traspaso" (``StockTransfersView``, en Configuración); ``R-CONFIGURACION`` solo lee.
+CODIGO_TRANSFERENCIA_ALTA = "C-CONFIGURACION"
 # Alta y su onboarding: los códigos de "Nuevo surtido" (EC-987), "Nuevo embarque" y
 # "Nuevo envío" en el front.
 CODIGO_WMS_PICKING_ALTA = "C-WMS-PICKING"

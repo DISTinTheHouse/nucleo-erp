@@ -2675,6 +2675,9 @@ class CuentaPorPagarViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
                 empresa=empresa,
                 saldo=total,
                 estatus=CuentaPorPagar.EstatusCxP.PENDIENTE,
+                # #1854: como la generación automática, la moneda y el tipo de cambio de su factura.
+                moneda_id=invoice.moneda_id,
+                tipo_cambio=invoice.tipo_cambio,
                 **due_date,
             )
 
@@ -2704,15 +2707,17 @@ class CuentaPorPagarViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
         nuevo = serializer.validated_data.get("estatus", antes)
         cancela = nuevo == CuentaPorPagar.EstatusCxP.CANCELADA and antes != nuevo
         extra = {}
+        revive = antes == CuentaPorPagar.EstatusCxP.CANCELADA and nuevo != antes
         if cancela:
             # #1399: cancelarla por aquí también exige permiso y motivo, como el DELETE.
             canc.exigir_permiso(user, canc.PERMISO_PAGOS)
             motivo = canc.motivo_requerido(self.request)
-        elif antes == CuentaPorPagar.EstatusCxP.CANCELADA and nuevo != antes:
+        elif revive:
             # Revivida: sin el rastro de la cancelación (queda en su AuditoriaEvento).
             extra = {"motivo_cancelacion": "", "fecha_cancelacion": None, "cancelado_por": None}
         CuentaPorPagarService.ensure_frozen_fields_unchanged(locked, serializer.validated_data)
-        if factura is not None and locked_invoice.pk != locked.factura_proveedor_id:
+        reapunta = factura is not None and locked_invoice.pk != locked.factura_proveedor_id
+        if reapunta:
             # Re-apuntar la CxP: la factura destino todavía no tiene CxP, así que
             # nada la congelaba. Se repiten con la fila bloqueada las dos
             # comprobaciones del serializer, igual que en el alta. La moneda vigente
@@ -2734,6 +2739,10 @@ class CuentaPorPagarViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
             CuentaPorPagarService.ensure_live_account_has_registered_invoice(
                 locked, backing_invoice, serializer.validated_data
             )
+            if reapunta or revive:
+                # #1854: como al nacer, la moneda y el tipo de cambio de la factura que la
+                # respalda (en una cancelada pudieron cambiar).
+                extra.update(moneda_id=backing_invoice.moneda_id, tipo_cambio=backing_invoice.tipo_cambio)
         factura_id = factura.pk if factura is not None else locked.factura_proveedor_id
         with CuentaPorPagarService.duplicate_invoice_as_business_error(
             factura_id, excluding_account_id=locked.pk

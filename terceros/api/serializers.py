@@ -164,7 +164,16 @@ class ClienteSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({"rfc": "Este cliente ya existe en tu empresa (RFC duplicado)."})
         # El RFC que se guarda: el que viene o, si no viene, el que ya tiene.
         rfc_cliente = attrs["rfc"] if "rfc" in attrs else getattr(self.instance, "rfc", None)
-        errores_cp = errores_codigo_postal(attrs, ("codigo_postal",), rfc_cliente)
+        datos_cp = attrs
+        # #1906: una edición que cambia el RFC sin mandar el CP revisa el CP guardado contra
+        # el RFC nuevo (p. ej. de extranjero a nacional con "SW1A 1AA"). Mismo "cambia" que
+        # ``_validar_regimen_del_rfc``; sin cambio de RFC, un CP heredado no bloquea la edición.
+        if (
+            self.instance is not None and "codigo_postal" not in attrs and "rfc" in attrs
+            and (attrs["rfc"] or "").strip().upper() != (self.instance.rfc or "").strip().upper()
+        ):
+            datos_cp = {"codigo_postal": self.instance.codigo_postal}
+        errores_cp = errores_codigo_postal(datos_cp, ("codigo_postal",), rfc_cliente)
         if errores_cp:
             raise serializers.ValidationError(errores_cp)
         codigo_regimen = attrs.pop("sat_regimen_fiscal_codigo", None)

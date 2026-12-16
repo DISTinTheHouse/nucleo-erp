@@ -3720,6 +3720,7 @@ class SurtidoPedidosPestanasEC988Tests(TestCase):
             username="norte988@example.com", email="norte988@example.com", empresa=self.empresa,
             sucursal_default=self.norte,
         )
+        _conceder_codigos(operador, "R-WMS-PEDIDOS")  # #1868: el código de la pantalla
         api = _api_de(operador)
         self.assertEqual([x["id"] for x in self._lista(api=api, por_surtir=1)["results"]], [self.en_proceso.pk])
         self.assertEqual(api.get(f"{SURTIDO_URL}resumen/").json()["por_surtir"], 1)
@@ -3740,6 +3741,137 @@ class SurtidoPedidosPestanasEC988Tests(TestCase):
             self.api.get(f"{SURTIDO_URL}filtros/", {"por_surtir": 1})
         with self.assertNumQueries(1):
             self.api.get(f"{SURTIDO_URL}resumen/")
+
+
+class SurtidoPedidosPermisoLectura1868Tests(TestCase):
+    """#1868: las lecturas de ``surtido-pedidos`` piden el código de una de las dos
+    pantallas del front que las llaman: ``R-WMS-PEDIDOS`` (Pedidos de almacén,
+    ``/wms/orders``) o ``R-WMS-PICKING`` (Avance de surtido, ``/wms/order-fulfillment``).
+    Antes bastaba la sesión: ``?por_surtir=1`` le daba a cualquiera la lista que el
+    onboarding de picking protege con ``C-WMS-PICKING``. El alcance no cambia."""
+
+    NEGADO = {"detail": "No tienes permiso para consultar esta información."}
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.d = _documentos_wms("sp1")
+        cls.ajena = _documentos_wms("sp2")
+        cls.pedido = cls.d["pedido"]
+        detalle = f"{SURTIDO_URL}{cls.pedido.pk}/"
+        cls.urls = (
+            SURTIDO_URL, f"{SURTIDO_URL}?por_surtir=1", f"{SURTIDO_URL}?estatus=todos&completo=1", detalle,
+            f"{SURTIDO_URL}filtros/", f"{SURTIDO_URL}filtros/?por_surtir=1", f"{SURTIDO_URL}resumen/",
+        )
+
+    def _usuario(self, nombre, *claves, sucursal=None, **extra):
+        return _usuario_wms(self.d["empresa"], sucursal or self.d["sucursal"], f"1868-{nombre}", *claves, **extra)
+
+    def _estados(self, user):
+        api = _api_de(user)
+        return {url: api.get(url).status_code for url in self.urls}
+
+    def test_sin_codigo_de_las_pantallas_es_403(self):
+        """El de módulo, el del alta de surtido y los de otras secciones no abren nada."""
+        for claves in ((), ("R-WMS",), ("C-WMS-PICKING",), ("R-WMS-PACKING", "R-WMS-ENVIO"), ("R-CRM-PEDIDOS",)):
+            user = self._usuario("-".join(claves).lower() or "sin", *claves)
+            api = _api_de(user)
+            for url in self.urls:
+                with self.subTest(claves=claves, url=url):
+                    resp = api.get(url)
+                    self.assertEqual((resp.status_code, resp.json()), (403, self.NEGADO))
+        # El caso del issue: sin códigos de WMS, 403 en el onboarding y ahora también aquí.
+        api = _api_de(self._usuario("issue"))
+        self.assertEqual(api.get("/api/v1/wms/pickings/onboarding/").status_code, 403)
+        self.assertEqual(api.get(SURTIDO_URL, {"por_surtir": 1}).status_code, 403)
+
+    def test_cualquiera_de_los_dos_codigos_abre_todas_las_lecturas(self):
+        for clave in ("R-WMS-PEDIDOS", "R-WMS-PICKING"):
+            with self.subTest(clave=clave):
+                estados = self._estados(self._usuario(clave.lower(), clave))
+                self.assertEqual(set(estados.values()), {200}, estados)
+
+    def test_admin_y_superusuario_pasan_sin_codigo(self):
+        for extra in ({"is_admin_empresa": True}, {"is_superuser": True}):
+            with self.subTest(**extra):
+                estados = self._estados(self._usuario(next(iter(extra)), **extra))
+                self.assertEqual(set(estados.values()), {200}, estados)
+
+    def test_un_deny_gana_y_el_codigo_de_otra_empresa_no_cuenta(self):
+        from seguridad.models import Permiso, UsuarioPermiso
+
+        negado = self._usuario("deny", "R-WMS-PEDIDOS")
+        UsuarioPermiso.objects.create(
+            usuario=negado, permiso=Permiso.objects.get(clave="R-WMS-PEDIDOS"),
+            tipo=UsuarioPermiso.TIPO_DENY, empresa=self.d["empresa"],
+        )
+        self.assertEqual(set(self._estados(negado).values()), {403})
+        ajeno = self._usuario("ajeno", "R-WMS-PEDIDOS", "R-WMS-PICKING")
+        ajeno.overrides_permisos.update(empresa=self.ajena["empresa"])
+        self.assertEqual(set(self._estados(ajeno).values()), {403})
+
+    def test_head_pide_el_mismo_codigo_que_get(self):
+        for nombre, claves in (("sin", ()), ("pedidos", ("R-WMS-PEDIDOS",)), ("picking", ("R-WMS-PICKING",))):
+            api = _api_de(self._usuario(f"head-{nombre}", *claves))
+            for url in self.urls:
+                with self.subTest(nombre=nombre, url=url):
+                    self.assertEqual(api.head(url).status_code, api.get(url).status_code)
+
+    def test_el_codigo_no_amplia_el_alcance(self):
+        """Con el código: su sucursal, nunca otra empresa (404 en el detalle, como antes)."""
+        propio = _api_de(self._usuario("propio", "R-WMS-PEDIDOS"))
+        self.assertEqual([x["id"] for x in propio.get(SURTIDO_URL, {"estatus": "todos"}).json()["results"]],
+                         [self.pedido.pk])
+        self.assertEqual(propio.get(f"{SURTIDO_URL}{self.ajena['pedido'].pk}/").status_code, 404)
+        norte = Sucursal.objects.create(empresa=self.d["empresa"], codigo="Nsp1", nombre="Norte sp1")
+        otra_sucursal = _api_de(self._usuario("norte", "R-WMS-PEDIDOS", "R-WMS-PICKING", sucursal=norte))
+        self.assertEqual(otra_sucursal.get(SURTIDO_URL, {"estatus": "todos"}).json()["count"], 0)
+        self.assertEqual(otra_sucursal.get(f"{SURTIDO_URL}{self.pedido.pk}/").status_code, 404)
+        self.assertEqual(otra_sucursal.get(f"{SURTIDO_URL}filtros/", {"estatus": "todos"}).json(),
+                         {"clientes": [], "sucursales": []})
+        self.assertEqual(otra_sucursal.get(f"{SURTIDO_URL}resumen/").json()["surtidos"], 0)
+
+    def test_sin_sesion_no_entra(self):
+        for url in self.urls:
+            with self.subTest(url=url):
+                self.assertIn(APIClient().get(url).status_code, (401, 403))
+
+    def test_escrituras_siguen_en_405_y_options_no_pide_codigo(self):
+        api = _api_de(self._usuario("metodos"))
+        detalle = f"{SURTIDO_URL}{self.pedido.pk}/"
+        for url, metodo in [(SURTIDO_URL, "post"), (f"{SURTIDO_URL}resumen/", "post")] + [
+            (detalle, metodo) for metodo in ("put", "patch", "delete")
+        ]:
+            with self.subTest(url=url, metodo=metodo):
+                self.assertEqual(getattr(api, metodo)(url, {}, format="json").status_code, 405)
+        resp = api.options(detalle)
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotIn(self.pedido.folio, resp.content.decode())
+
+    def test_el_codigo_cuesta_una_consulta_fija(self):
+        """Quien no es admin paga 1 consulta por petición (sus códigos), no por fila."""
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from ventas.models import Pedido
+
+        for n in range(3):  # más filas visibles en la misma sucursal
+            copia = Pedido.objects.get(pk=self.pedido.pk)
+            copia.pk, copia.folio = None, f"P-sp1-{n}"
+            copia.save()
+        admin = _api_de(self._usuario("q-admin", is_admin_empresa=True))
+        con_codigo = _api_de(self._usuario("q-codigo", "R-WMS-PICKING"))
+
+        def consultas(api, url, params):
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(api.get(url, params).status_code, 200)
+            return len(ctx.captured_queries)
+
+        for url, params in (
+            (SURTIDO_URL, {"estatus": "todos", "page_size": 1}), (SURTIDO_URL, {"estatus": "todos", "page_size": 200}),
+            (SURTIDO_URL, {"por_surtir": 1}), (f"{SURTIDO_URL}{self.pedido.pk}/", {}),
+            (f"{SURTIDO_URL}filtros/", {"estatus": "todos"}), (f"{SURTIDO_URL}resumen/", {}),
+        ):
+            with self.subTest(url=url, params=params):
+                self.assertEqual(consultas(con_codigo, url, params), consultas(admin, url, params) + 1)
 
 
 class TransferenciaPickingBackfillTests(TestCase):
@@ -10574,6 +10706,152 @@ class HotfixGoLiveTransferenciaTests(TestCase):
         Existencia.objects.filter(producto=self.producto, almacen=self.origen).update(stock=0)  # espejo desfasado
         self.assertEqual(self._post("2").status_code, 201)
         self.assertEqual(self._saldos(), {self.origen.pk: [(Decimal("3"), 3)], self.destino.pk: [(Decimal("2"), 2)]})
+
+
+class AltaTransferenciaPermiso1821Tests(TestCase):
+    """#1821: el alta manual de TR (``POST transferencias/``) mueve inventario y pide
+    ``C-CONFIGURACION``, el código con que el front muestra "Nuevo traspaso"
+    (``StockTransfersView``, en Configuración), antes de leer el body y de apartar la
+    ``Idempotency-Key``, como las altas de picking y packing. Superusuario y admin de
+    empresa pasan. El código no amplía el alcance; listar y ``revertir/`` no cambian."""
+
+    URL = "/api/v1/wms/transferencias/"
+    CODIGO = "C-CONFIGURACION"
+
+    @classmethod
+    def setUpTestData(cls):
+        from inventarios.models import Almacen, Existencia
+        from nucleo.models import SerieFolio
+
+        cls.empresa = Empresa.objects.create(codigo="tr-1821", razon_social="TR 1821 SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="MTZ", nombre="Matriz")
+        SerieFolio.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, tipo_documento="Transferencia", serie="A", prefijo="TR",
+        )
+        kw = dict(empresa=cls.empresa, sucursal=cls.sucursal, permite_salida=True, permite_entrada=True)
+        cls.origen = Almacen.objects.create(codigo="MP", nombre="Materia prima", **kw)
+        cls.destino = Almacen.objects.create(codigo="PT", nombre="Terminado", **kw)
+        cls.producto = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=cls.empresa, nombre="Playera", codigo="T1821"
+        )
+        Existencia.objects.create(producto=cls.producto, almacen=cls.origen, stock=10, cantidad=Decimal("10"))
+
+    def _usuario(self, nombre, *claves, **extra):
+        return _usuario_wms(self.empresa, self.sucursal, f"tr1821-{nombre}", *claves, **extra)
+
+    def _body(self):
+        return {
+            "almacen_origen": self.origen.pk, "almacen_destino": self.destino.pk,
+            "transferencia_detalle": [{"producto": self.producto.pk, "cantidad": "1"}],
+        }
+
+    @staticmethod
+    def _escrito():
+        """Lo que escribe el alta: documento, movimientos, existencias y claves apartadas."""
+        from finanzas.models import ClaveIdempotencia
+        from inventarios.models import Existencia, MovimientoInventario
+        from wms.models import Transferencia, TransferenciaDetalle
+
+        modelos = (Transferencia, TransferenciaDetalle, MovimientoInventario, ClaveIdempotencia)
+        return [m.objects.count() for m in modelos], sorted(Existencia.objects.values_list("pk", "cantidad", "stock"))
+
+    def _assert_403(self, resp):
+        self.assertEqual(resp.status_code, 403, resp.content)
+        self.assertEqual(resp.json(), {"detail": "No tienes permiso para esta acción (C-CONFIGURACION)."})
+
+    def test_sin_el_codigo_es_403_y_no_escribe_nada(self):
+        """Con body válido o vacío, con o sin ``Idempotency-Key``: el permiso va antes que
+        el body y que la clave. Ni el código de lectura de traspasos ni los de WMS bastan."""
+        import uuid
+
+        otros = ("R-CONFIGURACION", "E-CONFIGURACION", "R-WMS", "C-WMS-PICKING", "WMS-CANCELAR")
+        antes = self._escrito()
+        for api in (_api_de(self._usuario("sin")), _api_de(self._usuario("otros", *otros))):
+            for body in (self._body(), {}):
+                for headers in ({}, {"Idempotency-Key": str(uuid.uuid4())}):
+                    with self.subTest(body=bool(body), clave=bool(headers)):
+                        self._assert_403(api.post(self.URL, body, format="json", headers=headers))
+        self.assertEqual(self._escrito(), antes)
+
+    def test_con_el_codigo_por_grant_o_por_rol_da_de_alta(self):
+        from seguridad.models import Permiso, Rol, RolPermiso, UsuarioRol
+
+        por_rol = self._usuario("rol")
+        rol = Rol.objects.create(empresa=self.empresa, codigo="TR-1821", nombre="TR-1821", estatus=Rol.Estatus.ACTIVO)
+        permiso, _ = Permiso.objects.get_or_create(clave=self.CODIGO, defaults={"nombre": self.CODIGO})
+        RolPermiso.objects.create(rol=rol, permiso=permiso)
+        UsuarioRol.objects.create(usuario=por_rol, rol=rol, empresa=self.empresa)
+        for user in (self._usuario("grant", self.CODIGO), por_rol):
+            with self.subTest(user=user.username):
+                resp = _api_de(user).post(self.URL, self._body(), format="json")
+                self.assertEqual(resp.status_code, 201, resp.content)
+                self.assertEqual(resp.json()["almacen_origen"], self.origen.pk)
+
+    def test_admin_y_superusuario_no_necesitan_el_codigo(self):
+        for extra in ({"is_admin_empresa": True}, {"is_superuser": True}):
+            with self.subTest(**extra):
+                resp = _api_de(self._usuario(next(iter(extra)), **extra)).post(self.URL, self._body(), format="json")
+                self.assertEqual(resp.status_code, 201, resp.content)
+
+    def test_la_clave_del_403_queda_libre_para_el_alta_con_el_codigo(self):
+        import uuid
+
+        from finanzas.models import ClaveIdempotencia
+        from seguridad.models import Permiso, UsuarioPermiso
+
+        user = self._usuario("despues")
+        headers = {"Idempotency-Key": str(uuid.uuid4())}
+        self._assert_403(_api_de(user).post(self.URL, self._body(), format="json", headers=headers))
+        UsuarioPermiso.objects.create(
+            usuario=user, permiso=Permiso.objects.get_or_create(clave=self.CODIGO, defaults={"nombre": self.CODIGO})[0],
+            tipo=UsuarioPermiso.TIPO_GRANT, empresa=self.empresa,
+        )
+        primero = _api_de(user).post(self.URL, self._body(), format="json", headers=headers)
+        repetido = _api_de(user).post(self.URL, self._body(), format="json", headers=headers)
+        self.assertEqual((primero.status_code, repetido.status_code), (201, 201), repetido.content)
+        self.assertEqual(repetido.json()["id"], primero.json()["id"])
+        self.assertEqual(ClaveIdempotencia.objects.filter(usuario=user).count(), 1)
+
+    def test_deny_gana_y_el_codigo_de_otra_empresa_no_cuenta(self):
+        from seguridad.models import Permiso, UsuarioPermiso
+
+        # ``_conceder_codigos`` da un GRANT; el DENY del mismo permiso va en otra fila.
+        negado = self._usuario("deny", self.CODIGO)
+        UsuarioPermiso.objects.create(
+            usuario=negado, permiso=Permiso.objects.get(clave=self.CODIGO),
+            tipo=UsuarioPermiso.TIPO_DENY, empresa=self.empresa,
+        )
+        ajeno = self._usuario("ajeno", self.CODIGO)
+        ajeno.overrides_permisos.update(empresa=Empresa.objects.create(codigo="tr-1821-x", razon_social="Otra SA"))
+        antes = self._escrito()
+        for user in (negado, ajeno):
+            with self.subTest(user=user.username):
+                self._assert_403(_api_de(user).post(self.URL, self._body(), format="json"))
+        self.assertEqual(self._escrito(), antes)
+
+    def test_el_codigo_no_abre_otra_empresa_ni_otra_sucursal(self):
+        otra = Empresa.objects.create(codigo="tr-1821-b", razon_social="Otra SA")
+        matriz_b = Sucursal.objects.create(empresa=otra, codigo="MTB", nombre="Matriz B")
+        norte = Sucursal.objects.create(empresa=self.empresa, codigo="NTE", nombre="Norte")
+        antes = self._escrito()
+        for user in (
+            _usuario_wms(otra, matriz_b, "tr1821-b", self.CODIGO),
+            _usuario_wms(self.empresa, norte, "tr1821-n", self.CODIGO),
+        ):
+            with self.subTest(user=user.username):
+                resp = _api_de(user).post(self.URL, self._body(), format="json")
+                self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(self._escrito(), antes)
+
+    def test_el_codigo_del_alta_no_abre_el_listado_ni_revertir(self):
+        """``C-CONFIGURACION`` es sólo el del alta: listar sigue pidiendo ``R-CONFIGURACION``
+        y revertir ``WMS-CANCELAR`` (o Mesa de Control), como antes."""
+        api = _api_de(self._usuario("solo-alta", self.CODIGO))
+        resp = api.post(self.URL, self._body(), format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(api.get(self.URL).status_code, 403)
+        revertir = api.post(f"{self.URL}{resp.json()['id']}/revertir/", {"motivo": "Prueba #1821"}, format="json")
+        self.assertEqual(revertir.status_code, 403, revertir.content)
 
 
 class TransferenciaPiezasEnterasProductoTerminadoTests(TestCase):

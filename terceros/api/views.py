@@ -856,6 +856,11 @@ class ProveedorViewSet(viewsets.ModelViewSet):
     ),
 )
 class DireccionClienteViewSet(viewsets.ModelViewSet):
+    # #1907: alta y edición PUT/PATCH (E-CRM-CLIENTES) y baja (D-CRM-CLIENTES) exigen su código
+    # al entrar a la acción, como las de clientes (#1896): antes de leer el body o de buscar la
+    # dirección. El alta pide E- y no C-: agregar una dirección edita el registro del cliente y
+    # el front muestra "Agregar Dirección" con E-CRM-CLIENTES. Las lecturas siguen sin código:
+    # la cotización y el pedido leen las direcciones.
     queryset = DireccionCliente.objects.filter(activo=True)
     serializer_class = DireccionClienteSerializer
 
@@ -882,14 +887,28 @@ class DireccionClienteViewSet(viewsets.ModelViewSet):
             qs = qs.filter(cliente_id=cliente_id)
         return qs
 
+    def create(self, request, *args, **kwargs):
+        # E-, no C-: el código con que el front muestra "Agregar Dirección".
+        exigir_codigo(request, CODIGO_CLIENTES_EDITAR)
+        return super().create(request, *args, **kwargs)
+
     def perform_create(self, serializer):
         # ``validate_cliente`` ya garantizó que el cliente es de la empresa y tiene empresa.
         serializer.save(empresa=serializer.validated_data["cliente"].empresa)
+
+    def update(self, request, *args, **kwargs):
+        # PUT y PATCH (``partial_update`` llama a ``update``).
+        exigir_codigo(request, CODIGO_CLIENTES_EDITAR)
+        return super().update(request, *args, **kwargs)
 
     def perform_update(self, serializer):
         # Un cliente heredado sin empresa conserva la de la dirección: nunca NULL.
         cliente = serializer.validated_data.get("cliente", serializer.instance.cliente)
         serializer.save(empresa=cliente.empresa if cliente.empresa_id else serializer.instance.empresa)
+
+    def destroy(self, request, *args, **kwargs):
+        exigir_codigo(request, CODIGO_CLIENTES_BORRAR)
+        return super().destroy(request, *args, **kwargs)
 
     def perform_destroy(self, instance):
         instance.soft_delete()

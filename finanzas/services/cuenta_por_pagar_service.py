@@ -30,14 +30,14 @@ LIVE_ACCOUNT_UNREGISTERED_INVOICE_MESSAGE = (
     "Pendiente, Parcial o Pagada."
 )
 
-# Lo que la CxP toma de su factura: ``total`` y ``proveedor`` los copió al nacer y
-# la generación es idempotente, así que no vuelve a sincronizarlos; ``moneda`` la
-# lee a través de la FK, y cambiarla movería la moneda de la CxP sin tocar sus
-# importes.
+# Lo que la CxP toma de su factura: ``total``, ``proveedor``, ``moneda`` y
+# ``tipo_cambio`` (#1854) los copió al nacer y la generación es idempotente, así que
+# no vuelve a sincronizarlos; cambiarlos en la factura dejaría a la CxP con otros.
 INVOICE_ACCOUNT_FIELD_LABELS = {
     "total": "el total",
     "proveedor": "el proveedor",
     "moneda": "la moneda",
+    "tipo_cambio": "el tipo de cambio",
 }
 # Estatus de factura que no pueden respaldar una CxP viva.
 INVOICE_STATUSES_WITHOUT_ACCOUNT = frozenset({
@@ -122,10 +122,10 @@ class CuentaPorPagarService:
         factura (ver ``ensure_invoice_edit_keeps_account``)-- esta reentrada la
         revive en la misma fila en vez de intentar crear una segunda, que chocaría
         con ``uq_cxp_factura_proveedor``. Revivir resetea sólo lo que una
-        generación fresca fija: total, saldo, proveedor, vencimiento, estatus y
-        último pago. ``fecha_emision``, ``observaciones`` y ``empresa`` no se
-        tocan, y los pagos en Borrador que sigan apuntando a la CxP quedan igual:
-        los administra el operador.
+        generación fresca fija: total, saldo, proveedor, moneda, tipo de cambio,
+        vencimiento, estatus y último pago. ``fecha_emision``, ``observaciones`` y
+        ``empresa`` no se tocan, y los pagos en Borrador que sigan apuntando a la
+        CxP quedan igual: los administra el operador.
         """
         if factura.estatus != FacturaProveedor.FacturaProveedorStatus.REGISTRADA:
             return None
@@ -149,6 +149,7 @@ class CuentaPorPagarService:
             existing.total = factura.total
             existing.saldo = factura.total
             existing.proveedor_id = factura.proveedor_id
+            existing.moneda_id, existing.tipo_cambio = factura.moneda_id, factura.tipo_cambio  # #1854
             existing.fecha_vencimiento = factura.fecha_vencimiento
             existing.estatus = CuentaPorPagar.EstatusCxP.PENDIENTE
             existing.fecha_ultimo_pago = None
@@ -164,6 +165,9 @@ class CuentaPorPagarService:
                 factura_proveedor=factura,
                 total=factura.total,
                 saldo=factura.total,
+                # #1854: sus importes van en la moneda de la factura, valuados a su tipo de cambio.
+                moneda_id=factura.moneda_id,
+                tipo_cambio=factura.tipo_cambio,
                 estatus=CuentaPorPagar.EstatusCxP.PENDIENTE,
                 # Mismo criterio que la CxC que nace junto con su factura
                 # (FacturaViewSet.registrar_pendiente_cobro): vence cuando vence
@@ -199,8 +203,8 @@ class CuentaPorPagarService:
 
     @staticmethod
     def ensure_invoice_edit_keeps_account(factura, validated_data):
-        """Rechaza cambiar total, proveedor o moneda de una factura de proveedor con
-        CxP, o regresarla a Borrador o Cancelada.
+        """Rechaza cambiar total, proveedor, moneda o tipo de cambio de una factura de
+        proveedor con CxP, o regresarla a Borrador o Cancelada.
 
         ``factura`` debe ser la fila bloqueada y releída: toda vía que cuelga una
         CxP de una factura (su registro, el alta manual y el re-apuntado de una CxP)
@@ -252,9 +256,10 @@ class CuentaPorPagarService:
         permanente: con CxP, ambos lados quedan congelados.
 
         ``moneda_id`` es la moneda vigente de la CxP --la de su factura actual-- y
-        sólo se cruza al re-apuntarla: la CxP no guarda moneda propia, la lee de su
-        factura, así que moverla a una factura de otra moneda la redenominaría
-        dejando los importes intactos. Cada desajuste se reporta en su campo.
+        sólo se cruza al re-apuntarla: sus importes están en esa moneda (la copió de
+        su factura al nacer, #1854), así que moverla a una factura de otra moneda la
+        redenominaría dejando los importes intactos. Cada desajuste se reporta en su
+        campo.
         """
         errors = {}
         if proveedor is not None and proveedor.pk != factura.proveedor_id:

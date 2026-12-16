@@ -3,7 +3,7 @@
 ``GET existencias/por-almacen/`` lista los renglones paginados y
 ``GET existencias/por-almacen/resumen/`` da los KPIs, el ``max_stock`` del
 almacén y las opciones de los filtros de encabezado. El listado clásico
-(``GET existencias/``) no cambia: estas acciones lo sustituyen solo en la
+(``GET existencias/``) conserva su forma: estas acciones lo sustituyen solo en la
 pantalla ``StockView`` del front (WMS, Compras y Producción).
 
 Todo sale de ``.values()`` + anotaciones, sin instanciar modelos, y replica lo
@@ -29,7 +29,8 @@ todos los documentos) con la regla de siempre, ``max(int(cantidad), 0)``, en la
 anotación ``piezas``; filtros, estado, ``max_stock``, KPIs y orden también. La
 columna ``Existencia.stock`` es un espejo que las TR, despachos y reintegros de WMS
 no actualizaban, y en esas filas la pantalla mostraba un número viejo. Los datos no
-se tocan; el contrato (llaves y tipos) no cambia.
+se tocan; el contrato (llaves y tipos) no cambia. El listado y el detalle clásicos
+dan el mismo ``stock`` desde #1820 (``piezas_de``, y ``PIEZAS`` en su ``?ordering=``).
 """
 
 from django.contrib.postgres.aggregates import ArrayAgg
@@ -45,6 +46,12 @@ from nucleo.listados import OrdenamientoPorColumnas
 PIEZAS = Greatest(
     Cast(Floor("cantidad"), output_field=BigIntegerField()), Value(0), output_field=BigIntegerField(),
 )
+
+
+def piezas_de(cantidad):
+    """``PIEZAS`` para una fila ya leída: el ``stock`` del listado y el detalle clásicos
+    (``ExistenciaSerializer``, #1820)."""
+    return max(int(cantidad), 0)
 
 # (estado, porcentaje mínimo EXCLUSIVO), de mayor a menor; el último
 # (``critical``) no tiene piso: es el resto. Única fuente de los cortes de la

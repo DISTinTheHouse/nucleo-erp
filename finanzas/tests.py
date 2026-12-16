@@ -3796,8 +3796,8 @@ class AccountsPayableOriginationAndGuardsTests(FinanzasBase):
         self.assertEqual((cxp.total, cxp.proveedor_id), (Decimal("1000.00"), proveedor.pk))
 
     def test_invoice_with_account_rejects_moneda_change(self):
-        # La CxP no guarda moneda: la lee de su factura (moneda_id/moneda_codigo del
-        # serializer), así que cambiarla movería su moneda sin tocar los importes.
+        # La CxP copió la moneda de su factura al nacer (#1854): cambiarla en la factura
+        # la dejaría en otra moneda que la de los importes de su CxP.
         _, factura, _ = self._account("1000.00")
         otra_moneda = Moneda.objects.create(codigo_iso="USD", nombre="Dolar")
 
@@ -4440,7 +4440,7 @@ class AccountsPayableOriginationAndGuardsTests(FinanzasBase):
         for data in (
             {"total": "999.00"},
             {"proveedor": other_proveedor.pk},
-            {"moneda": otra_moneda.pk},
+            {"moneda": otra_moneda.pk, "tipo_cambio": "17.50"},  # en USD, con su tipo de cambio (#1854)
             {"estatus": "Borrador"},
         ):
             with self.subTest(data=data):
@@ -4813,8 +4813,9 @@ class AccountsPayableOriginationAndGuardsTests(FinanzasBase):
         self.assertEqual(cxp.factura_proveedor_id, factura.pk)
 
     def test_moving_account_to_invoice_of_another_moneda_is_rejected(self):
-        # La CxP no guarda moneda: la lee de su factura. Moverla a una factura de
-        # otra moneda la redenominaría dejando los importes igual.
+        # Los importes de la CxP van en la moneda de su factura (la copió al nacer,
+        # #1854). Moverla a una factura de otra moneda la redenominaría dejando los
+        # importes igual.
         proveedor, factura, cxp = self._account("1000.00")
         otra_moneda = Moneda.objects.create(codigo_iso="USD", nombre="Dolar")
         target = self._aligned_invoice_for(proveedor, "1000.00", moneda=otra_moneda)
@@ -16808,10 +16809,15 @@ class PagosYCobrosEC1013Tests(FinanzasBase):
 
     def test_1622_factura_de_otra_empresa_deja_la_sucursal_en_null(self):
         cxp = self._cxp(tenant=self.b)  # #1518: CxP de A con factura de B
+        # #1854: en USD, con la moneda y el tipo de cambio que la CxP copió de esa factura.
+        usd = Moneda.objects.get_or_create(codigo_iso="USD", defaults={"nombre": "Dolar"})[0]
+        FacturaProveedor.objects.filter(pk=cxp.factura_proveedor_id).update(moneda=usd, tipo_cambio=Decimal("17.5"))
+        CuentaPorPagar.objects.filter(pk=cxp.pk).update(moneda=usd, tipo_cambio=Decimal("17.5"))
         fila = self._filas(self.client_a.get(CUENTAS_POR_PAGAR_URL).data)[0]
         self.assertEqual(fila["id"], cxp.pk)
         self.assertEqual(
             (fila["sucursal_id"], fila["sucursal_nombre"], fila["sucursal_codigo"]), (None, None, None))
+        self.assertEqual((fila["moneda"], fila["tipo_cambio"]), (None, None))
 
     def test_1622_listado_de_cxp_sin_consultas_por_fila(self):
         self._cxp("FP-1")
@@ -18211,6 +18217,315 @@ class FacturaProveedorTopeRecibidoYDuplicadosTests(FinanzasBase):
             return len(ctx.captured_queries)
 
         self.assertEqual(consultas([self.recepcion_detalle]), consultas([self.recepcion_detalle, otra, otra]))
+
+
+class FacturaProveedorTipoCambioTests(FinanzasBase):
+    """#1854: la factura de proveedor guarda su propio ``tipo_cambio`` (pesos por unidad de su
+    moneda) y su CxP copia ``moneda`` y ``tipo_cambio`` al nacer. Decisión del dueño: «propio,
+    con la OC de respaldo». Sin captura: en USD el oficial del DOF del día anterior a
+    ``fecha_emision`` (la condición de la factura de venta, EC-585); si no, el de su OC; en
+    moneda extranjera sin ninguno, 400. En MXN no se guarda (``null``), como en la de venta."""
+
+    DOF = "finanzas.services.banxico.tipo_cambio_oficial"
+    REGISTRADA = FacturaProveedor.FacturaProveedorStatus.REGISTRADA.value
+    SIN_TIPO_CAMBIO_USD = "La factura está en USD: captura su tipo de cambio (pesos por USD)."
+
+    def setUp(self):
+        (
+            self.proveedor, self.producto, self.oc, self.oc_detalle, self.recepcion, self.recepcion_detalle, _,
+        ) = self._crear_oc_recepcion_y_factura_proveedor(self.a["empresa"], self.a["sucursal"], self.a["usuario"])
+        self.usd = Moneda.objects.get_or_create(codigo_iso="USD", defaults={"nombre": "Dolar"})[0]
+        self._oc(self.usd, "17.25")
+        self.client_api = self._client(self.a["usuario"])
+
+    def _oc(self, moneda, tipo_cambio):
+        OrdenCompra.objects.filter(pk=self.oc.pk).update(
+            moneda=moneda, tipo_cambio=Decimal(tipo_cambio) if tipo_cambio else None,
+        )
+
+    def _payload(self, **extra):
+        payload = {
+            "sucursal": self.a["sucursal"].pk, "proveedor": self.proveedor.pk, "oc": self.oc.pk,
+            "recepcion": self.recepcion.pk, "moneda": self.usd.pk,
+            "factura_proveedor_detalles": [{
+                "oc_detalle": self.oc_detalle.pk, "recepcion_detalle": self.recepcion_detalle.pk,
+                "producto": self.producto.pk, "cantidad": "1", "precio_unitario": "50.00",
+            }],
+        }
+        payload.update(extra)
+        return payload
+
+    def _post(self, payload=None, dof=None):
+        """Alta con el DOF simulado (``dof``: lo que respondería Banxico): ``(respuesta, mock)``."""
+        with patch(self.DOF, return_value=dof) as oficial:
+            resp = self.client_api.post(FACTURAS_PROVEEDOR_URL, payload or self._payload(), format="json")
+        return resp, oficial
+
+    def _patch(self, factura_id, body, dof=None):
+        with patch(self.DOF, return_value=dof) as oficial:
+            resp = self.client_api.patch(f"{FACTURAS_PROVEEDOR_URL}{factura_id}/", body, format="json")
+        return resp, oficial
+
+    def _factura(self, tipo_cambio=None, moneda=None):
+        """Registrada y sin CxP, directo en la base (como las de antes de #1854 si no lleva tipo de cambio)."""
+        return FacturaProveedor.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], proveedor=self.proveedor, oc=self.oc,
+            recepcion=self.recepcion, moneda=moneda or self.usd, total=Decimal("100.00"), estatus=self.REGISTRADA,
+            tipo_cambio=Decimal(tipo_cambio) if tipo_cambio else None,
+        )
+
+    def test_alta_con_tipo_de_cambio_capturado_y_la_cxp_lo_copia(self):
+        resp, oficial = self._post(
+            self._payload(tipo_cambio="18.123456", estatus=self.REGISTRADA), dof=Decimal("19.5"),
+        )
+        self.assertEqual(resp.status_code, 201, resp.data)
+        oficial.assert_not_called()  # el capturado (el del CFDI del proveedor) manda
+        self.assertEqual(resp.data["tipo_cambio"], "18.123456")
+        self.assertEqual(
+            FacturaProveedor.objects.get(pk=resp.data["id"]).tipo_cambio, Decimal("18.123456"),
+        )
+        cxp = CuentaPorPagar.objects.get(factura_proveedor_id=resp.data["id"])
+        self.assertEqual((cxp.moneda_id, cxp.tipo_cambio), (self.usd.pk, Decimal("18.123456")))
+        detalle = self.client_api.get(f"{CUENTAS_POR_PAGAR_URL}{cxp.pk}/").data
+        self.assertEqual((detalle["moneda"], detalle["tipo_cambio"]), (self.usd.pk, "18.123456"))
+        factura = self.client_api.get(f"{FACTURAS_PROVEEDOR_URL}{resp.data['id']}/").data
+        self.assertEqual(factura["tipo_cambio"], "18.123456")
+
+    def test_sin_captura_en_usd_toma_el_dof_del_dia_anterior_a_la_emision(self):
+        resp, oficial = self._post(self._payload(fecha_emision="2026-12-10"), dof=Decimal("19.4321"))
+        self.assertEqual(resp.status_code, 201, resp.data)
+        # ``tipo_cambio_oficial`` toma el último publicado hasta el día anterior a la fecha dada.
+        oficial.assert_called_once_with(date(2026, 12, 10))
+        self.assertEqual(Decimal(resp.data["tipo_cambio"]), Decimal("19.4321"))  # no el de la OC
+
+        resp, oficial = self._post(dof=Decimal("19.5"))  # sin fecha: la de hoy, la del modelo
+        self.assertEqual(resp.status_code, 201, resp.data)
+        oficial.assert_called_once_with(timezone.localdate())
+        self.assertEqual(Decimal(resp.data["tipo_cambio"]), Decimal("19.5"))
+
+    def test_sin_captura_ni_dof_toma_el_de_su_oc(self):
+        resp, _ = self._post(dof=None)
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual(resp.data["tipo_cambio"], "17.250000")
+
+    def test_sin_captura_ni_dof_no_toma_el_de_una_oc_de_otra_empresa(self):
+        # Una factura anterior (directo en la base, sin la API) ligada a la OC en USD de otra
+        # empresa: el tipo de cambio de esa OC no le sirve de respaldo, aunque sea de su moneda.
+        _, _, oc_ajena, *_ = self._crear_oc_recepcion_y_factura_proveedor(
+            self.b["empresa"], self.b["sucursal"], self.b["usuario"],
+        )
+        OrdenCompra.objects.filter(pk=oc_ajena.pk).update(moneda=self.usd, tipo_cambio=Decimal("16.75"))
+        factura = self._factura()
+        FacturaProveedor.objects.filter(pk=factura.pk).update(oc=oc_ajena)
+        resp, _ = self._patch(factura.pk, {"fecha_emision": "2026-12-01"}, dof=None)
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(resp.json(), {"tipo_cambio": [self.SIN_TIPO_CAMBIO_USD]})
+        fp = FacturaProveedor.objects.get(pk=factura.pk)  # no se guardó nada
+        self.assertEqual((fp.fecha_emision, fp.tipo_cambio), (factura.fecha_emision, None))
+
+    def test_moneda_extranjera_sin_ninguno_responde_400_y_no_guarda_nada(self):
+        self._oc(self.usd, None)
+        antes = FacturaProveedor.objects.count()
+        resp, _ = self._post(self._payload(estatus=self.REGISTRADA), dof=None)
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(resp.json(), {"tipo_cambio": [self.SIN_TIPO_CAMBIO_USD]})
+        self.assertEqual(FacturaProveedor.objects.count(), antes)
+        self.assertFalse(CuentaPorPagar.objects.exists())
+
+    def test_otra_moneda_extranjera_no_consulta_el_dof(self):
+        eur = Moneda.objects.get_or_create(codigo_iso="EUR", defaults={"nombre": "Euro"})[0]
+        self._oc(eur, "20.5")
+        resp, oficial = self._post(self._payload(moneda=eur.pk), dof=Decimal("19"))
+        self.assertEqual(resp.status_code, 201, resp.data)
+        oficial.assert_not_called()  # el DOF solo aplica al dólar, como en la factura de venta
+        self.assertEqual(resp.data["tipo_cambio"], "20.500000")
+
+        self._oc(eur, None)
+        resp, _ = self._post(self._payload(moneda=eur.pk), dof=Decimal("19"))
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(
+            resp.data["tipo_cambio"], ["La factura está en EUR: captura su tipo de cambio (pesos por EUR)."],
+        )
+
+    def test_en_mxn_no_guarda_tipo_de_cambio_y_la_cxp_queda_en_mxn(self):
+        self._oc(self.moneda, None)
+        resp, oficial = self._post(
+            self._payload(moneda=self.moneda.pk, tipo_cambio="17.5", estatus=self.REGISTRADA), dof=Decimal("19"),
+        )
+        self.assertEqual(resp.status_code, 201, resp.data)
+        oficial.assert_not_called()
+        self.assertIsNone(resp.data["tipo_cambio"])
+        cxp = CuentaPorPagar.objects.get(factura_proveedor_id=resp.data["id"])
+        self.assertEqual((cxp.moneda_id, cxp.tipo_cambio), (self.moneda.pk, None))
+
+    def test_tipo_de_cambio_invalido_responde_400(self):
+        antes = FacturaProveedor.objects.count()
+        for valor in ("0", "-1", "18.1234567", "abc"):
+            with self.subTest(valor=valor):
+                resp, _ = self._post(self._payload(tipo_cambio=valor))
+                self.assertEqual(resp.status_code, 400, resp.data)
+                self.assertEqual(list(resp.data), ["tipo_cambio"])
+        self.assertEqual(FacturaProveedor.objects.count(), antes)
+
+    def test_editar_la_fecha_o_la_moneda_lo_vuelve_a_resolver(self):
+        factura = self._post(self._payload(tipo_cambio="18"))[0].data["id"]
+        resp, oficial = self._patch(factura, {"folio": "F-1"}, dof=Decimal("19"))
+        self.assertEqual((resp.status_code, resp.data["tipo_cambio"]), (200, "18.000000"), resp.data)
+        oficial.assert_not_called()  # sin cambio de fecha ni de moneda no se toca
+
+        resp, oficial = self._patch(factura, {"fecha_emision": "2026-12-01"}, dof=Decimal("19.1"))
+        self.assertEqual((resp.status_code, resp.data["tipo_cambio"]), (200, "19.100000"), resp.data)
+        oficial.assert_called_once_with(date(2026, 12, 1))
+
+        resp, oficial = self._patch(
+            factura, {"fecha_emision": "2026-12-02", "tipo_cambio": "18.5"}, dof=Decimal("19.2"),
+        )
+        self.assertEqual((resp.status_code, resp.data["tipo_cambio"]), (200, "18.500000"), resp.data)
+        oficial.assert_not_called()  # el capturado manda
+
+        resp, _ = self._patch(factura, {"tipo_cambio": None}, dof=None)  # null = sin captura
+        self.assertEqual((resp.status_code, resp.data["tipo_cambio"]), (200, "17.250000"), resp.data)
+
+        self._oc(self.usd, None)
+        resp, _ = self._patch(factura, {"fecha_emision": "2026-12-04"}, dof=None)
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(resp.data["tipo_cambio"], [self.SIN_TIPO_CAMBIO_USD])
+        fp = FacturaProveedor.objects.get(pk=factura)
+        self.assertEqual((fp.fecha_emision, fp.tipo_cambio), (date(2026, 12, 2), Decimal("17.25")))
+
+        eur = Moneda.objects.get_or_create(codigo_iso="EUR", defaults={"nombre": "Euro"})[0]
+        self._oc(eur, None)  # a otra moneda con el tipo de cambio enviado, aunque sea el mismo valor
+        resp, _ = self._patch(factura, {"moneda": eur.pk, "tipo_cambio": "17.25"})
+        self.assertEqual((resp.status_code, resp.data["tipo_cambio"]), (200, "17.250000"), resp.data)
+
+        self._oc(self.moneda, None)  # pasa a la moneda de su OC, MXN: queda null
+        resp, _ = self._patch(factura, {"moneda": self.moneda.pk}, dof=Decimal("19"))
+        self.assertEqual((resp.status_code, resp.data["tipo_cambio"]), (200, None), resp.data)
+
+    def test_con_cxp_viva_el_tipo_de_cambio_queda_fijo(self):
+        factura = self._post(self._payload(tipo_cambio="18", estatus=self.REGISTRADA))[0].data["id"]
+        resp, _ = self._patch(factura, {"tipo_cambio": "19"})
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(resp.data["tipo_cambio"], [
+            "No se puede modificar el tipo de cambio de una factura de proveedor que ya tiene cuenta por pagar."
+        ])
+        self.assertEqual(self._patch(factura, {"tipo_cambio": "18.000000"})[0].status_code, 200)  # reenviarlo
+
+        # Cambiar la fecha no lo recalcula: la CxP ya lo copió (queda fijo, como la moneda).
+        resp, oficial = self._patch(factura, {"fecha_emision": "2026-12-01"}, dof=Decimal("19.9"))
+        self.assertEqual((resp.status_code, resp.data["tipo_cambio"]), (200, "18.000000"), resp.data)
+        oficial.assert_not_called()
+        cxp = CuentaPorPagar.objects.get(factura_proveedor_id=factura)
+        self.assertEqual(cxp.tipo_cambio, Decimal("18"))
+
+        # Una CxP cancelada ya no la congela.
+        CuentaPorPagar.objects.filter(pk=cxp.pk).update(estatus=CuentaPorPagar.EstatusCxP.CANCELADA)
+        resp, _ = self._patch(factura, {"tipo_cambio": "19"})
+        self.assertEqual((resp.status_code, resp.data["tipo_cambio"]), (200, "19.000000"), resp.data)
+
+    def test_registrar_el_borrador_copia_a_la_cxp_su_moneda_y_tipo_de_cambio(self):
+        factura = self._post(self._payload(tipo_cambio="18.25"))[0].data["id"]
+        self.assertFalse(CuentaPorPagar.objects.filter(factura_proveedor_id=factura).exists())
+        resp, _ = self._patch(factura, {"estatus": self.REGISTRADA})
+        self.assertEqual(resp.status_code, 200, resp.data)
+        cxp = CuentaPorPagar.objects.get(factura_proveedor_id=factura)
+        self.assertEqual((cxp.moneda_id, cxp.tipo_cambio), (self.usd.pk, Decimal("18.25")))
+
+    def test_cxp_manual_copia_moneda_y_tipo_de_cambio_y_no_los_toma_del_body(self):
+        alta = self._post(self._payload(tipo_cambio="18.25", estatus=self.REGISTRADA))[0].data
+        CuentaPorPagar.objects.filter(factura_proveedor_id=alta["id"]).delete()
+        resp = self.client_api.post(CUENTAS_POR_PAGAR_URL, {
+            "proveedor": self.proveedor.pk, "factura_proveedor": alta["id"], "total": alta["total"],
+            "moneda": self.moneda.pk, "tipo_cambio": "1.5",
+        }, format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual((resp.data["moneda"], resp.data["tipo_cambio"]), (self.usd.pk, "18.250000"))
+        cxp = CuentaPorPagar.objects.get(pk=resp.data["id"])
+        self.assertEqual((cxp.moneda_id, cxp.tipo_cambio), (self.usd.pk, Decimal("18.25")))
+
+        resp = self.client_api.patch(
+            f"{CUENTAS_POR_PAGAR_URL}{cxp.pk}/", {"moneda": self.moneda.pk, "tipo_cambio": "2"}, format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.data)
+        cxp.refresh_from_db()
+        self.assertEqual((cxp.moneda_id, cxp.tipo_cambio), (self.usd.pk, Decimal("18.25")))
+
+    def test_revivir_la_cxp_cancelada_le_copia_moneda_y_tipo_de_cambio(self):
+        factura = self._factura("18")
+        cxp = CuentaPorPagar.objects.create(  # anterior a #1854: sin moneda ni tipo de cambio
+            empresa=self.a["empresa"], proveedor=self.proveedor, factura_proveedor=factura,
+            total=Decimal("100.00"), saldo=Decimal("100.00"), estatus=CuentaPorPagar.EstatusCxP.CANCELADA,
+        )
+        revivida = CuentaPorPagarService.generate_for_invoice(factura)
+        self.assertEqual(revivida.pk, cxp.pk)
+        revivida.refresh_from_db()
+        self.assertEqual(
+            (revivida.estatus, revivida.moneda_id, revivida.tipo_cambio),
+            (CuentaPorPagar.EstatusCxP.PENDIENTE, self.usd.pk, Decimal("18")),
+        )
+
+    def test_revivir_la_cxp_por_patch_toma_el_tipo_de_cambio_vigente_de_su_factura(self):
+        factura = self._factura("18")
+        cxp = CuentaPorPagarService.generate_for_invoice(factura)
+        CuentaPorPagar.objects.filter(pk=cxp.pk).update(estatus=CuentaPorPagar.EstatusCxP.CANCELADA)
+        # Cancelada ya no congela a su factura: su tipo de cambio pudo cambiar entretanto.
+        self.assertEqual(self._patch(factura.pk, {"tipo_cambio": "19"})[0].status_code, 200)
+        resp = self.client_api.patch(
+            f"{CUENTAS_POR_PAGAR_URL}{cxp.pk}/", {"estatus": CuentaPorPagar.EstatusCxP.PENDIENTE.value},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual((resp.data["moneda"], resp.data["tipo_cambio"]), (self.usd.pk, "19.000000"))
+        cxp.refresh_from_db()
+        self.assertEqual(
+            (cxp.estatus, cxp.moneda_id, cxp.tipo_cambio),
+            (CuentaPorPagar.EstatusCxP.PENDIENTE, self.usd.pk, Decimal("19")),
+        )
+
+    def test_reapuntar_la_cxp_toma_el_tipo_de_cambio_de_la_factura_destino(self):
+        origen, destino = self._factura("18"), self._factura("19")
+        cxp = CuentaPorPagarService.generate_for_invoice(origen)
+        resp = self.client_api.patch(
+            f"{CUENTAS_POR_PAGAR_URL}{cxp.pk}/", {"factura_proveedor": destino.pk}, format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.data)
+        cxp.refresh_from_db()
+        self.assertEqual(
+            (cxp.factura_proveedor_id, cxp.moneda_id, cxp.tipo_cambio), (destino.pk, self.usd.pk, Decimal("19")),
+        )
+
+    def test_cxp_anterior_sin_moneda_responde_la_de_su_factura(self):
+        factura = self._factura()
+        cxp = CuentaPorPagar.objects.create(
+            empresa=self.a["empresa"], proveedor=self.proveedor, factura_proveedor=factura,
+            total=Decimal("100.00"), saldo=Decimal("100.00"),
+        )
+        listado = self.client_api.get(CUENTAS_POR_PAGAR_URL, {"factura_proveedor": factura.pk}).data
+        detalle = self.client_api.get(f"{CUENTAS_POR_PAGAR_URL}{cxp.pk}/").data
+        for fila in (listado[0], detalle):
+            self.assertEqual((fila["moneda"], fila["tipo_cambio"]), (self.usd.pk, None))
+
+    def test_los_listados_no_suman_consultas_por_fila(self):
+        def consultas(url, params):
+            self.client_api.get(url, params)  # calentamiento
+            with CaptureQueriesContext(connection) as ctx:
+                resp = self.client_api.get(url, params)
+            self.assertEqual(resp.status_code, 200, resp.content[:300])
+            return len(ctx.captured_queries)
+
+        casos = ((FACTURAS_PROVEEDOR_URL, {}), (FACTURAS_PROVEEDOR_URL, {"ligero": "1"}), (CUENTAS_POR_PAGAR_URL, {}))
+        CuentaPorPagarService.generate_for_invoice(self._factura("18"))
+        pocas = [consultas(url, params) for url, params in casos]
+        for _ in range(3):
+            CuentaPorPagarService.generate_for_invoice(self._factura("18"))
+        CuentaPorPagar.objects.create(  # una anterior a #1854: la moneda sale de su factura
+            empresa=self.a["empresa"], proveedor=self.proveedor, factura_proveedor=self._factura(),
+            total=Decimal("100.00"), saldo=Decimal("100.00"),
+        )
+        self.assertEqual([consultas(url, params) for url, params in casos], pocas)
+        cxps = self.client_api.get(CUENTAS_POR_PAGAR_URL).data
+        self.assertEqual(len(cxps), 5)
+        self.assertEqual({(c["moneda"], c["tipo_cambio"]) for c in cxps}, {(self.usd.pk, "18.000000"), (self.usd.pk, None)})
 
 
 class FacturaProveedorAltaConcurrenteTests(TransactionTestCase):

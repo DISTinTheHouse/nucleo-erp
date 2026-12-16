@@ -4,18 +4,25 @@ from django.http import HttpResponseRedirect
 from django.urls import reverse
 from django.utils.text import slugify
 from django.db import transaction
-from rest_framework import permissions, status
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework import permissions, serializers, status
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from dataclasses import dataclass
+from typing import Callable
 import json
 import secrets
 import urllib.error
 import urllib.request
 
-from nucleo.kpis import error_de_parametro
+from compras.models import OrdenCompra
+from finanzas.api.views import _aplicar_scope_empresa as _aplicar_scope_empresa_finanzas
+from finanzas.models import Factura
+from finanzas.scope import por_sucursal as por_sucursal_finanzas
+from nucleo.kpis import ENTERO_MAXIMO, error_de_parametro
 from nucleo.models import Empresa
-from nucleo.permisos import CODIGO_CLIENTES_CREAR, exigir_codigo
+from nucleo.permisos import CODIGO_CLIENTES_CREAR, CODIGOS_COTIZACIONES, exigir_codigo
+from nucleo.scope import empresa_ids_lectura
 from nucleo.api.serializers import EmpresaSerializer
 from seguridad.models import Rol
 from terceros import facturama
@@ -23,6 +30,7 @@ from terceros.api.serializers import ClienteSerializer
 from usuarios.api.serializers import UsuarioSerializer
 from usuarios.models import Usuario
 from ventas.models import Cotizacion, Pedido
+from ventas.scope import cotizaciones_base, cotizaciones_visibles
 from terceros.models import Cliente
 from django.db.models import Q
 from django.utils import timezone
@@ -1722,10 +1730,101 @@ def _parse_gmail_attachments(raw_attachments):
     return parsed, None
 
 
+# #1901: documento del ERP que manda el correo (``documento_tipo`` + ``documento_id``,
+# opcionales: los dos o ninguno). Sin documento es la redacción libre, sin códigos.
+
+
+@dataclass(frozen=True)
+class _DocumentoDeCorreo:
+    #: Tuplas de códigos: basta uno de cada tupla y se exigen todas (``exigir_codigo``).
+    codigos: tuple
+    #: ``user -> queryset``: el alcance del detalle de su módulo.
+    visibles: Callable
+    no_encontrado: str
+
+
+def _facturas_visibles(user):
+    """El alcance de ``GET /finanzas/facturas/{id}/``: empresa activa y, salvo superusuario
+    y admin de empresa, sólo sus sucursales (#753)."""
+    return por_sucursal_finanzas(_aplicar_scope_empresa_finanzas(Factura.objects.all(), user), user, "sucursal")
+
+
+def _ordenes_compra_visibles(user):
+    """El alcance de ``OrdenCompraViewSet``: las activas de la empresa activa, superusuario
+    incluido, sin acotar por sucursal."""
+    return OrdenCompra.objects.filter(activo=True, empresa_id__in=empresa_ids_lectura(user))
+
+
+#: Por tipo: los códigos con que el front ofrece «Enviar correo» de ese documento (mismos
+#: que sus pantallas en ``routePermissions.ts``), su alcance y el mensaje del 404.
+DOCUMENTOS_DE_CORREO = {
+    # ``canSendInvoiceEmail``: leer Facturación (su código o ``R-CONTABILIDAD``, como
+    # ``PermisoFinanzas``) y ``E-FIN-FACTURAS``, el permiso de «Enviar CFDI» (EC-1106).
+    "factura": _DocumentoDeCorreo(
+        codigos=(("R-CONTABILIDAD-FACTURACION", "R-CONTABILIDAD"), ("E-FIN-FACTURAS",)),
+        visibles=_facturas_visibles,
+        no_encontrado="Factura no encontrada.",
+    ),
+    # El menú de ``/sales/quotes`` lo ofrece a quien ve la cotización: sus códigos de lectura.
+    "cotizacion": _DocumentoDeCorreo(
+        codigos=(CODIGOS_COTIZACIONES,),
+        visibles=lambda user: cotizaciones_visibles(cotizaciones_base(), user),
+        no_encontrado="Cotización no encontrada.",
+    ),
+    # El listado de ``/procurement/purchase-orders`` (``R-COMPRAS-OC``) lo ofrece a quien ve la OC.
+    "orden_compra": _DocumentoDeCorreo(
+        codigos=(("R-COMPRAS-OC",),),
+        visibles=_ordenes_compra_visibles,
+        no_encontrado="Orden de compra no encontrada.",
+    ),
+}
+
+
+class DocumentoDeCorreoSerializer(serializers.Serializer):
+    """``documento_tipo`` y ``documento_id`` de ``gmail/send/`` (#1901). ``null`` cuenta
+    como ausente; si llega uno solo, el 400 va en el que falta."""
+
+    documento_tipo = serializers.ChoiceField(
+        choices=tuple(DOCUMENTOS_DE_CORREO), required=False, allow_null=True,
+        error_messages={"invalid_choice": (
+            "Tipo de documento inválido: \"{input}\". Valores permitidos: " + ", ".join(DOCUMENTOS_DE_CORREO) + "."
+        )},
+    )
+    documento_id = serializers.IntegerField(min_value=1, max_value=ENTERO_MAXIMO, required=False, allow_null=True)
+
+    def validate(self, attrs):
+        tipo, documento_id = attrs.get("documento_tipo"), attrs.get("documento_id")
+        if tipo is not None and documento_id is None:
+            raise serializers.ValidationError({"documento_id": ["Requerido cuando se envía `documento_tipo`."]})
+        if documento_id is not None and tipo is None:
+            raise serializers.ValidationError({"documento_tipo": ["Requerido cuando se envía `documento_id`."]})
+        return attrs
+
+
+def _exigir_documento_de_correo(request):
+    """#1901: con documento, 400 si ``documento_tipo``/``documento_id`` no vienen bien, 403
+    sin los códigos de su tipo y 404 si no existe o no está en el alcance del usuario (la
+    misma respuesta: no revela cuál). El permiso va antes que el alcance. Sin documento no
+    hace nada ni consulta la BD."""
+    datos = DocumentoDeCorreoSerializer(data=request.data)
+    datos.is_valid(raise_exception=True)
+    tipo = datos.validated_data.get("documento_tipo")
+    if tipo is None:
+        return
+    documento = DOCUMENTOS_DE_CORREO[tipo]
+    for codigos in documento.codigos:
+        exigir_codigo(request, *codigos)
+    if not documento.visibles(request.user).filter(pk=datos.validated_data["documento_id"]).exists():
+        raise NotFound(documento.no_encontrado)
+
+
 class GoogleGmailSendAPIView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
+        # #1901: el documento que se envía, antes que todo lo demás y sin tocar Google.
+        _exigir_documento_de_correo(request)
+
         integration, error = _gmail_integration_or_error(request.user)
         if error:
             return Response(error, status=status.HTTP_400_BAD_REQUEST)

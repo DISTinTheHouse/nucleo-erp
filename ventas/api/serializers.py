@@ -94,6 +94,14 @@ def _exigir_codigos_postales(serializer, attrs, campos):
     exigir_codigos_postales(attrs, campos, cliente_actual)
 
 
+def _cp_de_envio_vacio_a_null(attrs):
+    """#1816: sin CP de envío se guarda null, no ``""`` (el front manda ``""`` con el
+    campo vacío). Solo si viene en el body: lo ya guardado no se toca. También en el
+    pedido: la edición de Mesa de Control copia su ``codigo_postal`` a la cotización."""
+    if attrs.get("codigo_postal") == "":
+        attrs["codigo_postal"] = None
+
+
 def importes_iva(documento):
     """``(importe_sin_iva, importe_iva)`` de una cotización o pedido (EC-571, CO-08).
 
@@ -108,8 +116,8 @@ def importes_iva(documento):
     ``round(base × (1 + iva/100))``; el error de ese redondeo es menor a medio
     centavo, así que ``importe_sin_iva`` recupera la base exacta (subtotal −
     descuento_global + servicios extra, flete, seguros y ``OTROS_CARGOS``) e
-    ``importe_iva`` el IVA de esa base. En el pedido
-    ``gran_total`` sigue siendo el que guardó el cliente o el copiado de la cotización.
+    ``importe_iva`` el IVA de esa base. En el pedido también, con la misma cuenta
+    (``recalcular_totales_pedido``, #1832).
     """
     gran_total = getattr(documento, "gran_total", None)
     iva = getattr(documento, "iva", None)
@@ -159,21 +167,20 @@ class _ImportesIvaMixin:
 # sobre lo guardado, solo los campos que vienen) y
 # ``enviar_revision``/``autorizar``/``aceptar_cambios`` (todo lo guardado).
 #
-# ``descuento_global`` (EC-1084) sólo entra en las reglas de la cotización
-# (``CAMPOS_MONTO_COTIZACION``): no negativo y no mayor al ``subtotal``. El tope se
-# revisa sólo si ``valores`` trae ``subtotal``: los serializers no lo pasan porque el
-# del cliente no cuenta (el bruto real lo calcula y lo revisa
-# ``recalcular_totales_cotizacion`` al guardar); lo guardado sí, porque es el del
-# servidor.
+# ``descuento_global`` (EC-1084) entra en las reglas de la cotización y, desde #1832, en
+# las del pedido (``CAMPOS_MONTO_COTIZACION``): no negativo y no mayor al ``subtotal``. El
+# tope se revisa sólo si ``valores`` trae ``subtotal``: los serializers no lo pasan porque
+# el del cliente no cuenta (el bruto real lo calcula y lo revisa
+# ``recalcular_totales_cotizacion``/``recalcular_totales_pedido`` al guardar); lo
+# guardado sí, porque es el del servidor.
 #
-# En la cotización el serializer tampoco compara ``anticipo`` contra ``gran_total``
-# (``compara_total=False``): el ``gran_total`` del cliente se ignora y la regla la
-# revisa ``recalcular_totales_cotizacion`` contra el recalculado.
+# En la cotización y en el pedido el serializer tampoco compara ``anticipo`` contra
+# ``gran_total`` (``compara_total=False``): el ``gran_total`` del cliente se ignora y la
+# regla la revisa el recálculo contra el recalculado.
 #
-# ``OTROS_CARGOS`` (#1838) entran a la base del IVA de la cotización como ``flete`` y
-# ``seguros``, así que tampoco aceptan negativos: uno negativo descontaría sin el tope de
-# ``descuento_global``. Sólo en la cotización: el encabezado del pedido no los recalcula
-# (#1832).
+# ``OTROS_CARGOS`` (#1838) entran a la base del IVA como ``flete`` y ``seguros``, así que
+# tampoco aceptan negativos: uno negativo descontaría sin el tope de ``descuento_global``.
+# También en el pedido, que se recalcula con la misma cuenta (#1832).
 CAMPOS_MONTO_NO_NEGATIVO = ("anticipo", "flete", "seguros")
 CAMPOS_MONTO = (*CAMPOS_MONTO_NO_NEGATIVO, "gran_total")
 CAMPOS_MONTO_COTIZACION = (*CAMPOS_MONTO, "descuento_global", *OTROS_CARGOS)
@@ -361,6 +368,7 @@ class CotizacionSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         _exigir_codigos_postales(self, attrs, CAMPOS_CP_COTIZACION)
+        _cp_de_envio_vacio_a_null(attrs)
         _exigir_montos(self, attrs, CAMPOS_MONTO_COTIZACION, compara_total=False)
         return attrs
 
@@ -963,7 +971,9 @@ class PedidoSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         _exigir_codigos_postales(self, attrs, CAMPOS_CP_PEDIDO)
-        _exigir_montos(self, attrs)
+        _cp_de_envio_vacio_a_null(attrs)
+        # #1832: las reglas de la cotización; el anticipo, contra el total recalculado.
+        _exigir_montos(self, attrs, CAMPOS_MONTO_COTIZACION, compara_total=False)
         return attrs
 
     def get_servicios_extras(self, obj):
@@ -1265,8 +1275,10 @@ class PedidoMesaControlHeaderSerializer(serializers.ModelSerializer):
         # Anidado en ``PedidoMesaControlUpdateSerializer``, sin ``instance``: el
         # cliente siempre viene en ``attrs`` (es obligatorio en ``Pedido``); los
         # montos que falten se toman del pedido (``context["documento_actual"]``).
+        # El anticipo contra el total recalculado lo revisa la vista (#1832).
         _exigir_codigos_postales(self, attrs, CAMPOS_CP_PEDIDO)
-        _exigir_montos(self, attrs)
+        _cp_de_envio_vacio_a_null(attrs)
+        _exigir_montos(self, attrs, CAMPOS_MONTO_COTIZACION, compara_total=False)
         return attrs
 
     def validate_cliente(self, cliente):

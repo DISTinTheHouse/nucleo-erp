@@ -471,6 +471,126 @@ class ExistenciaViewSetScopeTenantTests(TestCase):
         self.assertEqual(resp.status_code, 201, resp.content)
 
 
+class ExistenciasClasicoStockDesdeCantidad1820Tests(TestCase):
+    """#1820: el listado y el detalle clásicos (``GET existencias/`` y ``{id}/``) dan
+    ``stock`` = ``max(int(cantidad), 0)``, la regla de ``existencias/por-almacen/``
+    (``existencias_por_almacen.PIEZAS``), y no el espejo ``Existencia.stock`` que las TR,
+    los despachos y sus reintegros dejaron desfasado en filas viejas. ``?ordering=stock``
+    ordena por ese mismo valor. La forma de la respuesta no cambia, la lectura no reescribe
+    la columna y las escrituras la siguen guardando tal cual."""
+
+    # Piezas esperadas de cada fila: ``(cantidad, espejo desfasado)`` -> stock.
+    FILAS = {
+        "siete": ("7", 0, 7),          # entró por TR y el espejo no se movió
+        "tres": ("3", 99, 3),          # salió por TR y el espejo no bajó
+        "fraccion": ("2.75", 0, 2),    # piezas enteras de la fracción
+        "sobregiro": ("-2", 5, 0),     # nunca negativas
+    }
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="ex-1820", razon_social="Ex 1820 SA")
+        sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="E18", nombre="ex 1820")
+        cls.almacen = Almacen.objects.create(empresa=cls.empresa, sucursal=sucursal, codigo="E18-1", nombre="Alm 1820")
+        producto = Producto.objects.create(tipo=_tipo_producto(), empresa=cls.empresa, nombre="Playera 1820")
+        cls.ex = {
+            nombre: Existencia.objects.create(producto=producto, almacen=cls.almacen, cantidad=cantidad, stock=espejo)
+            for nombre, (cantidad, espejo, _) in cls.FILAS.items()
+        }
+        cls.espejos = {cls.ex[nombre].pk: espejo for nombre, (_, espejo, _) in cls.FILAS.items()}
+        cls.user = Usuario.objects.create(username="u@ex1820.test", email="u@ex1820.test", empresa=cls.empresa)
+        cls.admin = Usuario.objects.create(
+            username="a@ex1820.test", email="a@ex1820.test", empresa=cls.empresa, is_admin_empresa=True,
+        )
+        for usuario in (cls.user, cls.admin):
+            usuario.sucursales.add(sucursal)
+
+    def _client(self, user=None):
+        client = APIClient()
+        client.force_authenticate(user=user or self.user)
+        return client
+
+    def _get(self, url=EXISTENCIAS_URL, **params):
+        resp = self._client().get(url, params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    def _ids(self, *nombres):
+        return [self.ex[nombre].pk for nombre in nombres]
+
+    def _espejos_en_bd(self):
+        return dict(Existencia.objects.filter(almacen=self.almacen).values_list("pk", "stock"))
+
+    def test_listado_y_detalle_calculan_stock_desde_cantidad(self):
+        filas = {f["id"]: f for f in self._get()}
+        for nombre, (_, _, piezas) in self.FILAS.items():
+            with self.subTest(nombre):
+                pk = self.ex[nombre].pk
+                self.assertEqual(filas[pk]["stock"], piezas)
+                self.assertEqual(self._get(f"{EXISTENCIAS_URL}{pk}/")["stock"], piezas)
+        self.assertEqual(self._espejos_en_bd(), self.espejos)  # la lectura no reescribe nada
+
+    def test_mismo_stock_que_por_almacen(self):
+        clasico = {f["id"]: f["stock"] for f in self._get(almacen_id=self.almacen.pk)}
+        pantalla = {f["id"]: f["stock"] for f in self._get(f"{EXISTENCIAS_URL}por-almacen/", almacen_id=self.almacen.pk)}
+        self.assertEqual(clasico, pantalla)
+
+    def test_ordering_por_stock_usa_las_piezas_calculadas(self):
+        # Por la columna el orden ascendente sería siete/fraccion (0), sobregiro (5), tres (99).
+        ascendente = self._ids("sobregiro", "fraccion", "tres", "siete")
+        descendente = ascendente[::-1]
+        for ordering, esperado in (
+            ("stock", ascendente), ("-stock", descendente), ("almacen,-stock", descendente),
+        ):
+            with self.subTest(ordering=ordering):
+                filas = self._get(ordering=ordering)
+                self.assertEqual([f["id"] for f in filas], esperado)
+                self.assertEqual([f["stock"] for f in filas], sorted((f["stock"] for f in filas), reverse=esperado == descendente))
+        # El recorte por ``limit`` va después del orden: las de más piezas.
+        self.assertEqual([f["id"] for f in self._get(ordering="-stock", limit="2")], self._ids("siete", "tres"))
+        # Los demás campos ordenan como antes.
+        self.assertEqual([f["id"] for f in self._get(ordering="cantidad")], ascendente)
+        self.assertEqual([f["id"] for f in self._get(ordering="-id")], sorted(self.espejos, reverse=True))
+
+    def test_la_forma_de_la_respuesta_no_cambia(self):
+        for fila in (self._get()[0], self._get(f"{EXISTENCIAS_URL}{self.ex['siete'].pk}/")):
+            self.assertEqual(set(fila), set(ExistenciaSerializer().fields))
+            self.assertIsInstance(fila["stock"], int)
+
+    def test_las_escrituras_guardan_stock_tal_cual_y_responden_las_piezas(self):
+        """El ``stock`` del body se sigue guardando en la columna (no se tocan los datos ni
+        los escritores del espejo); la respuesta, como la lectura, trae las piezas."""
+        client = self._client(self.admin)
+        alta = client.post(EXISTENCIAS_URL, {
+            "almacen": self.almacen.pk, "producto": self.ex["siete"].producto_id, "cantidad": "4.5", "stock": 10,
+        }, format="json")
+        self.assertEqual(alta.status_code, 201, alta.content)
+        self.assertEqual(alta.json()["stock"], 4)
+        self.assertEqual(Existencia.objects.get(pk=alta.json()["id"]).stock, 10)
+        url = f"{EXISTENCIAS_URL}{self.ex['tres'].pk}/"
+        edicion = client.patch(url, {"cantidad": "8", "stock": 1}, format="json")
+        self.assertEqual(edicion.status_code, 200, edicion.content)
+        self.assertEqual(edicion.json()["stock"], 8)
+        self.assertEqual(Existencia.objects.get(pk=self.ex["tres"].pk).stock, 1)
+        self.assertEqual(client.get(url).json()["stock"], 8)
+
+    def test_consultas_no_crecen_con_las_filas(self):
+        def consultas(**params):
+            with CaptureQueriesContext(connection) as ctx:
+                self._get(**params)
+            return len(ctx.captured_queries)
+
+        pocas = {params: consultas(**dict(params)) for params in ((), (("ordering", "-stock"),))}
+        producto = self.ex["siete"].producto
+        Existencia.objects.bulk_create([
+            Existencia(producto=producto, almacen=self.almacen, cantidad=str(i), stock=0) for i in range(30)
+        ])
+        for params, cuantas in pocas.items():
+            with self.subTest(params=params):
+                self.assertEqual(consultas(**dict(params)), cuantas)
+        self.assertEqual(pocas[()], pocas[(("ordering", "-stock"),)])
+
+
 OPERACIONES_URL = "/api/v1/inventarios/operaciones/"
 
 

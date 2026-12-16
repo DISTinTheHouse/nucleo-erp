@@ -136,6 +136,10 @@ Estos endpoints requieren que el usuario ya haya conectado Google con el flujo a
   { "to": "cliente@dominio.com", "subject": "Hola", "body": "Mensaje..." }
   ```
   Valida `to`, `body` y `attachments` antes de refrescar el token: una petición inválida responde su `400` sin llamar a Google.
+  - **Documento del ERP (#1901)**: `documento_tipo` (`factura`, `cotizacion` u `orden_compra`) y `documento_id`, opcionales: los dos o ninguno (`null` cuenta como ausente). Sin ellos es la redacción libre de siempre, sin códigos. Con ellos se valida antes que todo lo demás (también antes de pedir la cuenta de Google) y sin llamar a Google:
+    - `400` en el campo que falta: ``{"documento_id": ["Requerido cuando se envía `documento_tipo`."]}`` (o `documento_tipo`, con el mensaje al revés). Tipo desconocido: `{"documento_tipo": ["Tipo de documento inválido: \"pedido\". Valores permitidos: factura, cotizacion, orden_compra."]}`. Un `documento_id` que no es entero, menor a 1 o fuera de bigint: `400 {"documento_id": [...]}`.
+    - `403 {"detail": "No tienes permiso para esta acción (CÓDIGOS)."}` sin los códigos con que el front ofrece «Enviar correo»: `factura`, leer Facturación (`R-CONTABILIDAD-FACTURACION` o `R-CONTABILIDAD`) **y** `E-FIN-FACTURAS`; `cotizacion`, `R-CRM`, `R-CRM-COTIZACIONES`, `R-MESACONTROL` o `R-MESACONTROL-COTI` (la lectura de cotizaciones); `orden_compra`, `R-COMPRAS-OC`. Superusuario y admin de empresa pasan.
+    - `404 {"detail": "Factura no encontrada."}` (`Cotización no encontrada.`, `Orden de compra no encontrada.`), igual para uno inexistente, si está fuera del alcance de su detalle: otra empresa (superusuario incluido), una sucursal que no tiene (facturas) u otro vendedor (cotizaciones), salvo superusuario y admin de empresa; una OC eliminada tampoco. El permiso va antes: sin el código, `403` aunque el documento no exista.
 - **Errores de Google (#1790)**: los tres endpoints siguen la regla de `calendar/events` (#1717).
   - Un `400` de Gmail responde `400 {"ok": false, "error": ...}`: Gmail rechazó la petición (p. ej. un `pageToken` o un `id` que no acepta, o un destinatario inválido).
   - Un `401`/`403` de Gmail, o un refresh token que Google ya no acepta (`invalid_grant`), responde `400` con `"reconnect_required": true`, igual que sin cuenta conectada o sin el permiso de Gmail.
@@ -690,6 +694,7 @@ Permite consultar el inventario actual.
   - `Existencia` soporta `producto` de forma directa.
   - `producto_variante` queda como opcional para escenarios donde sí aplique.
   - Las existencias se afectan por operaciones o recepciones, no por crear una orden de compra.
+  - **`stock` (#1820)**: en el listado, el detalle (`GET existencias/{id}/`) y las respuestas del alta y la edición, `stock` = `max(int(cantidad), 0)` (piezas enteras de `cantidad`, nunca negativas), la misma regla de `por-almacen/`. Ya no se lee la columna espejo `Existencia.stock`, desfasada en filas que movieron TR, despachos o sus reintegros. `ordering=stock` / `-stock` ordena por ese mismo valor; los demás campos de `ordering`, igual que antes. Llaves y tipos no cambian, y el `stock` que mande un alta o una edición se sigue guardando en la columna.
 
 - **Existencias de un almacén, paginadas (pantalla de stock, EC-774)**: `GET /api/v1/inventarios/existencias/por-almacen/`
   - Solo lectura. Reemplaza `existencias/?almacen_id=X&limit=all` en la pantalla de stock (WMS, Compras y Producción); el listado de arriba no cambia.
@@ -715,7 +720,7 @@ Permite consultar el inventario actual.
           "id": 8441,
           "producto_info": {"nombre": "PRUEBA EC-671 REVIEW B (CLAUDE)", "sku": "MP774-703-G", "tipo": null, "color": "MARINO"},
           "ubicacion_info": {"id_ubicacion": 63, "nombre_completo": "PRODUCTO TERMINADO - AB-09-02-07"},
-          "stock": 10,
+          "stock": 9,
           "cantidad": "9.0000",
           "fecha_actualizacion": "2026-11-03T14:01:41.393887-06:00",
           "estado": "critical"
@@ -1550,6 +1555,8 @@ Una categoría sin ninguna talla configurada rechaza el alta de variante por com
 
 Listado de direcciones registradas de los clientes, incluyendo información de ubicación y configuración.
 
+- **Permisos de escritura (#1907):** el alta (`POST terceros/direcciones-clientes/`) y la edición (`PUT`/`PATCH terceros/direcciones-clientes/{id}/`) exigen `E-CRM-CLIENTES`, y la baja (`DELETE terceros/direcciones-clientes/{id}/`, lógica), `D-CRM-CLIENTES`, como las escrituras de clientes (#1896). El alta pide `E-` y no `C-`: en el front agregar una dirección es una edición del registro del cliente, y "Agregar Dirección" se muestra con `E-CRM-CLIENTES`. Sin el código: `403 {"detail": "No tienes permiso para esta acción (E-CRM-CLIENTES)."}` (o `(D-CRM-CLIENTES)`), antes de leer el body o de buscar la dirección (también para un id de otra empresa o inexistente, o un alta con un cliente de otra empresa). Superusuario y admin de empresa pasan. Las lecturas siguen sin código.
+
 ### Obtener Listado
 
 - **Endpoint**: `GET terceros/direcciones-clientes/`
@@ -1637,6 +1644,7 @@ El vendedor realiza el onboarding desde **Cotizaciones**. Al guardar la cotizaci
 - **Scope**:
   - Vendedor (usuario normal): solo sus cotizaciones (`vendedor = request.user`)
   - Mesa de control (`is_admin_empresa`) / `is_superuser`: todas las cotizaciones de la empresa
+- **Permisos de lectura (#1020, #1811)**: el listado, `kpis/`, `opciones/` y `tablero/` piden uno de `R-CRM`, `R-CRM-COTIZACIONES`, `R-MESACONTROL` o `R-MESACONTROL-COTI` (`CODIGOS_COTIZACIONES`); el detalle `{id}/` acepta además los de `/orders/[id]`. Sin el código: `403 {"detail": "No tienes permiso para consultar esta información."}`. Superusuario y admin de empresa pasan; el código no cambia el alcance. `opciones/` y `tablero/` iban sin código hasta #1811; `onboarding/` (GET) y `{id}/comentarios/` siguen sin código `R-*`.
 - **Query Params (opcionales)**:
   - `q`: busca por `oc`, `cliente.nombre`, `cliente.razon_social`, `cliente.rfc` o `id` (si es numérico)
   - `estatus`: uno o varios separados por coma (ej: `2` o `2,5`)
@@ -1733,8 +1741,9 @@ El vendedor realiza el onboarding desde **Cotizaciones**. Al guardar la cotizaci
 - Si una talla viene con `lleva_serigrafia=true`, entonces `serigrafia_config` es requerido y se guarda en `CotizacionDetalleTalla.serigrafia_config`.
 - `precio_unitario` es editable por el vendedor; `precio_lista` queda como referencia del precio base al momento de cotizar.
 - `servicios_extras` es opcional y permite agregar cargos ilimitados con control de visibilidad en factura (`visible_en_factura`).
-- **Totales**: los calcula el servidor al guardar (alta, edición por onboarding o `PATCH`, y recompra); los `subtotal`/`gran_total` que mande el cliente se ignoran. `subtotal` = Σ `subtotal_linea` (bruto) y `gran_total` = (`subtotal` − `descuento_global` + Σ servicios extra `monto × cantidad` + `flete` + `seguros` + `ieps` + `envio` + `programa_bordados` + `bordado_pantalones_extras` + `serigrafia` + `reflejante`) × (1 + `iva`/100), a centavos con medio centavo hacia arriba. Desde #1838 esos seis cargos del encabezado (IEPS incluido, que va antes del IVA) entran siempre a la base; antes, con alguno distinto de 0 se conservaba el `gran_total` del cliente. Como `flete` y `seguros`, no aceptan negativos: `400 {"envio": ["Debe ser mayor o igual a 0"]}` (en el onboarding, dentro de `cotizacion`). Un `anticipo` mayor a ese total → `400 {"anticipo": ["El anticipo no puede ser mayor al total"]}` (en el onboarding, dentro de `cotizacion`).
+- **Totales**: los calcula el servidor al guardar (alta, edición por onboarding o `PATCH`, recompra y, desde #1832, la copia del pedido que hace `editar-mesa-control/`); los `subtotal`/`gran_total` que mande el cliente se ignoran. El pedido usa la misma cuenta (#1832, ver "Pedidos" › **Totales**). `subtotal` = Σ `subtotal_linea` (bruto) y `gran_total` = (`subtotal` − `descuento_global` + Σ servicios extra `monto × cantidad` + `flete` + `seguros` + `ieps` + `envio` + `programa_bordados` + `bordado_pantalones_extras` + `serigrafia` + `reflejante`) × (1 + `iva`/100), a centavos con medio centavo hacia arriba. Desde #1838 esos seis cargos del encabezado (IEPS incluido, que va antes del IVA) entran siempre a la base; antes, con alguno distinto de 0 se conservaba el `gran_total` del cliente. Como `flete` y `seguros`, no aceptan negativos: `400 {"envio": ["Debe ser mayor o igual a 0"]}` (en el onboarding, dentro de `cotizacion`). Un `anticipo` mayor a ese total → `400 {"anticipo": ["El anticipo no puede ser mayor al total"]}` (en el onboarding, dentro de `cotizacion`).
 - La cotización queda en `estatus=Por Autorizar (2)` para que mesa de control valide.
+- **Código postal de envío (`codigo_postal`, EC-570, #1816)**: 5 dígitos, con la regla de clientes: si el cliente (el del body o, si no viene, el que la cotización ya tiene) es extranjero (`XEXX010101000`) se acepta el CP de su país; sin cliente, la regla general. Aplica en el alta y la edición por onboarding, en `POST /cotizaciones/`, en `POST /mesa-control/` y en `PATCH /cotizaciones/{id}/`, solo si `codigo_postal` viene en el body: un `PATCH` sin él no falla por el valor guardado. Inválido → `400 {"codigo_postal": ["El código postal debe tener exactamente 5 dígitos."]}` (en el onboarding, dentro de `cotizacion`). Desde #1816 `""` (o solo espacios) se guarda como `null`, también en el pedido (`PATCH /pedidos/{id}/` y `pedidos/{id}/editar-mesa-control/`, que copia el `codigo_postal` del pedido a la cotización), así que esa copia tampoco deja `""`. Lo ya guardado no se limpia.
 
 **Línea de muestra (sin SKU de catálogo)**: en vez de `producto`, se manda `producto_nombre_externo` (texto libre, obligatorio para este caso). Dos campos opcionales que el vendedor puede sugerir en esta misma línea:
 - `color`/`color_id` → `CotizacionDetalle.color`.
@@ -1999,6 +2008,12 @@ Valores de los filtros de encabezado, en el estilo de `existencias/por-almacen/r
   - **Filtros de columna, exportación, KPIs de Mesa de Control y opciones de filtros**: ver "Modo servidor de Mesa de Control y Compras › Pedidos (EC-782)" arriba.
   - **Orden**: por defecto, más reciente primero (`created_at` descendente, desempate por `id` descendente). `?ordering=` acepta la lista blanca de pedidos, con `id` como desempate; un campo fuera de ella se ignora y queda el orden por defecto (EC-757, ver "Mismo modo servidor en ventas y clientes"). Desde EC-782 incluye `piezas`, `piezas_programadas`, `piezas_surtidas`, `vendedor_nombre` y, solo para quien ve importes, `subtotal`/`gran_total`.
 - **Detalle**: `GET /api/v1/ventas/pedidos/{id}/`
+- **Totales (#1832)**: `subtotal` y `gran_total` los calcula el servidor con la regla de la cotización (ver "Crear cotización" › **Totales**): `subtotal` = Σ `subtotal_linea` (bruto) y `gran_total` = (`subtotal` − `descuento_global` + Σ servicios extra `monto × cantidad` + `flete` + `seguros` + `ieps` + `envio` + `programa_bordados` + `bordado_pantalones_extras` + `serigrafia` + `reflejante`) × (1 + `iva`/100), a centavos con medio centavo hacia arriba. Se recalculan en cada guardado: `POST`/`PATCH`/`PUT /pedidos/`, autorizar y aceptar cambios de la cotización, `editar-mesa-control/` y los renglones sueltos (`POST`/`PATCH` de `/pedido-detalle/` y `/pedido-detalle-talla/`, que además recalculan el importe del renglón, #1121). Los `subtotal`/`gran_total` que mande el cliente, o los de la cotización, se ignoran sin error: los buenos son los de la respuesta (antes se guardaban tal como llegaban). Reglas, contra los importes recalculados; un `400` no guarda nada:
+  - `anticipo` mayor al `gran_total` → `400 {"anticipo": ["El anticipo no puede ser mayor al total"]}`. En `PATCH` sólo se revisa si el body trae `anticipo`, `descuento_global`, `flete`, `seguros`, `iva` o alguno de los seis cargos (EC-571: un `PATCH` sin montos no se rechaza por lo guardado). Los renglones sueltos no lo revisan.
+  - `descuento_global` mayor al `subtotal` → `400 {"descuento_global": ["El descuento global no puede ser mayor al subtotal"]}`, en cualquier guardado; negativo → `400 {"descuento_global": ["Debe ser mayor o igual a 0"]}`.
+  - `ieps`, `envio`, `programa_bordados`, `bordado_pantalones_extras`, `serigrafia` y `reflejante` no aceptan negativos, como `flete` y `seguros`: `400 {"envio": ["Debe ser mayor o igual a 0"]}`.
+  - En `editar-mesa-control/` estos errores van dentro de `pedido` (`{"pedido": {"anticipo": ["El anticipo no puede ser mayor al total"]}}`); en los demás caminos, en la raíz.
+  - Los pedidos existentes no se migran: se recalculan la próxima vez que se guardan por cualquiera de estos caminos, también con un `PATCH` sólo de `clasificacion` o `fecha_confirmacion`.
 - **Cancelar**: `POST /api/v1/ventas/pedidos/{id}/cancelar/` con `{"motivo": "..."}`. Solo mesa de control / admin. En una transacción:
   - devuelve al inventario lo que el pedido descontó al autorizar (movimiento `ENTRADA` + auditoría);
   - libera sus reservas `ACTIVA`;
@@ -2423,6 +2438,7 @@ Por SKU: cuánto hay, cuánto está comprometido y cuánto viene en camino. **So
     - detalle (productos/tallas) + precios snapshot (`precio_lista` / `precio_unitario`)
     - servicios por talla (bordado/serigrafía + configs)
     - servicios extras ilimitados (`servicios_extras`)
+    - encabezado: `subtotal` y `gran_total` del pedido salen de sus renglones con la regla de totales (#1832, ver "Pedidos" › **Totales**), no se copian de la cotización. Si el `anticipo` o el `descuento_global` no caben en esos importes → `400 {"anticipo": ["El anticipo no puede ser mayor al total"]}` o `400 {"descuento_global": ["El descuento global no puede ser mayor al subtotal"]}`, sin crear el pedido ni gastar folio; la cotización sigue en `Por Autorizar (2)`.
     - **no mueve inventario** (#704): las prendas se mueven con las transferencias (TR) de la orden de surtido (picking). `aceptar-cambios` tampoco.
     - cancelar un pedido viejo que sí tuvo `SALIDA` al autorizar la sigue devolviendo.
     - se marca la cotización como `Autorizada (3)` y se guarda un `aprobado_snapshot` del estado aprobado.
@@ -2451,7 +2467,7 @@ Por SKU: cuánto hay, cuánto está comprometido y cuánto viene en camino. **So
   - La cotización expone además `motivo_rechazo` (solo lectura): el último motivo de rechazo.
 - Aceptar cambios:
   - **Endpoint**: `POST /api/v1/ventas/cotizaciones/{id}/aceptar-cambios/`
-  - Efecto: se **aplican** los cambios de la cotización al `Pedido` ya existente (detalle + `servicios_extras`) y la cotización vuelve a `Autorizada (3)` con `aprobado_snapshot` actualizado.
+  - Efecto: se **aplican** los cambios de la cotización al `Pedido` ya existente (detalle + `servicios_extras`) y la cotización vuelve a `Autorizada (3)` con `aprobado_snapshot` actualizado. El encabezado del pedido (`subtotal`, `gran_total`) se recalcula de los renglones copiados (#1832), con los mismos `400` que autorizar y sin tocar nada si falla.
   - Si cambian cantidades:
     - el backend descuenta inventario adicional cuando el nuevo pedido aumenta cantidades
     - el backend regresa inventario cuando el nuevo pedido reduce cantidades
@@ -2510,9 +2526,7 @@ Por SKU: cuánto hay, cuánto está comprometido y cuánto viene en camino. **So
         "metodo_pago": "PUE",
         "uso_cfdi": "G03",
         "direccion_envio": "Calle Entrega 456",
-        "subtotal": "250.00",
-        "iva": 16,
-        "gran_total": "290.00"
+        "iva": 16
       },
       "detalle": [
         {
@@ -2545,7 +2559,8 @@ Por SKU: cuánto hay, cuánto está comprometido y cuánto viene en camino. **So
   - Efecto:
     - actualiza el `Pedido` completo sin regenerar el folio
     - actualiza el encabezado y **edita sobre los mismos renglones existentes** del pedido cuando éstos se identifican por `id`
-    - refleja esos mismos cambios a la `Cotizacion` relacionada para que ambos documentos queden con match; sus tallas quedan con el precio que tiene cada talla del pedido (#1836). Al editarse aquí, el pedido pone en cada talla el `precio_unitario` de su renglón
+    - recalcula `subtotal` y `gran_total` del pedido desde los renglones y servicios extra guardados (#1832, ver "Pedidos" › **Totales**); si el body los trae, se ignoran sin error. Lee los de la respuesta
+    - refleja esos mismos cambios a la `Cotizacion` relacionada para que ambos documentos queden con match; sus tallas quedan con el precio que tiene cada talla del pedido (#1836). Al editarse aquí, el pedido pone en cada talla el `precio_unitario` de su renglón. La cotización queda con sus totales recalculados de sus renglones, con la misma cuenta (#1832)
     - actualiza `aprobado_snapshot` de la cotización
     - **no toca inventario**, no genera `MovimientoInventario` y no requiere `aceptar-cambios`
     - responde `200` con `pedido`, `cotizacion`, `sincronizado=true` y `modo="estricto_contable_operativo"`
@@ -2555,6 +2570,7 @@ Por SKU: cuánto hay, cuánto está comprometido y cuánto viene en camino. **So
     - si el pedido tiene documentos contables, operativos o logísticos ligados, responde error **`409 Conflict`** con payload amigable para frontend
     - si se intenta **quitar** renglones/tallas/servicios extras ya existentes desde este endpoint, responde error `400`
     - si las tallas nuevas suman menos piezas que lo ya programado en `programacion_conf`, responde `400 {"detalle": "El pedido quedaría con N piezas y tiene M programadas. Ajusta la programación primero."}` y no guarda nada; primero se baja la programación con `PATCH .../programar/` (#918)
+    - contra los importes recalculados (#1832), sin guardar nada: `anticipo` mayor al `gran_total` → `400 {"pedido": {"anticipo": ["El anticipo no puede ser mayor al total"]}}`; `descuento_global` mayor al `subtotal` → `400 {"pedido": {"descuento_global": ["El descuento global no puede ser mayor al subtotal"]}}`; `descuento_global` o un cargo (`ieps`, `envio`, `programa_bordados`, `bordado_pantalones_extras`, `serigrafia`, `reflejante`, además de `flete`, `seguros` y `anticipo`) negativo → `400 {"pedido": {"envio": ["Debe ser mayor o igual a 0"]}}`
   - Ejemplo de bloqueo (`409`):
 
     ```json
@@ -2737,7 +2753,7 @@ Mismo `PATCH /api/v1/ventas/pedidos/{id}/` y mismo `DELETE` de siempre; solo cam
 - `5` CANCELADO es terminal: cualquier otro estatus → `400 {"estatus"}`.
 - Pedido CANCELADO: crear picking → `400 {"pedido"}`; facturar (`onboarding`, `desde-pedido`) → `400 {"pedido"}`.
 - `activo` ya no se escribe por PATCH (se ignora). La baja es `DELETE`, solo mesa de control → `400 {"permiso"}` para el resto.
-- Totales y snapshot fiscal siguen editables por PATCH: el backend aún no los recalcula desde los renglones.
+- El snapshot fiscal sigue editable por PATCH. `subtotal` y `gran_total` ya no: el servidor los recalcula desde los renglones en cada guardado e ignora los del body (#1832, ver **Totales** arriba).
 
 #### Cancelar: pre-orden y OC ligadas — `POST /api/v1/ventas/pedidos/{id}/cancelar/`
 
@@ -2759,6 +2775,7 @@ Los **dos únicos campos manuales** que llena mesa de control directamente sobre
   - `clasificacion`: uno de `A`, `B`, `C`, `D`, `E`, `F`, `X` (`Pedido.Clasificacion`). Se puede mandar solo.
   - `fecha_confirmacion`: datetime ISO, 100% manual — el backend no la calcula ni la infiere. También se puede mandar solo, sin tocar `clasificacion`.
 - **Permiso**: si el body incluye `clasificacion` y/o `fecha_confirmacion`, el usuario debe ser `is_superuser`, `is_admin_empresa` o tener rol activo de Mesa de Control — si no, **todo el PATCH se rechaza** (`400 {"permiso": "Acción disponible solo para mesa de control."}`), incluido cualquier otro campo que hayas mandado junto en el mismo body. El resto de campos del pedido (sin estos dos) sigue editable normal por cualquiera con acceso al pedido — el gate solo mira estas dos claves.
+- **Totales (#1832)**: como todo guardado, este `PATCH` recalcula `subtotal` y `gran_total` (ver "Pedidos" › **Totales**): en un pedido guardado antes de #1832 pueden cambiar, y la respuesta trae los nuevos. No revisa el `anticipo` guardado (el body no trae montos), pero sí el tope del descuento: si el `descuento_global` guardado ya es mayor al subtotal de los renglones, responde `400 {"descuento_global": ["El descuento global no puede ser mayor al subtotal"]}` y no guarda la clasificación.
 - **Respuesta** (`200`): el detalle completo del pedido de siempre, que ya incluye:
   ```json
   {
@@ -3990,6 +4007,13 @@ La forma más simple de integrar este módulo es pensar en 4 flujos:
   - `folio`: no se repite (sin distinguir mayúsculas) entre las facturas vivas de la misma recepción → `400 {"folio": ["La recepción ya tiene una factura vigente con el folio F-1."]}`, en el alta y al editar el folio o la recepción. El mismo folio en otra recepción se acepta.
   - `proveedor` y `moneda` deben ser los de la OC → `400 {"proveedor": ["Debe ser el proveedor de la orden de compra."]}` / `{"moneda": ["Debe ser la moneda de la orden de compra."]}`. Al editar se valida solo el que cambia (o los dos si cambia la OC).
   - Concurrencia: el alta bloquea la recepción, así que dos altas simultáneas sobre la misma partida no la facturan dos veces (la segunda responde el `400` del tope). Reintentos: `Idempotency-Key` (ver «Compras - Reintentos seguros»).
+- **Tipo de cambio de `facturas-proveedor` (#1854)**: la factura guarda su `tipo_cambio`, pesos por unidad de su `moneda` (decimal mayor a 0, hasta 6 decimales; `0`, negativo, más decimales o texto → `400 {"tipo_cambio": [...]}`). Se resuelve en el alta y, al editar, solo si cambia `moneda`, `fecha_emision` o `tipo_cambio` (`null` pide resolverlo otra vez):
+  1. el que manda el body (el `TipoCambio` del CFDI del proveedor cuenta como enviado);
+  2. si no viene y la factura está en USD, el oficial del DOF del día anterior a `fecha_emision` (Banxico, la misma regla de la factura de venta; sin `BANXICO_TOKEN` no hay);
+  3. si tampoco, el de su OC, cuando está en la misma moneda;
+  4. en moneda extranjera sin ninguno → `400 {"tipo_cambio": ["La factura está en USD: captura su tipo de cambio (pesos por USD)."]}` y no se guarda nada.
+
+  En MXN no se guarda (`null`, vale 1), como en la factura de venta; la de maquila nace en MXN. Con CxP viva queda fijo, como el total, el proveedor y la moneda: cambiarlo → `400 {"tipo_cambio": ["No se puede modificar el tipo de cambio de una factura de proveedor que ya tiene cuenta por pagar."]}`, y cambiar `fecha_emision` no lo recalcula. Lo traen `list`, `retrieve`, `?ligero=1` y las respuestas de escritura, sin consultas extra. Las facturas anteriores quedan en `null` (no se rellenan).
 - **Montos de `facturas-proveedor` (#385)**: el `POST` exige **al menos una línea** en `factura_proveedor_detalles` (`400` si no) y los montos del encabezado (`subtotal`, `descuento`, `impuestos`, `total`) se **derivan de las líneas**: si el body los manda y no cuadran → `400`. Por línea, `subtotal` y `total` que no se manden se calculan (`cantidad × precio_unitario` y `subtotal − descuento + impuesto`); un `total` de línea que no cuadra → `400`. En `PUT`/`PATCH` los montos no se editan (las líneas tampoco) y una factura sin líneas no se puede registrar. El admin aplica lo mismo (mínimo una línea; montos de solo lectura, recalculados al guardar). Las facturas viejas sin líneas no se migran.
 - `list`/`retrieve` de `facturas-proveedor` exponen `tiene_pdf_adjunto` (bool); **no** devuelven el binario (`pdf_adjunto` se excluye del serializer a propósito).
 - Deliberadamente simple: nada de storage en disco ni de servicios externos (Vercel serverless tiene filesystem efímero, y esto se va a Oracle OCI pronto) — el PDF vive como bytes en Postgres igual en cualquier infraestructura.
@@ -4306,6 +4330,8 @@ Cada CxC (listado, detalle y respuestas de `PUT`/`PATCH`) trae también `factura
 
 **Sucursal de CxP y CxC (#1622).** Listado y detalle traen `sucursal_id`, `sucursal_nombre` y `sucursal_codigo`, los de su factura (de proveedor en CxP), de solo lectura y sin consultas extra. Un pago o cobro es de una sola sucursal (EC-874): agrupa o bloquea por `sucursal_id` al elegir documentos en lugar de esperar el `400 {"sucursal"}`. Con una factura de otra empresa (#1518) salen en `null`.
 
+**Moneda y tipo de cambio de la CxP (#1854).** La CxP guarda `moneda` (id) y `tipo_cambio` (pesos por unidad; `null` en MXN), los de su factura de proveedor: los copia al nacer (al registrarse la factura o con `POST cuentas-por-pagar/`), al re-apuntarla a otra factura y al revivir una `Cancelada` por su factura re-registrada o por `PUT`/`PATCH` a un estatus vivo. Si la revive un pago aplicado (`pagos`), no los copia: conserva los que tenía. Son de solo lectura: si llegan en el body se ignoran. Listado, detalle y respuestas de escritura los traen sin consultas extra; una CxP anterior a #1854 responde la `moneda` de su factura y `tipo_cambio: null` (no se rellenan), y con una factura de otra empresa (#1518) salen en `null`. Los pagos no cambian.
+
 **Errores de pagos y cobros (#1621, #1623, #1625).**
 - Un pago con una cuenta bancaria inactiva responde como una cuenta de otra empresa (`400 {"cuenta_bancaria": [...]}`, igual que cobros), y aplicar un Borrador cuya cuenta se desactivó después → `400 {"cuenta_bancaria": ["La cuenta bancaria está inactiva."]}` sin tocar saldos.
 - Los mensajes nombran la cuenta por el folio de su factura: «Importe 150.00 excede saldo 100.00 de la CxP de la factura F-123.», «La CxC de la factura F-9 está en otra moneda que la cuenta bancaria.». Sin folio, si la cuenta no existe o si la factura es de otra empresa, con el id: «la CxP 12».
@@ -4529,7 +4555,8 @@ No mandes `pago` dentro de `pago_detalles`: mismo caso.
 ```
 
 - `oc_detalle` debe ser de la `oc` del encabezado y `recepcion_detalle` de la `recepcion`; si no coinciden → 400.
-- Al quedar `Registrada` —al crearla ya con ese estatus o al pasarla de `Borrador` a `Registrada` con `PUT`/`PATCH`— se genera su CxP (total, saldo y vencimiento de la factura; si ya tenía una `Cancelada` se revive en la misma fila) y su póliza de diario (compras e IVA acreditable contra proveedores), esta última sólo si la empresa tiene la contabilización activa. Una factura en `Borrador` no genera nada. `POST cuentas-por-pagar/` con `factura_proveedor` sigue existiendo para una factura ya `Registrada` que aún no tenga CxP.
+- `tipo_cambio` (opcional; en moneda extranjera, obligatorio si no hay DOF ni OC de donde tomarlo): ver «Tipo de cambio de `facturas-proveedor` (#1854)».
+- Al quedar `Registrada` —al crearla ya con ese estatus o al pasarla de `Borrador` a `Registrada` con `PUT`/`PATCH`— se genera su CxP (total, saldo, vencimiento, moneda y tipo de cambio de la factura; si ya tenía una `Cancelada` se revive en la misma fila) y su póliza de diario (compras e IVA acreditable contra proveedores), esta última sólo si la empresa tiene la contabilización activa. Una factura en `Borrador` no genera nada. `POST cuentas-por-pagar/` con `factura_proveedor` sigue existiendo para una factura ya `Registrada` que aún no tenga CxP.
 - `sucursal` debe ser la de la `oc` y la de la `recepcion`; si no → `400` con `sucursal`. Sólo se valida cuando el body trae `sucursal`, `oc` o `recepcion`.
 
 #### Pólizas y conciliaciones bancarias
@@ -4987,6 +5014,7 @@ Errores (`400`, cada clave trae una **lista** de mensajes):
 
 - **Permisos de escritura de clientes (#1896):** `POST /api/v1/terceros/clientes/` exige `C-CRM-CLIENTES`; `PUT`/`PATCH /clientes/{id}/`, `E-CRM-CLIENTES`; `DELETE /clientes/{id}/`, `D-CRM-CLIENTES`; `POST /clientes/importar-csf/`, `C-CRM-CLIENTES` o `E-CRM-CLIENTES` (prellena el alta y la edición). Sin el código: `403 {"detail": "No tienes permiso para esta acción (C-CRM-CLIENTES)."}`, antes de leer el body o de buscar el cliente (también para un id de otra empresa o inexistente). Superusuario y admin de empresa pasan. La herramienta `create_cliente` del asistente de IA exige el mismo `C-CRM-CLIENTES`. Las lecturas siguen con sus `R-*` (#1020).
 - **Régimen fiscal vs. RFC (#1897):** el régimen tiene que aplicar al tipo de persona del RFC (13 caracteres: física; 12: moral), según `aplica_fisica`/`aplica_moral` del catálogo. Si no: `400 {"sat_regimen_fiscal": ["El régimen fiscal 601 solo aplica a personas morales; el RFC es de persona física (13 caracteres)."]}` (en `sat_regimen_fiscal_codigo` si el régimen se mandó por código). Se revisa en el alta y cuando cambia el RFC o el régimen; un cliente que ya tenía la combinación se sigue editando en lo demás. Sin RFC, con otro largo o con un régimen sin banderas no se revisa.
+- **Código postal vs. RFC (#1906):** `codigo_postal` lleva 5 dígitos, salvo con el RFC de extranjero `XEXX010101000`. Una edición (`PATCH`/`PUT`) que cambia el `rfc` sin mandar `codigo_postal` revisa el CP guardado contra el RFC nuevo: p. ej. de `XEXX010101000` con `SW1A 1AA` a un RFC nacional → `400 {"codigo_postal": ["El código postal debe tener exactamente 5 dígitos."]}`, sin guardar nada. Sin cambio de RFC (mayúsculas y espacios no cuentan), un CP heredado inválido no bloquea editar lo demás.
 - **Crédito del cliente** (`dias_credito` 0-365, `limite_credito` >= 0): cambiarlos exige el permiso `E-CRM-CLIENTES-CREDITO` (superusuario y admin de empresa lo tienen). Sin él, `POST`/`PATCH` de `/api/v1/terceros/clientes/` responde `400 {"dias_credito": ...}` solo si el valor mandado difiere del actual (en alta, de 0); reenviar el mismo valor o no mandarlo no falla. La clave debe existir en el catálogo `permisos`; viaja en la lista de permisos del login.
 - **Alta de cliente** (`POST /api/v1/terceros/clientes/`): después de guardar el cliente, el backend lo da de alta también en Facturama (`/Client`). **Solo** se hace para clientes de la empresa dueña de la cuenta; los de otras empresas ya no se suben.
 - **Empresa y sucursal del cliente**: sin empresa activa (también el superusuario y el asistente de IA) el alta responde `400 {"empresa"}`. `sucursal` debe ser de la empresa del cliente; si no, `400 {"sucursal"}` igual que un id inexistente (#685, #686).
@@ -5168,6 +5196,13 @@ Toda cancelación pide `motivo` y guarda en la orden `motivo_cancelacion`, `fech
   - `"sin_registro"`: se convirtió antes de que se guardara (también si después se canceló); `motivo_omision` es `null` en todos.
   - `null`: no aplica (pre-orden de pedido, resurtido rechazado o cancelado sin haberse convertido).
 - El evento `op_creada` del historial (`historial/`) lista los omitidos: `"OP OP-000123. Pedidos omitidos: P-000045 (cancelado), #46 (dado de baja)."`. Si no caben en los 500 caracteres de la descripción, lista los que quepan y termina con `"y K más."`; la lista completa está en `pedidos_omitidos`.
+
+### Alta de resurtido: productos dados de baja (#1725)
+
+- `POST /pre-ordenes/` rechaza el renglón por `sku` o por `variante` cuya variante es de un producto dado de baja: `400 {"lineas": {"<i>": {"sku": ["Producto dado de baja."]}}}` (`"variante"` si el renglón vino por `variante`; `tallas` en vez de `lineas` si se mandó ese alias). Antes lo aceptaba y lo resurtía.
+- Es la regla de `catalogo-resurtido/?skus=`, que ya dejaba esos SKU en `no_encontrados`: catálogo y alta piden variante activa de un producto activo de la empresa.
+- Todo o nada: con un renglón así no se crea la pre-orden; los demás errores de renglón salen igual, por su índice.
+- Sin cambio: una variante inactiva sigue respondiendo `"SKU no encontrado."` / `"Variante no encontrada."`, y el renglón por `producto` ya exigía producto activo (`"Producto no encontrado."`). Las consultas no crecen con los renglones.
 
 ### Salida a maquila — permisos por origen y proveedor de la OB
 
@@ -6971,7 +7006,8 @@ Vista informativa de solo lectura de lo que cada pedido lleva en WMS (#1223, #12
 - **Empacadas** y **despachadas**: informativas. **Salidas manuales**: neto de salidas menos entradas ligadas al pedido fuera de WMS; no cuentan como surtido.
 - **Etapa**: `DESPACHADO` (lo despachado cubre cada talla), `SURTIDO` (lo surtido cubre cada talla), `PARCIAL` (algo surtido) o `SIN_SURTIR`.
 - **Surtido completo**: `pedidas > 0` y `comprometidas = 0`.
-- **Alcance**: pedidos `activo` de la empresa activa (`user.empresa`), superusuario incluido; dentro de ella el superusuario y el admin ven todas las sucursales y el resto `sucursales_permitidas()`. Sin empresa → `200` vacío. Otra empresa → `404` en el detalle y fuera del listado.
+- **Alcance**: pedidos `activo` de la empresa activa (`user.empresa`), superusuario incluido; dentro de ella el superusuario y el admin ven todas las sucursales y el resto `sucursales_permitidas()`. Sin empresa → `200` vacío para el superusuario y el admin (el resto recibe el `403` del permiso, abajo). Otra empresa → `404` en el detalle y fuera del listado.
+- **Permiso (#1868)**: todas las lecturas (listado, detalle, `filtros/` y `resumen/`, también en `HEAD`) piden `R-WMS-PEDIDOS` (Pedidos de almacén, `/wms/orders`) o `R-WMS-PICKING` (Avance de surtido, `/wms/order-fulfillment`), los códigos de las dos pantallas del front que lo leen (`nucleo.permisos.CODIGOS_WMS_SURTIDO_PEDIDOS`). Superusuario y admin de empresa pasan siempre; sin el código → `403 {"detail": "No tienes permiso para consultar esta información."}`. `R-WMS` (módulo) y `C-WMS-PICKING` (alta de surtido) no bastan. Sin empresa activa no hay códigos (son por empresa) → `403`, salvo un permiso concedido sin empresa (#1038). Antes bastaba la sesión. El alcance no cambia. Para quien no es admin cuesta 1 consulta fija por petición (sus códigos), no por fila.
 
 ### 1) Listado
 
@@ -7372,6 +7408,7 @@ Fila de `vista=lista` (mismos nombres y valores que el detalle, más `piezas`):
 - **Descripción**: encabezado (`folio`, `status`, `fecha_creacion`, almacenes origen/destino con nombre, `usuario_nombre`, `observaciones`) y `transferencia_detalle`.
 - **Alcance (EC-882)**: la empresa activa (`user.empresa`), superusuario incluido; dentro de ella el superusuario y el admin ven todas las sucursales y el resto `sucursales_permitidas()`. Otra empresa → `404` en el detalle, `[]` en el listado.
 - **Renglones (EC-882)**: además de `producto`, `producto_variante`, sus nombres, `cantidad`, ubicaciones, `lote` y `serie`, cada renglón trae `variante_produccion`, `sku_muestra`, `sku`, `color_id`, `color_nombre`, `talla_id` y `talla_nombre`, con la misma regla que picking, salvo que la transferencia no tiene talla de pedido: una línea sin variante deja `sku`, `color_*` y `talla_*` en `null`. La transferencia que crea un picking de una talla con SKU de muestra lleva la línea con `variante_produccion` y `producto_nombre` = nombre de la muestra (antes llegaba con producto, variante y nombres en `null`).
+- **Permiso del alta (#1821)**: `POST /api/v1/wms/transferencias/` pide `C-CONFIGURACION`, el código de "Nuevo traspaso" en el frontend (Configuración → Traspasos), y lo revisa antes que el body y que la `Idempotency-Key` (un `403` no aparta la clave). Superusuario y admin de empresa pasan siempre; sin el código → `403 {"detail": "No tienes permiso para esta acción (C-CONFIGURACION)."}`. `R-CONFIGURACION` no basta. El código no amplía el alcance (empresa activa y sucursales de los almacenes, como antes); `revertir/` sigue pidiendo `WMS-CANCELAR` o Mesa de Control.
 - **Ubicaciones en el alta (#1716)**: `POST /api/v1/wms/transferencias/` aplica a la existencia las ubicaciones de cada renglón. Con `ubicacion_origen`, las piezas salen primero de esa ubicación y, si no alcanza, se completan con las demás filas del almacén (en orden de id); con `ubicacion_destino`, llegan a la fila de esa ubicación (o a una nueva con ella). Sin ubicaciones, igual que antes: salen en orden de id y llegan a la fila más antigua del artículo en el almacén destino. La reversa (`revertir/`) intercambia las ubicaciones y sigue la misma regla. Cada ubicación debe ser de su almacén: si no, `400 {"transferencia_detalle": {"<i>": {"ubicacion_origen": ["La ubicación no pertenece al almacén de origen."]}}}` (o `ubicacion_destino`) y no se mueve nada.
 - **Piezas enteras en producto terminado (#1858, #1860)**: en `POST /api/v1/wms/transferencias/`, un renglón cuyo producto es de tipo `PT` va por piezas enteras. El producto es el de la existencia que se mueve: el `producto_base` de la muestra si el renglón trae `variante_produccion` (y ese producto base existe), si no el de su `producto_variante`, si no su `producto`. Enteros: `2` o `"2.0000"`, como en surtido y embarque. Con fracción → `400 {"transferencia_detalle": {"<i>": {"cantidad": ["Solo se aceptan piezas enteras."]}}}`, sólo en esos renglones (junto con los de ubicación, si los hay), y no se mueve nada. Materia prima, otros tipos y productos sin tipo siguen aceptando fracciones (hasta 4 decimales). Las TR que arma el servidor (surtido, `trasladar/`, retorno por cancelación y `revertir/`) no cambian: la reversa de una TR anterior con fracción sigue procediendo. Una consulta más, sólo si algún renglón trae fracción.
 

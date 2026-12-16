@@ -19,6 +19,7 @@ from rest_framework import serializers as drf_serializers
 from rest_framework import status, viewsets, permissions
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.filters import OrderingFilter
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.renderers import BaseRenderer, JSONRenderer
 from rest_framework.response import Response
@@ -306,6 +307,22 @@ class ReporteExistenciasPeriodoPagination(PageNumberPagination):
     page_size_query_param = "page_size"
 
 
+class OrdenamientoExistenciasFilter(OrderingFilter):
+    """El ``OrderingFilter`` de siempre del listado clásico, salvo ``stock`` (#1820): ordena
+    por las piezas de ``cantidad`` (``existencias_por_almacen.PIEZAS``), lo mismo que
+    responde ``ExistenciaSerializer``, no por la columna espejo. La anotación va sólo
+    cuando el orden la pide."""
+
+    def filter_queryset(self, request, queryset, view):
+        ordering = self.get_ordering(request, queryset, view)
+        if not ordering:
+            return queryset
+        if any(campo.lstrip("-") == "stock" for campo in ordering):
+            queryset = por_almacen_mod.con_piezas(queryset)
+            ordering = [{"stock": "piezas", "-stock": "-piezas"}.get(campo, campo) for campo in ordering]
+        return queryset.order_by(*ordering)
+
+
 class ExistenciaViewSet(ExportacionArchivoMixin, viewsets.ModelViewSet):
     queryset = Existencia.objects.all().select_related(
         "producto",
@@ -322,6 +339,11 @@ class ExistenciaViewSet(ExportacionArchivoMixin, viewsets.ModelViewSet):
     )
     serializer_class = ExistenciaSerializer
     permission_classes = [IsAuthenticatedAndScoped]
+    # Los backends de siempre; ``?ordering=stock`` por las piezas de ``cantidad`` (#1820).
+    filter_backends = [
+        OrdenamientoExistenciasFilter if issubclass(b, OrderingFilter) else b
+        for b in api_settings.DEFAULT_FILTER_BACKENDS
+    ]
 
     def _almacenes_en_alcance(self):
         # ``Existencia`` no tiene ``empresa`` propia: la hereda del almacén. El superusuario

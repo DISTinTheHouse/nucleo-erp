@@ -7,7 +7,7 @@ documento: la lectura del detalle no hace consultas extra.
 Hotfix go-live (2D): el encabezado de la cotización (``subtotal`` y ``gran_total``)
 también sale del servidor, no del cliente (``recalcular_totales_cotizacion``). EC-1084:
 ``descuento_global`` se resta de la base antes del IVA. #1838: ``OTROS_CARGOS`` se suman
-a esa base.
+a esa base. #1832: el del pedido, con la misma cuenta (``recalcular_totales_pedido``).
 """
 
 from decimal import ROUND_HALF_UP, Decimal
@@ -17,8 +17,8 @@ from django.db.models.functions import Coalesce
 from rest_framework.exceptions import ValidationError
 
 from ventas.models import (
-    Cotizacion, CotizacionDetalle, CotizacionDetalleTalla, CotizacionServicioExtra, PedidoDetalle,
-    PedidoDetalleTalla,
+    Cotizacion, CotizacionDetalle, CotizacionDetalleTalla, CotizacionServicioExtra, Pedido, PedidoDetalle,
+    PedidoDetalleTalla, PedidoServicioExtra,
 )
 
 _DEC = DecimalField(max_digits=12, decimal_places=2)
@@ -57,7 +57,7 @@ OTROS_CARGOS = (
 )
 
 # Campos del encabezado con los que se calcula ``gran_total`` (los que lee
-# ``recalcular_totales_cotizacion``), más ``anticipo``: un PATCH que trae alguno
+# ``_recalcular_totales``), más ``anticipo``: un PATCH que trae alguno
 # revisa ``anticipo <= gran_total``; uno sin ninguno no (EC-571: un PATCH parcial sin
 # montos no se rechaza por lo guardado). Si el recálculo lee un campo nuevo, va aquí.
 CAMPOS_QUE_REVISAN_ANTICIPO = frozenset(
@@ -97,36 +97,51 @@ def recalcular_totales_cotizacion(cotizacion, revisar_anticipo=True):
     Una consulta para leer y, sólo si algo cambió, un UPDATE como el de los renglones
     (sin historial ni señales); también actualiza ``cotizacion`` en memoria. Regresa
     ``True`` si cambió algo."""
+    return _recalcular_totales(
+        cotizacion, Cotizacion, CotizacionDetalle, CotizacionServicioExtra, "cotizacion", revisar_anticipo,
+    )
+
+
+def recalcular_totales_pedido(pedido, revisar_anticipo=True):
+    """Encabezado del pedido desde sus renglones (#1832): la misma cuenta, las mismas
+    reglas y los mismos errores que ``recalcular_totales_cotizacion``. El ``subtotal`` y el
+    ``gran_total`` que mande el cliente (o que traiga la cotización) se ignoran."""
+    return _recalcular_totales(pedido, Pedido, PedidoDetalle, PedidoServicioExtra, "pedido", revisar_anticipo)
+
+
+def _recalcular_totales(documento, Modelo, Detalle, ServicioExtra, fk, revisar_anticipo):
+    """La cuenta de ``recalcular_totales_cotizacion`` sobre ``documento`` (cotización o
+    pedido); ``fk`` es la FK al documento en ``Detalle`` y en ``ServicioExtra``."""
     lineas = (
-        CotizacionDetalle.objects.filter(cotizacion=OuterRef("pk")).order_by()
-        .values("cotizacion").annotate(s=Sum("subtotal_linea")).values("s")[:1]
+        Detalle.objects.filter(**{fk: OuterRef("pk")}).order_by()
+        .values(fk).annotate(s=Sum("subtotal_linea")).values("s")[:1]
     )
     servicios = (
-        CotizacionServicioExtra.objects.filter(cotizacion=OuterRef("pk")).order_by()
-        .values("cotizacion").annotate(s=Sum(F("monto") * F("cantidad"), output_field=_DEC)).values("s")[:1]
+        ServicioExtra.objects.filter(**{fk: OuterRef("pk")}).order_by()
+        .values(fk).annotate(s=Sum(F("monto") * F("cantidad"), output_field=_DEC)).values("s")[:1]
     )
-    subtotal, servicios = Cotizacion.objects.filter(pk=cotizacion.pk).values_list(
+    subtotal, servicios = Modelo.objects.filter(pk=documento.pk).values_list(
         Coalesce(Subquery(lineas, output_field=_DEC), 0, output_field=_DEC),
         Coalesce(Subquery(servicios, output_field=_DEC), 0, output_field=_DEC),
     ).get()
     nuevos = {"subtotal": subtotal.quantize(_CENTAVO, ROUND_HALF_UP)}
-    descuento = Decimal(cotizacion.descuento_global or 0)
+    descuento = Decimal(documento.descuento_global or 0)
     if descuento < 0:
         raise ValidationError({"descuento_global": [MSJ_MONTO_NEGATIVO]})
     if descuento > nuevos["subtotal"]:
         raise ValidationError({"descuento_global": [MSJ_DESCUENTO_MAYOR_AL_SUBTOTAL]})
-    otros_cargos = sum((Decimal(getattr(cotizacion, campo) or 0) for campo in OTROS_CARGOS), Decimal("0"))
+    otros_cargos = sum((Decimal(getattr(documento, campo) or 0) for campo in OTROS_CARGOS), Decimal("0"))
     base = (
-        nuevos["subtotal"] - descuento + servicios + (cotizacion.flete or 0) + (cotizacion.seguros or 0)
+        nuevos["subtotal"] - descuento + servicios + (documento.flete or 0) + (documento.seguros or 0)
         + otros_cargos
     )
-    factor = Decimal("1") + Decimal(cotizacion.iva or 0) / Decimal("100")
+    factor = Decimal("1") + Decimal(documento.iva or 0) / Decimal("100")
     nuevos["gran_total"] = (base * factor).quantize(_CENTAVO, ROUND_HALF_UP)
-    if revisar_anticipo and (cotizacion.anticipo or 0) > nuevos["gran_total"]:
+    if revisar_anticipo and (documento.anticipo or 0) > nuevos["gran_total"]:
         raise ValidationError({"anticipo": [MSJ_ANTICIPO_MAYOR_AL_TOTAL]})
-    cambios = {campo: valor for campo, valor in nuevos.items() if getattr(cotizacion, campo) != valor}
+    cambios = {campo: valor for campo, valor in nuevos.items() if getattr(documento, campo) != valor}
     if cambios:
-        Cotizacion.objects.filter(pk=cotizacion.pk).update(**cambios)
+        Modelo.objects.filter(pk=documento.pk).update(**cambios)
         for campo, valor in cambios.items():
-            setattr(cotizacion, campo, valor)
+            setattr(documento, campo, valor)
     return bool(cambios)

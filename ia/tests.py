@@ -654,6 +654,261 @@ class GmailErroresDeGoogleTests(TestCase):
                 http_json.assert_not_called()
 
 
+class GmailEnvioDeDocumento1901Tests(TestCase):
+    """#1901: ``gmail/send/`` con ``documento_tipo`` y ``documento_id`` exige los códigos con
+    que el front ofrece «Enviar correo» de ese documento (403) y que el documento esté en el
+    alcance del detalle de su módulo (404, igual que uno inexistente). Todo antes de refrescar
+    el token o llamar a Gmail. Sin documento sigue la redacción libre, sin códigos."""
+
+    ENVIO = "/api/v1/ai/google/gmail/send/"
+    CORREO = {"to": "ana@x.mx", "subject": "Documento", "body": "Adjunto."}
+
+    @classmethod
+    def setUpTestData(cls):
+        from django.utils import timezone
+
+        from compras.models import OrdenCompra
+        from finanzas.models import Factura
+        from nucleo.models import Empresa, Moneda, Sucursal
+        from terceros.models import Cliente
+        from usuarios.models import Usuario
+        from ventas.models import Cotizacion
+
+        cls.empresa = Empresa.objects.create(codigo="ia-1901", razon_social="IA 1901")
+        otra = Empresa.objects.create(codigo="ia-1901-otra", razon_social="Otra IA 1901")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="S1901", nombre="Matriz 1901")
+        sucursal_norte = Sucursal.objects.create(empresa=cls.empresa, codigo="S1901N", nombre="Norte 1901")
+        sucursal_otra = Sucursal.objects.create(empresa=otra, codigo="S1901O", nombre="Otra 1901")
+        cls.moneda = Moneda.objects.create(codigo_iso="X19", nombre="Moneda 1901")
+        cls.cliente = Cliente.objects.create(empresa=cls.empresa, nombre="Cliente 1901")
+        cliente_otra = Cliente.objects.create(empresa=otra, nombre="Cliente otra 1901")
+        comprador = Usuario.objects.create(
+            username="comprador@ia-1901.test", email="comprador@ia-1901.test", empresa=cls.empresa,
+        )
+
+        def factura(empresa, sucursal, cliente, folio):
+            return Factura.objects.create(
+                empresa=empresa, sucursal=sucursal, cliente=cliente, moneda=cls.moneda, folio=folio,
+            )
+
+        def orden_compra(empresa, sucursal, **campos):
+            return OrdenCompra.objects.create(
+                empresa=empresa, sucursal=sucursal, moneda=cls.moneda, usuario=comprador,
+                fecha_oc=timezone.localdate(), estatus=OrdenCompra.EstatusOrdenCompra.AUTORIZADA, **campos,
+            )
+
+        cls.factura = factura(cls.empresa, cls.sucursal, cls.cliente, "FAC-1901")
+        cls.factura_norte = factura(cls.empresa, sucursal_norte, cls.cliente, "FAC-1901N")
+        cls.factura_otra = factura(otra, sucursal_otra, cliente_otra, "FAC-1901O")
+        cls.oc = orden_compra(cls.empresa, cls.sucursal)
+        cls.oc_eliminada = orden_compra(cls.empresa, cls.sucursal, activo=False)
+        cls.oc_otra = orden_compra(otra, sucursal_otra)
+        # De la empresa pero de otro vendedor, y de otra empresa.
+        cls.cotizacion_ajena = Cotizacion.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, cliente=cls.cliente, moneda=cls.moneda, vendedor=comprador,
+        )
+        cls.cotizacion_otra = Cotizacion.objects.create(
+            empresa=otra, sucursal=sucursal_otra, cliente=cliente_otra, moneda=cls.moneda,
+        )
+
+    def _usuario(self, *claves, google=True, **campos):
+        """Usuario de la empresa (sucursal Matriz) con ``claves`` concedidas y Google conectado."""
+        from ia.models import CloudIntegration
+        from seguridad.models import Permiso, UsuarioPermiso
+        from usuarios.models import Usuario
+
+        n = Usuario.objects.count()
+        campos.setdefault("empresa", self.empresa)
+        user = Usuario.objects.create(
+            username=f"u{n}@ia-1901.test", email=f"u{n}@ia-1901.test", sucursal_default=self.sucursal, **campos,
+        )
+        for clave in claves:
+            permiso, _ = Permiso.objects.get_or_create(clave=clave, defaults={"nombre": clave})
+            UsuarioPermiso.objects.create(usuario=user, permiso=permiso, tipo=UsuarioPermiso.TIPO_GRANT, empresa=self.empresa)
+        if google:
+            CloudIntegration.objects.create(
+                user=user, provider=CloudIntegration.PROVIDER_GOOGLE_DRIVE, access_token="tok",
+                account_email="yo@x.mx", metadata={"scope": "https://www.googleapis.com/auth/gmail.modify"},
+            )
+        return user
+
+    def _cotizacion(self, vendedor):
+        from ventas.models import Cotizacion
+
+        return Cotizacion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, cliente=self.cliente, moneda=self.moneda, vendedor=vendedor,
+        )
+
+    def _enviar(self, user, **documento):
+        """POST con Google simulado. Si responde error, nada salió a Google: ni el refresh
+        del token ni el envío."""
+        from unittest.mock import MagicMock
+
+        from rest_framework.test import APIClient
+
+        api = APIClient()
+        api.force_authenticate(user)
+        http_json = MagicMock(return_value={"id": "m1", "threadId": "t1"})
+        refrescar = MagicMock(return_value="tok")
+        with patch("ia.api.views._http_json", http_json), \
+                patch("ia.api.views._google_drive_refresh_token", refrescar):
+            resp = api.post(self.ENVIO, {**self.CORREO, **documento}, format="json")
+        if resp.status_code >= 400:
+            refrescar.assert_not_called()
+            http_json.assert_not_called()
+        else:
+            http_json.assert_called_once()
+        return resp
+
+    def test_sin_documento_es_la_redaccion_libre_sin_codigos(self):
+        user = self._usuario()
+        for documento in ({}, {"documento_tipo": None, "documento_id": None}):
+            with self.subTest(documento=documento):
+                resp = self._enviar(user, **documento)
+                self.assertEqual(resp.status_code, 201, resp.content)
+                self.assertIs(resp.json()["ok"], True)
+
+    def test_documento_incompleto_o_invalido_es_400_en_su_campo(self):
+        # Antes que el permiso: el usuario no tiene ningún código.
+        user = self._usuario()
+        for documento, campo in (
+            ({"documento_tipo": "factura"}, "documento_id"),
+            ({"documento_tipo": "factura", "documento_id": None}, "documento_id"),
+            ({"documento_id": self.factura.pk}, "documento_tipo"),
+            ({"documento_tipo": None, "documento_id": self.factura.pk}, "documento_tipo"),
+            ({"documento_tipo": "pedido", "documento_id": self.factura.pk}, "documento_tipo"),
+            ({"documento_tipo": "", "documento_id": self.factura.pk}, "documento_tipo"),
+            ({"documento_tipo": "factura", "documento_id": "abc"}, "documento_id"),
+            ({"documento_tipo": "factura", "documento_id": 0}, "documento_id"),
+            ({"documento_tipo": "factura", "documento_id": True}, "documento_id"),
+            ({"documento_tipo": "factura", "documento_id": 2**63}, "documento_id"),
+        ):
+            with self.subTest(documento=documento):
+                resp = self._enviar(user, **documento)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(list(resp.json()), [campo])
+                self.assertIsInstance(resp.json()[campo], list)
+        resp = self._enviar(user, documento_tipo="factura")
+        self.assertEqual(resp.json(), {"documento_id": ["Requerido cuando se envía `documento_tipo`."]})
+        resp = self._enviar(user, documento_tipo="pedido", documento_id=1)
+        self.assertEqual(resp.json(), {"documento_tipo": [
+            "Tipo de documento inválido: \"pedido\". Valores permitidos: factura, cotizacion, orden_compra."
+        ]})
+
+    def test_factura_exige_leer_facturacion_y_e_fin_facturas(self):
+        # ``canSendInvoiceEmail`` del front: lectura de Facturación Y ``E-FIN-FACTURAS``.
+        documento = {"documento_tipo": "factura", "documento_id": self.factura.pk}
+        for claves, esperado in (
+            ((), 403),
+            (("E-FIN-FACTURAS",), 403),
+            (("R-CONTABILIDAD-FACTURACION",), 403),
+            (("R-CONTABILIDAD",), 403),
+            (("R-CONTABILIDAD-FACTURACION", "E-FIN-FACTURAS"), 201),
+            (("R-CONTABILIDAD", "E-FIN-FACTURAS"), 201),
+        ):
+            with self.subTest(claves=claves):
+                resp = self._enviar(self._usuario(*claves), **documento)
+                self.assertEqual(resp.status_code, esperado, resp.content)
+        resp = self._enviar(self._usuario("E-FIN-FACTURAS"), **documento)
+        self.assertEqual(resp.json(), {
+            "detail": "No tienes permiso para esta acción (R-CONTABILIDAD-FACTURACION o R-CONTABILIDAD).",
+        })
+        resp = self._enviar(self._usuario("R-CONTABILIDAD-FACTURACION"), **documento)
+        self.assertEqual(resp.json(), {"detail": "No tienes permiso para esta acción (E-FIN-FACTURAS)."})
+
+    def test_cotizacion_exige_un_codigo_de_lectura_de_cotizaciones(self):
+        from nucleo.permisos import CODIGOS_COTIZACIONES
+
+        sin_codigo = self._usuario("R-CRM-PEDIDOS")
+        resp = self._enviar(sin_codigo, documento_tipo="cotizacion", documento_id=self._cotizacion(sin_codigo).pk)
+        self.assertEqual(resp.status_code, 403, resp.content)
+        self.assertIn("R-CRM-COTIZACIONES", resp.json()["detail"])
+        for clave in CODIGOS_COTIZACIONES:
+            with self.subTest(clave=clave):
+                user = self._usuario(clave)
+                resp = self._enviar(user, documento_tipo="cotizacion", documento_id=self._cotizacion(user).pk)
+                self.assertEqual(resp.status_code, 201, resp.content)
+
+    def test_orden_compra_exige_r_compras_oc(self):
+        documento = {"documento_tipo": "orden_compra", "documento_id": self.oc.pk}
+        resp = self._enviar(self._usuario("R-COMPRAS", "E-COMPRAS-OC"), **documento)
+        self.assertEqual(resp.status_code, 403, resp.content)
+        self.assertEqual(resp.json(), {"detail": "No tienes permiso para esta acción (R-COMPRAS-OC)."})
+        resp = self._enviar(self._usuario("R-COMPRAS-OC"), **documento)
+        self.assertEqual(resp.status_code, 201, resp.content)
+
+    def test_superusuario_y_admin_de_empresa_pasan_sin_codigos(self):
+        for campos in ({"is_superuser": True}, {"is_admin_empresa": True}):
+            user = self._usuario(**campos)
+            for tipo, documento_id in (
+                ("factura", self.factura.pk),
+                ("cotizacion", self.cotizacion_ajena.pk),  # ven toda la empresa
+                ("orden_compra", self.oc.pk),
+            ):
+                with self.subTest(campos=campos, tipo=tipo):
+                    resp = self._enviar(user, documento_tipo=tipo, documento_id=documento_id)
+                    self.assertEqual(resp.status_code, 201, resp.content)
+
+    def test_fuera_del_alcance_es_404_como_uno_inexistente(self):
+        conta = self._usuario("R-CONTABILIDAD", "E-FIN-FACTURAS")
+        ventas = self._usuario("R-CRM-COTIZACIONES")
+        compras = self._usuario("R-COMPRAS-OC")
+        superusuario = self._usuario(is_superuser=True)
+        sin_empresa = self._usuario(is_superuser=True, empresa=None)
+        casos = (
+            (conta, "factura", self.factura_otra.pk, "Factura no encontrada."),
+            (conta, "factura", self.factura_norte.pk, "Factura no encontrada."),  # sucursal que no tiene
+            (superusuario, "factura", self.factura_otra.pk, "Factura no encontrada."),
+            (sin_empresa, "factura", self.factura.pk, "Factura no encontrada."),
+            (ventas, "cotizacion", self.cotizacion_ajena.pk, "Cotización no encontrada."),  # otro vendedor
+            (ventas, "cotizacion", self.cotizacion_otra.pk, "Cotización no encontrada."),
+            (superusuario, "cotizacion", self.cotizacion_otra.pk, "Cotización no encontrada."),
+            (compras, "orden_compra", self.oc_otra.pk, "Orden de compra no encontrada."),
+            (compras, "orden_compra", self.oc_eliminada.pk, "Orden de compra no encontrada."),
+            (superusuario, "orden_compra", self.oc_otra.pk, "Orden de compra no encontrada."),
+        )
+        for user, tipo, documento_id, mensaje in casos:
+            with self.subTest(user=user.username, tipo=tipo, documento_id=documento_id):
+                resp = self._enviar(user, documento_tipo=tipo, documento_id=documento_id)
+                self.assertEqual(resp.status_code, 404, resp.content)
+                self.assertEqual(resp.json(), {"detail": mensaje})
+                # Inexistente: la misma respuesta, no revela cuál existe.
+                inexistente = self._enviar(user, documento_tipo=tipo, documento_id=documento_id + 10**6)
+                self.assertEqual((inexistente.status_code, inexistente.json()), (404, resp.json()))
+        # El admin de empresa ve todas las sucursales.
+        admin = self._usuario(is_admin_empresa=True)
+        resp = self._enviar(admin, documento_tipo="factura", documento_id=self.factura_norte.pk)
+        self.assertEqual(resp.status_code, 201, resp.content)
+
+    def test_el_permiso_va_antes_que_el_alcance(self):
+        # Sin el código, un documento ajeno responde 403 como uno propio: no se averigua si existe.
+        user = self._usuario("R-CRM-COTIZACIONES")
+        for documento_id in (self.factura_otra.pk, self.factura.pk, 10**9):
+            with self.subTest(documento_id=documento_id):
+                resp = self._enviar(user, documento_tipo="factura", documento_id=documento_id)
+                self.assertEqual(resp.status_code, 403, resp.content)
+
+    def test_con_documento_sigue_pidiendo_google_conectado(self):
+        user = self._usuario("R-COMPRAS-OC", google=False)
+        resp = self._enviar(user, documento_tipo="orden_compra", documento_id=self.oc.pk)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIs(resp.json()["reconnect_required"], True)
+
+    def test_el_documento_va_antes_que_la_cuenta_de_google(self):
+        # Sin Google conectado el documento responde primero: 403 sin el código de envío y 404
+        # fuera del alcance, no el 400 de ``reconnect_required`` que recibe sin documento.
+        sin_codigo = self._usuario("R-CONTABILIDAD-FACTURACION", google=False)
+        con_codigos = self._usuario("R-CONTABILIDAD-FACTURACION", "E-FIN-FACTURAS", google=False)
+        for user, documento_id, esperado in (
+            (sin_codigo, self.factura.pk, (403, {"detail": "No tienes permiso para esta acción (E-FIN-FACTURAS)."})),
+            (con_codigos, self.factura_otra.pk, (404, {"detail": "Factura no encontrada."})),  # otra empresa
+        ):
+            with self.subTest(user=user.username, documento_id=documento_id):
+                self.assertIs(self._enviar(user).json()["reconnect_required"], True)
+                resp = self._enviar(user, documento_tipo="factura", documento_id=documento_id)
+                self.assertEqual((resp.status_code, resp.json()), esperado)
+
+
 class GoogleReconexionEnStatusTests(TestCase):
     """#1796: cuando Google rechaza el acceso (``invalid_grant`` al refrescar o 401/403
     de Calendar o Gmail), ``oauth/status`` lo dice con ``reconnect_required: true`` hasta
