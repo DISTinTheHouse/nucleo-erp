@@ -5,6 +5,7 @@ from wms.utils.decimales import MENSAJE_PIEZAS_ENTERAS, es_pieza_entera, normali
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
+from catalogo.api.views import CODIGO_PRODUCTO_TERMINADO
 from catalogo.models import Producto, ProductoVariante
 from inventarios.models import Almacen
 from logistica.models import Envio
@@ -47,7 +48,10 @@ class TransferenciaDetalleSerializer(serializers.ModelSerializer):
         read_only_fields = ["transferencia"]
 
     def validate_cantidad(self, value):
-        """Hotfix go-live (2B): mayor a cero; las fracciones siguen valiendo."""
+        """Hotfix go-live (2B): mayor a cero. Las fracciones valen salvo en producto
+        terminado, que va por piezas enteras (#1858, #1860): esa regla necesita el tipo
+        del producto y la aplica ``TransferenciaSerializer.validate``, con una sola
+        consulta para todos los renglones."""
         if value is None or value <= 0:
             raise serializers.ValidationError("Debe ser mayor a cero.")
         return value
@@ -77,6 +81,29 @@ class TransferenciaDetalleSerializer(serializers.ModelSerializer):
         return attrs
 
 
+def _renglones_de_producto_terminado_con_fraccion(renglones):
+    """Índices de los renglones de producto terminado con cantidad fraccionaria (#1858,
+    #1860). El producto es el del renglón o el de su ``producto_variante`` (su
+    ``producto_id`` ya viene en la variante): una sola consulta para todos los renglones
+    y ninguna si todas las cantidades son enteras."""
+    producto_por_renglon = {}
+    for idx, row in enumerate(renglones):
+        if es_pieza_entera(row.get("cantidad")):
+            continue
+        producto, variante = row.get("producto"), row.get("producto_variante")
+        producto_id = producto.pk if producto is not None else getattr(variante, "producto_id", None)
+        if producto_id is not None:
+            producto_por_renglon[idx] = producto_id
+    if not producto_por_renglon:
+        return set()
+    terminados = set(
+        Producto.objects.filter(
+            pk__in=set(producto_por_renglon.values()), tipo__codigo=CODIGO_PRODUCTO_TERMINADO
+        ).values_list("pk", flat=True)
+    )
+    return {idx for idx, producto_id in producto_por_renglon.items() if producto_id in terminados}
+
+
 class TransferenciaSerializer(serializers.ModelSerializer):
     transferencia_detalle = TransferenciaDetalleSerializer(many=True)
 
@@ -102,8 +129,12 @@ class TransferenciaSerializer(serializers.ModelSerializer):
 
         # #1716: cada ubicación del renglón debe ser de su almacén; la TR la aplica a
         # la existencia (sale de ``ubicacion_origen``, llega a ``ubicacion_destino``).
+        # #1858, #1860: el producto terminado se traspasa por piezas enteras, como en
+        # surtido y embarque; materia prima, otros tipos y sin tipo admiten fracciones.
+        renglones = attrs.get("transferencia_detalle") or []
+        terminados_con_fraccion = _renglones_de_producto_terminado_con_fraccion(renglones)
         errores = {}
-        for idx, row in enumerate(attrs.get("transferencia_detalle") or []):
+        for idx, row in enumerate(renglones):
             error = {}
             ubicacion_origen = row.get("ubicacion_origen")
             ubicacion_destino = row.get("ubicacion_destino")
@@ -111,6 +142,8 @@ class TransferenciaSerializer(serializers.ModelSerializer):
                 error["ubicacion_origen"] = "La ubicación no pertenece al almacén de origen."
             if ubicacion_destino is not None and ubicacion_destino.almacen_id != getattr(almacen_destino, "pk", None):
                 error["ubicacion_destino"] = "La ubicación no pertenece al almacén de destino."
+            if idx in terminados_con_fraccion:
+                error["cantidad"] = MENSAJE_PIEZAS_ENTERAS
             if error:
                 errores[idx] = error
         if errores:

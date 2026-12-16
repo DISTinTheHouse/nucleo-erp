@@ -10396,6 +10396,187 @@ class HotfixGoLiveTransferenciaTests(TestCase):
         self.assertEqual(self._saldos(), {self.origen.pk: [(Decimal("3"), 3)], self.destino.pk: [(Decimal("2"), 2)]})
 
 
+class TransferenciaPiezasEnterasProductoTerminadoTests(TestCase):
+    """#1858 y #1860: en el alta manual de TR, un renglón de producto terminado (el
+    ``producto`` del renglón o el de su ``producto_variante``, con ``tipo.codigo`` PT) sólo
+    acepta piezas enteras, como surtido y embarque (#1814): 400 en
+    ``transferencia_detalle[i].cantidad`` y no se mueve nada. Antes respondía 201 y la
+    existencia quedaba con ``cantidad`` fraccionaria y ``stock`` truncado. Materia prima,
+    los demás tipos y los productos sin tipo siguen aceptando fracciones (metro o kilo)."""
+
+    URL = "/api/v1/wms/transferencias/"
+    MENSAJE = "Solo se aceptan piezas enteras."
+
+    @classmethod
+    def setUpTestData(cls):
+        from catalogo.models import Color, ProductoVariante, Talla
+        from inventarios.models import Almacen, Existencia, Ubicacion
+        from nucleo.models import SerieFolio
+
+        cls.empresa = Empresa.objects.create(codigo="tr-pza", razon_social="TR Piezas SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="MTZ", nombre="Matriz")
+        cls.admin = Usuario.objects.create(
+            username="tr-pza-admin", email="tr-pza-admin@example.com",
+            empresa=cls.empresa, sucursal_default=cls.sucursal, is_admin_empresa=True,
+        )
+        SerieFolio.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, tipo_documento="Transferencia", serie="A", prefijo="TR",
+        )
+        kw = dict(empresa=cls.empresa, sucursal=cls.sucursal, permite_salida=True, permite_entrada=True)
+        cls.origen = Almacen.objects.create(codigo="ALM-00", nombre="Producto terminado", **kw)
+        cls.destino = Almacen.objects.create(codigo="APT", nombre="Apartados", **kw)
+        cls.ubicacion_destino = Ubicacion.objects.create(almacen=cls.destino, pasillo="D1")
+        color = Color.objects.create(nombre="MARINO TR-PZA", codigo="MAR", codigo_hex="#000080")
+        materia_prima = TipoProducto.objects.get_or_create(codigo="MP", defaults={"nombre": "Materia prima"})[0]
+        cls.playera = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=cls.empresa, nombre="Playera", codigo="TPZA"
+        )
+        cls.playera_m = ProductoVariante.objects.create(
+            producto=cls.playera, empresa=cls.empresa, color=color, talla=Talla.objects.create(nombre="M-TR-PZA"),
+            sku="TPZA-MAR-M", precio_base=Decimal("100"),
+        )
+        cls.tela = Producto.objects.create(tipo=materia_prima, empresa=cls.empresa, nombre="Tela", codigo="TELA")
+        # Materia prima por color y sin talla (el onboarding de variante sólo exige talla en PT).
+        cls.tela_marino = ProductoVariante.objects.create(
+            producto=cls.tela, empresa=cls.empresa, color=color, sku="TELA-MAR", precio_base=Decimal("50"),
+        )
+        cls.hilo_sin_tipo = Producto.objects.create(empresa=cls.empresa, nombre="Hilo", codigo="HILO")
+        for campo, articulo in (
+            ("producto", cls.playera), ("producto_variante", cls.playera_m), ("producto", cls.tela),
+            ("producto_variante", cls.tela_marino), ("producto", cls.hilo_sin_tipo),
+        ):
+            Existencia.objects.create(almacen=cls.origen, stock=100, cantidad=Decimal("100"), **{campo: articulo})
+
+    def _post(self, *renglones):
+        return _api_de(self.admin).post(self.URL, {
+            "almacen_origen": self.origen.pk, "almacen_destino": self.destino.pk,
+            "transferencia_detalle": list(renglones),
+        }, format="json")
+
+    def _escrito(self):
+        from inventarios.models import Existencia, MovimientoInventario
+        from wms.models import Transferencia, TransferenciaDetalle
+
+        return (
+            [Transferencia.objects.count(), TransferenciaDetalle.objects.count(), MovimientoInventario.objects.count()],
+            list(Existencia.objects.filter(almacen__in=(self.origen, self.destino)).order_by("pk")
+                 .values_list("pk", "cantidad", "stock")),
+        )
+
+    def _saldo(self, almacen, **articulo):
+        """``(cantidad, stock)`` del artículo en el almacén (``None`` si no hay fila)."""
+        from inventarios.models import Existencia
+
+        return Existencia.objects.filter(almacen=almacen, **articulo).values_list("cantidad", "stock").first()
+
+    def test_prenda_con_fraccion_responde_400_en_el_renglon_y_no_mueve_nada(self):
+        antes = self._escrito()
+        for renglon in (
+            {"producto_variante": self.playera_m.pk, "cantidad": "0.5"},
+            {"producto": self.playera.pk, "cantidad": "1.5"},
+            {"producto_variante": self.playera_m.pk, "cantidad": "2.0001"},
+        ):
+            with self.subTest(renglon=renglon):
+                resp = self._post(renglon)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(resp.json(), {"transferencia_detalle": {"0": {"cantidad": [self.MENSAJE]}}})
+        self.assertEqual(self._escrito(), antes)
+
+    def test_prenda_con_piezas_enteras_se_traspasa(self):
+        # Un entero con decimales en cero sigue siendo entero.
+        for renglon in (
+            {"producto_variante": self.playera_m.pk, "cantidad": "2"},
+            {"producto_variante": self.playera_m.pk, "cantidad": "2.0000"},
+            {"producto": self.playera.pk, "cantidad": 3},
+        ):
+            with self.subTest(renglon=renglon):
+                self.assertEqual(self._post(renglon).status_code, 201)
+        self.assertEqual(self._saldo(self.origen, producto_variante=self.playera_m), (Decimal("96"), 96))
+        self.assertEqual(self._saldo(self.destino, producto_variante=self.playera_m), (Decimal("4"), 4))
+        self.assertEqual(self._saldo(self.destino, producto=self.playera), (Decimal("3"), 3))
+
+    def test_materia_prima_y_sin_tipo_siguen_aceptando_fracciones(self):
+        for articulo in (
+            {"producto": self.tela}, {"producto_variante": self.tela_marino}, {"producto": self.hilo_sin_tipo},
+        ):
+            campo, valor = next(iter(articulo.items()))
+            with self.subTest(articulo=valor):
+                resp = self._post({campo: valor.pk, "cantidad": "0.5"})
+                self.assertEqual(resp.status_code, 201, resp.content)
+                self.assertEqual(self._saldo(self.origen, **articulo), (Decimal("99.5"), 99))
+                self.assertEqual(self._saldo(self.destino, **articulo), (Decimal("0.5"), 0))
+
+    def test_renglones_mezclados_solo_marcan_las_prendas_con_fraccion_y_no_guardan_nada(self):
+        antes = self._escrito()
+        resp = self._post(
+            {"producto": self.tela.pk, "cantidad": "0.5"},
+            {"producto_variante": self.playera_m.pk, "cantidad": "2"},
+            {"producto_variante": self.playera_m.pk, "cantidad": "0.5"},
+            {"producto_variante": self.tela_marino.pk, "cantidad": "1.25"},
+            {"producto": self.playera.pk, "cantidad": "1.75"},
+            {"producto": self.hilo_sin_tipo.pk, "cantidad": "0.3"},
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"transferencia_detalle": {
+            "2": {"cantidad": [self.MENSAJE]}, "4": {"cantidad": [self.MENSAJE]},
+        }})
+        self.assertEqual(self._escrito(), antes)
+
+    def test_la_fraccion_y_la_ubicacion_ajena_salen_en_la_misma_respuesta(self):
+        antes = self._escrito()
+        resp = self._post(
+            {"producto": self.tela.pk, "cantidad": "1", "ubicacion_origen": self.ubicacion_destino.pk},
+            {"producto_variante": self.playera_m.pk, "cantidad": "0.5", "ubicacion_destino": self.ubicacion_destino.pk},
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"transferencia_detalle": {
+            "0": {"ubicacion_origen": ["La ubicación no pertenece al almacén de origen."]},
+            "1": {"cantidad": [self.MENSAJE]},
+        }})
+        self.assertEqual(self._escrito(), antes)
+
+    def test_los_tipos_salen_en_una_consulta_sin_importar_los_renglones(self):
+        """Los tipos de todos los renglones se leen en una sola consulta, y en ninguna si
+        todas las cantidades son enteras: el costo de la regla no crece con los renglones."""
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        articulos = (
+            {"producto": self.tela.pk}, {"producto_variante": self.tela_marino.pk}, {"producto": self.hilo_sin_tipo.pk},
+        )
+
+        def consultas(cantidad, renglones):
+            with CaptureQueriesContext(connection) as ctx:
+                resp = self._post(*[{**articulos[i % len(articulos)], "cantidad": cantidad} for i in range(renglones)])
+            self.assertEqual(resp.status_code, 201, resp.content)
+            return len(ctx.captured_queries), sum('"tipo_producto"' in q["sql"] for q in ctx.captured_queries)
+
+        consultas("1", len(articulos))  # calienta: filas destino y lo que se lee una vez por proceso
+        for renglones in (1, 9):
+            with self.subTest(renglones=renglones):
+                total_enteras, tipos_enteras = consultas("1", renglones)
+                total_fracciones, tipos_fracciones = consultas("0.5", renglones)
+                self.assertEqual((tipos_enteras, tipos_fracciones), (0, 1))
+                self.assertEqual(total_fracciones, total_enteras + 1)
+
+    def test_la_reversa_de_una_tr_historica_con_fraccion_sigue_valiendo(self):
+        """Las TR de prendas con fracción que ya existen (antes de #1858) se pueden revertir:
+        la reversa la arma el servidor con las cantidades de la original, sin este serializer."""
+        from wms.models import Transferencia
+        from wms.services.transferencia_service import TransferenciaService
+
+        historica = TransferenciaService.handle_store({
+            "almacen_origen": self.origen, "almacen_destino": self.destino,
+            "transferencia_detalle": [{"producto_variante": self.playera_m, "cantidad": Decimal("0.5")}],
+        }, self.admin)
+        resp = _api_de(self.admin).post(f"{self.URL}{historica.pk}/revertir/", {"motivo": "Prueba #1858"}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        historica.refresh_from_db()
+        self.assertEqual(historica.status, Transferencia.TransferenciaStatus.CANCELADA)
+        self.assertEqual(self._saldo(self.origen, producto_variante=self.playera_m), (Decimal("100"), 100))
+        self.assertEqual(self._saldo(self.destino, producto_variante=self.playera_m), (Decimal("0"), 0))
+
+
 class HotfixGoLivePickingConcurrenciaTests(TransactionTestCase):
     """Hotfix go-live con dos conexiones a Postgres (un hilo cada una), como
     ``IdempotencyKeyConcurrenciaEC1031Tests``: el hilo ``A`` se detiene dentro de su
