@@ -1410,6 +1410,60 @@ class ClienteCodigoPostalTelefonoTests(TestCase):
         self.assertEqual(resp.status_code, 400)
         self.assertIn("codigo_postal", resp.data)
 
+    def test_cambiar_el_rfc_sin_mandar_el_cp_revisa_el_cp_guardado(self):
+        """#1906: si la edición cambia el RFC y no manda ``codigo_postal``, el CP guardado
+        se revisa contra el RFC nuevo. Antes solo se revisaba el CP del payload y el
+        cliente quedaba con RFC nacional y CP ``SW1A 1AA``."""
+        cliente = Cliente.objects.create(
+            empresa=self.empresa, nombre="Extranjero", rfc="XEXX010101000", codigo_postal="SW1A 1AA"
+        )
+        url = f"{CLIENTES_URL}{cliente.pk}/"
+        for metodo, datos in (
+            ("patch", {"rfc": "URE180429TM6"}),
+            ("put", {"nombre": "Extranjero", "rfc": "URE180429TM6"}),
+        ):
+            with self.subTest(metodo=metodo):
+                resp = getattr(self.api, metodo)(url, datos, format="json")
+                self.assertEqual(resp.status_code, 400, resp.data)
+                self.assertEqual(resp.data, {"codigo_postal": ["El código postal debe tener exactamente 5 dígitos."]})
+        cliente.refresh_from_db()
+        self.assertEqual((cliente.rfc, cliente.codigo_postal), ("XEXX010101000", "SW1A 1AA"))
+        # De un RFC nacional a otro, un CP heredado inválido también se revisa.
+        legado = Cliente.objects.create(empresa=self.empresa, nombre="Legado", rfc="AAA010101AA1", codigo_postal="1234")
+        resp = self._patch(legado, rfc="QAZ010101AB8")
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertIn("codigo_postal", resp.data)
+        legado.refresh_from_db()
+        self.assertEqual(legado.rfc, "AAA010101AA1")
+        # Con un CP válido en el mismo PATCH, el cambio pasa.
+        resp = self._patch(cliente, rfc="URE180429TM6", codigo_postal="64000")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        cliente.refresh_from_db()
+        self.assertEqual((cliente.rfc, cliente.codigo_postal), ("URE180429TM6", "64000"))
+
+    def test_el_cp_guardado_solo_se_revisa_si_cambia_el_rfc(self):
+        """#1906, límites: sin cambio de RFC (mayúsculas y espacios no cuentan) un CP
+        heredado no bloquea; al cambiarlo solo rechaza si no vale para el RFC nuevo."""
+        extranjero = Cliente.objects.create(
+            empresa=self.empresa, nombre="Ext", rfc="XEXX010101000", codigo_postal="SW1A 1AA"
+        )
+        resp = self._patch(extranjero, rfc=" xexx010101000 ", nombre="Ext 2")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        legado = Cliente.objects.create(empresa=self.empresa, nombre="Legado", rfc="URE180429TM6", codigo_postal="ABCDE123")
+        self.assertEqual(self._patch(legado, rfc="URE180429TM6", nombre="Legado 2").status_code, 200)
+        # A extranjero: el CP guardado no se exige.
+        self.assertEqual(self._patch(legado, rfc="XEXX010101000").status_code, 200)
+        # CP guardado válido o vacío: el RFC cambia sin mandarlo.
+        for rfc_nuevo, cp in (("AAA010101AA1", "64000"), ("PEPJ800101AB6", "")):
+            with self.subTest(cp=cp):
+                cliente = Cliente.objects.create(
+                    empresa=self.empresa, nombre=f"CP {cp}", rfc="XEXX010101000", codigo_postal=cp
+                )
+                resp = self._patch(cliente, rfc=rfc_nuevo)
+                self.assertEqual(resp.status_code, 200, resp.data)
+                cliente.refresh_from_db()
+                self.assertEqual((cliente.rfc, cliente.codigo_postal), (rfc_nuevo, cp))
+
     def test_el_generico_nacional_no_es_extranjero(self):
         resp = self._alta(rfc="XAXX010101000", codigo_postal="ABCDE")
         self.assertEqual(resp.status_code, 400)
