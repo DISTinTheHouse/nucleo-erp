@@ -113,6 +113,7 @@ from compras.services.orden_compra_view_service import (
 from nucleo.importes import quitar_montos
 from hr.models import Empleado
 from inventarios.models import (
+    ALMACEN_SURTIDO,
     Almacen,
     Existencia,
     Lote,
@@ -120,6 +121,7 @@ from inventarios.models import (
     MovimientoInventarioDetalle,
     Serie,
     Ubicacion,
+    es_almacen_producto_terminado,
 )
 from nucleo.middleware import ip_auditoria
 from nucleo.models import Moneda, SerieFolio, Sucursal
@@ -327,6 +329,20 @@ def _exigir_autorizar_oc(request):
     """403 sin ``A-COMPRAS-OC`` (#1320). Va después de ``get_object``: la OC de otra
     empresa sigue siendo 404."""
     _exigir_permiso_oc(request, PERMISO_AUTORIZAR_OC)
+
+
+MENSAJE_ALMACEN_COMPRA_PT = "Las compras de producto terminado solo se reciben en el almacén PRODUCTO TERMINADO."
+
+
+def _almacen_no_admite_compra(oc, almacen):
+    """Una OC de producto terminado solo se recibe (y se encuadra por RFID) en el
+    PRODUCTO TERMINADO (``ALM-00``) de su sucursal (EC-1123). Las de materia prima,
+    las OP y las SM no cambian."""
+    return (
+        oc is not None
+        and oc.tipo_compra == OrdenCompra.TipoCompra.PRODUCTO_TERMINADO
+        and not es_almacen_producto_terminado(almacen)
+    )
 
 
 def _avisar_oc_autorizada_a_almacen(oc):
@@ -2889,8 +2905,13 @@ class RecepcionViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelViewS
                 "nombre",
                 "sucursal_id",
                 "requiere_ubicacion",
+                "tipo_almacen",
             )
         )
+        # EC-1123: el front filtra con esto el almacén de una compra PT (sin depender
+        # del id ni del nombre). Se deriva del ``codigo`` ya leído: sin consultas extra.
+        for fila in almacenes:
+            fila["es_producto_terminado"] = fila["codigo"] == ALMACEN_SURTIDO
 
         ubicaciones_qs = Ubicacion.objects.filter(estatus="ACTIVO")
         if almacen_id:
@@ -3060,6 +3081,9 @@ class RecepcionViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelViewS
                     raise _error_detalle({"almacen": "El almacén no pertenece a la empresa de la orden."})
                 if almacen.sucursal_id is None or almacen.sucursal_id != sucursal_origen.pk:
                     raise _error_detalle({"almacen": "El almacén no pertenece a la sucursal de la orden."})
+                # Antes de foliar y de escribir: un rechazo no consume folio (EC-1123).
+                if _almacen_no_admite_compra(oc, almacen):
+                    raise _error_detalle({"almacen": MENSAJE_ALMACEN_COMPRA_PT})
                 transportista_id = header.get("transportista")
                 if transportista_id and not Transportista.objects.filter(
                     pk=transportista_id, empresa_id=empresa_origen.pk
@@ -4881,6 +4905,10 @@ class RecepcionRFIDEncuadreViewSet(viewsets.ModelViewSet):
             raise ValidationError({"almacen": "El almacén no pertenece a tu empresa."})
         if almacen.sucursal_id and origen.sucursal_id != almacen.sucursal_id:
             raise ValidationError({"almacen": "Debe pertenecer a la misma sucursal de la orden."})
+        # Sin esto el encuadre se creaba y luego no se podía ligar a la recepción
+        # («El encuadre es de otro almacén.») sin decir por qué (EC-1123).
+        if _almacen_no_admite_compra(oc, almacen):
+            raise ValidationError({"almacen": MENSAJE_ALMACEN_COMPRA_PT})
 
         encuadre = RecepcionRFIDEncuadre.objects.create(
             tipo_origen=data["tipo_origen"],

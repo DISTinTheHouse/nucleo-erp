@@ -42,7 +42,9 @@ from compras.models import (
 )
 from finanzas.models import FacturaProveedor, FacturaProveedorDetalle
 from hr.models import Empleado, Puesto
-from inventarios.models import Almacen, Existencia, MovimientoInventario, MovimientoInventarioDetalle, Ubicacion
+from inventarios.models import (
+    Almacen, Existencia, MovimientoInventario, MovimientoInventarioDetalle, TipoAlmacen, Ubicacion,
+)
 from nucleo.models import Departamento, Empresa, Moneda, SatFormaPago, SatMetodoPago, SatRegimenFiscal, SerieFolio, Sucursal
 from nucleo.permisos import CODIGOS_PEDIDO_NEUTRO, CODIGOS_RECEPCION_DETALLE, CODIGOS_RECEPCIONES
 from terceros.models import Proveedor
@@ -360,6 +362,15 @@ class RecepcionOnboardingAlmacenScopeTests(TestCase):
         )
         cls.almacen_sin_empresa = Almacen.objects.create(sucursal=cls.suc_1, codigo="SE", nombre="Sin empresa")
         cls.almacen_sin_sucursal = Almacen.objects.create(empresa=cls.empresa, codigo="SS", nombre="Sin sucursal")
+        # EC-1123: el PRODUCTO TERMINADO es el ``ALM-00``; APARTADOS también es tipo PT.
+        cls.almacen_pt = Almacen.objects.create(
+            empresa=cls.empresa, sucursal=cls.suc_1, codigo="ALM-00", nombre="PRODUCTO TERMINADO",
+            tipo_almacen=TipoAlmacen.PRODUCTO_TERMINADO,
+        )
+        cls.almacen_apartados = Almacen.objects.create(
+            empresa=cls.empresa, sucursal=cls.suc_1, codigo="ALM-150", nombre="APARTADOS",
+            tipo_almacen=TipoAlmacen.PRODUCTO_TERMINADO,
+        )
 
         # Admin: el onboarding exige R-/C-WMS-RECEPCIONES (#1295); el admin pasa.
         cls.usuario = Usuario.objects.create(
@@ -430,6 +441,90 @@ class RecepcionOnboardingAlmacenScopeTests(TestCase):
         self._assert_rechazo_sin_escrituras(
             self.usuario, self.almacen_sin_sucursal, "almacen", "El almacén no pertenece a la sucursal de la orden.",
         )
+
+    # --- compras de producto terminado solo en ALM-00 (EC-1123) -----------------
+
+    MENSAJE_COMPRA_PT = "Las compras de producto terminado solo se reciben en el almacén PRODUCTO TERMINADO."
+
+    def _como_compra_pt(self):
+        OrdenCompra.objects.filter(pk=self.oc.pk).update(tipo_compra=OrdenCompra.TipoCompra.PRODUCTO_TERMINADO)
+
+    def test_compra_pt_se_recibe_en_alm00(self):
+        self._como_compra_pt()
+        resp = self._recibir(self.usuario, self.almacen_pt)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(Recepcion.objects.get(pk=resp.json()["recepcion"]["id"]).almacen_id, self.almacen_pt.pk)
+
+    def test_compra_pt_en_otro_almacen_tipo_pt_es_400_sin_folio(self):
+        # ``tipo_almacen`` no basta: APARTADOS también es PT.
+        self._como_compra_pt()
+        self._assert_rechazo_sin_escrituras(self.usuario, self.almacen_apartados, "almacen", self.MENSAJE_COMPRA_PT)
+
+    def test_compra_pt_en_almacen_mp_es_400_sin_folio(self):
+        self._como_compra_pt()
+        self._assert_rechazo_sin_escrituras(self.usuario, self.almacen, "almacen", self.MENSAJE_COMPRA_PT)
+
+    def test_compra_pt_sigue_validando_empresa_antes(self):
+        # El ALM-00 de otra empresa sigue siendo «no pertenece a la empresa».
+        self._como_compra_pt()
+        self._assert_rechazo_sin_escrituras(
+            self.usuario, self.almacen_otra_empresa, "almacen", "El almacén no pertenece a la empresa de la orden.",
+        )
+
+    def test_compra_mp_se_recibe_en_cualquier_almacen_de_la_sucursal(self):
+        for almacen in (self.almacen, self.almacen_apartados, self.almacen_pt):
+            with self.subTest(almacen=almacen.codigo):
+                resp = self._recibir(self.usuario, almacen)
+                self.assertEqual(resp.status_code, 200, resp.content)
+
+    def test_op_no_cambia_se_recibe_fuera_de_alm00(self):
+        from catalogo.models import Talla
+        from nucleo.models import UnidadMedida
+        from produccion.models import ListaMaterialBom, OrdenProduccion, OrdenProduccionDetalle
+        tipo = _tipo_producto()
+        color = Color.objects.create(nombre="Negro 1123", codigo="N23", codigo_hex="#000000")
+        variante = ProductoVariante.objects.create(
+            producto=Producto.objects.create(tipo=tipo, empresa=self.empresa, nombre="Playera 1123"),
+            empresa=self.empresa, color=color, talla=Talla.objects.create(nombre="M-1123"),
+            sku="PLA-1123-M", precio_base="1",
+        )
+        op = OrdenProduccion.objects.create(empresa=self.empresa, sucursal=self.suc_1, folio_op="OP-1123")
+        renglon = OrdenProduccionDetalle.objects.create(
+            op=op, cantidad=5, producto_variante=variante,
+            unidad=UnidadMedida.objects.create(clave="PZA-1123", nombre="Pieza"),
+            bom=ListaMaterialBom.objects.create(empresa=self.empresa, producto_variante=variante, activo=True),
+        )
+        client = APIClient()
+        client.force_authenticate(user=self.usuario)
+        resp = client.post(
+            RECEPCION_ONBOARDING_URL,
+            {
+                "recepcion": {"orden_produccion": op.pk, "almacen": self.almacen.pk, "serie_codigo": "RC"},
+                "detalle": [{"orden_produccion_detalle": renglon.pk, "cantidad_recibida": "1"}],
+            },
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content)
+
+    def test_onboarding_get_expone_tipo_y_producto_terminado_sin_consultas_extra(self):
+        client = APIClient()
+        client.force_authenticate(user=self.usuario)
+        with CaptureQueriesContext(connection) as ctx:
+            resp = client.get(RECEPCION_ONBOARDING_URL)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        almacenes = {a["codigo"]: a for a in resp.json()["catalogos"]["almacenes"]}
+        self.assertEqual(
+            set(almacenes["ALM-00"]),
+            {"id_almacen", "codigo", "nombre", "sucursal_id", "requiere_ubicacion", "tipo_almacen",
+             "es_producto_terminado"},
+        )
+        self.assertEqual(
+            {c: (a["tipo_almacen"], a["es_producto_terminado"]) for c, a in almacenes.items()},
+            {"A1": ("MP", False), "A2": ("MP", False), "SS": ("MP", False), "ALM-00": ("PT", True),
+             "ALM-150": ("PT", False)},
+        )
+        # Una sola consulta a ``almacenes``: los campos nuevos salen del mismo ``.values()``.
+        self.assertEqual(sum('FROM "almacenes"' in q["sql"] for q in ctx.captured_queries), 1)
 
     # --- quién puede recibir ---------------------------------------------------
 
@@ -3444,7 +3539,16 @@ class OrdenCompraVariantesPTTests(TestCase):
         moneda = Moneda.objects.create(codigo_iso="MXN", nombre="Peso")
         cls.empresa = Empresa.objects.create(codigo="acme-pt", razon_social="ACME SA")
         cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="PT", nombre="PT")
-        cls.almacen = Almacen.objects.create(empresa=cls.empresa, sucursal=cls.sucursal, codigo="A", nombre="A")
+        # Las compras PT solo se encuadran en el PRODUCTO TERMINADO (``ALM-00``, EC-1123).
+        cls.almacen = Almacen.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, codigo="ALM-00", nombre="PRODUCTO TERMINADO",
+            tipo_almacen=TipoAlmacen.PRODUCTO_TERMINADO,
+        )
+        cls.almacen_apartados = Almacen.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, codigo="ALM-150", nombre="APARTADOS",
+            tipo_almacen=TipoAlmacen.PRODUCTO_TERMINADO,
+        )
+        cls.almacen_mp = Almacen.objects.create(empresa=cls.empresa, sucursal=cls.sucursal, codigo="A", nombre="A")
         cls.proveedor = Proveedor.objects.create(
             empresa=cls.empresa, nombre="P1", moneda=moneda, sat_regimen_fiscal=regimen,
             sat_forma_pago=forma, sat_metodo_pago=metodo, codigo="P1", razon_social="P1",
@@ -3541,6 +3645,42 @@ class OrdenCompraVariantesPTTests(TestCase):
         resumen = self.api.get(f"{url}{enc['id']}/").json()["resumen"]
         self.assertEqual([(d["producto_variante_talla"], d["leido"]) for d in resumen["detalle"]],
                          [("CH", "0"), ("G", "3.0000")])
+
+    URL_ENCUADRES = "/api/v1/compras/recepcion-rfid-encuadres/"
+
+    def test_encuadre_de_compra_pt_en_alm00(self):
+        oc_id = self._oc_pt()["orden_compra"]["id"]
+        resp = self.api.post(
+            self.URL_ENCUADRES, {"tipo_origen": "OC", "orden_compra": oc_id, "almacen": self.almacen.pk}, format="json",
+        )
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(resp.json()["almacen"], self.almacen.pk)
+
+    def test_encuadre_de_compra_pt_fuera_de_alm00_es_400(self):
+        # EC-1123: antes se creaba y al recibir fallaba con «El encuadre es de otro almacén.».
+        oc_id = self._oc_pt()["orden_compra"]["id"]
+        for almacen in (self.almacen_apartados, self.almacen_mp):
+            with self.subTest(almacen=almacen.codigo):
+                resp = self.api.post(
+                    self.URL_ENCUADRES, {"tipo_origen": "OC", "orden_compra": oc_id, "almacen": almacen.pk},
+                    format="json",
+                )
+                self.assertEqual(resp.status_code, 400, resp.content)
+                # Misma forma que los demás 400 de ``almacen`` de este alta (texto plano).
+                self.assertEqual(resp.json(), {
+                    "almacen": "Las compras de producto terminado solo se reciben en el almacén PRODUCTO TERMINADO."})
+        self.assertFalse(RecepcionRFIDEncuadre.objects.filter(orden_compra_id=oc_id).exists())
+
+    def test_encuadre_de_compra_mp_no_cambia(self):
+        oc = OrdenCompra.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, proveedor=self.proveedor, moneda=self.proveedor.moneda,
+            usuario=self.usuario, fecha_oc=timezone.localdate(), tipo_compra="MP",
+        )
+        resp = self.api.post(
+            self.URL_ENCUADRES, {"tipo_origen": "OC", "orden_compra": oc.pk, "almacen": self.almacen_mp.pk},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 201, resp.content)
 
     def test_rfid_codigo_tag_obsoleto_sigue_partiendo_por_espacios(self):
         # Contrato anterior (``"EPC SKU"``): se conserva hasta que el frontend use ``epc``.
