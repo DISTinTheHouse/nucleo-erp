@@ -1331,9 +1331,11 @@ class AlmacenConfiguracionEscrituraTests(TestCase):
         ``permite_entrada``; ya se puede dejar así desde este alta."""
         from wms.services.picking_pipeline.catalogs import almacenes_por_destino_de_sucursales
 
+        # Sin ``permite_salida``: ventas toma existencias de todo almacén ACTIVO con ese
+        # flag, y EMBARQUE guarda lo ya surtido.
         resp = self.api.post(self.URL, {
             "sucursal": self.sucursal.pk, "codigo": "EMB", "nombre": "EMBARQUE",
-            "tipo_almacen": "PT", "permite_entrada": True, "permite_salida": True,
+            "tipo_almacen": "PT", "permite_entrada": True,
         }, format="json")
         self.assertEqual(resp.status_code, 201, resp.content)
         por_destino = almacenes_por_destino_de_sucursales(self.empresa.pk, {self.sucursal.pk})[self.sucursal.pk]
@@ -3370,6 +3372,29 @@ class SuperusuarioAlmacenesUbicacionesTests(TestCase):
             self.assertEqual(resp.status_code, 200, url)
             datos = resp.json()
             self.assertEqual(datos["results"] if isinstance(datos, dict) else datos, [], url)
+
+    def test_no_escribe_almacenes_en_otra_empresa(self):
+        """El alcance se revisa antes de guardar: antes el alta respondía 403 pero el
+        almacén quedaba creado en la otra empresa, y el PATCH lo movía a ella."""
+        (emp_a, suc_a, alm_a, _), (emp_b, suc_b, _, _) = self.empresas
+        client = APIClient()
+        client.force_authenticate(user=self.root)
+        url = "/api/v1/inventarios/almacenes/"
+        resp = client.post(url, {"sucursal": suc_b.pk, "codigo": "sua-x", "nombre": "X"}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"empresa": ["No tiene acceso a esta empresa"]})
+        self.assertFalse(Almacen.objects.filter(codigo="sua-x").exists())
+        resp = client.patch(f"{url}{alm_a.pk}/", {"sucursal": suc_b.pk}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        alm_a.refresh_from_db()
+        self.assertEqual((alm_a.empresa_id, alm_a.sucursal_id), (emp_a.pk, suc_a.pk))
+        resp = client.post(url, {"sucursal": suc_a.pk, "codigo": "sua-y", "nombre": "Y"}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(resp.json()["empresa"], emp_a.pk)
+        client.force_authenticate(user=self.sin_empresa)
+        resp = client.post(url, {"sucursal": suc_a.pk, "codigo": "sua-z", "nombre": "Z"}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertFalse(Almacen.objects.filter(codigo="sua-z").exists())
 
 
 class OperacionInventarioEnBloqueTests(TestCase):

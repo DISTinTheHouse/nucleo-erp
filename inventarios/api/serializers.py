@@ -41,9 +41,11 @@ class AlmacenSerializer(serializers.ModelSerializer):
         if sucursal:
             attrs['empresa'] = sucursal.empresa
 
-        # Si no es superuser, validar alcance
-        if user and not user.is_superuser and sucursal:
-            # Usuario debe tener acceso a la sucursal
+        # Alcance antes de guardar, superusuario incluido: solo su empresa activa (EC-816).
+        # Antes el superusuario se revisaba en ``perform_create`` después de guardar, así
+        # que el 403 dejaba el almacén creado en la otra empresa, y su PATCH lo movía.
+        if user and sucursal:
+            # Usuario debe tener acceso a la sucursal (superusuario y admin: todas)
             if not sucursal_en_alcance(user, sucursal.pk):
                 raise serializers.ValidationError({'sucursal': 'No tiene acceso a esta sucursal'})
             # Usuario debe tener acceso a la empresa
