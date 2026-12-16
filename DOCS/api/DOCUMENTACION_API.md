@@ -690,6 +690,7 @@ Permite consultar el inventario actual.
   - `Existencia` soporta `producto` de forma directa.
   - `producto_variante` queda como opcional para escenarios donde sí aplique.
   - Las existencias se afectan por operaciones o recepciones, no por crear una orden de compra.
+  - **`stock` (#1820)**: en el listado, el detalle (`GET existencias/{id}/`) y las respuestas del alta y la edición, `stock` = `max(int(cantidad), 0)` (piezas enteras de `cantidad`, nunca negativas), la misma regla de `por-almacen/`. Ya no se lee la columna espejo `Existencia.stock`, desfasada en filas que movieron TR, despachos o sus reintegros. `ordering=stock` / `-stock` ordena por ese mismo valor; los demás campos de `ordering`, igual que antes. Llaves y tipos no cambian, y el `stock` que mande un alta o una edición se sigue guardando en la columna.
 
 - **Existencias de un almacén, paginadas (pantalla de stock, EC-774)**: `GET /api/v1/inventarios/existencias/por-almacen/`
   - Solo lectura. Reemplaza `existencias/?almacen_id=X&limit=all` en la pantalla de stock (WMS, Compras y Producción); el listado de arriba no cambia.
@@ -715,7 +716,7 @@ Permite consultar el inventario actual.
           "id": 8441,
           "producto_info": {"nombre": "PRUEBA EC-671 REVIEW B (CLAUDE)", "sku": "MP774-703-G", "tipo": null, "color": "MARINO"},
           "ubicacion_info": {"id_ubicacion": 63, "nombre_completo": "PRODUCTO TERMINADO - AB-09-02-07"},
-          "stock": 10,
+          "stock": 9,
           "cantidad": "9.0000",
           "fecha_actualizacion": "2026-11-03T14:01:41.393887-06:00",
           "estado": "critical"

@@ -1,4 +1,5 @@
 from rest_framework import serializers
+from inventarios.api.existencias_por_almacen import piezas_de
 from inventarios.models import Almacen, Ubicacion, Existencia, MovimientoInventario, MovimientoInventarioDetalle, AjusteInventario
 from nucleo.models import Sucursal
 
@@ -118,6 +119,14 @@ class ExistenciaSerializer(serializers.ModelSerializer):
     class Meta:
         model = Existencia
         fields = '__all__'
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        # #1820: ``stock`` son las piezas de ``cantidad``, la regla de ``por-almacen/``
+        # (``existencias_por_almacen.PIEZAS``), no el espejo, que las TR, despachos y
+        # reintegros dejaron desfasado en filas viejas. La columna se escribe igual que antes.
+        data['stock'] = piezas_de(instance.cantidad)
+        return data
 
     def validate(self, attrs):
         # Aislamiento multi-tenant: la existencia hereda la empresa de su
