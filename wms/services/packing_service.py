@@ -324,11 +324,46 @@ class PackingService:
                 )
 
     @classmethod
+    def lineas_fraccionarias_completas(cls, picking, pares):
+        """#1830: ids de ``picking_detalle`` cuya fracción se acepta al empacar.
+
+        El embarque va en piezas enteras (#1814), pero un surtido anterior puede dejar un
+        pendiente de empacar fraccionario (2.5) que así no se completaba nunca. Solo pasa
+        la línea con pendiente fraccionario (lo surtido menos lo empacado vivo) cuyos
+        renglones, ``pares`` de ``(picking_detalle, cantidad)`` en todas las cajas, suman
+        exactamente ese pendiente: la línea se empaca completa. Sin fracciones en
+        ``pares``, ninguna consulta; con ellas, dos, sin importar cuántas líneas.
+        """
+        fraccionarias = {pd for pd, cantidad in pares if pd and not es_pieza_entera(cantidad)}
+        if not fraccionarias:
+            return set()
+        suma = defaultdict(lambda: Decimal("0"))
+        for pd, cantidad in pares:
+            if pd:
+                suma[int(pd)] += cls._normalize_quantity(cantidad)
+        surtido = dict(
+            PickingDetalle.objects.filter(picking=picking, pk__in=[int(pd) for pd in fraccionarias])
+            .exclude(estado=PickingDetalle.EstadoLinea.CANCELADA)
+            .values_list("pk", "cantidad_surtida")
+        )
+        empacado = cls._historical_packed_map(picking, picking_detalle_ids=list(surtido))
+        completas = set()
+        for pd, cantidad_surtida in surtido.items():
+            pendiente = cls._normalize_quantity(cantidad_surtida) - empacado[pd]
+            if not es_pieza_entera(pendiente) and suma[pd] == pendiente:
+                completas.add(pd)
+        return completas
+
+    @classmethod
     def _resolve_requested_rows(cls, picking, requested_rows):
         if not requested_rows:
             raise ValidationError(
                 {"packing_detalle": "Debe enviar al menos una línea para empacar."}
             )
+        # #1830: la fracción de una línea con pendiente fraccionario que se empaca completa.
+        completas = cls.lineas_fraccionarias_completas(
+            picking, [(row.get("picking_detalle"), row.get("cantidad_empacada")) for row in requested_rows]
+        )
 
         picking_rows = {
             row.id: row
@@ -358,7 +393,7 @@ class PackingService:
                         )
                     }
                 )
-            if not es_pieza_entera(cantidad_empacada):
+            if not es_pieza_entera(cantidad_empacada) and int(picking_detalle_id) not in completas:
                 # Hotfix go-live: también aquí, no sólo en el serializer (cajas incluidas).
                 raise ValidationError({"packing_detalle": f"{MENSAJE_PIEZAS_ENTERAS} (cantidad_empacada)"})
 

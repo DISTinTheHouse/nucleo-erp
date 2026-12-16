@@ -7201,6 +7201,7 @@ GET /api/v1/wms/surtido-pedidos/?estatus=todos&completo=1&etapa=DESPACHADO
 - El usuario debe tener acceso a la sucursal del `picking`.
 - No se puede empacar un `picking` cancelado.
 - Cada línea debe incluir `picking_detalle` y `cantidad_empacada > 0`.
+- **Piezas enteras (#1814, #1830)**: `cantidad_empacada` (y `cajas[].contenido[].cantidad`) va entera (`3`, `"3.0000"`). La única fracción que pasa es la de una línea con pendiente de empacar fraccionario (surtido anterior a #1814; `cantidad_pendiente_empacar` del onboarding, p. ej. `"2.5000"`) cuyos renglones suman exactamente ese pendiente: la línea se empaca completa en una sola operación (con cajas, en una o varias, que suman exactamente el pendiente). Si un empaque anterior ya sacó la parte entera, el residuo (`0.5`) es todo el pendiente y se empaca igual. Si no → `400 {"packing_detalle": {"<i>": {"cantidad_empacada": ["Solo se aceptan piezas enteras."]}}}` (con cajas, `{"cajas": {"<c>": {"contenido": {"<i>": {"cantidad": ["Solo se aceptan piezas enteras."]}}}}}`) en cada renglón fraccionario, sin crear nada. Lo empacado así se despacha completo (el despacho manda renglones de packing, sin cantidad propia).
 - Cada `picking_detalle` debe pertenecer al `picking` seleccionado.
 - La suma enviada por línea no puede exceder la cantidad pendiente histórica.
 - El backend contabiliza como histórico todos los `packing_detalle` no cancelados del mismo `picking`.
@@ -7275,7 +7276,7 @@ GET /api/v1/wms/surtido-pedidos/?estatus=todos&completo=1&etapa=DESPACHADO
 
 - El backend crea las cajas (`PackingCaja`) y un renglón de `packing_detalle` por cada `contenido`, con su `caja`. Calcula `numero_cajas`, `peso_total` (kg, suma de cajas) y `volumen_total` (**m³**: suma de `largo×ancho×alto` de las cajas con medidas, en cm³, entre 1 000 000, con 6 decimales; #1499); lo que mande el cliente en esos campos se ignora. El `volumen` de cada caja sigue en cm³.
 - `largo`/`ancho`/`alto` (cm) son opcionales; `volumen` queda `null` si falta alguna.
-- 400 con mensaje en `cajas`: por cada `picking_detalle` enviado, la suma en todas las cajas debe ser **igual** a lo surtido pendiente de empacar; cada caja con al menos una pieza (`contenido` no vacío) y `peso > 0`; números consecutivos desde 1 sin repetir; no se puede mandar `cajas` y `packing_detalle` a la vez.
+- 400 con mensaje en `cajas`: por cada `picking_detalle` enviado, la suma en todas las cajas debe ser **igual** a lo surtido pendiente de empacar (con un pendiente fraccionario, ese pendiente exacto: ver piezas enteras arriba); cada caja con al menos una pieza (`contenido` no vacío) y `peso > 0`; números consecutivos desde 1 sin repetir; no se puede mandar `cajas` y `packing_detalle` a la vez.
 - El formato anterior (`packing_detalle` con `cantidad_empacada`, sin cajas) sigue funcionando; esos renglones quedan con `caja`/`caja_numero` en `null`.
 
 Lectura (list, retrieve y respuesta del alta): `cajas = [{id, numero, peso, largo, ancho, alto, volumen, piezas, contenido: [{picking_detalle, sku, producto_nombre, color_nombre, talla_nombre, cantidad}]}]` y `caja_numero` en cada renglón de `packing_detalle`. Costo fijo: 3 consultas en list/retrieve sin importar cajas ni renglones.

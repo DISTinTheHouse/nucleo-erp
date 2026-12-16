@@ -10295,6 +10295,183 @@ class HotfixGoLiveEmpaqueTests(_SurtidoPorEmpacarTestCase):
         self.assertEqual(espejo_al_dia(), antes)
 
 
+class PackingPendienteFraccionario1830Tests(_SurtidoPorEmpacarTestCase):
+    """#1830: un surtido anterior a #1814 con pendiente de empacar fraccionario (2.5) se
+    empaca completo. La fracción pasa solo si la línea suma exactamente ese pendiente
+    fraccionario; lo demás sigue en piezas enteras, con los mismos mensajes y rutas."""
+
+    PACKINGS = "/api/v1/wms/packings/"
+    MSG = "Solo se aceptan piezas enteras."
+
+    def setUp(self):
+        from wms.models import PickingDetalle
+
+        super().setUp()
+        # Surtido heredado: antes de #1814 el alta aceptaba 2.5 piezas (aquí, por ORM).
+        PickingDetalle.objects.filter(pk=self.linea_m.pk).update(
+            cantidad_asignada=Decimal("2.5"), cantidad_surtida=Decimal("2.5")
+        )
+
+    def _cajas(self, *cajas, api=None):
+        """Alta por ``cajas``; cada caja, una tupla de ``(línea, cantidad)``."""
+        return (api or self.api).post(self.PACKINGS, {"picking": self.picking.pk, "cajas": [
+            {"numero": n, "peso": "1.000", "contenido": [
+                {"picking_detalle": linea.pk, "cantidad": str(cantidad)} for linea, cantidad in filas
+            ]}
+            for n, filas in enumerate(cajas, start=1)
+        ]}, format="json")
+
+    def _empacado(self, resp):
+        """``[(picking_detalle, cantidad_empacada)]`` del packing creado."""
+        self.assertEqual(resp.status_code, 201, resp.content)
+        return sorted((d["picking_detalle"], Decimal(d["cantidad_empacada"])) for d in resp.json()["packing_detalle"])
+
+    @staticmethod
+    def _escrito():
+        from wms.models import Packing, PackingCaja, PackingDetalle
+
+        return Packing.objects.count(), PackingCaja.objects.count(), PackingDetalle.objects.count()
+
+    def _assert_400(self, resp, esperado):
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), esperado)
+
+    def _error_caja(self, *rutas):
+        """Error de piezas enteras en ``cajas[caja].contenido[renglón].cantidad``, la forma
+        de DRF 3.18 (solo lo que falla, índices desde 0)."""
+        errores = {}
+        for caja, renglon in rutas:
+            errores.setdefault(str(caja), {"contenido": {}})["contenido"][str(renglon)] = {"cantidad": [self.MSG]}
+        return {"cajas": errores}
+
+    def _error_renglon(self, renglon=0):
+        return {"packing_detalle": {str(renglon): {"cantidad_empacada": [self.MSG]}}}
+
+    def test_con_cajas_el_pendiente_fraccionario_se_empaca_completo(self):
+        resp = self._cajas([(self.linea_m, "2.5"), (self.linea_g, 2)])
+        self.assertEqual(self._empacado(resp), [(self.linea_m.pk, Decimal("2.5")), (self.linea_g.pk, Decimal("2"))])
+        # Completa: ya no queda nada de la línea.
+        resp = self._cajas([(self.linea_m, 1)])
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("ya no tiene cantidad pendiente", json.dumps(resp.json(), ensure_ascii=False))
+
+    def test_sin_cajas_el_pendiente_fraccionario_se_empaca_completo(self):
+        # Con los ceros de relleno con que lo devuelve el onboarding.
+        self.assertEqual(
+            self._empacado(self._empacar((self.linea_m, "2.5000"))), [(self.linea_m.pk, Decimal("2.5"))]
+        )
+
+    def test_repartido_en_cajas_cuenta_la_suma_de_la_linea(self):
+        resp = self._cajas([(self.linea_m, 2)], [(self.linea_m, "0.5"), (self.linea_g, 2)])
+        self.assertEqual(
+            self._empacado(resp),
+            [(self.linea_m.pk, Decimal("0.5")), (self.linea_m.pk, Decimal("2")), (self.linea_g.pk, Decimal("2"))],
+        )
+
+    def test_el_residuo_fraccionario_se_empaca_despues_de_la_parte_entera(self):
+        # Sin cajas se puede empacar menos que lo pendiente, en piezas enteras (como hoy);
+        # el 0.5 que queda ya es todo el pendiente y se empaca completo, también por cajas.
+        self.assertEqual(self._empacado(self._empacar((self.linea_m, 2))), [(self.linea_m.pk, Decimal("2"))])
+        self.assertEqual(self._empacado(self._cajas([(self.linea_m, "0.5")])), [(self.linea_m.pk, Decimal("0.5"))])
+
+    def test_otra_fraccion_en_la_linea_fraccionaria_es_400_sin_escrituras(self):
+        antes = self._escrito()
+        for cantidad in ("0.5", "2.4", "1.5", "3.5"):
+            with self.subTest(cantidad=cantidad):
+                self._assert_400(self._cajas([(self.linea_m, cantidad)]), self._error_caja((0, 0)))
+                self._assert_400(self._empacar((self.linea_m, cantidad)), self._error_renglon())
+        # 2 + 0.4 no completa la línea: el error va en el renglón fraccionario.
+        self._assert_400(self._cajas([(self.linea_g, 2), (self.linea_m, 2)], [(self.linea_m, "0.4")]),
+                         self._error_caja((1, 0)))
+        self._assert_400(self._empacar((self.linea_g, 1), (self.linea_m, "0.4")), self._error_renglon(1))
+        self.assertEqual(self._escrito(), antes)
+
+    def test_fraccion_en_linea_con_pendiente_entero_sigue_siendo_400(self):
+        antes = self._escrito()
+        self._assert_400(self._cajas([(self.linea_g, "1.5")]), self._error_caja((0, 0)))
+        self._assert_400(self._empacar((self.linea_g, "1.5")), self._error_renglon())
+        # Aunque las fracciones sumen el pendiente entero (2): solo pasa un pendiente fraccionario.
+        self._assert_400(self._cajas([(self.linea_g, "1.5")], [(self.linea_g, "0.5")]),
+                         self._error_caja((0, 0), (1, 0)))
+        self.assertEqual(self._escrito(), antes)
+
+    def test_piezas_enteras_en_la_linea_fraccionaria_siguen_como_hoy(self):
+        # Con cajas la línea va completa (2 de 2.5 no alcanza); sin cajas, 2 pasa.
+        resp = self._cajas([(self.linea_m, 2)])
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"cajas": [
+            f"picking_detalle {self.linea_m.pk}: las cajas suman 2.0000 y lo pendiente de empacar es 2.5000."]})
+        self.assertEqual(self._empacado(self._empacar((self.linea_m, 2))), [(self.linea_m.pk, Decimal("2"))])
+
+    def test_el_servicio_repite_la_regla(self):
+        """Sin pasar por el serializer, como otros llamadores del servicio."""
+        from wms.models import Picking
+        from wms.services.packing_service import PackingService
+
+        def alta(cantidad, cajas=False):
+            filas = [{"picking_detalle": self.linea_m.pk, "cantidad": Decimal(cantidad)}]
+            data = {"picking": Picking.objects.get(pk=self.picking.pk)}
+            if cajas:
+                data["cajas"] = [{"numero": 1, "peso": Decimal("1"), "contenido": filas}]
+            else:
+                data["packing_detalle"] = [{"picking_detalle": f["picking_detalle"], "cantidad_empacada": f["cantidad"]}
+                                           for f in filas]
+            return PackingService.handle_store(data, self.usuario)
+
+        antes = self._escrito()
+        for cantidad, cajas, campo in (("0.5", True, "cajas"), ("2.4", False, "packing_detalle")):
+            with self.subTest(cantidad=cantidad, cajas=cajas):
+                with self.assertRaises(ValidationError) as ctx:
+                    alta(cantidad, cajas)
+                self.assertEqual(ctx.exception.detail, {campo: f"{self.MSG} (cantidad_empacada)"})
+        self.assertEqual(self._escrito(), antes)
+        packing = alta("2.5", cajas=True)
+        self.assertEqual(list(packing.packing_detalle.values_list("cantidad_empacada", flat=True)), [Decimal("2.5")])
+
+    def test_un_picking_ajeno_no_revela_su_pendiente_fraccionario(self):
+        # El serializer no acota ``picking``; el servicio rechaza después el de otra empresa.
+        # La fracción exacta responde como cualquier otra (piezas enteras en el renglón): el
+        # pendiente de un picking ajeno no se descubre probando cantidades.
+        otra = Empresa.objects.create(codigo="wms-1830-otra", razon_social="Otra 1830 SA")
+        ajeno = _api_de(_usuario_wms(
+            otra, Sucursal.objects.create(empresa=otra, codigo="B", nombre="B"), "wms-1830-ajeno",
+            is_admin_empresa=True,
+        ))
+        antes = self._escrito()
+        for cantidad in ("2.5", "0.5"):
+            with self.subTest(cantidad=cantidad):
+                self._assert_400(self._cajas([(self.linea_m, cantidad)], api=ajeno), self._error_caja((0, 0)))
+        resp = self._cajas([(self.linea_g, 2)], api=ajeno)
+        self.assertEqual((resp.status_code, resp.json()), (400, ["El picking no pertenece a la empresa del usuario."]))
+        self.assertEqual(self._escrito(), antes)
+
+    def test_lo_empacado_fraccionario_se_despacha_completo(self):
+        """El despacho manda renglones completos de packing (sin cantidad propia): sale lo
+        empacado, 2.5, y el inventario de EMBARQUE baja eso; al cancelarlo, regresa."""
+        from inventarios.models import Existencia, MovimientoInventarioDetalle
+
+        def en_embarque():
+            filas = list(Existencia.objects.filter(almacen=self.destino).values_list("cantidad", "stock"))
+            self.assertEqual([s for _, s in filas], [max(int(c), 0) for c, _ in filas])  # espejo al día
+            return sum((c for c, _ in filas), Decimal("0"))
+
+        packing = self._cajas([(self.linea_m, "2.5")])
+        self.assertEqual(packing.status_code, 201, packing.content)
+        antes = en_embarque()
+
+        resp = self._despachar(packing.json())
+
+        self.assertEqual(resp.status_code, 201, resp.content)
+        salida = MovimientoInventarioDetalle.objects.get(movimiento_inventario__despacho_id=resp.json()["id"])
+        self.assertEqual(salida.cantidad, Decimal("2.5"))
+        self.assertEqual(en_embarque(), antes - Decimal("2.5"))
+        cancelado = self.api.post(
+            f"/api/v1/wms/despachos/{resp.json()['id']}/cancelar/", {"motivo": "Prueba #1830"}, format="json"
+        )
+        self.assertEqual(cancelado.status_code, 200, cancelado.content)
+        self.assertEqual(en_embarque(), antes)
+
+
 class HotfixGoLiveTransferenciaTests(TestCase):
     """Hotfix go-live: la TR manual no acepta cantidades en cero ni negativas ni saca más
     de lo que hay en el origen (2B), acepta ``Idempotency-Key`` (sección 3) y deja
