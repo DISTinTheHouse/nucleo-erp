@@ -1732,6 +1732,7 @@ El vendedor realiza el onboarding desde **Cotizaciones**. Al guardar la cotizaci
 - Si una talla viene con `lleva_serigrafia=true`, entonces `serigrafia_config` es requerido y se guarda en `CotizacionDetalleTalla.serigrafia_config`.
 - `precio_unitario` es editable por el vendedor; `precio_lista` queda como referencia del precio base al momento de cotizar.
 - `servicios_extras` es opcional y permite agregar cargos ilimitados con control de visibilidad en factura (`visible_en_factura`).
+- **Totales**: los calcula el servidor al guardar (alta, edición por onboarding o `PATCH`, y recompra); los `subtotal`/`gran_total` que mande el cliente se ignoran. `subtotal` = Σ `subtotal_linea` (bruto) y `gran_total` = (`subtotal` − `descuento_global` + Σ servicios extra `monto × cantidad` + `flete` + `seguros` + `ieps` + `envio` + `programa_bordados` + `bordado_pantalones_extras` + `serigrafia` + `reflejante`) × (1 + `iva`/100), a centavos con medio centavo hacia arriba. Desde #1838 esos seis cargos del encabezado (IEPS incluido, que va antes del IVA) entran siempre a la base; antes, con alguno distinto de 0 se conservaba el `gran_total` del cliente. Un `anticipo` mayor a ese total → `400 {"anticipo": ["El anticipo no puede ser mayor al total"]}` (en el onboarding, dentro de `cotizacion`).
 - La cotización queda en `estatus=Por Autorizar (2)` para que mesa de control valide.
 
 **Línea de muestra (sin SKU de catálogo)**: en vez de `producto`, se manda `producto_nombre_externo` (texto libre, obligatorio para este caso). Dos campos opcionales que el vendedor puede sugerir en esta misma línea:
@@ -2173,7 +2174,7 @@ Botón "Recompra" en el detalle del pedido: crea una **Cotización nueva** (no u
 - No requiere body.
 - Efecto:
   - Crea una `Cotizacion` en estatus `BORRADOR (1)`, con `recompra: true` y `vendedor` = el usuario que hizo la petición.
-  - Copia la cabecera del pedido (cliente, sucursal, moneda, forma/método de pago, uso CFDI, condiciones de pago, datos de envío, subtotal/iva/gran_total, etc.).
+  - Copia la cabecera del pedido (cliente, sucursal, moneda, forma/método de pago, uso CFDI, condiciones de pago, datos de envío, cargos, descuento e IVA, etc.). `subtotal` y `gran_total` no se copian: salen de los renglones con la regla de totales de la cotización (ver "Crear cotización", #1838).
   - Clona cada renglón (`PedidoDetalle` + tallas, incluyendo `bordado_config`/`reflejante_config`/`corte_manga_config`) y cada servicio extra a sus equivalentes de Cotización.
   - **No modifica el pedido original** — es solo lectura sobre él.
 - **Respuesta** (`201`): mismo shape que `POST /api/v1/ventas/cotizaciones/onboarding/`, para reusar la misma pantalla de edición de cotización:

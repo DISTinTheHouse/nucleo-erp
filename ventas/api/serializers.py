@@ -103,11 +103,12 @@ def importes_iva(documento):
     misma cuenta y siempre suman ``gran_total``. ``importe_sin_iva`` es ``Decimal``
     (contrato previo); ``importe_iva`` es texto con dos decimales, como ``gran_total``.
 
-    En la cotización ``gran_total`` lo calcula el servidor al guardar (salvo con
-    ``CARGOS_SIN_REGLA``, ver ``ventas.services.subtotales.recalcular_totales_cotizacion``) como
+    En la cotización ``gran_total`` lo calcula el servidor al guardar (ver
+    ``ventas.services.subtotales.recalcular_totales_cotizacion``) como
     ``round(base × (1 + iva/100))``; el error de ese redondeo es menor a medio
     centavo, así que ``importe_sin_iva`` recupera la base exacta (subtotal −
-    descuento_global + cargos) e ``importe_iva`` el IVA de esa base. En el pedido
+    descuento_global + servicios extra, flete, seguros y ``OTROS_CARGOS``) e
+    ``importe_iva`` el IVA de esa base. En el pedido
     ``gran_total`` sigue siendo el que guardó el cliente o el copiado de la cotización.
     """
     gran_total = getattr(documento, "gran_total", None)

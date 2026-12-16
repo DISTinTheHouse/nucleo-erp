@@ -10016,7 +10016,8 @@ class MontosCotizacionPedidoTests(TestCase):
 class TotalesCotizacionDesdeRenglonesTests(TestCase):
     """Hotfix go-live (2D): ``subtotal`` y ``gran_total`` de la cotización los calcula el
     servidor en el alta y la edición (onboarding y PATCH); los del cliente se ignoran.
-    ``gran_total`` = (Σ renglones + Σ servicios extra + flete + seguros) × (1 + IVA)."""
+    ``gran_total`` = (Σ renglones − descuento + Σ servicios extra + flete + seguros + otros
+    cargos) × (1 + IVA)."""
 
     N_PRODUCTOS = 2
     N_TALLAS = 2
@@ -10079,17 +10080,54 @@ class TotalesCotizacionDesdeRenglonesTests(TestCase):
 
     DESCUENTO_MAYOR = "El descuento global no puede ser mayor al subtotal"
 
-    def test_con_cargos_sin_regla_solo_se_recalcula_el_subtotal(self):
-        """IEPS y los cargos viejos valen 0 en todas las cotizaciones: cómo entran al
-        total es decisión pendiente. Con alguno, el total queda el del cliente y sólo el
-        subtotal sale de los renglones, aunque también venga descuento."""
-        cotizacion = self._onboarding()
-        resp = self.api.patch(
-            f"{COTIZACIONES_URL}{cotizacion['id']}/",
-            {"subtotal": "5.00", "ieps": "5.00", "descuento_global": "10.00", "gran_total": "500.00"}, format="json",
+    OTROS_CARGOS = ("ieps", "envio", "programa_bordados", "bordado_pantalones_extras", "serigrafia", "reflejante")
+
+    def test_otros_cargos_entran_a_la_base_del_iva(self):
+        """#1838: IEPS y los cargos viejos del encabezado suman a la base antes del IVA,
+        como ``flete`` y ``seguros``; con ellos el ``gran_total`` del cliente también se
+        ignora (antes se conservaba)."""
+        # 120 − 10 + servicio 10 + flete 7 + seguros 3 + (1 + 2 + 3 + 4 + 5 + 6) = 151 × 1.16.
+        cotizacion = self._onboarding(
+            flete="7.00", seguros="3.00", descuento_global="10.00", ieps="1.00", envio="2.00",
+            programa_bordados="3.00", bordado_pantalones_extras="4.00", serigrafia="5.00", reflejante="6.00",
         )
+        self.assertEqual((cotizacion["subtotal"], cotizacion["gran_total"]), ("120.00", "175.16"))
+        self.assertEqual(self._guardado(cotizacion["id"]), ("120.00", "175.16"))
+        self.assertEqual(self._desglose(cotizacion["id"]), (Decimal("151.00"), Decimal("24.16"), Decimal("175.16")))
+        # Cada uno por separado, por PATCH: 120 − 10 + 10 + 7 + 3 + 10 = 140 × 1.16.
+        url = f"{COTIZACIONES_URL}{cotizacion['id']}/"
+        for campo in self.OTROS_CARGOS:
+            with self.subTest(campo=campo):
+                datos = {**dict.fromkeys(self.OTROS_CARGOS, "0.00"), campo: "10.00", "gran_total": "500.00"}
+                resp = self.api.patch(url, datos, format="json")
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertEqual((resp.json()["subtotal"], resp.json()["gran_total"]), ("120.00", "162.40"))
+                self.assertEqual(self._guardado(cotizacion["id"]), ("120.00", "162.40"))
+        # Todos en 0: la cuenta de siempre (120 − 10 + 10 + 7 + 3 = 130 × 1.16).
+        resp = self.api.patch(url, dict.fromkeys(self.OTROS_CARGOS, "0.00"), format="json")
         self.assertEqual(resp.status_code, 200, resp.content)
-        self.assertEqual((resp.json()["subtotal"], resp.json()["gran_total"]), ("120.00", "500.00"))
+        self.assertEqual((resp.json()["subtotal"], resp.json()["gran_total"]), ("120.00", "150.80"))
+
+    def test_otros_cargos_redondean_medio_centavo_hacia_arriba(self):
+        # 120 − 30 + servicio 10 + envío 0.15 = 100.15; × 1.10 = 110.165 → 110.17 (al par, 110.16).
+        cotizacion = self._onboarding(descuento_global="30.00", envio="0.15", iva=10)
+        self.assertEqual(cotizacion["gran_total"], "110.17")
+        self.assertEqual(self._desglose(cotizacion["id"]), (Decimal("100.15"), Decimal("10.02"), Decimal("110.17")))
+
+    def test_anticipo_contra_el_total_con_otros_cargos(self):
+        """Con un cargo, el anticipo se compara contra el total recalculado, no contra el del
+        cliente: 120 + servicio 10 + serigrafía 10 = 140 × 1.16 = 162.40."""
+        cotizacion = self._onboarding()
+        url = f"{COTIZACIONES_URL}{cotizacion['id']}/"
+        campos = ("anticipo", "serigrafia", "subtotal", "gran_total")
+        antes = Cotizacion.objects.filter(pk=cotizacion["id"]).values(*campos).get()
+        resp = self.api.patch(url, {"serigrafia": "10.00", "anticipo": "162.41", "gran_total": "500.00"}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual([str(m) for m in resp.data["anticipo"]], [MontosCotizacionPedidoTests.MAYOR])
+        self.assertEqual(Cotizacion.objects.filter(pk=cotizacion["id"]).values(*campos).get(), antes)
+        resp = self.api.patch(url, {"serigrafia": "10.00", "anticipo": "162.40", "gran_total": "1.00"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual((resp.json()["anticipo"], resp.json()["gran_total"]), ("162.40", "162.40"))
 
     def test_anticipo_contra_el_total_recalculado(self):
         """El anticipo se compara contra el ``gran_total`` del servidor, no contra el del
@@ -10297,6 +10335,8 @@ class RecompraTotalesTests(TestCase):
             ({"flete": "7.00"}, "158.92", "21.92"),
             # 120 − 20 + 10 + 7 = 117 × 1.16.
             ({"flete": "7.00", "descuento_global": "20.00"}, "135.72", "18.72"),
+            # #1838: los otros cargos del pedido también. 120 + 10 + 7 + envío 5 + IEPS 3 = 145 × 1.16.
+            ({"flete": "7.00", "envio": "5.00", "ieps": "3.00"}, "168.20", "23.20"),
         )
         for montos, gran_total, importe_iva in casos:
             with self.subTest(**montos):
