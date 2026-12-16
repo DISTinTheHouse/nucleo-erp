@@ -59,6 +59,7 @@ from wms.models import (
 from nucleo.kpis import entero_param, error_de_parametro
 from nucleo.listados import ListadoEstrictoMixin, PaginacionOpcionalLimitOffset, respuesta_listado_paginable
 from nucleo.permisos import (
+    CODIGO_TRANSFERENCIA_ALTA,
     CODIGO_WMS_ENVIO_ALTA,
     CODIGO_WMS_PACKING_ALTA,
     CODIGO_WMS_PICKING_ALTA,
@@ -170,7 +171,9 @@ class TransferenciaViewSet(
     ``?search=`` y ``?ordering=``; inválidos → 400. ``filtros/`` con los mismos filtros.
 
     Lectura con código (``LecturaPorCodigo``): listado y filtros, ``R-CONFIGURACION``;
-    el detalle, además, los del surtido, el pedido y la bitácora de documentos."""
+    el detalle, además, los del surtido, el pedido y la bitácora de documentos. El alta
+    pide ``C-CONFIGURACION``, el de "Nuevo traspaso" en el front (#1821); ``revertir/``,
+    ``WMS-CANCELAR`` o Mesa de Control (``cancelacion_service.exigir_permiso``)."""
 
     queryset = Transferencia.objects.all()
     serializer_class = TransferenciaSerializer
@@ -273,6 +276,8 @@ class TransferenciaViewSet(
         return Response(TransferenciaSerializer(res).data, status=status.HTTP_201_CREATED)
 
     def create(self, request):
+        # Mueve inventario (#1821): el código antes que el body y que la clave.
+        _exigir_codigo(request, CODIGO_TRANSFERENCIA_ALTA)
         return self.alta_idempotente(request, lambda: self._alta(request))
 
     @action(detail=True, methods=["post"], url_path="revertir", url_name="revertir")

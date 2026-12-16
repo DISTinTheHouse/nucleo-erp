@@ -10576,6 +10576,152 @@ class HotfixGoLiveTransferenciaTests(TestCase):
         self.assertEqual(self._saldos(), {self.origen.pk: [(Decimal("3"), 3)], self.destino.pk: [(Decimal("2"), 2)]})
 
 
+class AltaTransferenciaPermiso1821Tests(TestCase):
+    """#1821: el alta manual de TR (``POST transferencias/``) mueve inventario y pide
+    ``C-CONFIGURACION``, el código con que el front muestra "Nuevo traspaso"
+    (``StockTransfersView``, en Configuración), antes de leer el body y de apartar la
+    ``Idempotency-Key``, como las altas de picking y packing. Superusuario y admin de
+    empresa pasan. El código no amplía el alcance; listar y ``revertir/`` no cambian."""
+
+    URL = "/api/v1/wms/transferencias/"
+    CODIGO = "C-CONFIGURACION"
+
+    @classmethod
+    def setUpTestData(cls):
+        from inventarios.models import Almacen, Existencia
+        from nucleo.models import SerieFolio
+
+        cls.empresa = Empresa.objects.create(codigo="tr-1821", razon_social="TR 1821 SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="MTZ", nombre="Matriz")
+        SerieFolio.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, tipo_documento="Transferencia", serie="A", prefijo="TR",
+        )
+        kw = dict(empresa=cls.empresa, sucursal=cls.sucursal, permite_salida=True, permite_entrada=True)
+        cls.origen = Almacen.objects.create(codigo="MP", nombre="Materia prima", **kw)
+        cls.destino = Almacen.objects.create(codigo="PT", nombre="Terminado", **kw)
+        cls.producto = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=cls.empresa, nombre="Playera", codigo="T1821"
+        )
+        Existencia.objects.create(producto=cls.producto, almacen=cls.origen, stock=10, cantidad=Decimal("10"))
+
+    def _usuario(self, nombre, *claves, **extra):
+        return _usuario_wms(self.empresa, self.sucursal, f"tr1821-{nombre}", *claves, **extra)
+
+    def _body(self):
+        return {
+            "almacen_origen": self.origen.pk, "almacen_destino": self.destino.pk,
+            "transferencia_detalle": [{"producto": self.producto.pk, "cantidad": "1"}],
+        }
+
+    @staticmethod
+    def _escrito():
+        """Lo que escribe el alta: documento, movimientos, existencias y claves apartadas."""
+        from finanzas.models import ClaveIdempotencia
+        from inventarios.models import Existencia, MovimientoInventario
+        from wms.models import Transferencia, TransferenciaDetalle
+
+        modelos = (Transferencia, TransferenciaDetalle, MovimientoInventario, ClaveIdempotencia)
+        return [m.objects.count() for m in modelos], sorted(Existencia.objects.values_list("pk", "cantidad", "stock"))
+
+    def _assert_403(self, resp):
+        self.assertEqual(resp.status_code, 403, resp.content)
+        self.assertEqual(resp.json(), {"detail": "No tienes permiso para esta acción (C-CONFIGURACION)."})
+
+    def test_sin_el_codigo_es_403_y_no_escribe_nada(self):
+        """Con body válido o vacío, con o sin ``Idempotency-Key``: el permiso va antes que
+        el body y que la clave. Ni el código de lectura de traspasos ni los de WMS bastan."""
+        import uuid
+
+        otros = ("R-CONFIGURACION", "E-CONFIGURACION", "R-WMS", "C-WMS-PICKING", "WMS-CANCELAR")
+        antes = self._escrito()
+        for api in (_api_de(self._usuario("sin")), _api_de(self._usuario("otros", *otros))):
+            for body in (self._body(), {}):
+                for headers in ({}, {"Idempotency-Key": str(uuid.uuid4())}):
+                    with self.subTest(body=bool(body), clave=bool(headers)):
+                        self._assert_403(api.post(self.URL, body, format="json", headers=headers))
+        self.assertEqual(self._escrito(), antes)
+
+    def test_con_el_codigo_por_grant_o_por_rol_da_de_alta(self):
+        from seguridad.models import Permiso, Rol, RolPermiso, UsuarioRol
+
+        por_rol = self._usuario("rol")
+        rol = Rol.objects.create(empresa=self.empresa, codigo="TR-1821", nombre="TR-1821", estatus=Rol.Estatus.ACTIVO)
+        permiso, _ = Permiso.objects.get_or_create(clave=self.CODIGO, defaults={"nombre": self.CODIGO})
+        RolPermiso.objects.create(rol=rol, permiso=permiso)
+        UsuarioRol.objects.create(usuario=por_rol, rol=rol, empresa=self.empresa)
+        for user in (self._usuario("grant", self.CODIGO), por_rol):
+            with self.subTest(user=user.username):
+                resp = _api_de(user).post(self.URL, self._body(), format="json")
+                self.assertEqual(resp.status_code, 201, resp.content)
+                self.assertEqual(resp.json()["almacen_origen"], self.origen.pk)
+
+    def test_admin_y_superusuario_no_necesitan_el_codigo(self):
+        for extra in ({"is_admin_empresa": True}, {"is_superuser": True}):
+            with self.subTest(**extra):
+                resp = _api_de(self._usuario(next(iter(extra)), **extra)).post(self.URL, self._body(), format="json")
+                self.assertEqual(resp.status_code, 201, resp.content)
+
+    def test_la_clave_del_403_queda_libre_para_el_alta_con_el_codigo(self):
+        import uuid
+
+        from finanzas.models import ClaveIdempotencia
+        from seguridad.models import Permiso, UsuarioPermiso
+
+        user = self._usuario("despues")
+        headers = {"Idempotency-Key": str(uuid.uuid4())}
+        self._assert_403(_api_de(user).post(self.URL, self._body(), format="json", headers=headers))
+        UsuarioPermiso.objects.create(
+            usuario=user, permiso=Permiso.objects.get_or_create(clave=self.CODIGO, defaults={"nombre": self.CODIGO})[0],
+            tipo=UsuarioPermiso.TIPO_GRANT, empresa=self.empresa,
+        )
+        primero = _api_de(user).post(self.URL, self._body(), format="json", headers=headers)
+        repetido = _api_de(user).post(self.URL, self._body(), format="json", headers=headers)
+        self.assertEqual((primero.status_code, repetido.status_code), (201, 201), repetido.content)
+        self.assertEqual(repetido.json()["id"], primero.json()["id"])
+        self.assertEqual(ClaveIdempotencia.objects.filter(usuario=user).count(), 1)
+
+    def test_deny_gana_y_el_codigo_de_otra_empresa_no_cuenta(self):
+        from seguridad.models import Permiso, UsuarioPermiso
+
+        # ``_conceder_codigos`` da un GRANT; el DENY del mismo permiso va en otra fila.
+        negado = self._usuario("deny", self.CODIGO)
+        UsuarioPermiso.objects.create(
+            usuario=negado, permiso=Permiso.objects.get(clave=self.CODIGO),
+            tipo=UsuarioPermiso.TIPO_DENY, empresa=self.empresa,
+        )
+        ajeno = self._usuario("ajeno", self.CODIGO)
+        ajeno.overrides_permisos.update(empresa=Empresa.objects.create(codigo="tr-1821-x", razon_social="Otra SA"))
+        antes = self._escrito()
+        for user in (negado, ajeno):
+            with self.subTest(user=user.username):
+                self._assert_403(_api_de(user).post(self.URL, self._body(), format="json"))
+        self.assertEqual(self._escrito(), antes)
+
+    def test_el_codigo_no_abre_otra_empresa_ni_otra_sucursal(self):
+        otra = Empresa.objects.create(codigo="tr-1821-b", razon_social="Otra SA")
+        matriz_b = Sucursal.objects.create(empresa=otra, codigo="MTB", nombre="Matriz B")
+        norte = Sucursal.objects.create(empresa=self.empresa, codigo="NTE", nombre="Norte")
+        antes = self._escrito()
+        for user in (
+            _usuario_wms(otra, matriz_b, "tr1821-b", self.CODIGO),
+            _usuario_wms(self.empresa, norte, "tr1821-n", self.CODIGO),
+        ):
+            with self.subTest(user=user.username):
+                resp = _api_de(user).post(self.URL, self._body(), format="json")
+                self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(self._escrito(), antes)
+
+    def test_el_codigo_del_alta_no_abre_el_listado_ni_revertir(self):
+        """``C-CONFIGURACION`` es sólo el del alta: listar sigue pidiendo ``R-CONFIGURACION``
+        y revertir ``WMS-CANCELAR`` (o Mesa de Control), como antes."""
+        api = _api_de(self._usuario("solo-alta", self.CODIGO))
+        resp = api.post(self.URL, self._body(), format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(api.get(self.URL).status_code, 403)
+        revertir = api.post(f"{self.URL}{resp.json()['id']}/revertir/", {"motivo": "Prueba #1821"}, format="json")
+        self.assertEqual(revertir.status_code, 403, revertir.content)
+
+
 class TransferenciaPiezasEnterasProductoTerminadoTests(TestCase):
     """#1858 y #1860: en el alta manual de TR, un renglón de producto terminado (el
     ``producto`` del renglón o el de su ``producto_variante``, con ``tipo.codigo`` PT) sólo

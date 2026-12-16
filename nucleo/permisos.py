@@ -359,6 +359,9 @@ CODIGOS_MOVIMIENTO_DETALLE = tuple(dict.fromkeys(
 CODIGOS_TRANSFERENCIA_DETALLE = tuple(dict.fromkeys(
     (*CODIGOS_CONFIGURACION, "R-WMS-PICKING", *CODIGOS_PEDIDO_NEUTRO, "R-CORE", "R-CORE-REPORTES")
 ))
+# Alta de traspaso manual (#1821): mueve inventario. El código con que el front muestra
+# "Nuevo traspaso" (``StockTransfersView``, en Configuración); ``R-CONFIGURACION`` solo lee.
+CODIGO_TRANSFERENCIA_ALTA = "C-CONFIGURACION"
 # Alta y su onboarding: los códigos de "Nuevo surtido" (EC-987), "Nuevo embarque" y
 # "Nuevo envío" en el front.
 CODIGO_WMS_PICKING_ALTA = "C-WMS-PICKING"
