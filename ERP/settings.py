@@ -228,7 +228,7 @@ DHL_API_KEY = config('DHL_API_KEY', default='')
 DHL_BASE_URL = config('DHL_BASE_URL', default='https://api-eu.dhl.com/track/shipments')
 # Corto a propósito: si DHL tarda, el endpoint regresa el rastreo guardado (CLAUDE.md,
 # prioridad 1: velocidad).
-DHL_TIMEOUT = config('DHL_TIMEOUT', default=3, cast=int)
+DHL_TIMEOUT = config('DHL_TIMEOUT', default=2, cast=int)
 DHL_IDIOMA = config('DHL_IDIOMA', default='es')
 # País de origen de los envíos (ISO 3166-1 alfa-2): se manda como ``originCountryCode`` y
 # solo se aceptan envíos que salen de aquí (o un id exacto sin país de origen en la respuesta).

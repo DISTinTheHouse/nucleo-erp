@@ -499,6 +499,8 @@ class RastreoGuia(models.Model):
     fecha_estatus = models.DateTimeField(null=True, blank=True)
     # [{fecha, estatus, codigo, descripcion, ubicacion}], el más reciente primero.
     eventos = models.JSONField(default=list, blank=True)
+    # Header ``Content-Language`` tal como lo manda la paquetería; puede no ser el idioma
+    # real del texto (DHL manda "en" con descripciones en español). No se expone.
     idioma = models.CharField(max_length=10, blank=True, default="")
     # Última respuesta de la paquetería (en SIN_CONSULTAR, el último intento).
     consultado_en = models.DateTimeField()
@@ -546,6 +548,9 @@ class CuotaRastreo(models.Model):
     # paquetería hasta esta hora.
     pausado_hasta = models.DateTimeField(null=True, blank=True)
     pausa_motivo = models.CharField(max_length=300, blank=True, default="")
+    # Código del error que causó la pausa (``RASTREO_LIMITE``, ``RASTREO_CREDENCIAL``): sin
+    # rastreo guardado, la petición responde con ese error mientras dure la pausa.
+    pausa_codigo = models.CharField(max_length=40, blank=True, default="")
 
     class Meta:
         db_table = "rastreo_cuotas"

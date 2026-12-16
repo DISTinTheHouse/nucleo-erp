@@ -107,13 +107,24 @@ def purgables(qs, ahora):
     )
 
 
+def fuera_de_retencion(snapshot, ahora):
+    """Lo mismo que ``purgables`` para un snapshot ya leído: entregado hace más de 30 días
+    y sin purgar todavía. Se oculta al leer, sin escribir."""
+    if snapshot.estatus != Estatus.ENTREGADO or snapshot.eventos_purgados_en is not None:
+        return False
+    referencia = snapshot.fecha_estatus or snapshot.consultado_en
+    return referencia is not None and referencia <= ahora - timedelta(days=DIAS_RETENCION_ENTREGADO)
+
+
 def purgar(qs, ahora):
     """Vacía eventos, descripción y ubicación; deja el estatus. Un solo UPDATE."""
     return purgables(qs, ahora).update(eventos=[], descripcion="", ubicacion="", eventos_purgados_en=ahora)
 
 
 def reservar_llamada(cliente, ahora):
-    """Aparta una llamada del plan. ``None`` si se puede llamar; si no, el mensaje.
+    """Aparta una llamada del plan. ``None`` si se puede llamar; si no, el ``RastreoError``
+    de lo que lo impide (su ``message`` es el aviso): ``RASTREO_LIMITE`` por intervalo,
+    tope diario o pausa por 429, y el código guardado de la pausa (``RASTREO_CREDENCIAL``).
 
     Atómico: la fila de la paquetería y el día (UTC) se bloquea con
     ``select_for_update`` antes de leer pausa, tope e intervalo, y se escribe en la misma
@@ -129,18 +140,23 @@ def reservar_llamada(cliente, ahora):
         if cuota.ultima_llamada is None or cuota.pausado_hasta is None:
             previa = (
                 CuotaRastreo.objects.filter(paqueteria=cliente.paqueteria, fecha__lt=fecha).order_by("-fecha")
-                .values("ultima_llamada", "pausado_hasta", "pausa_motivo").first()
+                .values("ultima_llamada", "pausado_hasta", "pausa_motivo", "pausa_codigo").first()
             ) or {}
-        pausa, motivo = cuota.pausado_hasta, cuota.pausa_motivo
+        pausa, motivo, codigo = cuota.pausado_hasta, cuota.pausa_motivo, cuota.pausa_codigo
         if pausa is None:
-            pausa, motivo = previa.get("pausado_hasta"), previa.get("pausa_motivo", "")
+            pausa, motivo, codigo = (
+                previa.get("pausado_hasta"), previa.get("pausa_motivo", ""), previa.get("pausa_codigo", ""),
+            )
         if pausa and pausa > ahora:
-            return f"{motivo} Las consultas a la paquetería están en pausa hasta las {_hora(pausa)}.".strip()
+            return RastreoError(
+                f"{motivo} Las consultas a la paquetería están en pausa hasta las {_hora(pausa)}.".strip(),
+                code=codigo or "RASTREO_LIMITE",
+            )
         if cuota.llamadas >= cliente.limite_diario:
-            return MSG_LIMITE_DIARIO
+            return RastreoError(MSG_LIMITE_DIARIO, code="RASTREO_LIMITE")
         ultima = cuota.ultima_llamada or previa.get("ultima_llamada")
         if ultima and (ahora - ultima).total_seconds() < cliente.intervalo_segundos:
-            return MSG_INTERVALO
+            return RastreoError(MSG_INTERVALO, code="RASTREO_LIMITE")
         cuota.llamadas += 1
         cuota.ultima_llamada = ahora
         cuota.save(update_fields=["llamadas", "ultima_llamada"])
@@ -149,7 +165,7 @@ def reservar_llamada(cliente, ahora):
 
 def pausar(cliente, ahora, exc):
     CuotaRastreo.objects.filter(paqueteria=cliente.paqueteria, fecha=_fecha_cuota(ahora)).update(
-        pausado_hasta=ahora + _minutos(PAUSAS[exc.code]), pausa_motivo=exc.message[:300],
+        pausado_hasta=ahora + _minutos(PAUSAS[exc.code]), pausa_motivo=exc.message[:300], pausa_codigo=exc.code,
     )
 
 
@@ -215,8 +231,6 @@ def rastrear_despacho(despacho, ahora=None):
     ahora = ahora or timezone.now()
     cliente = CLIENTES[despacho.paqueteria]()
 
-    # Sin programador de tareas: cada consulta purga en bloque todo lo vencido.
-    purgar(RastreoGuia.objects.all(), ahora)
     snapshots = {
         s.guia: s for s in RastreoGuia.objects.filter(despacho=despacho, guia__in=[g for g, _ in guias])
     }
@@ -239,8 +253,17 @@ def rastrear_despacho(despacho, ahora=None):
             guia = min(candidatas, key=lambda g: (
                 tiene_datos(snapshots.get(g)), snapshots[g].consultado_en if g in snapshots else ahora,
             ))
-            mensaje = reservar_llamada(cliente, ahora)
-            if mensaje is None:
+            bloqueo = reservar_llamada(cliente, ahora)
+            if bloqueo is not None:
+                # Sin nada guardado que mostrar, el mismo error que la causa (contrato:
+                # 503/502 solo cuando no hay rastreo guardado).
+                if not hay_datos():
+                    raise bloqueo
+                mensaje = bloqueo.message
+            else:
+                # Sin programador de tareas: solo las peticiones que llaman a la paquetería
+                # (a lo más el tope diario) purgan en bloque; al leer, lo vencido se oculta.
+                purgar(RastreoGuia.objects.all(), ahora)
                 previo = snapshots.get(guia)
                 try:
                     snapshots[guia] = _guardar(despacho, guia, cliente, ahora, cliente.consultar(guia))
@@ -289,17 +312,21 @@ def _guia_respuesta(guia, cajas, snapshot, cliente, ahora):
             "mensaje": _mensaje_error(snapshot, ahora) if snapshot and snapshot.ultimo_error else MSG_PENDIENTE,
         }
     vencido = necesita_consulta(snapshot, ahora)
+    # Términos de DHL: lo entregado hace más de 30 días no se muestra, aunque la purga en
+    # bloque todavía no lo haya borrado.
+    purgado = bool(snapshot.eventos_purgados_en) or fuera_de_retencion(snapshot, ahora)
+    descripcion = "" if purgado else snapshot.descripcion
     ultimo = None
-    if snapshot.fecha_estatus or snapshot.descripcion:
+    if snapshot.fecha_estatus or descripcion:
         ultimo = {
             "fecha": snapshot.fecha_estatus.isoformat() if snapshot.fecha_estatus else None,
             "estatus": snapshot.estatus, "codigo": snapshot.codigo_paqueteria,
-            "descripcion": snapshot.descripcion, "ubicacion": snapshot.ubicacion,
+            "descripcion": descripcion, "ubicacion": "" if purgado else snapshot.ubicacion,
         }
     mensaje = None
     if snapshot.estatus == Estatus.NO_ENCONTRADA:
         mensaje = "La paquetería todavía no reconoce esta guía; revisa que esté bien capturada."
-    elif snapshot.eventos_purgados_en:
+    elif purgado:
         mensaje = "El historial se borró 30 días después de la entrega, como piden los términos de la paquetería."
     elif snapshot.ultimo_error:
         mensaje = _mensaje_error(snapshot, ahora)
@@ -308,7 +335,7 @@ def _guia_respuesta(guia, cajas, snapshot, cliente, ahora):
     return {
         **base, "paqueteria": snapshot.paqueteria,
         "estatus": snapshot.estatus, "estatus_display": ETIQUETAS.get(snapshot.estatus, snapshot.estatus),
-        "codigo_paqueteria": snapshot.codigo_paqueteria, "descripcion": snapshot.descripcion,
-        "ultimo_evento": ultimo, "eventos": snapshot.eventos or [],
+        "codigo_paqueteria": snapshot.codigo_paqueteria, "descripcion": descripcion,
+        "ultimo_evento": ultimo, "eventos": [] if purgado else (snapshot.eventos or []),
         "consultado_en": snapshot.consultado_en.isoformat(), "vencido": vencido, "mensaje": mensaje,
     }

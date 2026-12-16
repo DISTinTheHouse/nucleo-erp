@@ -45,6 +45,14 @@ ESTATUS_DHL = {
 # un nombre legible.
 _UBICACION_CODIGO = re.compile(r"[A-Z]{2}[A-Z0-9]{3}|[A-Z]{3}")
 
+# Servicios cuyo ``id`` exacto se acepta aunque la respuesta no traiga país de origen
+# (DHL Express no lo manda; en vivo, las guías de Lazzar). Cada servicio de DHL numera
+# por separado, así que un id sin origen de otro servicio puede ser de otro cliente.
+SERVICIOS_ID_SIN_ORIGEN = {"express"}
+
+# Nombre del país como DHL lo pone al final de la localidad ("CUAUHTEMOC - DF - MEXICO").
+NOMBRES_PAIS = {"MX": ("MEXICO", "MÉXICO")}
+
 # Lectura del cuerpo por partes: cada ``read1`` es a lo más un ``recv`` del socket.
 _BLOQUE = 64 * 1024
 _SIN_JSON = object()
@@ -79,7 +87,8 @@ def _ubicacion(lugar):
     direccion = (lugar or {}).get("address") or {}
     localidad = (direccion.get("addressLocality") or "").strip()
     pais = (direccion.get("countryCode") or "").strip()
-    if localidad and pais and not localidad.upper().endswith(pais.upper()):
+    terminaciones = (pais.upper(), *NOMBRES_PAIS.get(pais.upper(), ()))
+    if localidad and pais and not localidad.upper().endswith(terminaciones):
         return f"{localidad}, {pais}"
     return localidad or pais
 
@@ -226,6 +235,8 @@ class ClienteDHL(ClienteRastreo):
             logger.info("Rastreo DHL: %s envío(s) sin coincidencia con la guía (correlation-id %s)",
                         len(envios), correlacion or "-")
             raise GuiaNoEncontrada(status_code=res.status_code)
+        # ``Content-Language`` tal cual: DHL lo manda aunque el texto venga en otro idioma
+        # (en vivo, "en" con descripciones en español); no se expone en la API.
         return normalizar_envio(envio, idioma=res.headers.get("Content-Language", "") or "")
 
 
@@ -235,8 +246,8 @@ def _envio_de_la_guia(envios, guia, pais_origen):
     espacios y sin distinguir mayúsculas) siempre se exige el país de origen
     (``origin.address.countryCode`` igual a ``pais_origen``), en este orden de preferencia:
 
-    1. ``id`` igual a la guía, del país; o sin país de origen en la respuesta (la única
-       excepción: coincidencia exacta con el dato faltante);
+    1. ``id`` igual a la guía, del país; o sin país de origen en la respuesta si el
+       servicio está en ``SERVICIOS_ID_SIN_ORIGEN`` (la única excepción: Express no lo manda);
     2. la guía en ``details.pieceIds``, del país;
     3. la guía en ``details.references[].number``, del país.
 
@@ -260,8 +271,11 @@ def _envio_de_la_guia(envios, guia, pais_origen):
     def del_pais(envio):
         return bool(pais) and pais_del_envio(envio) == pais
 
+    def sin_origen_permitido(envio):
+        return not pais_del_envio(envio) and str(envio.get("service") or "").strip().lower() in SERVICIOS_ID_SIN_ORIGEN
+
     def por_id(envio):
-        return _normal(envio.get("id")) == guia and (del_pais(envio) or not pais_del_envio(envio))
+        return _normal(envio.get("id")) == guia and (del_pais(envio) or sin_origen_permitido(envio))
 
     def por_pieza(envio):
         return del_pais(envio) and any(_normal(p) == guia for p in lista(detalles(envio).get("pieceIds")))

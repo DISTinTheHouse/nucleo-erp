@@ -17,8 +17,8 @@ sigue siendo `POST /api/v1/wms/despachos/{id}/entregar/`.
 |---|---|---|
 | `DHL_API_KEY` | vacía | Key global (una sola cuenta). Vacía: el endpoint responde "no configurado". |
 | `DHL_BASE_URL` | `https://api-eu.dhl.com/track/shipments` | **URL completa del endpoint**, con `/track/shipments`; se usa tal cual (sin la `/` final). Sandbox: `https://api-sandbox.dhl.com/track/shipments`. |
-| `DHL_TIMEOUT` | `3` | Tope total en segundos por llamada (conectar + headers + cuerpo). Corto a propósito (ver abajo). |
-| `DHL_IDIOMA` | `es` | Parámetro `language`. DHL lo toma como preferencia; el idioma real llega en `Content-Language` y se guarda en `RastreoGuia.idioma`. |
+| `DHL_TIMEOUT` | `2` | Tope total en segundos por llamada (conectar + headers + cuerpo). Corto a propósito (ver abajo). |
+| `DHL_IDIOMA` | `es` | Parámetro `language`. DHL lo toma como preferencia. `RastreoGuia.idioma` guarda el header `Content-Language` tal cual lo manda DHL, que puede no ser el idioma real del texto (en vivo, `en` con descripciones en español); no se expone en la API. |
 | `DHL_PAIS_ORIGEN` | `MX` | País de origen (ISO 3166-1 alfa-2): se manda como `originCountryCode` y es el único país cuyos envíos se aceptan (ver "Coincidencia de la guía"). |
 | `DHL_LIMITE_DIARIO` | `250` | Tope de llamadas por día (UTC). |
 | `DHL_INTERVALO_SEGUNDOS` | `5` | Mínimo entre dos llamadas. |
@@ -69,10 +69,12 @@ el límite, DHL responde `429`. Por eso:
 
 ### Timeout y el front
 
-`DHL_TIMEOUT` es de 3 s y es un **tope total** de la llamada, no por fase: si DHL tarda,
+`DHL_TIMEOUT` es de 2 s y es un **tope total** de la llamada, no por fase: si DHL tarda,
 la petición corta pronto y regresa lo guardado (regla del repo: ningún endpoint debe
-sentirse lento). El timeout de `requests` aplica por fase (conectar, cada lectura), así
-que una respuesta que llega a goteo podía pasar de 3 s (en vivo tardó 6.1 s). Por eso
+sentirse lento; 2 s ya es el límite). En vivo DHL respondió en ~0.9–1.1 s, así que 2 s
+deja margen sin rebasar la regla. El timeout de `requests` aplica por fase (conectar,
+cada lectura), así que una respuesta que llega a goteo podía pasar del tope (en vivo
+tardó 6.1 s con un tope de 3 s). Por eso
 `ClienteDHL` usa `urllib3.Timeout(total=...)` para conectar y esperar los headers, y lee
 el cuerpo por partes (`read1`, a lo más un `recv` cada una) con el socket ajustado al
 tiempo que queda; al vencer cierra la respuesta y la conexión (sin hilos ni sockets
@@ -169,12 +171,14 @@ que la coincidencia es estricta y **siempre exige el país de origen**:
   ajenos con o sin él, por eso el filtro de abajo es el que manda.
 - Comparando la guía sin espacios y sin distinguir mayúsculas, y el país de
   `origin.address.countryCode` contra `DHL_PAIS_ORIGEN`, un envío se acepta solo si:
-  1. su `id` es la guía y el envío es del país, **o no trae país de origen** (la única
-     excepción: coincidencia exacta con el dato faltante);
+  1. su `id` es la guía y el envío es del país, **o no trae país de origen y es de un
+     servicio en `SERVICIOS_ID_SIN_ORIGEN`** (hoy solo `express`: DHL Express no manda el
+     origen, y así llegan las guías de Lazzar). Cada servicio de DHL numera por separado,
+     así que un `id` sin origen de `ecommerce`, `freight`, `dgf`, etc. se rechaza;
   2. la guía está en `details.pieceIds` y el envío es del país;
   3. la guía está en `details.references[].number` y el envío es del país.
 - Un `id` exacto de otro país se rechaza. Si `DHL_PAIS_ORIGEN` está vacío, solo se
-  acepta el `id` exacto sin país de origen.
+  acepta el `id` exacto sin país de origen de un servicio de esa lista.
 - Con varios aceptados gana el de `id`, luego el de pieza, luego el de referencia.
 - Si DHL devuelve envíos pero ninguno se acepta, es lo mismo que un `404`: la guía queda
   `NO_ENCONTRADA`, o conserva su historial con el aviso "DHL ya no devuelve esta guía" si
@@ -193,11 +197,14 @@ Todos con `detail` (lo que muestra el front); los de la paquetería además con
 | 400 | No es paquetería DHL, está cancelado o no tiene guía | (`{"detail": ...}`) |
 | 403 / 404 | Sin `R-WMS-ENVIO` / otra empresa o sucursal | |
 | 503 | Sin `DHL_API_KEY` y sin rastreo guardado | `RASTREO_NO_CONFIGURADO` |
-| 503 | DHL respondió `429` y no hay rastreo guardado | `RASTREO_LIMITE` |
-| 502 | Timeout, conexión, `401/403` de DHL, `5xx` o respuesta inválida, sin rastreo guardado | `RASTREO_TIMEOUT`, `RASTREO_CONEXION`, `RASTREO_CREDENCIAL`, `RASTREO_API_ERROR`, `RASTREO_ERROR` |
+| 503 | Sin rastreo guardado y no se puede llamar a DHL: respondió `429`, o sigue la pausa por `429`, o faltan segundos del intervalo, o se acabó el tope diario | `RASTREO_LIMITE` |
+| 502 | Timeout, conexión, `401/403` de DHL (también mientras dura esa pausa), `5xx` o respuesta inválida, sin rastreo guardado | `RASTREO_TIMEOUT`, `RASTREO_CONEXION`, `RASTREO_CREDENCIAL`, `RASTREO_API_ERROR`, `RASTREO_ERROR` |
 
 Si hay rastreo guardado de alguna guía, esas fallas no son error: responde `200` con lo
-guardado, `vencido: true` y el motivo en `mensaje`.
+guardado, `vencido: true` (o `SIN_CONSULTAR` en las guías sin datos) y el motivo en
+`mensaje`. Sin nada guardado, la misma situación responde siempre con el mismo error: la
+petición que recibe el `429`/`401` y las siguientes durante la pausa (`CuotaRastreo`
+guarda el código en `pausa_codigo`).
 
 Una guía que DHL no conoce (`404` problem+json, o `200` sin `shipments`) es un estado de
 esa guía (`NO_ENCONTRADA`), no una falla de la respuesta; se vuelve a consultar al vencer
@@ -220,15 +227,19 @@ devuelve.
 DHL avisa que su enum puede crecer: un valor que no conocemos se trata como no definido.
 La descripción es `description` de DHL; si no viene, `status` y luego `remark` (en
 algunos servicios `status` es un código, por eso va después). No hay diccionario de
-traducción: el texto viene en el idioma que DHL tenga disponible.
+traducción: el texto viene en el idioma que DHL tenga disponible. La ubicación es
+`addressLocality, countryCode`, sin el código cuando la localidad ya termina en él o en el
+nombre del país (`CUAUHTEMOC - DF - MEXICO`, no `..., MX`).
 
 ## Términos de DHL
 
-- Los datos de rastreo se borran **30 días después de la entrega**. Sin programador de
-  tareas, cada llamada a `rastreo/` purga en bloque todos los vencidos (un solo `UPDATE`
-  sobre el índice parcial `rastreo_guia_por_purgar`; vacía `eventos`, `descripcion` y
-  `ubicacion` y deja el estatus). `python manage.py purgar_rastreo_paqueteria [--dry-run]`
-  queda para uso manual. La fecha de entrega es la del último estatus o, sin ella, la de la consulta.
+- Los datos de rastreo se borran **30 días después de la entrega**. Al leer, lo vencido
+  nunca se muestra (eventos, descripción y ubicación vacíos, sin escribir). Sin
+  programador de tareas, solo las peticiones que sí llaman a DHL (a lo más el tope
+  diario) purgan en bloque todos los vencidos (un solo `UPDATE` sobre el índice parcial
+  `rastreo_guia_por_purgar`; vacía `eventos`, `descripcion` y `ubicacion` y deja el
+  estatus); una petición servida de lo guardado no escribe nada.
+  `python manage.py purgar_rastreo_paqueteria [--dry-run]` queda para uso manual. La fecha de entrega es la del último estatus o, sin ella, la de la consulta.
 - Mostrar `atribucion` ("Delivered by Deutsche Post DHL Group") junto a los datos.
 
 ## Otra paquetería
