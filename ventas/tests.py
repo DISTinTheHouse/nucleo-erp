@@ -13359,6 +13359,26 @@ class PedidoOpcionesFiltrosTests(_PedidosModoServidorBase, TestCase):
         self.assertEqual([c["value"] for c in data["clasificacion"]], ["A", "B"])
         self.assertEqual(data["clasificacion"][0]["label"], "A - 2 a 5 días")
 
+    def test_opciones_cliente_con_la_foto_de_su_pedido_mas_reciente(self):
+        """#1763: la etiqueta del cliente, la de ``parcialidades/opciones/``: la foto de su
+        pedido más reciente del conjunto (razón social y, sin ella, nombre) aunque el
+        catálogo cambie después y, vacía, el catálogo (``test_opciones``: el fixture no
+        tiene foto). Una opción por cliente; ``test_una_consulta`` sigue en 1."""
+        Cliente.objects.filter(pk=self.cliente_a.pk).update(razon_social="Alfa Renombrada SA")
+        Pedido.objects.filter(pk=self.p1.pk).update(cliente_razon_social="Alfa Foto Vieja SA")
+        Pedido.objects.filter(pk=self.p3.pk).update(cliente_razon_social="Alfa Foto SA")
+        Pedido.objects.filter(pk=self.p2.pk).update(cliente_razon_social="Beta Foto Vieja SA")
+        # p4 (cancelado, también en el conjunto) es el más reciente de Beta.
+        Pedido.objects.filter(pk=self.p4.pk).update(cliente_razon_social=" ", cliente_nombre="Beta Foto")
+        self.assertEqual(self._get(self.URL).json()["cliente"], [
+            {"value": self.cliente_a.pk, "label": "Alfa Foto SA"},
+            {"value": self.cliente_b.pk, "label": "Beta Foto"},
+        ])
+        # Con ``mis_pedidos`` el conjunto de Beto es sólo p2.
+        self.assertEqual(self._get(self.URL, {"mis_pedidos": "true"}, self.beto).json()["cliente"], [
+            {"value": self.cliente_b.pk, "label": "Beta Foto Vieja SA"},
+        ])
+
     def test_opciones_moneda(self):
         """#1762: ``moneda`` con la regla de ``parcialidades/opciones/``: ``value`` = id (el
         de ``?moneda=``), ``label`` = código y, si dos comparten código, con su nombre.
@@ -16427,6 +16447,21 @@ class PedidoParcialidadesTests(TestCase):
         # La última programación es del pedido: se repite en todas sus filas.
         self.assertEqual({f["ultima_programacion_usuario"] for f in p3}, {"Ana"})
 
+    def test_fila_con_la_foto_del_cliente(self):
+        """#1763: la fila trae la razón social y el nombre congelados en el pedido, los del
+        listado, aunque el catálogo cambie después."""
+        Cliente.objects.filter(pk=self.alfa.pk).update(nombre="Alfa Nueva", razon_social="Alfa Renombrada SA")
+        listado = {p["id"]: p for p in self._get(url=PEDIDOS_URL, estatus="3,4", programado="true")}
+        filas = self._get(cliente=self.alfa.pk)["results"]
+        self.assertEqual(len(filas), 5)
+        for fila in filas:
+            pedido = listado[fila["pedido_id"]]
+            self.assertEqual(
+                (fila["cliente_razon_social"], fila["cliente_nombre"]),
+                (pedido["cliente_razon_social"], pedido["cliente_nombre"]),
+            )
+        self.assertEqual({(f["cliente_razon_social"], f["cliente_nombre"]) for f in filas}, {("Alfa Textil SA", "Alfa")})
+
     def test_ultima_programacion_es_la_fecha_mas_reciente_del_pedido(self):
         pedido = self._pedido("PED-ULT", [
             self._p("BORDADO", 1, fecha="2026-11-01T10:00:00+00:00", usuario="Viejo"),
@@ -16615,6 +16650,27 @@ class PedidoParcialidadesTests(TestCase):
         # #1782: más de un ``-`` es 400 (antes ``--cantidad`` ordenaba como ``-cantidad``).
         self._get(estado=400, ordering="--cantidad")
 
+    def test_orden_por_cliente_con_la_etiqueta_del_filtro(self):
+        """#1763: ``ordering=cliente`` usa la etiqueta de ``opciones/``: razón social de la
+        foto del pedido, su nombre congelado y, con la foto vacía, el catálogo. Sin
+        ninguno, al final en ambos sentidos."""
+        p1, p2, p3 = self.p1.pk, self.p2.pk, self.p3.pk
+        # p1 conserva su foto aunque el catálogo cambie; p3 no tiene razón social en la
+        # foto (su nombre congelado); p2 no tiene foto (el catálogo).
+        Cliente.objects.filter(pk=self.alfa.pk).update(razon_social="ZZZ Alfa Renombrada SA")
+        Pedido.objects.filter(pk=p3).update(cliente_razon_social="  ", cliente_nombre="Zeta Foto")
+        Pedido.objects.filter(pk=p2).update(cliente_razon_social=None, cliente_nombre="")
+        sin_nombre = Cliente.objects.create(empresa=self.empresa, nombre="", razon_social="")
+        vacio = self._pedido("PED-VACIO", [self._p("BORDADO", 1)], cliente=sin_nombre).pk
+        self.assertEqual(
+            self._ids(ordering="cliente"),
+            [f"{p1}-0", f"{p1}-1", f"{p2}-0", f"{p3}-0", f"{p3}-1", f"{p3}-2", f"{vacio}-0"],
+        )
+        self.assertEqual(
+            self._ids(ordering="-cliente"),
+            [f"{p3}-0", f"{p3}-1", f"{p3}-2", f"{p2}-0", f"{p1}-0", f"{p1}-1", f"{vacio}-0"],
+        )
+
     # --- Importes ----------------------------------------------------------------
 
     def test_sin_permiso_de_importes(self):
@@ -16707,6 +16763,40 @@ class PedidoParcialidadesTests(TestCase):
         self._get(url=PARCIALIDADES_URL + "opciones/", estado=400, cliente=1)
         vacio = self._get(self.super_sin_empresa, url=PARCIALIDADES_URL + "opciones/")
         self.assertEqual((vacio["cliente"], vacio["destino"], vacio["mes"]), ([], [], []))
+
+    def test_opciones_cliente_con_la_foto_de_su_pedido_mas_reciente(self):
+        """#1763: una opción por cliente, con la etiqueta de su pedido más reciente entre
+        los que tienen parcialidades visibles (la de ``ordering=cliente``): la foto del
+        pedido aunque el catálogo cambie después y, vacía, el catálogo. En la misma consulta."""
+        url = PARCIALIDADES_URL + "opciones/"
+        Cliente.objects.filter(pk=self.alfa.pk).update(nombre="Alfa Nueva", razon_social="Alfa Renombrada SA")
+        self.assertEqual(self._get(url=url)["cliente"], [
+            {"value": self.alfa.pk, "label": "Alfa Textil SA"}, {"value": self.beta.pk, "label": "Beta Uniformes SA"},
+        ])
+        # El pedido más reciente de Alfa trae otra foto: manda la suya, sin repetir el cliente.
+        nuevo = self._pedido("PED-ALFA-2", [self._p("BORDADO", 1)])
+        Pedido.objects.filter(pk=nuevo.pk).update(cliente_razon_social="Alfa Textil Nueva SA")
+        # Más recientes, pero sin parcialidades visibles (borrador; sin programar): no cuentan.
+        for folio, programaciones, estatus in (
+            ("PED-ALFA-BOR", [self._p("BORDADO", 1)], Pedido.ESTATUS_BORRADOR),
+            ("PED-ALFA-SIN", None, Pedido.ESTATUS_AUTORIZADA),
+        ):
+            fuera = self._pedido(folio, programaciones, estatus=estatus)
+            Pedido.objects.filter(pk=fuera.pk).update(cliente_razon_social=f"{folio} SA")
+        # Beta sin razón social en la foto: su nombre congelado.
+        Pedido.objects.filter(pk=self.p2.pk).update(cliente_razon_social=" ", cliente_nombre="Beta Foto")
+        with CaptureQueriesContext(connection) as ctx:
+            datos = self._get(url=url)
+        self.assertEqual(datos["cliente"], [
+            {"value": self.alfa.pk, "label": "Alfa Textil Nueva SA"}, {"value": self.beta.pk, "label": "Beta Foto"},
+        ])
+        self.assertEqual(len([q for q in ctx.captured_queries if "pedido_parcialidades" in q["sql"]]), 1)
+        # Foto vacía: el catálogo, razón social y, sin ella, nombre.
+        Pedido.objects.filter(pk=self.p2.pk).update(cliente_razon_social=None, cliente_nombre="")
+        self.assertEqual(self._get(url=url)["cliente"][1], {"value": self.beta.pk, "label": "Beta Uniformes SA"})
+        Cliente.objects.filter(pk=self.beta.pk).update(razon_social="")
+        self.assertEqual(self._get(url=url)["cliente"][1], {"value": self.beta.pk, "label": "Beta"})
+        self.assertEqual(self._get(self.mesa_otra, url=url)["cliente"], [{"value": self.ajeno.pk, "label": "Ajeno SA"}])
 
     def test_opciones_moneda(self):
         """#1762: ``moneda`` en ``opciones/``: las monedas de las parcialidades visibles,

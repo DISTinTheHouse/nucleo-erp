@@ -8,6 +8,7 @@ from django.db.models.expressions import RawSQL
 from rest_framework.exceptions import ValidationError
 from nucleo.kpis import error_de_parametro
 
+from ventas.api.selector_pedidos import nombre_cliente_pedido
 from ventas.services.retencion_service import bloquear_pedido_vivo
 from ventas.models import Pedido
 from wms.utils.decimales import MENSAJE_PIEZAS_ENTERAS, es_pieza_entera, normalizar_decimal
@@ -168,7 +169,7 @@ class PackingService:
             "folio": picking.folio,
             "pedido": picking.pedido_id,
             "pedido_folio": getattr(picking.pedido, "folio", None),
-            "cliente_nombre": getattr(picking.pedido.cliente, "nombre", None)
+            "cliente_nombre": nombre_cliente_pedido(picking.pedido)
             if getattr(picking, "pedido_id", None)
             else None,
             "sucursal": picking.sucursal_id,
@@ -240,7 +241,7 @@ class PackingService:
             "pedido": picking.pedido_id,
             "pedido_folio": getattr(picking.pedido, "folio", None),
             "cliente": getattr(picking.pedido, "cliente_id", None),
-            "cliente_nombre": getattr(picking.pedido.cliente, "nombre", None)
+            "cliente_nombre": nombre_cliente_pedido(picking.pedido)
             if getattr(picking, "pedido_id", None)
             else None,
             "sucursal": picking.sucursal_id,

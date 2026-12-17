@@ -8875,6 +8875,44 @@ class VistaDetalleOnboardingEC987Tests(_OnboardingsEC987Fixture):
                 self.assertEqual(self._consultas(url, vista="detalle", **params), ligera)
 
 
+class NombreClienteOnboardings1870Tests(_OnboardingsEC987Fixture):
+    """#1870: ``cliente_nombre`` en los onboardings de packing y despacho (lista y paso 2)
+    y en sus ``selector/`` es el congelado en el pedido (el de Ventas y Surtido) aunque
+    el catálogo cambie después; vacío o sólo espacios, el del catálogo. Las consultas no
+    cambian (``VistaDetalleOnboardingEC987Tests.test_consultas_que_ahorra``)."""
+
+    def setUp(self):
+        super().setUp()
+        self.packing, _ = self._crear_packing("K-1870", self.picking, (self.linea_m, 1))
+
+    def _nombres(self):
+        """``cliente_nombre`` de ``self.picking`` y ``self.packing`` en cada respuesta."""
+        def de(filas, documento):
+            return next(f["cliente_nombre"] for f in filas if f["id"] == documento.pk)
+
+        empacar = self._get_ok(f"{self.PACKINGS}onboarding/", picking=self.picking.pk)
+        despachar = self._get_ok(f"{self.DESPACHOS}onboarding/", packing=self.packing.pk)
+        return {
+            "packing: lista": de(empacar["pickings"], self.picking),
+            "packing: paso 2": empacar["picking"]["cliente_nombre"],
+            "pickings/selector/": de(self._get_ok(f"{self.PICKINGS}selector/")["results"], self.picking),
+            "despacho: lista": de(despachar["packings"], self.packing),
+            "despacho: paso 2": despachar["packing"]["cliente_nombre"],
+            "packings/selector/": de(self._get_ok(f"{self.PACKINGS}selector/")["results"], self.packing),
+        }
+
+    def test_la_foto_del_pedido_y_el_catalogo_si_esta_vacia(self):
+        from terceros.models import Cliente
+        from ventas.models import Pedido
+
+        Cliente.objects.filter(pk=self.pedido.cliente_id).update(nombre="Cliente Renombrado")
+        for foto, esperado in (("  Cliente Foto  ", "Cliente Foto"), ("   ", "Cliente Renombrado"), (None, "Cliente Renombrado")):
+            Pedido.objects.filter(pk=self.pedido.pk).update(cliente_nombre=foto)
+            with self.subTest(foto=foto):
+                nombres = self._nombres()
+                self.assertEqual(nombres, dict.fromkeys(nombres, esperado))
+
+
 class TopesOnboardingPickingEC987Tests(_OnboardingsEC987Fixture):
     """Las banderas ``*_truncado``; origen y destino se filtran antes del tope y siempre
     están en ``almacenes``. ``self.empresa`` tiene 3 almacenes y 1 usuario."""
@@ -11698,6 +11736,23 @@ class OnboardingPedidosPickingSelectorTests(TestCase):
         for q in ("²", "9" * 5000):
             with self.subTest(q=q[:10]):
                 self.assertEqual(self._ids(q=q), [])
+
+    def test_nombre_del_cliente_es_la_foto_del_pedido(self):
+        """#1870: ``cliente_nombre`` de la lista ``pedidos`` del onboarding, de su
+        ``?pedido=`` y de ``onboarding/pedidos/`` es el congelado en el pedido (el de
+        Ventas y Surtido) aunque el catálogo cambie después; vacío, el del catálogo."""
+        from terceros.models import Cliente
+
+        foto = self._pedido(cliente_nombre="  Foto 1870  ")
+        Cliente.objects.filter(pk=foto.cliente_id).update(nombre="Renombrado 1870")
+        vacia = self._pedido(cliente_nombre="   ")
+        sin_foto = self._pedido()
+        esperado = {foto.pk: "Foto 1870", vacia.pk: "Cliente MTY", sin_foto.pk: "Cliente MTY"}
+        self.assertEqual({p["id"]: p["cliente_nombre"] for p in self._onb()["pedidos"]}, esperado)
+        self.assertEqual({p["id"]: p["cliente_nombre"] for p in self._sel()["results"]}, esperado)
+        for pk, nombre in esperado.items():
+            with self.subTest(pedido=pk):
+                self.assertEqual(self._onb(pedido=pk, vista="detalle")["pedido"]["cliente_nombre"], nombre)
 
     def test_paginacion_y_count_sin_el_tope_de_50(self):
         pedidos = [self._pedido() for _ in range(3)]

@@ -411,7 +411,7 @@ def _payload_pedidos_onboarding(pedidos_qs, config_attr, cantidades_asignadas_fn
             "id": p.id,
             "folio": p.folio,
             "cliente": p.cliente_id,
-            "cliente_nombre": getattr(p.cliente, "nombre", None),
+            "cliente_nombre": pedidos_onboarding.selector_pedidos.nombre_cliente_pedido(p),
             "sucursal": p.sucursal_id,
             "sucursal_nombre": getattr(p.sucursal, "nombre", None),
             "detalles": lineas,

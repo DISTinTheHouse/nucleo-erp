@@ -8,6 +8,7 @@ from nucleo.kpis import error_de_parametro
 
 from logistica.models import Envio
 from hr.models import Empleado
+from ventas.api.selector_pedidos import nombre_cliente_pedido
 from ventas.models import Pedido, PedidoDetalleTalla
 from ventas.services.sku_produccion_service import TALLAS_DE_LINEA_NO_MUESTRA_Q, linea_no_muestra_q
 from wms.models import Despacho, DespachoDetalle, DespachoGuia, Packing, PackingDetalle, PickingDetalle
@@ -111,7 +112,7 @@ class DespachoService:
             "folio": packing.folio,
             "pedido": packing.pedido_id,
             "pedido_folio": getattr(packing.pedido, "folio", None),
-            "cliente_nombre": getattr(packing.pedido.cliente, "nombre", None)
+            "cliente_nombre": nombre_cliente_pedido(packing.pedido)
             if getattr(packing, "pedido_id", None)
             else None,
             "sucursal": packing.sucursal_id,
@@ -202,7 +203,7 @@ class DespachoService:
             "pedido": packing.pedido_id,
             "pedido_folio": getattr(packing.pedido, "folio", None),
             "cliente": getattr(packing.pedido, "cliente_id", None),
-            "cliente_nombre": getattr(packing.pedido.cliente, "nombre", None)
+            "cliente_nombre": nombre_cliente_pedido(packing.pedido)
             if getattr(packing, "pedido_id", None)
             else None,
             "sucursal": packing.sucursal_id,

@@ -28,7 +28,7 @@ from functools import reduce
 
 from django.contrib.postgres.aggregates import ArrayAgg
 from django.db.models import Case, CharField, Count, DateField, F, Q, Value, When
-from django.db.models.functions import Coalesce, JSONObject, NullIf, Trim, Trunc
+from django.db.models.functions import Trunc
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import mixins, serializers, viewsets
@@ -42,7 +42,10 @@ from nucleo.listados import PaginacionOpcionalLimitOffset, filtrar_rango
 from nucleo.opciones_filtros import clave_orden, mes_param, opciones_meses
 from nucleo.permisos import CODIGOS_PEDIDOS_PROGRAMADOS, LecturaPorCodigo
 from nucleo.selectores import q_param
-from ventas.api.pedidos_listado import monedas_agregadas, opciones_moneda
+from ventas.api.pedidos_listado import (
+    anotar_pedido_mas_reciente, clientes_agregados, monedas_agregadas, opciones_moneda,
+)
+from ventas.api.selector_pedidos import razon_social_cliente_pedido_sql
 from ventas.api.serializers import DESTINOS_PROGRAMACION
 from ventas.models import Pedido, PedidoParcialidad
 from ventas.scope import pedidos_base, pedidos_visibles
@@ -82,14 +85,15 @@ CAMPOS_BUSQUEDA = (
     "destino", "destino_etiqueta", "comentarios",
 )
 
-# ``?ordering=`` (columna del front → ruta en la consulta). NULL al final en ambos
-# sentidos. Siempre se desempata con ``ORDEN_POR_DEFECTO``: las parcialidades de un
+# ``?ordering=`` (columna del front → ruta o expresión en la consulta). NULL al final en
+# ambos sentidos. Siempre se desempata con ``ORDEN_POR_DEFECTO``: las parcialidades de un
 # pedido quedan juntas y en orden, y la paginación no repite ni pierde filas.
 ORDEN = {
     "folio": "pedido__folio",
     "destino": "destino",
     "cantidad": "cantidad",
-    "cliente": "pedido__cliente_razon_social",
+    # La etiqueta del filtro de ``opciones/`` (#1763): la foto del pedido y, vacía, el catálogo.
+    "cliente": razon_social_cliente_pedido_sql("pedido__"),
     "entrega": "fecha_entrega_min",
     "clasificacion": "pedido__clasificacion",
     "programacion": "ultima_programacion",
@@ -129,6 +133,7 @@ def anotar_filas(qs):
         estatus=F("pedido__estatus"),
         cliente_id=F("pedido__cliente_id"),
         cliente_razon_social=F("pedido__cliente_razon_social"),
+        cliente_nombre=F("pedido__cliente_nombre"),
         clasificacion=F("pedido__clasificacion"),
         created_at=F("pedido__created_at"),
         fecha_confirmacion=F("pedido__fecha_confirmacion"),
@@ -243,7 +248,7 @@ def ordenar(request, view, qs, ver_importes):
         if nombre in vistos or (nombre in ORDEN_IMPORTES and not ver_importes):
             continue
         vistos.add(nombre)
-        expresion = F(ORDEN[nombre])
+        expresion = F(ORDEN[nombre]) if isinstance(ORDEN[nombre], str) else ORDEN[nombre]
         terminos.append(expresion.desc(nulls_last=True) if campo.startswith("-") else expresion.asc(nulls_last=True))
     return qs.order_by(*terminos, *ORDEN_POR_DEFECTO)
 
@@ -308,6 +313,7 @@ class PedidoParcialidadSerializer(serializers.Serializer):
     estatus_display = serializers.SerializerMethodField()
     cliente_id = serializers.IntegerField(allow_null=True)
     cliente_razon_social = serializers.CharField(allow_null=True)
+    cliente_nombre = serializers.CharField(allow_null=True, help_text="Nombre congelado en el pedido (#1763).")
     clasificacion = serializers.CharField(allow_null=True)
     clasificacion_display = serializers.SerializerMethodField()
     fecha_entrega_min = serializers.DateField(allow_null=True)
@@ -395,20 +401,14 @@ class PedidoParcialidadViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
     def opciones(self, request):
         """Clientes, clasificaciones, meses (creación, entrega y programación), destinos y
         monedas (#1762) presentes en todas las parcialidades visibles, en una consulta. No
-        reaccionan a los filtros, como ``pedidos/opciones/``."""
+        reaccionan a los filtros, como ``pedidos/opciones/``.
+
+        ``cliente``: una opción por cliente con la etiqueta de ``ordering=cliente``, la de su
+        pedido más reciente entre los que tienen parcialidades visibles (#1763)."""
         validar_parametros(request, set())
         qs = parcialidades_visibles(request.user).annotate(fecha_entrega_min=rango_fecha_entrega_sql("pedido__")[0])
-        datos = qs.order_by().aggregate(
-            clientes=ArrayAgg(
-                JSONObject(
-                    value=F("pedido__cliente_id"),
-                    label=Coalesce(
-                        NullIf(Trim(F("pedido__cliente__razon_social")), Value("")), F("pedido__cliente__nombre"),
-                    ),
-                ),
-                distinct=True,
-                filter=Q(pedido__cliente__isnull=False),
-            ),
+        datos = anotar_pedido_mas_reciente(qs, "pedido__").order_by().aggregate(
+            clientes=clientes_agregados("pedido__"),
             clasificaciones=ArrayAgg("pedido__clasificacion", distinct=True, filter=Q(pedido__clasificacion__isnull=False)),
             meses=ArrayAgg(
                 Trunc("pedido__created_at", "month", output_field=DateField()),

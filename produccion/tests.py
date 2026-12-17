@@ -14157,6 +14157,24 @@ class OnboardingPedidosSelectorTests(TestCase):
                     self.assertEqual(pagina["count"], len(esperados))
         self.assertNotIn(no_elegible.pk, self._ids(self.admin, self.ORDENES[0][0], q="alfa"))
 
+    def test_nombre_del_cliente_es_la_foto_del_pedido(self):
+        """#1870: ``cliente_nombre`` de la lista ``pedidos`` del onboarding (también con
+        ``?pedido=``) y de ``onboarding/pedidos/`` es el congelado en el pedido (el de
+        Ventas y Surtido) aunque el catálogo cambie después; vacío, el del catálogo."""
+        foto = self._ok(cliente_nombre="  Foto 1870  ")
+        Cliente.objects.filter(pk=foto.cliente_id).update(nombre="Renombrado 1870")
+        vacia = self._ok(cliente_nombre="   ")
+        sin_foto = self._ok()
+        esperado = {foto.pk: "Foto 1870", vacia.pk: "Cliente MTY", sin_foto.pk: "Cliente MTY"}
+        for url, *_ in self.ORDENES:
+            with self.subTest(url=url):
+                self.assertEqual({p["id"]: p["cliente_nombre"] for p in self._onb(self.admin, url)["pedidos"]}, esperado)
+                self.assertEqual({p["id"]: p["cliente_nombre"] for p in self._sel(self.admin, url)["results"]}, esperado)
+                for pk, nombre in esperado.items():
+                    self.assertEqual(
+                        [p["cliente_nombre"] for p in self._onb(self.admin, url, pedido=pk)["pedidos"]], [nombre],
+                    )
+
     def test_paginacion_count_y_orden_del_onboarding(self):
         p1, p2, p3 = self._ok(), self._ok(), self._ok()
         for url, *_ in self.ORDENES:
