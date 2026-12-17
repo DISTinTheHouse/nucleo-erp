@@ -16,7 +16,7 @@ from drf_spectacular.utils import OpenApiParameter, extend_schema
 from nucleo.borrado import ERRORES_DE_BORRADO, BorradoConDependencias, mensaje_borrado_protegido
 from nucleo.kpis import error_de_parametro
 from nucleo.listados import BusquedaSoloListadoFilter
-from nucleo.selectores import PARAM_Q, PaginacionSelector, ids_filtro, ids_param, q_param, respuesta_selector
+from nucleo.selectores import PARAM_Q, PaginacionSelectorPadron, ids_filtro, ids_param, q_param, respuesta_selector
 from nucleo.permisos import permisos_efectivos
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -147,7 +147,8 @@ PARAM_ACTIVO_SELECTOR = OpenApiParameter("activo", OpenApiTypes.STR, enum=["true
 
 def _selector_de_la_empresa(view, qs, buscar, serializer_class, filtros=()):
     """``selector/`` de RH (EC-1036) con el contrato de EC-886 (``nucleo.selectores``):
-    ``q``, ``limit``, ``offset`` e ``ids``, siempre paginado.
+    ``q``, ``limit``, ``offset`` e ``ids``, siempre paginado; ``limit=all`` es una sola
+    página con todo (``PaginacionSelectorPadron``, #1670).
 
     Sólo la empresa activa del usuario, también la del superusuario, y vacío sin
     ella, como el resto de RH. Con ``?ids=`` regresa esos, activos o no, sin aplicar
@@ -239,12 +240,13 @@ class PuestoViewSet(
         description=(
             "EC-1036. Publica `id, nombre, area, area_nombre, activo`, sin `descripcion` "
             "ni `salario_base` (el salario se lee de `puestos/{id}/`). `q` busca en `nombre`. "
-            "Siempre paginado: `limit` (50 por defecto, máx. 500) y `offset`."
+            "Siempre paginado: `limit` (50 por defecto, máx. 500) y `offset`; `limit=all` "
+            "regresa todos los que cumplen los filtros en una sola página (#1670)."
         ),
         parameters=[PARAM_Q, PARAM_IDS_SELECTOR, PARAM_ACTIVO_SELECTOR],
         responses=PuestoSelectorSerializer(many=True),
     )
-    @action(detail=False, methods=['get'], pagination_class=PaginacionSelector)
+    @action(detail=False, methods=['get'], pagination_class=PaginacionSelectorPadron)
     def selector(self, request):
         qs = (
             Puesto.objects.select_related("area")
@@ -289,7 +291,8 @@ class EmpleadoViewSet(
             "EC-1036. Publica `id, numero_empleado, nombre, apellido_paterno, apellido_materno, "
             "nombre_completo, activo, sucursal, departamento, puesto, turno`, sin datos "
             "sensibles. `q` busca en nombre, apellidos y número de empleado. Siempre "
-            "paginado: `limit` (50 por defecto, máx. 500) y `offset`."
+            "paginado: `limit` (50 por defecto, máx. 500) y `offset`; `limit=all` regresa "
+            "todos los que cumplen los filtros en una sola página (#1670)."
         ),
         parameters=[
             PARAM_Q, PARAM_IDS_SELECTOR, PARAM_ACTIVO_SELECTOR,
@@ -300,7 +303,7 @@ class EmpleadoViewSet(
         ],
         responses=EmpleadoSelectorSerializer(many=True),
     )
-    @action(detail=False, methods=['get'], pagination_class=PaginacionSelector)
+    @action(detail=False, methods=['get'], pagination_class=PaginacionSelectorPadron)
     def selector(self, request):
         qs = Empleado.objects.only(*CAMPOS_EMPLEADO_SELECTOR).order_by("apellido_paterno", "nombre", "id")
         return _selector_de_la_empresa(

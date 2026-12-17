@@ -8902,7 +8902,7 @@ El asistente valida campos críticos (RFC, SAT) y solicitará datos faltantes.
 | Rango fecha ≤ | `?fecha__lte=2025-09-30` |
 | Búsqueda de texto | `?search=Juan Pérez` (campos por endpoint; cada palabra debe aparecer en alguno, sin distinguir mayúsculas). En los documentos de un empleado (contratos, asistencias, control de horas, vacaciones, permisos, incidencias, evaluaciones, capacitaciones, nóminas y productividad) incluye al **empleado**: `numero_empleado`, `nombre`, `apellido_paterno` y `apellido_materno`, los mismos campos del `q` de `empleados/selector/` (#1802) |
 | Ordenamiento | `?ordering=fecha` ascendente / `?ordering=-fecha` descendente |
-| Paginado | No hay: los listados de RH regresan el arreglo completo (`?page`/`page_size` no existen). Sólo `puestos/selector/` y `empleados/selector/` paginan, con `limit`/`offset` |
+| Paginado | No hay: los listados de RH regresan el arreglo completo (`?page`/`page_size` no existen). Sólo `puestos/selector/` y `empleados/selector/` paginan, con `limit`/`offset` o `limit=all` (todo en una página) |
 
 ---
 
@@ -9017,6 +9017,7 @@ Valores `tipo`: `laboral`, `descanso`, `feriado`, `especial`.
 - **Eliminar (soft)**: `DELETE /api/v1/hr/empleados/{id}/` → `activo=False`
 - **Selector** (EC-1036): `GET /api/v1/hr/empleados/selector/` para dropdowns y filtros, sin datos sensibles. Filas `{id, numero_empleado, nombre, apellido_paterno, apellido_materno, nombre_completo, activo, sucursal, departamento, puesto, turno}` (ids en las FK), ordenadas por `apellido_paterno`, `nombre`. Sólo la empresa activa (también la del superusuario); sin ella, vacío.
   - Siempre paginado `{count, next, previous, results}`: `limit` (50 por defecto, máx. 500) y `offset`.
+  - `limit=all` (#1670, sin distinguir mayúsculas): el padrón completo que cumple los filtros (`q`, `ids`, `activo`, `sucursal`) en una sola página y una consulta, sin tope: `{count, next: null, previous: null, results}` con `count` = filas. Con `offset` mayor a 0 → `400 {"offset": ["No aplica con limit=all."]}`. Para el pase de lista y la nómina, en lugar de encadenar páginas de 500. Sólo los selectores de RH: los demás `selector/` (catálogo, WMS, clientes y usuarios) siguen respondiendo `400` a `limit=all`.
   - `q`: cada palabra en `numero_empleado`, `nombre` o apellidos (nunca CURP, RFC ni NSS).
   - `activo`: sin él o `true`, sólo activos; `false`, sólo inactivos; `todos`, ambos (`1`/`0` = `true`/`false`).
   - `sucursal` (#1671): uno o varios ids, `?sucursal=3`, `?sucursal=1,3` o repetido (`?sucursal=1&sucursal=3`); máx. 500. Una sucursal de otra empresa no amplía nada.

@@ -2376,6 +2376,118 @@ class PuestoSelectorTests(_ConsultasMixin, HrBase):
         self.assertEqual(antes, despues)
 
 
+class SelectorPadronCompletoTests(_ConsultasMixin, HrBase):
+    """#1670: ``limit=all`` en ``empleados/selector/`` y ``puestos/selector/`` regresa el
+    padrón completo en una página y una consulta, con los mismos filtros. Un ``limit``
+    numérico y los demás selectores (EC-886) siguen igual: 50 por defecto, máx. 500."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        a = cls.a
+        cls.gdl = Sucursal.objects.create(empresa=a["empresa"], codigo="GDL", nombre="Guadalajara")
+        Empleado.objects.bulk_create([
+            Empleado(
+                empresa=a["empresa"], sucursal=a["sucursal"] if i % 2 else cls.gdl, departamento=a["departamento"],
+                puesto=a["puesto"], numero_empleado=f"P-{i:04d}", nombre=f"Persona {i}",
+                apellido_paterno="Zamora" if i % 3 == 0 else "Pérez", activo=i % 10 != 0, fecha_ingreso=date(2025, 1, 6),
+            ) for i in range(600)
+        ])
+        Puesto.objects.bulk_create([
+            Puesto(empresa=a["empresa"], nombre=f"Puesto {i:03d}", activo=i % 10 != 0) for i in range(600)
+        ])
+        cls._empleado(cls.b, "B-001")
+        Puesto.objects.create(empresa=cls.b["empresa"], nombre="Puesto de globex")
+
+    def _ids(self, url, params, user=None):
+        resp = self._client(user).get(url, params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        datos = resp.json()
+        self.assertEqual((datos["count"], datos["next"], datos["previous"]), (len(datos["results"]), None, None))
+        return [fila["id"] for fila in datos["results"]]
+
+    def _esperados(self, modelo, orden, **filtros):
+        return list(modelo.objects.filter(empresa=self.a["empresa"], **filtros).order_by(*orden).values_list("id", flat=True))
+
+    def test_limit_all_regresa_todo_en_una_pagina_y_una_consulta(self):
+        for url, modelo, orden in (
+            (EMPLEADOS_SELECTOR_URL, Empleado, ("apellido_paterno", "nombre", "id")),
+            (PUESTOS_SELECTOR_URL, Puesto, ("nombre", "id")),
+        ):
+            activos = self._esperados(modelo, orden, activo=True)
+            self.assertEqual(len(activos), 541)
+            for valor in ("all", "ALL", " All "):
+                with self.subTest(url=url, limit=valor):
+                    self.assertEqual(self._ids(url, {"limit": valor}), activos)
+            with self.subTest(url=url, offset="0"):
+                self.assertEqual(self._ids(url, {"limit": "all", "offset": "0"}), activos)
+            with self.subTest(url=url, consultas=True):
+                # Las mismas filas y orden que encadenar páginas de 500 (2 consultas cada una).
+                paginas = [self._client().get(url, {"limit": 500, "offset": o}).json()["results"] for o in (0, 500)]
+                self.assertEqual([f["id"] for pagina in paginas for f in pagina], activos)
+                resp, consultas = self._consultas(f"{url}?limit=all")
+                self.assertEqual((len(resp.json()["results"]), consultas), (541, 1))
+
+    def test_limit_all_aplica_los_filtros_y_la_empresa(self):
+        orden = ("apellido_paterno", "nombre", "id")
+        p_0003 = Empleado.objects.get(empresa=self.a["empresa"], numero_empleado="P-0003")
+        casos = (
+            ({"activo": "todos"}, self._esperados(Empleado, orden)),
+            ({"activo": "false"}, self._esperados(Empleado, orden, activo=False)),
+            ({"sucursal": self.gdl.pk}, self._esperados(Empleado, orden, activo=True, sucursal=self.gdl)),
+            ({"q": "zamora"}, self._esperados(Empleado, orden, activo=True, apellido_paterno="Zamora")),
+            ({"ids": f"{p_0003.pk},{self.empleado.pk}", "q": "zzz"}, [self.empleado.pk, p_0003.pk]),  # Pérez, Zamora
+        )
+        for params, esperados in casos:
+            with self.subTest(params=params):
+                self.assertEqual(self._ids(EMPLEADOS_SELECTOR_URL, {"limit": "all", **params}), esperados)
+        self.assertEqual(len(self._ids(EMPLEADOS_SELECTOR_URL, {"limit": "all", "activo": "todos"})), 601)
+        self.assertEqual(
+            self._ids(PUESTOS_SELECTOR_URL, {"limit": "all", "q": "Puesto 00", "activo": "todos"}),
+            self._esperados(Puesto, ("nombre", "id"), nombre__startswith="Puesto 00"),
+        )
+        sin_empresa = Usuario.objects.create(username="nadie@x.test", email="nadie@x.test")
+        self.assertEqual(self._ids(EMPLEADOS_SELECTOR_URL, {"limit": "all"}, sin_empresa), [])
+
+    def test_limit_all_con_offset_o_valores_invalidos_es_400(self):
+        for url in (EMPLEADOS_SELECTOR_URL, PUESTOS_SELECTOR_URL):
+            for params, error in (
+                ({"limit": "all", "offset": "10"}, {"offset": ["No aplica con limit=all."]}),
+                ({"limit": "all", "offset": "abc"}, {"offset": ["Debe ser un entero mayor o igual a 0."]}),
+                ({"limit": "todo"}, {"limit": ["Debe ser un entero positivo."]}),
+                ({"limit": "0"}, {"limit": ["Debe ser un entero positivo."]}),
+                ({"limit": "-1"}, {"limit": ["Debe ser un entero positivo."]}),
+                ({"limit": "all", "activo": "quizas"}, {"activo": ["Debe ser true, false o todos."]}),
+            ):
+                with self.subTest(url=url, params=params):
+                    resp = self._client().get(url, params)
+                    self.assertEqual((resp.status_code, resp.json()), (400, error))
+
+    def test_limit_numerico_y_otros_selectores_sin_cambios(self):
+        for url in (EMPLEADOS_SELECTOR_URL, PUESTOS_SELECTOR_URL):
+            with self.subTest(url=url):
+                datos = self._client().get(url).json()
+                self.assertEqual((datos["count"], len(datos["results"])), (541, 50))
+                self.assertIsNotNone(datos["next"])
+                self.assertEqual(len(self._client().get(url, {"limit": 1000}).json()["results"]), 500)
+                _, consultas = self._consultas(f"{url}?limit=500")
+                self.assertEqual(consultas, 2)  # COUNT y página
+        resp = self._client().get("/api/v1/catalogo/producto/selector/", {"limit": "all"})
+        self.assertEqual((resp.status_code, resp.json()), (400, {"limit": ["Debe ser un entero positivo."]}))
+
+    def test_esquema_de_limit(self):
+        paths = SchemaGenerator().get_schema(request=None, public=True)["paths"]
+        for url in (EMPLEADOS_SELECTOR_URL, PUESTOS_SELECTOR_URL):
+            with self.subTest(url=url):
+                limit = next(p for p in paths[url]["get"]["parameters"] if p["name"] == "limit")
+                self.assertEqual(limit["schema"], {"oneOf": [
+                    {"type": "integer", "minimum": 1}, {"type": "string", "enum": ["all"]},
+                ]})
+                self.assertIn("`all`", limit["description"])
+        limit = next(p for p in paths["/api/v1/catalogo/producto/selector/"]["get"]["parameters"] if p["name"] == "limit")
+        self.assertEqual(limit["schema"], {"type": "integer"})
+
+
 # #1666: copia literal (no la constante) de las llaves que publicaba ``'__all__'``, en su
 # orden, para que cualquier cambio al contrato de ``puestos/`` y ``empleados/`` sea deliberado.
 LLAVES_PUESTO = ("id", "area_nombre", "activo", "nombre", "descripcion", "salario_base", "empresa", "area")

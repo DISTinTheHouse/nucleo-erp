@@ -125,3 +125,40 @@ def respuesta_selector(view, qs, serializer_class):
     # ``view.paginator`` es ``PaginacionSelector`` (``pagination_class`` de la acción).
     pagina = view.paginate_queryset(qs)
     return view.get_paginated_response(serializer_class(pagina, many=True).data)
+
+
+class PaginacionSelectorPadron(PaginacionSelector):
+    """``PaginacionSelector`` de ``hr/empleados/selector/`` y ``hr/puestos/selector/``
+    (#1670): ``?limit=all`` (sin distinguir mayúsculas) regresa todas las filas que
+    cumplen los filtros (la empresa activa, ``q``, ``ids``, ``activo``...) en una sola
+    página y UNA consulta, sin el ``COUNT``: ``{count, next: null, previous: null,
+    results}`` con ``count`` = filas. Con ``offset`` mayor a 0 es 400: no hay más
+    páginas. Un ``limit`` numérico, como ``PaginacionSelector`` (50 por defecto, máx.
+    500; ``0`` o ``todo`` son 400). Los demás selectores no lo aceptan."""
+
+    TODOS = "all"
+
+    def paginate_queryset(self, queryset, request, view=None):
+        if (request.query_params.get(self.limit_query_param) or "").strip().lower() != self.TODOS:
+            return super().paginate_queryset(queryset, request, view)
+        if self.get_offset(request):
+            raise error_de_parametro(self.offset_query_param, "No aplica con limit=all.")
+        self.request = request
+        filas = list(queryset)
+        # Una sola página: ``get_paginated_response`` deja ``next`` y ``previous`` en ``null``.
+        self.count = self.limit = len(filas)
+        self.offset = 0
+        return filas
+
+    def get_schema_operation_parameters(self, view):
+        parametros = super().get_schema_operation_parameters(view)
+        for parametro in parametros:
+            if parametro["name"] == self.limit_query_param:
+                parametro["schema"] = {"oneOf": [
+                    {"type": "integer", "minimum": 1}, {"type": "string", "enum": [self.TODOS]},
+                ]}
+                parametro["description"] = (
+                    "Filas por página (50 por defecto, máx. 500) o `all`: todas las que cumplen "
+                    "los filtros en una sola página, sin tope (con `all`, `offset` no aplica)."
+                )
+        return parametros
