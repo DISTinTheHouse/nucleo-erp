@@ -1001,7 +1001,7 @@ class PaginacionOpcional(PageNumberPagination):
     OpenApiParameter("ordering", OpenApiTypes.STR, description=(
         "EC-1063: columnas separadas por coma, `-` para descendente: `folio_op`, `pedido` (folio del "
         "pedido principal), `centro_confeccion` (sin centro, `Interno`), `fecha_pedido`, `fecha_vence`, "
-        "`cantidad_total`, `ruta_critica` (etapas completas, 0 a 5), `fecha_inicio`, `fecha_fin`, "
+        "`cantidad_total`, `ruta_critica` (etapas completas, 0 a 4), `fecha_inicio`, `fecha_fin`, "
         "`estatus_op`, `prioridad`, `pedido__folio`, `sucursal__nombre`. Nulos al final y desempate "
         "`-op_id`. Otro nombre → 400. Un parámetro que el listado no soporta también → 400.")),
     OpenApiParameter("page", OpenApiTypes.INT, description="Con `page` o `page_size`, `{count, results}`."),

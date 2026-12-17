@@ -2316,7 +2316,7 @@ En qué paso va el pedido, cuánto lleva y si va a tiempo. Todo se calcula en el
   - Confirmado: pedido autorizado + `clasificacion` + `fecha_confirmacion` (falta alguna → `en_proceso`, `pct: 50`).
   - Programado: suma de `programacion_conf.programaciones[].cantidad`.
   - Surtido: piezas con folio de picking (no cancelado).
-  - Maquila: promedio de sus procesos. Bordado/reflejante: piezas avanzadas (avances capturados; una orden finalizada cuenta completa). Corte de manga: solo órdenes completadas (no tiene avances). OP: hitos de ruta crítica (5 hitos + completada). `sin_orden` = piezas que llevan el proceso y aún no tienen orden de trabajo.
+  - Maquila: promedio de sus procesos. Bordado/reflejante: piezas avanzadas (avances capturados; una orden finalizada cuenta completa). Corte de manga: solo órdenes completadas (no tiene avances). OP: hitos de ruta crítica (4 hitos: kit completo, trazo, corte y corte recibido, + completada; el paquete técnico dejó de ser hito en EC-1130). `sin_orden` = piezas que llevan el proceso y aún no tienen orden de trabajo.
   - Empacado: piezas empacadas. Embarcado: piezas empacadas que ya tienen despacho.
   - `facturado_pct`: piezas en facturas emitidas.
 - **Semáforo** (plazo = `fecha_confirmacion` → `fecha_compromiso`): rojo si ya venció o el avance va 30+ puntos atrás del plazo consumido; amarillo si va 10+ puntos atrás, hay una orden detenida, o quedan piezas sin orden de trabajo con más del 25% del plazo consumido; si no, verde.
@@ -5242,7 +5242,7 @@ Siguen siendo baja lógica (`activo=false`), pensadas para errores de captura. A
   - **Pre-órdenes**: `referencia`, `cliente_nombre`, `estatus_display`, `semaforo` (rojo, amarillo, verde y al final sin semáforo, también con `-semaforo`: verde, amarillo, rojo y sin semáforo; antes de #1783 las canceladas iban primero en descendente), `fecha_compromiso`, `fecha_estimada_material`, `materiales_faltantes`, `dias_en_estatus`, `piezas_total`, `op_folio`, `estatus`, `pedido__folio`, `op__folio_op`, `sucursal__nombre`.
   - **Pedidos especiales**: `folio`, `cliente_nombre`, `clasificacion`, `fecha_compromiso`, `piezas_total`, `siguiente_paso` (por etapa: sku, validar, material, op, producción, terminado), `pre_orden` (por etapa del estatus de la pre-orden vigente, no por su etiqueta), `sku_avance` (`tallas_con_sku / tallas_total`; sin tallas, al final), `fecha_confirmacion`, `atrasado`. `-atrasado` ya se combina (`-atrasado,folio`); solo, responde igual que antes.
   - **SM**: `folio`, `origen` (folio de la OB, OR u OP), `centro_confeccion_nombre`, `fecha_envio`, `fecha_compromiso`, `total_piezas`, `recepcion_folio` y `total`. `total` sin `R-PRODUCCION-COSTOS` → ``400 {"ordering": ["Ordenar por `total` requiere el permiso R-PRODUCCION-COSTOS."]}``. Antes el listado de SM no aplicaba `ordering` (siempre `-id`); `detalles` no se admite.
-  - **OP**: `folio_op`, `pedido` (folio del pedido principal; sin él, al final), `centro_confeccion` (`Interno` sin centro), `fecha_pedido`, `fecha_vence`, `cantidad_total`, `ruta_critica` (etapas en `completo`, 0 a 5), `fecha_inicio`, `fecha_fin`, `estatus_op`, `prioridad`, `pedido__folio`, `sucursal__nombre`.
+  - **OP**: `folio_op`, `pedido` (folio del pedido principal; sin él, al final), `centro_confeccion` (`Interno` sin centro), `fecha_pedido`, `fecha_vence`, `cantidad_total`, `ruta_critica` (etapas en `completo`, 0 a 4; desarrollo de producto ya no cuenta, EC-1130), `fecha_inicio`, `fecha_fin`, `estatus_op`, `prioridad`, `pedido__folio`, `sucursal__nombre`.
 - **Resúmenes**: `resumen/` de OP, OB, OR, OCM, SM y pedidos especiales, y `resumen-estatus/` de pre-órdenes, aceptan los mismos filtros que su listado (con la misma regla), salvo el de estatus o pestaña (`estatus*`, `completo`, `urgente`) y los de forma (`ordering`, `limit`, `offset`, `ligero`, `page`, `page_size`); otro parámetro → `400`. `pre-ordenes/resumen/` (badges) no cambia y está **deprecado** (#1784, `deprecated` en el OpenAPI). Usa `resumen-estatus/`:
   - `resumen/` no es estricto: solo lee `origen` e ignora cualquier otro parámetro;
   - su `urgentes` cuenta solo el semáforo rojo, no la regla de `?urgente=true`;
@@ -5405,7 +5405,9 @@ Siguen siendo baja lógica (`activo=false`), pensadas para errores de captura. A
 
 ### 6.1) Ruta Crítica de Orden de Producción
 
-Seguimiento de los subprocesos de la OP (desarrollo de producto, telas & avíos, trazo, corte, producción). Compras queda pendiente hasta nuevo aviso. Es un renglón por OP (no por línea/variante), en tabla separada de `OrdenProduccion` para que el `GET`/`PATCH` sea barato — no toca el serializer pesado con BOM/detalles anidados.
+Seguimiento de los subprocesos de la OP (telas & avíos, trazo, corte, producción). Compras queda pendiente hasta nuevo aviso.
+
+**Desarrollo de producto ya no es etapa (EC-1130).** `fecha_liberacion_paquete_tecnico` y `estatus_paquete_tecnico` se siguen exponiendo y aceptando aquí (las columnas no se borran), pero no son requisito para pasar a En produccion (§6.1.1), no cuentan en el semáforo y no son hito de la trazabilidad del pedido. **Cambio de contrato**: el `ruta_critica` del listado de OP (`GET /orden-produccion/`) ya no trae la llave `desarrollo`; son 4 etapas, `{"telas_avios", "trazo", "corte", "produccion"}`, cada una `pendiente` | `en_proceso` | `completo`, y `?ordering=ruta_critica` ordena por cuántas están en `completo` (0 a 4). Es un renglón por OP (no por línea/variante), en tabla separada de `OrdenProduccion` para que el `GET`/`PATCH` sea barato — no toca el serializer pesado con BOM/detalles anidados.
 
 - **Endpoint**: `GET|PATCH /api/v1/produccion/orden-produccion/{op_id}/ruta-critica/`
 - **GET** (y `HEAD`): pide `R-PRODUCCION-OP`; sin él, `403 {"detail": "No tienes permiso para consultar esta información."}` antes de buscar la OP. Mismo alcance que el detalle de la OP (scope multi-tenant). Si la OP no tiene ruta crítica capturada, devuelve los valores por defecto **sin crear nada** (`updated_at: null`); el renglón se crea en el primer `PATCH`.
@@ -5419,8 +5421,8 @@ Seguimiento de los subprocesos de la OP (desarrollo de producto, telas & avíos,
 
 | Campo | Tipo | Subproceso |
 |---|---|---|
-| `fecha_liberacion_paquete_tecnico` | date | Desarrollo de producto |
-| `estatus_paquete_tecnico` | choice: `actualizada`\|`nueva`\|`espera_muestra` | Desarrollo de producto |
+| `fecha_liberacion_paquete_tecnico` | date | Desarrollo de producto (fuera del flujo, EC-1130) |
+| `estatus_paquete_tecnico` | choice: `actualizada`\|`nueva`\|`espera_muestra` | Desarrollo de producto (fuera del flujo, EC-1130) |
 | `existencia_tela` / `sin_existencia_tela` | bool (independientes) | Telas & avíos |
 | `existencia_avios` / `sin_existencia_avios` | bool (independientes) | Telas & avíos |
 | `fecha_existencia_tela` / `fecha_sin_existencia_tela` / `fecha_existencia_avios` / `fecha_sin_existencia_avios` | datetime, **read-only** | Telas & avíos |
@@ -5492,8 +5494,7 @@ Seguimiento de los subprocesos de la OP (desarrollo de producto, telas & avíos,
   "opciones": [
     {"estatus_op": 3, "etiqueta": "En produccion", "requiere_motivo": false,
      "permitido": false, "se_puede_forzar": true,
-     "bloqueos": ["Desarrollo de producto: falta liberar el paquete técnico.",
-                  "Telas y avíos: falta marcar el kit completo."]},
+     "bloqueos": ["Telas y avíos: falta marcar el kit completo."]},
     {"estatus_op": 6, "etiqueta": "Detenido", "requiere_motivo": true,
      "permitido": true, "se_puede_forzar": false, "bloqueos": []},
     {"estatus_op": 7, "etiqueta": "Cancelado", "requiere_motivo": true,
@@ -5530,7 +5531,7 @@ Respuesta `200`: `{"msg": "Estatus actualizado", "op_id", "estatus_op", "estatus
 | Detenido | Preparacion, En produccion*, Revision, Cancelado |
 | Completado / Cancelado | — |
 
-\* **Entrar a En produccion** exige de la ruta crítica (§6.1): `fecha_liberacion_paquete_tecnico` capturada y `estatus_paquete_tecnico` distinto de `espera_muestra`, y `kit_completo = true`. Superuser/admin_empresa pueden mandar `"forzar": true` para saltarse el requisito; queda marcado en auditoría.
+\* **Entrar a En produccion** exige de la ruta crítica (§6.1) solo `kit_completo = true` (un bloqueo). Desde EC-1130 el paquete técnico (`fecha_liberacion_paquete_tecnico`, `estatus_paquete_tecnico`, incluida la espera de muestra) ya no es requisito. Superuser/admin_empresa pueden mandar `"forzar": true` para saltarse el requisito; queda marcado en auditoría.
 
 **Efectos**: al pasar a Completado se sella `fecha_fin` (si estaba vacía), que es lo que usa el KPI de cumplimiento a tiempo (§6.2). Ruta crítica ya no es editable en Completado/Cancelado (sin cambios).
 

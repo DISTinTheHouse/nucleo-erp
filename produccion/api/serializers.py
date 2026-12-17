@@ -538,9 +538,9 @@ def estado_ruta_critica(ruta):
     """Semáforo de solo lectura de la ruta crítica de una OP.
 
     Cada etapa: ``pendiente`` | ``en_proceso`` | ``completo``. Sin captura
-    (``ruta`` ``None``) todo está pendiente.
-    - desarrollo: completo con ``fecha_liberacion_paquete_tecnico`` (el estatus
-      del paquete no tiene valor "liberado"); en proceso si ya tiene estatus.
+    (``ruta`` ``None``) todo está pendiente. Desarrollo de producto
+    (``fecha_liberacion_paquete_tecnico``/``estatus_paquete_tecnico``) ya no es
+    etapa (EC-1130): sus columnas se siguen capturando, pero no cuentan.
     - telas_avios: completo con ``kit_completo``; en proceso con existencia o
       surtido de tela o avíos.
     - trazo: completo con ``fecha_trazo``.
@@ -551,13 +551,12 @@ def estado_ruta_critica(ruta):
     """
     P, E, C = "pendiente", "en_proceso", "completo"
     if ruta is None:
-        return dict.fromkeys(("desarrollo", "telas_avios", "trazo", "corte", "produccion"), P)
+        return dict.fromkeys(("telas_avios", "trazo", "corte", "produccion"), P)
 
     def etapa(completo, en_proceso=False):
         return C if completo else (E if en_proceso else P)
 
     return {
-        "desarrollo": etapa(ruta.fecha_liberacion_paquete_tecnico, ruta.estatus_paquete_tecnico),
         "telas_avios": etapa(
             ruta.kit_completo,
             ruta.existencia_tela or ruta.existencia_avios
@@ -576,7 +575,7 @@ def estado_ruta_critica(ruta):
 
 
 def etapas_completas_ruta_critica_sql(prefijo="ruta_critica__"):
-    """Cuántas etapas de ``estado_ruta_critica`` están en ``completo`` (0–5), como
+    """Cuántas etapas de ``estado_ruta_critica`` están en ``completo`` (0–4), como
     expresión (EC-1063): la columna "Ruta crítica" de la lista de OP ordena por ese
     conteo. Mismas condiciones de ``completo`` que la función (sin captura, todas
     pendientes: 0). ``prefijo``: el camino a ``OrdenProduccionRutaCritica``."""
@@ -586,7 +585,6 @@ def etapas_completas_ruta_critica_sql(prefijo="ruta_critica__"):
         return f"{prefijo}{nombre}"
 
     completas = [
-        Q(**{f"{campo('fecha_liberacion_paquete_tecnico')}__isnull": False}),
         Q(**{campo("kit_completo"): True}),
         Q(**{f"{campo('fecha_trazo')}__isnull": False}),
         # ``fecha_real_corte and cantidad_real_corte``: una cantidad 0 no cuenta.

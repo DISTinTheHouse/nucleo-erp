@@ -5601,17 +5601,21 @@ class EstatusOPTests(TestCase):
         self._set(self.E.PREPARACION)
         resp = self._post({"estatus_op": int(self.E.BORDANDO)})
         self.assertEqual(resp.status_code, 409, resp.data)
-        self.assertEqual(len(resp.data["bloqueos"]), 2)
+        # EC-1130: solo el kit completo; el paquete técnico ya no es requisito.
+        self.assertEqual(resp.data["bloqueos"], ["Telas y avíos: falta marcar el kit completo."])
         opcion = next(o for o in self._client().get(self.url).data["opciones"] if o["estatus_op"] == 3)
         self.assertFalse(opcion["permitido"])
         self._liberar_ruta()
         self.assertEqual(self._post({"estatus_op": int(self.E.BORDANDO)}).status_code, 200)
 
-    def test_espera_muestra_bloquea_el_paquete_tecnico(self):
+    def test_paquete_tecnico_ya_no_bloquea(self):
+        """EC-1130: desarrollo de producto salió del flujo; ni la espera de muestra ni
+        la falta de liberación impiden entrar a "En producción" con el kit completo."""
         self._set(self.E.PREPARACION)
-        self._liberar_ruta()
-        OrdenProduccionRutaCritica.objects.filter(op=self.op).update(estatus_paquete_tecnico="espera_muestra")
-        self.assertEqual(self._post({"estatus_op": int(self.E.BORDANDO)}).status_code, 409)
+        OrdenProduccionRutaCritica.objects.create(
+            op=self.op, kit_completo=True, estatus_paquete_tecnico="espera_muestra",
+        )
+        self.assertEqual(self._post({"estatus_op": int(self.E.BORDANDO)}).status_code, 200)
 
     def test_forzar_solo_admin_y_queda_en_auditoria(self):
         from auditoria.models import AuditoriaEvento
@@ -5620,7 +5624,7 @@ class EstatusOPTests(TestCase):
         self.assertEqual(resp.status_code, 200, resp.data)
         ev = AuditoriaEvento.objects.get(accion="CAMBIO_ESTATUS")
         self.assertTrue(ev.despues_json["forzado"])
-        self.assertEqual(len(ev.despues_json["bloqueos_omitidos"]), 2)
+        self.assertEqual(len(ev.despues_json["bloqueos_omitidos"]), 1)
 
     def test_completar_sella_fecha_fin(self):
         self._set(self.E.REVISION)
@@ -13217,7 +13221,14 @@ class ListaOpModoServidorEC1063Tests(_DetallesOrdenesEC880Base):
             with self.subTest(op=op.folio_op):
                 ruta = getattr(op, "ruta_critica", None) if hasattr(op, "ruta_critica") else None
                 self.assertEqual(op.n, sum(1 for v in estado_ruta_critica(ruta).values() if v == "completo"))
-        self.assertEqual({op.n for op in ops}, {0, 1, 2, 3})
+        # EC-1130: op_b solo tenía el paquete técnico (y un corte en 0): ya no suma.
+        self.assertEqual({op.n for op in ops}, {0, 2, 3})
+
+    def test_semaforo_sin_etapa_de_desarrollo(self):
+        """EC-1130: el listado publica 4 etapas; el paquete técnico no cuenta."""
+        fila = next(f for f in self._get() if f["op_id"] == self.op_b.pk)
+        self.assertEqual(set(fila["ruta_critica"]), {"telas_avios", "trazo", "corte", "produccion"})
+        self.assertNotIn("completo", fila["ruta_critica"].values())
 
     def test_consultas_constantes_al_ordenar(self):
         def contar(**params):

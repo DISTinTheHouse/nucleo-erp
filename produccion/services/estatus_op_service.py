@@ -36,21 +36,13 @@ REQUIEREN_MOTIVO = frozenset({E.DETENIDO, E.CANCELADO})
 def bloqueos_de_ruta_critica(destino, ruta):
     """Requisitos de la ruta crítica que faltan para entrar a ``destino``.
 
-    Hoy solo "En producción" exige algo: desarrollo de producto liberado (con
-    fecha de liberación del paquete técnico y sin estar en espera de muestra)
-    y telas & avíos con el kit completo. ``ruta`` puede ser ``None`` (OP sin
-    ruta capturada: no cumple nada).
+    Hoy solo "En producción" exige algo: telas & avíos con el kit completo.
+    Desarrollo de producto (paquete técnico) ya no es requisito (EC-1130).
+    ``ruta`` puede ser ``None`` (OP sin ruta capturada: no cumple nada).
     """
     if destino != E.BORDANDO:
         return []
     faltan = []
-    liberado = (
-        ruta is not None
-        and ruta.fecha_liberacion_paquete_tecnico is not None
-        and ruta.estatus_paquete_tecnico != OrdenProduccionRutaCritica.EstatusPaqueteTecnico.ESPERA_MUESTRA
-    )
-    if not liberado:
-        faltan.append("Desarrollo de producto: falta liberar el paquete técnico.")
     if ruta is None or not ruta.kit_completo:
         faltan.append("Telas y avíos: falta marcar el kit completo.")
     return faltan
