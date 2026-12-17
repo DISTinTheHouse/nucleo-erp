@@ -5584,6 +5584,19 @@ class RutaCriticaPasaAPreparacionTests(TestCase):
         self.assertFalse(OrdenProduccionRutaCritica.objects.filter(op=otra).exists())
         self.assertEqual(self._estatus(), self.E.CANCELADO)
 
+    def test_capture_fields_cubre_todo_campo_editable(self):
+        """Un campo editable nuevo de la ruta crítica debe decidir si saca a la OP de
+        Pendiente: estar en ``CAPTURE_FIELDS`` o ser de desarrollo de producto. Las
+        fechas que sella el servidor son de solo lectura y no entran."""
+        from produccion.api.serializers import OrdenProduccionRutaCriticaSerializer
+        from produccion.services.estatus_op_service import CAPTURE_FIELDS
+        editables = {
+            nombre for nombre, campo in OrdenProduccionRutaCriticaSerializer().fields.items() if not campo.read_only
+        }
+        etapa_1 = {"fecha_liberacion_paquete_tecnico", "estatus_paquete_tecnico"}
+        self.assertEqual(editables - etapa_1, set(CAPTURE_FIELDS))
+        self.assertEqual(len(CAPTURE_FIELDS), len(set(CAPTURE_FIELDS)))
+
     def test_op_dada_de_baja_antes_del_candado_es_404(self):
         original = OrdenProduccion.objects.select_for_update
 
