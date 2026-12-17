@@ -11858,6 +11858,36 @@ class PedidoListadoPiezasVendedorTests(TestCase):
         self.assertNotIn("aprobado_snapshot", sql_listado)
         self.assertNotIn("password", sql_listado)
 
+    def test_codigos_postales_de_envio_y_fiscal(self):
+        """#1808: cada fila trae ``codigo_postal`` (el de envío capturado en el pedido, el
+        de la columna C.P. de Mesa de Control) y ``cliente_codigo_postal`` (el fiscal
+        congelado en el pedido, el del CFDI), tal como están guardados, en la misma
+        consulta. No son importes: también los ve quien no ve importes."""
+        ambos = self._pedido("P-1", tallas=[(3, False)])
+        solo_fiscal = self._pedido("P-2")
+        sin_cp = self._pedido("P-3")
+        Pedido.objects.filter(pk=ambos.pk).update(codigo_postal="64000", cliente_codigo_postal="44100")
+        Pedido.objects.filter(pk=solo_fiscal.pk).update(codigo_postal="", cliente_codigo_postal="01234")
+        # El catálogo del cliente no cuenta: el listado lee lo congelado en el pedido.
+        Cliente.objects.filter(pk=self.cliente.pk).update(codigo_postal="99999")
+        esperado = {ambos.pk: ("64000", "44100"), solo_fiscal.pk: ("", "01234"), sin_cp.pk: (None, None)}
+
+        def codigos(filas):
+            return {pk: (f["codigo_postal"], f["cliente_codigo_postal"]) for pk, f in filas.items()}
+
+        with self.assertNumQueries(1):
+            filas = self._listado()
+        self.assertEqual(codigos(filas), esperado)
+        # Sin permiso de importes (EC-784) el listado le quita el subtotal, no los C.P.
+        _lectura_pedidos(self.ana, clave="R-WMS-PEDIDOS")
+        api = APIClient()
+        api.force_authenticate(self.ana)
+        respuesta = api.get(PEDIDOS_URL)
+        self.assertEqual(respuesta.status_code, 200, respuesta.content)
+        filas = {f["id"]: f for f in respuesta.json()}
+        self.assertNotIn("subtotal", filas[ambos.pk])
+        self.assertEqual(codigos(filas), esperado)
+
     def test_piezas_programables_sin_repetir_el_subquery(self):
         """EC-776: ``piezas_programables`` sale de la misma anotación que ``piezas``;
         el SQL calcula las piezas una vez (más la de muestras), no dos."""

@@ -2878,6 +2878,8 @@ Pantalla de cola para mesa de control: una tabla con todos los pedidos y su esta
     "fecha_confirmacion": "2026-01-05T10:00:00Z",
     "fecha_entrega_min": "2026-01-06",
     "fecha_entrega_max": "2026-01-09",
+    "codigo_postal": "64000",
+    "cliente_codigo_postal": "44100",
     "total_parcialidades": 1,
     "parcialidades": [
       { "destino": "BORDADO", "cantidad": 150, "comentarios": "urgente", "fecha": "...", "usuario_id": 12, "usuario_nombre": "Ana Torres" }
@@ -2885,6 +2887,7 @@ Pantalla de cola para mesa de control: una tabla con todos los pedidos y su esta
   }
   ```
   - `clasificacion`/`clasificacion_display`/`fecha_confirmacion`/`fecha_entrega_min`/`fecha_entrega_max`: mismo significado y mismo cálculo que en el detalle del pedido (ver "Clasificar pedido" arriba) — `null` si el pedido aún no tiene clasificación.
+  - `codigo_postal` y `cliente_codigo_postal` (#1808): `codigo_postal` es el C.P. de envío capturado en el pedido, el de la columna **C.P.** de Mesa de Control (como `codigo_postal` en el listado de cotizaciones); `cliente_codigo_postal`, el C.P. fiscal del cliente congelado en el pedido (el del CFDI). Tal como están guardados (`null` si faltan; un dato viejo puede traer `""`), sin consulta extra y también para quien no ve importes. Antes el listado no traía ningún C.P. y la columna salía vacía.
   - Sin `programacion_conf` (#1741): era el mismo arreglo que `parcialidades` y la programación viajaba dos veces por pedido. El JSON crudo sigue en el detalle `GET /pedidos/{id}/` y en `GET`/`PATCH /pedidos/{id}/programar/`.
   - `piezas_programables`: total de piezas programables del pedido, **muestras incluidas** — el mismo `total_piezas` que regresa `GET`/`PATCH /pedidos/{id}/programar/`. Para mostrar "programado X de Y" (X = suma de `parcialidades[].cantidad`). Hoy coincide con `piezas`.
   - `piezas_muestra`: piezas de líneas de muestra (`es_muestra`), `0` si no tiene. `piezas_muestra == piezas` (y > 0) → "Solo muestras"; `0 < piezas_muestra < piezas` → "Con muestras".

@@ -840,6 +840,11 @@ class PedidoListSerializer(serializers.ModelSerializer):
             "oc",
             "cliente_razon_social",
             "cliente_nombre",
+            # #1808: C.P. de envío y fiscal (ver ``extra_kwargs``), columnas de
+            # ``pedidos``: sin consulta extra. Mesa de Control pinta el de envío, como
+            # el ``codigo_postal`` del listado de cotizaciones.
+            "codigo_postal",
+            "cliente_codigo_postal",
             "gran_total",
             "subtotal",
             "created_at",
@@ -866,6 +871,14 @@ class PedidoListSerializer(serializers.ModelSerializer):
             "retenido",
             "motivo_retencion",
         ]
+        extra_kwargs = {
+            "codigo_postal": {"read_only": True, "help_text": (
+                "C.P. de envío capturado en el pedido (#1808): el de la columna C.P. de Mesa de Control."
+            )},
+            "cliente_codigo_postal": {"read_only": True, "help_text": (
+                "C.P. fiscal del cliente congelado en el pedido, el del CFDI (#1808)."
+            )},
+        }
 
 class PedidoSerializer(serializers.ModelSerializer):
     folio = serializers.CharField(read_only=True)
