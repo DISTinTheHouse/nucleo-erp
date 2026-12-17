@@ -5414,6 +5414,8 @@ Seguimiento de los subprocesos de la OP (telas & avíos, trazo, corte, producci�
 - **Varias OPs**: `GET /api/v1/produccion/orden-produccion/ruta-critica/?op_id=1,2,3` → arreglo, una fila por OP (con `op_id`). Máx. 200 ids; ids de otra empresa o inexistentes se omiten; `op_id` faltante o no numérico → `400`.
 - **PATCH**: solo usuarios del departamento **Producción** (o superuser/admin_empresa). `400 {"permiso": "Acción disponible solo para producción."}` para el resto. No pide `R-PRODUCCION-OP` (#1873): antes respondía `403` sin él aunque el usuario fuera de Producción. OP Completada (5) o Cancelada (7) → `409 {"msg": "..."}`.
 - Acepta `PATCH` parcial — solo manda los campos que cambian.
+- **Pasa la OP de Pendiente a Preparacion (EC-1130)** cuando al menos un campo de las etapas 2 a 5 (todos los editables de la tabla salvo los dos de desarrollo de producto) termina con valor y distinto del que tenía. Con valor: un bool en `true`, una fecha, una cantidad (`0` cuenta) o un texto con algo más que espacios. No la mueven: el cuerpo vacío, reenviar los mismos valores, un `PATCH` que solo limpia (`null`/`false`/texto en blanco), cambiar solo desarrollo de producto, ni `recalcular-consumos/` (aunque guarde `cantidad_real_corte`). Solo sale de Pendiente (Preparacion, En produccion, Revision y Detenido no se tocan) y limpiar una captura nunca la regresa a Pendiente. El cambio queda en auditoría igual que el de `estatus/` (§6.1.1), con `"origen": "ruta_critica"` y `campos_capturados`. La respuesta sigue siendo la ruta crítica (sin `estatus_op`): el cliente vuelve a pedir la OP o su `estatus/` para verlo.
+- El `PATCH` bloquea la OP (y luego su ruta) antes de leer su estatus: el `409` y el paso a Preparacion usan el estatus leído con el candado. Cuesta 10 consultas; 16 cuando pasa a Preparacion.
 - Los campos `fecha_existencia_*` y `fecha_kit_completo` son de solo lectura: el backend los sella con la fecha/hora actual al **marcar** su checkbox y los limpia (`null`) al **desmarcarlo**. Reenviar el mismo valor no los toca. La regla vive en el modelo, así que aplica también a escrituras fuera de la API; un renglón anterior con `kit_completo=true` y `fecha_kit_completo=null` se queda así hasta que se desmarque y vuelva a marcar. El PATCH bloquea la fila, y en OP completada/cancelada responde `409 {"msg": "La OP tiene estatus «Completado»: su ruta crítica ya no se puede editar."}`.
 - Toda respuesta incluye `op_id`.
 
@@ -5524,7 +5526,7 @@ Respuesta `200`: `{"msg": "Estatus actualizado", "op_id", "estatus_op", "estatus
 
 | Desde | Puede pasar a |
 |---|---|
-| Pendiente | Preparacion, Detenido, Cancelado |
+| Pendiente | Preparacion (también sola al capturar la ruta crítica, §6.1), Detenido, Cancelado |
 | Preparacion | En produccion*, Detenido, Cancelado |
 | En produccion | Revision, Preparacion, Detenido, Cancelado |
 | Revision | Completado, En produccion, Detenido, Cancelado |
@@ -5535,7 +5537,7 @@ Respuesta `200`: `{"msg": "Estatus actualizado", "op_id", "estatus_op", "estatus
 
 **Efectos**: al pasar a Completado se sella `fecha_fin` (si estaba vacía), que es lo que usa el KPI de cumplimiento a tiempo (§6.2). Ruta crítica ya no es editable en Completado/Cancelado (sin cambios).
 
-**Auditoría**: cada cambio crea un `AuditoriaEvento` (`modulo="produccion"`, `accion="CAMBIO_ESTATUS"`, `tabla="ordenes_produccion"`, `id_registro=op_id`) con `usuario`, `ip`, `antes_json` (`estatus_op`, `estatus`), `despues_json` (`estatus_op`, `estatus`, `motivo`, `forzado`, `bloqueos_omitidos`).
+**Auditoría**: cada cambio crea un `AuditoriaEvento` (`modulo="produccion"`, `accion="CAMBIO_ESTATUS"`, `tabla="ordenes_produccion"`, `id_registro=op_id`) con `usuario`, `ip`, `antes_json` (`estatus_op`, `estatus`), `despues_json` (`estatus_op`, `estatus`, `motivo`, `forzado`, `bloqueos_omitidos`). El paso automático de Pendiente a Preparacion al capturar la ruta crítica (§6.1, EC-1130) deja el mismo evento con `"origen": "ruta_critica"` y `campos_capturados` (los campos que lo dispararon).
 
 ### 6.2) KPIs de Órdenes de Producción (EC-412)
 

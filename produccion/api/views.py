@@ -1563,21 +1563,32 @@ class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
         # ruta crítica -- mismo patrón que ``exigir_mesa_control`` en
         # ``ventas.api.views`` para ``Pedido.clasificacion``/``fecha_confirmacion``.
         self._require_produccion(request.user)
-        if op.estatus_op in (
-            OrdenProduccion.EstatusOrdenProduccion.COMPLETADO,
-            OrdenProduccion.EstatusOrdenProduccion.CANCELADO,
-        ):
-            return Response(
-                {'msg': f'La OP tiene estatus «{op.get_estatus_op_display()}»: su ruta crítica ya no se puede editar.'},
-                status=status.HTTP_409_CONFLICT,
-            )
-        # Bloqueo de fila: dos PATCH simultáneos no se pisan el sellado de fechas.
         with transaction.atomic():
+            # La OP primero y su estatus leído DESPUÉS del candado (EC-1130): un
+            # ``estatus/`` simultáneo (Detenido, Cancelado) no se cruza con el 409
+            # ni con el paso automático a Preparación. Mismo orden que ``estatus/``.
+            op = OrdenProduccion.objects.select_for_update().get(pk=op.pk)
+            if op.estatus_op in (
+                OrdenProduccion.EstatusOrdenProduccion.COMPLETADO,
+                OrdenProduccion.EstatusOrdenProduccion.CANCELADO,
+            ):
+                return Response(
+                    {'msg': f'La OP tiene estatus «{op.get_estatus_op_display()}»: su ruta crítica ya no se puede editar.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            # Bloqueo de fila: dos PATCH simultáneos no se pisan el sellado de fechas.
             OrdenProduccionRutaCritica.objects.get_or_create(op=op)
             instance = OrdenProduccionRutaCritica.objects.select_for_update().get(op=op)
+            antes = {campo: getattr(instance, campo) for campo in estatus_op_service.CAPTURE_FIELDS}
             serializer = OrdenProduccionRutaCriticaSerializer(instance, data=request.data, partial=True)
             serializer.is_valid(raise_exception=True)
             serializer.save()
+            # Capturar las etapas 2 a 5 saca a la OP de Pendiente (EC-1130).
+            capturados = estatus_op_service.captured_fields(antes, instance)
+            if capturados:
+                estatus_op_service.move_to_preparation_on_capture(
+                    op, instance, request.user, capturados, request=request,
+                )
         return Response(serializer.data)
 
     @action(detail=True, methods=['get', 'post'], url_path='estatus')

@@ -5435,6 +5435,171 @@ class RutaCriticaOPTests(TestCase):
                 self.assertEqual(resp.data["cantidad_real_corte"], esperado)
 
 
+class RutaCriticaPasaAPreparacionTests(TestCase):
+    """EC-1130: capturar las etapas 2 a 5 en ``ruta-critica/`` saca a la OP de
+    Pendiente (a Preparación, con su evento de auditoría). Nada más la mueve."""
+
+    E = OrdenProduccion.EstatusOrdenProduccion
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="ec1130", razon_social="EC1130 SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="MTY", nombre="Monterrey")
+        cls.produccion = Usuario.objects.create(
+            username="prod-1130", email="prod-1130@acme.test",
+            empresa=cls.empresa, sucursal_default=cls.sucursal, is_admin_empresa=True,
+        )
+
+    def setUp(self):
+        self.op = OrdenProduccion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, folio_op=f"OP-1130-{OrdenProduccion.objects.count() + 1}",
+        )
+        self.url = f"/api/v1/produccion/orden-produccion/{self.op.pk}/ruta-critica/"
+
+    def _patch(self, body):
+        client = APIClient()
+        client.force_authenticate(user=self.produccion)
+        return client.patch(self.url, body, format="json")
+
+    def _estatus(self):
+        self.op.refresh_from_db()
+        return self.op.estatus_op
+
+    def _eventos(self):
+        from auditoria.models import AuditoriaEvento
+        return AuditoriaEvento.objects.filter(accion="CAMBIO_ESTATUS", id_registro=str(self.op.pk))
+
+    def _set(self, estatus):
+        OrdenProduccion.objects.filter(pk=self.op.pk).update(estatus_op=estatus)
+
+    def test_captura_real_pasa_a_preparacion_con_auditoria_y_bitacora(self):
+        from auditoria.models import BitacoraDocumento
+        resp = self._patch({"fecha_trazo": "2026-12-01", "fecha_liberacion_paquete_tecnico": "2026-12-01"})
+
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(self._estatus(), self.E.PREPARACION)
+        evento = self._eventos().get()
+        self.assertEqual(evento.usuario, self.produccion)
+        self.assertEqual(evento.empresa_id, self.empresa.pk)
+        self.assertEqual(evento.antes_json["estatus_op"], int(self.E.PENDIENTE))
+        self.assertEqual(evento.despues_json["estatus_op"], int(self.E.PREPARACION))
+        self.assertEqual(evento.despues_json["origen"], "ruta_critica")
+        # Solo los campos de las etapas 2 a 5: el paquete técnico no cuenta.
+        self.assertEqual(evento.despues_json["campos_capturados"], ["fecha_trazo"])
+        self.assertFalse(evento.despues_json["forzado"])
+        # ``op.save()``: la bitácora del documento registra el cambio de estatus.
+        self.assertTrue(BitacoraDocumento.objects.filter(
+            tipo_documento="orden_produccion", documento_id=str(self.op.pk),
+            accion=BitacoraDocumento.Accion.ESTATUS,
+        ).exists())
+
+    def test_cada_tipo_de_campo_con_valor_cuenta(self):
+        for body in (
+            {"existencia_tela": True},                  # boolean
+            {"fecha_real_surtido_avios": "2026-12-01"},  # fecha
+            {"cantidad_real_corte": 0},                  # 0 es un valor
+            {"comentarios_telas_avios": "Llega el lunes"},  # texto
+            {"corte_recibido": True},
+        ):
+            with self.subTest(body=body):
+                self._set(self.E.PENDIENTE)
+                OrdenProduccionRutaCritica.objects.filter(op=self.op).delete()
+                self.assertEqual(self._patch(body).status_code, 200)
+                self.assertEqual(self._estatus(), self.E.PREPARACION)
+
+    def test_lo_que_no_es_captura_no_mueve_el_estatus(self):
+        OrdenProduccionRutaCritica.objects.create(
+            op=self.op, fecha_trazo=date(2026, 12, 1), kit_completo=True, cantidad_real_corte=Decimal("4"),
+        )
+        for nombre, body in (
+            ("cuerpo vacío", {}),
+            ("mismos valores", {"fecha_trazo": "2026-12-01", "kit_completo": True, "cantidad_real_corte": 4}),
+            ("solo limpiar", {"fecha_trazo": None, "kit_completo": False, "cantidad_real_corte": None}),
+            ("solo etapa 1", {"fecha_liberacion_paquete_tecnico": "2026-12-01", "estatus_paquete_tecnico": "nueva"}),
+            ("texto en blanco", {"comentarios_telas_avios": "   "}),
+            ("boolean en false", {"existencia_tela": False, "corte_externo": False}),
+        ):
+            with self.subTest(nombre):
+                self.assertEqual(self._patch(body).status_code, 200)
+                self.assertEqual(self._estatus(), self.E.PENDIENTE)
+        self.assertFalse(self._eventos().exists())
+
+    def test_cambiar_un_valor_por_otro_cuenta(self):
+        OrdenProduccionRutaCritica.objects.create(op=self.op, fecha_trazo=date(2026, 12, 1))
+        self._patch({"fecha_trazo": "2026-12-02"})
+        self.assertEqual(self._estatus(), self.E.PREPARACION)
+
+    def test_otros_estatus_no_se_tocan(self):
+        for estatus in (self.E.PREPARACION, self.E.BORDANDO, self.E.REVISION, self.E.DETENIDO):
+            with self.subTest(estatus=estatus):
+                self._set(estatus)
+                OrdenProduccionRutaCritica.objects.filter(op=self.op).delete()
+                self.assertEqual(self._patch({"kit_completo": True}).status_code, 200)
+                self.assertEqual(self._estatus(), estatus)
+        self.assertFalse(self._eventos().exists())
+
+    def test_limpiar_no_regresa_a_pendiente(self):
+        self._patch({"fecha_trazo": "2026-12-01"})
+        self.assertEqual(self._estatus(), self.E.PREPARACION)
+        self._patch({"fecha_trazo": None})
+        self.assertEqual(self._estatus(), self.E.PREPARACION)
+        self.assertEqual(self._eventos().count(), 1)
+
+    def test_recalcular_consumos_no_mueve_el_estatus(self):
+        from produccion.services.recalculo_consumo_service import RecalculoConsumoTelaService
+        url = f"/api/v1/produccion/orden-produccion/{self.op.pk}/recalcular-consumos/"
+        client = APIClient()
+        client.force_authenticate(user=self.produccion)
+        with mock.patch.object(
+            RecalculoConsumoTelaService, "recalcular", return_value={"consumo_produccion": None, "cambios": []},
+        ):
+            resp = client.post(url, {"cantidad_real_corte": 12, "productos": [1]}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(OrdenProduccionRutaCritica.objects.get(op=self.op).cantidad_real_corte, Decimal("12"))
+        self.assertEqual(self._estatus(), self.E.PENDIENTE)
+        self.assertFalse(self._eventos().exists())
+
+    def test_bloquea_la_op_antes_de_leer_su_estatus(self):
+        """La OP se relee con candado: el 409 y la transición usan el estatus de esa
+        lectura, no el de la búsqueda inicial."""
+        with mock.patch.object(
+            OrdenProduccion.objects, "select_for_update", wraps=OrdenProduccion.objects.select_for_update,
+        ) as candado:
+            self._patch({"kit_completo": True})
+        candado.assert_called_once_with()
+
+        # Si entre la búsqueda y el candado la OP se canceló, responde 409 y no escribe.
+        original = OrdenProduccion.objects.select_for_update
+
+        def cancelada_al_bloquear(*args, **kwargs):
+            OrdenProduccion.objects.filter(pk=self.op.pk).update(estatus_op=self.E.CANCELADO)
+            return original(*args, **kwargs)
+
+        otra = OrdenProduccion.objects.create(empresa=self.empresa, sucursal=self.sucursal, folio_op="OP-1130-X")
+        self.url = f"/api/v1/produccion/orden-produccion/{otra.pk}/ruta-critica/"
+        self.op = otra
+        with mock.patch.object(OrdenProduccion.objects, "select_for_update", side_effect=cancelada_al_bloquear):
+            resp = self._patch({"kit_completo": True})
+        self.assertEqual(resp.status_code, 409, resp.data)
+        self.assertFalse(OrdenProduccionRutaCritica.objects.filter(op=otra).exists())
+        self.assertEqual(self._estatus(), self.E.CANCELADO)
+
+    def test_consultas_del_patch(self):
+        """Capturar sin transición: 10 consultas, una más que antes de EC-1130 (el
+        candado de la OP). La transición suma 6: el UPDATE de la OP, su histórico, la
+        bitácora (con su savepoint) y el evento de auditoría. Ninguna crece con la OP."""
+        self._set(self.E.PREPARACION)
+        with CaptureQueriesContext(connection) as sin_transicion:
+            self._patch({"kit_completo": True})
+        self._set(self.E.PENDIENTE)
+        OrdenProduccionRutaCritica.objects.filter(op=self.op).delete()
+        with CaptureQueriesContext(connection) as con_transicion:
+            self._patch({"kit_completo": True})
+        self.assertEqual(self._estatus(), self.E.PREPARACION)
+        self.assertLessEqual(len(sin_transicion), 10, [q["sql"] for q in sin_transicion])
+        self.assertLessEqual(len(con_transicion), 16, [q["sql"] for q in con_transicion])
+
+
 class EstatusOPTests(TestCase):
     """``/orden-produccion/{op_id}/estatus/``: opciones y cambio de estatus."""
 
