@@ -2129,6 +2129,133 @@ class OrdenCompraFaltantesAutorizar1882Tests(TestCase):
         self.assertEqual(contar(1), contar(6))
 
 
+class OrdenCompraListadoFaltantesAutorizarEC1142Tests(TestCase):
+    """EC-1142: el listado de OC trae ``faltantes_autorizar`` con el mismo contrato que el
+    detalle (#1882), para que el front deshabilite "Confirmar" por fila con su motivo.
+    Los conteos de renglones van anotados en la consulta de la página: el número de
+    consultas no crece con las OC."""
+
+    setUpTestData = classmethod(OrdenCompraCancelacionTests.setUpTestData.__func__)
+    _client = OrdenCompraCancelacionTests._client
+    _oc = OrdenCompraCancelacionTests._oc
+    _lista_para_autorizar = OrdenCompraCancelacionTests._lista_para_autorizar
+
+    def _listado(self, **params):
+        resp = self._client().get(ORDENES_URL, params)
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        data = resp.json()
+        filas = data["results"] if isinstance(data, dict) else data
+        return {fila["id"]: fila["faltantes_autorizar"] for fila in filas}
+
+    def _detalle(self, oc):
+        resp = self._client().get(f"{ORDENES_URL}{oc.pk}/")
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        return resp.json()["faltantes_autorizar"]
+
+    def test_mismo_contrato_y_valor_que_el_detalle(self):
+        E = OrdenCompra.EstatusOrdenCompra
+        usd = Moneda.objects.create(codigo_iso="USD", nombre="Dólar EC-1142")
+
+        def sin_proveedor_ni_renglones(oc):
+            OrdenCompra.objects.filter(pk=oc.pk).update(proveedor=None)
+            OrdenCompraDetalle.objects.filter(orden_compra=oc).delete()
+
+        def en_usd_sin_tipo_cambio(oc):
+            self._lista_para_autorizar(oc)
+            OrdenCompra.objects.filter(pk=oc.pk).update(moneda=usd, tipo_cambio=None)
+
+        def un_renglon_en_cero(oc):
+            self._lista_para_autorizar(oc)
+            OrdenCompraDetalle.objects.create(
+                orden_compra=oc, producto=self.a["producto"], sucursal=self.a["sucursal"], cantidad=1, precio=0,
+            )
+
+        def todo_falta(oc):
+            OrdenCompra.objects.filter(pk=oc.pk).update(proveedor=None, moneda=usd, tipo_cambio=None)
+            OrdenCompraDetalle.objects.filter(orden_compra=oc).delete()
+
+        casos = [
+            ("completa", E.BORRADOR, self._lista_para_autorizar, []),
+            ("por autorizar completa", E.POR_AUTORIZAR, self._lista_para_autorizar, []),
+            ("recién capturada", E.BORRADOR, lambda oc: None, ["precio", "almacen"]),
+            ("sin proveedor ni renglones", E.POR_AUTORIZAR, sin_proveedor_ni_renglones,
+             ["renglones", "proveedor", "almacen"]),
+            ("USD sin tipo de cambio", E.BORRADOR, en_usd_sin_tipo_cambio, ["tipo_cambio"]),
+            ("un renglón en 0", E.BORRADOR, un_renglon_en_cero, ["precio"]),
+            ("todo falta, en su orden", E.BORRADOR, todo_falta,
+             ["renglones", "proveedor", "almacen", "tipo_cambio"]),
+        ]
+        casos += [
+            (f"estatus {estatus}", estatus, lambda oc: None, None)
+            for estatus in set(E) - {E.BORRADOR, E.POR_AUTORIZAR}
+        ]
+        ocs = []
+        for nombre, estatus, preparar, esperado in casos:
+            oc = self._oc(estatus)
+            preparar(oc)
+            ocs.append((nombre, oc, esperado))
+
+        listado = self._listado()
+        for nombre, oc, esperado in ocs:
+            with self.subTest(nombre):
+                self.assertEqual(listado[oc.pk], esperado)
+                self.assertEqual(self._detalle(oc), listado[oc.pk])
+
+    def test_paginado_y_sin_otra_empresa(self):
+        propia = self._oc(OrdenCompra.EstatusOrdenCompra.BORRADOR)
+        ajena = OrdenCompra.objects.create(
+            empresa=self.b["empresa"], sucursal=self.b["sucursal"], proveedor=self.b["proveedor"],
+            moneda=self.moneda, usuario=self.b["usuario"], fecha_oc=timezone.now().date(),
+            estatus=OrdenCompra.EstatusOrdenCompra.BORRADOR,
+        )
+        listado = self._listado(limit=10)
+        self.assertEqual(listado, {propia.pk: ["precio", "almacen"]})
+        self.assertNotIn(ajena.pk, listado)
+
+    def test_consultas_no_crecen_con_las_ocs(self):
+        def contar(**params):
+            with CaptureQueriesContext(connection) as ctx:
+                self._listado(**params)
+            return len(ctx.captured_queries)
+
+        self._lista_para_autorizar(self._oc(OrdenCompra.EstatusOrdenCompra.BORRADOR))
+        una, una_paginada = contar(), contar(limit=50)
+        for estatus in (OrdenCompra.EstatusOrdenCompra.BORRADOR, OrdenCompra.EstatusOrdenCompra.POR_AUTORIZAR,
+                        OrdenCompra.EstatusOrdenCompra.AUTORIZADA) * 2:
+            oc = self._oc(estatus)
+            OrdenCompraDetalle.objects.create(
+                orden_compra=oc, producto=self.a["producto"], sucursal=self.a["sucursal"], cantidad=1, precio=0,
+            )
+        self.assertEqual(contar(), una)
+        self.assertEqual(contar(limit=50), una_paginada)
+
+    def test_esquema_del_listado_publica_el_campo_con_su_enum(self):
+        from drf_spectacular.generators import SchemaGenerator
+
+        esquema = SchemaGenerator().get_schema(request=None, public=True)
+        componentes = esquema["components"]["schemas"]
+
+        def resolver(nodo):
+            while "$ref" in nodo:
+                nodo = componentes[nodo["$ref"].rsplit("/", 1)[-1]]
+            return nodo
+
+        respuesta = resolver(
+            esquema["paths"]["/api/v1/compras/ordenes/"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+        )
+        fila = resolver(respuesta["properties"]["results"]["items"] if "properties" in respuesta else respuesta["items"])
+        campo = fila["properties"]["faltantes_autorizar"]
+        self.assertTrue(campo["nullable"])
+        # drf-spectacular saca el enum a un componente (``$ref``).
+        self.assertEqual(
+            resolver(campo["items"])["enum"], ["renglones", "proveedor", "precio", "almacen", "tipo_cambio"],
+        )
+        self.assertEqual(
+            campo,
+            resolver(componentes["OrdenCompraRetrieve"])["properties"]["faltantes_autorizar"],
+        )
+
+
 class OrdenCompraTipoCambioMxn1857Tests(TestCase):
     """#1857: en una OC en MXN un ``tipo_cambio`` con valor es 400 en el alta y la edición
     (``onboarding/`` y ``PUT``), sin escribir nada; antes se guardaba ``null`` y la
