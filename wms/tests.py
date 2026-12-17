@@ -9432,6 +9432,91 @@ class PackingVolumenM3Tests(_SurtidoPorEmpacarTestCase):
         self.assertEqual(Packing.objects.get(pk=libre.pk).volumen_total, Decimal("0.850"))
 
 
+class TallasEnOrdenCanonicoWms1828Tests(_SurtidoPorEmpacarTestCase):
+    """#1828: el onboarding de picking, el detalle de surtido y el packing (detalle,
+    ``cajas[].contenido`` y PDF) dan las tallas de chica a grande dentro de cada línea
+    (y caja), como el resto del ERP (EC-1080). Solo cambia el orden de la salida.
+
+    La línea del pedido tiene M y G y una CH dada de alta después: por ``id`` salía M, G, CH.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        from catalogo.models import Talla
+        from ventas.models import PedidoDetalleTalla
+
+        super().setUpTestData()
+        cls.linea = cls.talla_m.pedido_detalle_id
+        PedidoDetalleTalla.objects.create(pedido_detalle_id=cls.linea, talla=Talla.objects.create(nombre="CH"), cantidad=1)
+        cls.esperado = [(cls.linea, "CH"), (cls.linea, "M"), (cls.linea, "G"), (cls.detalle_muestra.pk, "CH")]
+
+    def _get(self, url, params=None):
+        resp = self.api.get(url, params)
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        return resp
+
+    def test_onboarding_de_picking(self):
+        filas = self._get("/api/v1/wms/pickings/onboarding/", {"pedido": self.pedido.pk}).json()["picking_detalle"]
+        self.assertEqual([(f["pedido_detalle"], f["talla_nombre"]) for f in filas], self.esperado)
+
+    def test_detalle_de_surtido(self):
+        filas = self._get(f"{SURTIDO_URL}{self.pedido.pk}/").json()["renglones"]
+        self.assertEqual([(f["pedido_detalle_id"], f["talla"]) for f in filas], self.esperado)
+
+    def test_packing_por_cajas(self):
+        """Cada caja captura G antes que M; el alta y el detalle responden M, G por caja."""
+        alta = self.api.post("/api/v1/wms/packings/", {"picking": self.picking.pk, "cajas": [
+            {"numero": n, "peso": "1.000", "contenido": [
+                {"picking_detalle": self.linea_g.pk, "cantidad": "1"},
+                {"picking_detalle": self.linea_m.pk, "cantidad": "2"},
+            ]} for n in (1, 2)
+        ]}, format="json")
+        self.assertEqual(alta.status_code, 201, alta.content)
+        detalle = self._get(f"/api/v1/wms/packings/{alta.json()['id']}/").json()
+        for packing in (alta.json(), detalle):
+            self.assertEqual(
+                [(d["caja_numero"], d["talla_nombre"]) for d in packing["packing_detalle"]],
+                [(1, "M"), (1, "G"), (2, "M"), (2, "G")],
+            )
+            self.assertEqual([[f["talla_nombre"] for f in c["contenido"]] for c in packing["cajas"]], [["M", "G"]] * 2)
+
+    def test_pdf_sin_caja(self):
+        from pypdf import PdfReader
+
+        packing = self._empacar_ok((self.linea_g, 2), (self.linea_m, 4))
+        pdf = self._get(f"/api/v1/wms/packings/{packing['id']}/pdf/").content
+        # pypdf saca una celda por línea: SKU, producto, color, talla, cantidad.
+        celdas = "\n".join(pagina.extract_text() for pagina in PdfReader(io.BytesIO(pdf)).pages).splitlines()
+        self.assertIn("Sin caja", celdas)
+        self.assertEqual([celdas[i + 2] for i, celda in enumerate(celdas) if celda == "Playera"], ["M", "G"])
+
+    def test_ordenar_no_suma_consultas(self):
+        """Una talla o renglones más, las mismas consultas: el orden lee las tallas ya cargadas."""
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        from catalogo.models import Talla
+        from ventas.models import PedidoDetalleTalla
+
+        def consultas(url, params=None):
+            with CaptureQueriesContext(connection) as ctx:
+                self._get(url, params)
+            return len(ctx.captured_queries)
+
+        lecturas = [("/api/v1/wms/pickings/onboarding/", {"pedido": self.pedido.pk}), (f"{SURTIDO_URL}{self.pedido.pk}/",)]
+        antes = [consultas(*lectura) for lectura in lecturas]
+        PedidoDetalleTalla.objects.create(pedido_detalle_id=self.linea, talla=Talla.objects.create(nombre="XCH"), cantidad=1)
+        self.assertEqual([consultas(*lectura) for lectura in lecturas], antes)
+
+        uno = self._empacar_ok((self.linea_m, 1))["id"]
+        tres = self._empacar_ok((self.linea_g, 2), (self.linea_m, 3))["id"]
+        for sufijo in ("", "pdf/"):
+            with self.subTest(sufijo=sufijo):
+                self.assertEqual(
+                    consultas(f"/api/v1/wms/packings/{tres}/{sufijo}"), consultas(f"/api/v1/wms/packings/{uno}/{sufijo}"),
+                )
+
+
 class LecturasRFIDOrdenDeConfirmacionTests(TransactionTestCase):
     """#1468 (1): las lecturas de una empresa toman ``id`` y se confirman en el mismo orden
     (candado consultivo por empresa en ``scans/receive/``). Antes, un lote con ``id``

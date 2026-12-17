@@ -67,6 +67,7 @@ from rest_framework.response import Response
 from rest_framework.viewsets import GenericViewSet
 from nucleo.kpis import error_de_parametro
 
+from catalogo.tallas import ordenar_tallas
 from inventarios.models import MovimientoInventarioDetalle
 from nucleo.listados import OrdenamientoPorColumnas
 from nucleo.permisos import CODIGOS_WMS_SURTIDO_PEDIDOS, LecturaPorCodigo
@@ -552,7 +553,8 @@ class SurtidoPedidoViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, Gen
             "talla",
         ).order_by("pedido_detalle_id", "id")
         renglones = []
-        for t in tallas:
+        # Por línea y, dentro, tallas de chica a grande (#1828); ``talla`` ya viene cargada.
+        for t in ordenar_tallas(tallas, grupo=lambda t: t.pedido_detalle_id):
             det = t.pedido_detalle
             renglones.append({
                 "pedido_detalle_talla_id": t.pk, "pedido_detalle_id": det.pk,

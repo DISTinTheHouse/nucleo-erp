@@ -9,6 +9,7 @@ from nucleo.kpis import error_de_parametro
 
 from auditoria.models import AuditoriaEvento
 from catalogo.codigos import sku_base_variante
+from catalogo.tallas import ordenar_tallas
 from ventas.models import Pedido, PedidoDetalleTalla
 from ventas.services.retencion_service import exigir_no_retenido
 from ventas.services.sku_produccion_service import es_muestra
@@ -366,6 +367,11 @@ class PickingService:
             "sucursal_nombre": getattr(pedido.sucursal, "nombre", None),
             "programaciones": programaciones_de(pedido, almacenes_destino, surtido_por_destino(pedido)),
         }
+        # Tallas de chica a grande dentro de cada línea del pedido (#1828). Solo la salida:
+        # la consulta y ``build_snapshots`` siguen en el orden de ``id``.
+        detalle_payload = ordenar_tallas(
+            detalle_payload, talla=lambda fila: fila["talla_nombre"], grupo=lambda fila: fila["pedido_detalle"],
+        )
         payload["picking_detalle"] = detalle_payload
         return payload
 
