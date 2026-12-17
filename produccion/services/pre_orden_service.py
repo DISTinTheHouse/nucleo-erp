@@ -1006,17 +1006,32 @@ def _pedidos_cubiertos(empresa_id, sucursal_id):
 
 
 def liberar_necesidades_oc(oc_id):
-    """Al cancelar una OC: sus necesidades vuelven a Pendiente (se pueden
-    consolidar en otra OC) si su pre-orden sigue abierta; si la pre-orden ya
-    se cerró, o la necesidad estaba huérfana, quedan Canceladas."""
+    """Al cancelar o eliminar una OC: sus necesidades vuelven a Pendiente (se
+    pueden consolidar en otra OC) si su pre-orden sigue abierta, por lo que aún
+    hace falta (``cantidad - sobrante``, con ``sobrante`` en 0); si ya no hace
+    falta nada, si la pre-orden ya se cerró o si la necesidad estaba huérfana,
+    quedan Canceladas. Va dentro de la transacción del llamador. Regresa
+    ``(pendientes, canceladas, ids de las pre-órdenes afectadas)``."""
     from compras.models import NecesidadCompra as N
     ahora = timezone.now()
     base = N.objects.filter(orden_compra_id=oc_id)
-    abiertas = base.filter(estatus=N.Estatus.EN_OC, pre_orden__estatus__in=CANCELABLES).update(
-        estatus=N.Estatus.PENDIENTE, orden_compra=None, orden_compra_detalle=None, updated_at=ahora)
-    cerradas = base.filter(estatus__in=[N.Estatus.EN_OC, N.Estatus.HUERFANA]).update(
-        estatus=N.Estatus.CANCELADA, updated_at=ahora)
-    return abiertas, cerradas
+    vivas = base.filter(estatus__in=[N.Estatus.EN_OC, N.Estatus.HUERFANA])
+    pre_ids = sorted(set(vivas.values_list("pre_orden_id", flat=True)))
+    # EC-1143: el estatus de la pre-orden se lee con su fila bloqueada (por pk, como
+    # ``recalcular_ids``): un ``cancelar`` simultáneo no deja una Pendiente en una cancelada.
+    abiertas_ids = [
+        pk for pk, estatus in PreOrdenProduccion.objects.select_for_update(of=("self",))
+        .filter(pk__in=pre_ids).order_by("pk").values_list("pk", "estatus")
+        if estatus in CANCELABLES
+    ]
+    pendientes = base.filter(
+        estatus=N.Estatus.EN_OC, pre_orden_id__in=abiertas_ids, cantidad__gt=models.F("sobrante"),
+    ).update(
+        estatus=N.Estatus.PENDIENTE, cantidad=models.F("cantidad") - models.F("sobrante"), sobrante=CERO,
+        orden_compra=None, orden_compra_detalle=None, updated_at=ahora,
+    )
+    canceladas = vivas.update(estatus=N.Estatus.CANCELADA, updated_at=ahora)
+    return pendientes, canceladas, pre_ids
 
 
 def _surtido_aplicado(empresa_id, sucursal_id):
