@@ -11361,6 +11361,101 @@ class CatalogoResurtidoBusquedaTests(TestCase):
         self.assertEqual(len(con_q.captured_queries), len(sin_q.captured_queries))
 
 
+class ResurtidoMuestraConCatalogoTests(TestCase):
+    """EC-1130: una muestra dada de alta en catálogo (su BOM trae ``variante_produccion``
+    y ``producto_variante``) se puede resurtir: ``boms_que_fabrican`` la cuenta como
+    fabricada y ``requeridos`` trae sus materiales. Una muestra sin catálogo no tiene
+    variante de catálogo y queda fuera."""
+
+    URL = CatalogoResurtidoSkusTests.URL
+
+    @classmethod
+    def setUpTestData(cls):
+        from produccion.models import PreOrdenProduccion, PreOrdenProduccionDetalle
+        cls.empresa = Empresa.objects.create(codigo="mue1130", razon_social="Muestras 1130 SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="M1130", nombre="Matriz 1130")
+        cls.usuario = Usuario.objects.create(
+            username="mue1130@example.com", email="mue1130@example.com", empresa=cls.empresa,
+            sucursal_default=cls.sucursal, is_admin_empresa=True,
+        )
+        cls.ajena = Empresa.objects.create(codigo="mue1130b", razon_social="Otra muestras 1130 SA")
+        unidad = UnidadMedida.objects.create(clave="MTR", nombre="Metro")
+        pt = _tipo_producto()  # antes que MP: PT fija pk=3
+        mp = TipoProducto.objects.get_or_create(codigo="MP", defaults={"nombre": "Materia prima"})[0]
+        cls.tela = Producto.objects.create(tipo=mp, empresa=cls.empresa, nombre="Tela 1130")
+        color = Color.objects.create(nombre="Marino M1130", codigo="473", codigo_hex="#000080")
+        talla = Talla.objects.create(nombre="CH-M1130")
+
+        def muestra(sku, pv=None, cantidad="2"):
+            vpp = VarianteProductoProduccion.objects.create(
+                empresa=cls.empresa, color=color, talla=talla, sku=sku, aplica_catalogo=pv is not None,
+                producto_base=pv.producto if pv else None,
+            )
+            bom = ListaMaterialBom.objects.create(empresa=cls.empresa, variante_produccion=vpp, producto_variante=pv)
+            BomDetalle.objects.create(
+                bom=bom, variante_produccion=vpp, componente=cls.tela, cantidad=Decimal(cantidad), unidad=unidad)
+            return vpp
+
+        cls.producto = Producto.objects.create(tipo=pt, empresa=cls.empresa, nombre="Muestra con catálogo")
+        cls.pv = ProductoVariante.objects.create(
+            producto=cls.producto, empresa=cls.empresa, color=color, talla=talla, sku="MCC-473-CH", precio_base=1)
+        # Así queda tras ``_alta_variante_catalogo``: el BOM de la muestra con las dos FK.
+        cls.con_catalogo = muestra("MP1130-473-CH", pv=cls.pv)
+        cls.sin_catalogo = muestra("MP1131-473-CH", cantidad="5")
+
+        def pre_orden(origen, **detalle):
+            pre = PreOrdenProduccion.objects.create(empresa=cls.empresa, sucursal=cls.sucursal, origen=origen)
+            PreOrdenProduccionDetalle.objects.create(pre_orden=pre, tipo_linea="fabricado", **detalle)
+            return pre
+
+        cls.resurtido = pre_orden("resurtido", producto_variante=cls.pv, cantidad=Decimal("3"))
+        cls.de_pedido = pre_orden("pedido", variante_produccion=cls.con_catalogo, cantidad=Decimal("1"))
+        cls.de_pedido_sin_catalogo = pre_orden("pedido", variante_produccion=cls.sin_catalogo, cantidad=Decimal("1"))
+
+    def test_boms_que_fabrican_cuenta_la_muestra_con_catalogo(self):
+        from produccion.services.pre_orden_service import boms_que_fabrican, clasificar_variantes
+        self.assertEqual(
+            set(boms_que_fabrican(self.empresa.pk).values_list("producto_variante_id", flat=True)), {self.pv.pk})
+        self.assertFalse(boms_que_fabrican(self.empresa.pk).filter(variante_produccion=self.sin_catalogo).exists())
+        self.assertFalse(boms_que_fabrican(self.ajena.pk).exists())
+        pv = ProductoVariante.objects.select_related("producto__tipo").get(pk=self.pv.pk)
+        self.assertEqual(clasificar_variantes(self.empresa.pk, [pv]), {self.pv.pk: "fabricado"})
+
+    def test_requeridos_trae_los_materiales_de_la_muestra_en_ambos_renglones(self):
+        from produccion.services.pre_orden_service import requeridos
+        req = requeridos([self.resurtido.pk, self.de_pedido.pk, self.de_pedido_sin_catalogo.pk], self.empresa.pk)
+        self.assertEqual(req[self.resurtido.pk][self.tela.pk]["requerido"], Decimal("6"))   # 3 pzs x 2 m
+        self.assertEqual(req[self.de_pedido.pk][self.tela.pk]["requerido"], Decimal("2"))   # mismo BOM, renglón de muestra
+        self.assertEqual(req[self.de_pedido_sin_catalogo.pk][self.tela.pk]["requerido"], Decimal("5"))
+        # Por separado, lo mismo: un renglón no depende de que el otro venga en la llamada.
+        self.assertEqual(requeridos([self.resurtido.pk], self.empresa.pk)[self.resurtido.pk][self.tela.pk]["requerido"],
+                         Decimal("6"))
+        self.assertEqual(requeridos([self.resurtido.pk], self.ajena.pk), {self.resurtido.pk: {}})
+
+    def test_catalogo_resurtido_la_ofrece_como_fabricada(self):
+        client = APIClient()
+        client.force_authenticate(self.usuario)
+        data = client.get(self.URL, {"tipo_linea": "fabricado"}).json()
+        self.assertEqual([r["producto"] for r in data["results"]], [self.producto.pk])
+        self.assertEqual([(v["sku"], v["tipo_linea"]) for v in data["results"][0]["variantes"]],
+                         [("MCC-473-CH", "fabricado")])
+        # La muestra sin catálogo no es un producto: no se encuentra ni por su SKU de producción.
+        self.assertEqual(client.get(self.URL, {"q": "MP1131"}).json()["count"], 0)
+
+    def test_el_alta_de_resurtido_la_acepta(self):
+        client = APIClient()
+        client.force_authenticate(self.usuario)
+        resp = client.post("/api/v1/produccion/pre-ordenes/", {
+            "origen": "resurtido", "sucursal": self.sucursal.pk,
+            "fecha_compromiso": (timezone.localdate() + timedelta(days=7)).isoformat(),
+            "lineas": [{"sku": "MCC-473-CH", "cantidad": 4}],
+        }, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        from produccion.models import PreOrdenProduccionDetalle
+        detalle = PreOrdenProduccionDetalle.objects.exclude(pre_orden=self.resurtido).get(producto_variante=self.pv)
+        self.assertEqual(detalle.tipo_linea, "fabricado")
+
+
 class SalidaMaquilaPermisoBordadoTests(SalidaMaquilaOrigenServicioTests):
     """Almacén de bordados (R/C-PRODUCCION-OB, sin O.P. ni departamento Producción):
     ve, genera y cancela SM de OB y OR, nunca de OP. Al crear desde OB, el
