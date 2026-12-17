@@ -3168,6 +3168,70 @@ class CatalogosSatPaginacionTests(TestCase):
         pagina = self._get(self.PROD_SERV, q="5310", limit=1)
         self.assertEqual((pagina["count"], [f["codigo"] for f in pagina["results"]]), (2, ["53101500"]))
 
+    def test_q_no_distingue_acentos(self):
+        """#1833: ``?q=`` no distingue acentos en la descripción (á é í ó ú ü y ñ, en
+        mayúsculas o minúsculas) en prod-serv y unidades: ``camion`` encuentra «Camión» y
+        ``camión`` encuentra «CAMION»; la ñ cuenta como n."""
+        from nucleo.models import SatClaveProdServ, SatClaveUnidad
+
+        for codigo, descripcion in (
+            ("25101500", "Camión de carga"), ("25101501", "CAMION GRUA"), ("10111300", "Pingüinos"),
+            ("60141000", "Juguetes para niño"), ("46181500", "Cañones de agua"), ("10151500", "ÁRBOLES FRUTALES"),
+        ):
+            SatClaveProdServ.objects.create(codigo=codigo, descripcion=descripcion)
+        for codigo, descripcion in (("MTQ", "Metro cúbico"), ("DAY", "Día")):
+            SatClaveUnidad.objects.create(codigo=codigo, descripcion=descripcion)
+        for q in ("camion", "camión", "CAMIÓN", "CAMION", "Camión"):
+            with self.subTest(q=q):
+                self.assertEqual([f["codigo"] for f in self._get(self.PROD_SERV, q=q)], ["25101500", "25101501"])
+                pagina = self._get(self.PROD_SERV, q=q, limit=1)
+                self.assertEqual((pagina["count"], [f["codigo"] for f in pagina["results"]]), (2, ["25101500"]))
+                self.assertEqual(set(pagina["results"][0]), {"id_sat_prodserv", "codigo", "descripcion", "activo"})
+        for url, q, codigos in (
+            (self.PROD_SERV, "pinguino", ["10111300"]), (self.PROD_SERV, "PINGÜINO", ["10111300"]),
+            (self.PROD_SERV, "nino", ["60141000"]), (self.PROD_SERV, "NIÑO", ["60141000"]),
+            (self.PROD_SERV, "canon", ["46181500"]), (self.PROD_SERV, "cañon", ["46181500"]),
+            (self.PROD_SERV, "arbol", ["10151500"]), (self.PROD_SERV, "Árbol", ["10151500"]),
+            (self.UNIDADES, "cubico", ["MTQ"]), (self.UNIDADES, "CÚBICO", ["MTQ"]),
+            (self.UNIDADES, "dia", ["DAY"]), (self.UNIDADES, "día", ["DAY"]),
+        ):
+            with self.subTest(url=url, q=q):
+                self.assertEqual([f["codigo"] for f in self._get(url, q=q)], codigos)
+
+    def test_q_por_codigo_y_comodines_literales(self):
+        """#1833: la búsqueda por código no cambia, y ``%``, ``_`` y ``\\`` del término se
+        buscan tal cual, no como comodines de ``LIKE``."""
+        from nucleo.models import SatClaveProdServ
+
+        SatClaveProdServ.objects.create(codigo="11161800", descripcion="Tela 50% algodón")
+        self.assertEqual([f["codigo"] for f in self._get(self.PROD_SERV, q="5310")], ["53101500", "53101600"])
+        self.assertEqual([f["codigo"] for f in self._get(self.UNIDADES, q="h87")], ["H87"])
+        for q, codigos in (
+            ("50%", ["11161800"]), ("50% ALGODON", ["11161800"]), ("%", ["11161800"]),
+            ("_", []), ("\\", []), ("cami_as", []),
+        ):
+            with self.subTest(q=q):
+                self.assertEqual([f["codigo"] for f in self._get(self.PROD_SERV, q=q)], codigos)
+
+    def test_q_usa_los_indices_gin_de_prod_serv(self):
+        """#1833: el filtro de la descripción usa la misma expresión que el índice
+        ``sat_prodserv_desc_sa_trgm``: con 3 o más caracteres el ``OR`` va por un
+        ``BitmapOr`` de los dos GIN. Si filtro e índice divergen, el índice deja de usarse
+        sin avisar y vuelve el Seq Scan de las 52 mil filas (#1661). Sin ORDER BY (que
+        podría elegir el btree de ``codigo``) y sin Seq Scan, sólo queda ese plan."""
+        from rest_framework.request import Request
+        from rest_framework.test import APIRequestFactory
+
+        from nucleo.api.api_views import SatClaveProdServViewSet
+
+        request = Request(APIRequestFactory().get("/", {"q": "camión"}))
+        qs = SatClaveProdServViewSet(request=request, format_kwarg=None).get_queryset().order_by()
+        with connection.cursor() as cursor:
+            cursor.execute("SET LOCAL enable_seqscan = off")
+        plan = qs.explain()
+        for nodo in ("BitmapOr", "sat_prodserv_codigo_up_trgm", "sat_prodserv_desc_sa_trgm"):
+            self.assertIn(nodo, plan)
+
     def test_unidades_tambien_pagina(self):
         self.assertEqual([f["codigo"] for f in self._get(self.UNIDADES)], ["E48", "H87", "KGM"])
         pagina = self._get(self.UNIDADES, limit=1, q="pieza")
@@ -3183,7 +3247,11 @@ class CatalogosSatPaginacionTests(TestCase):
                 self.assertIn(campo, resp.json())
 
     def test_el_listado_es_una_sola_consulta_sin_limit_y_dos_con_el(self):
-        for params, consultas in (({}, 1), ({"limit": 2}, 2), ({"q": "cam", "limit": 2}, 2)):
+        for params, consultas in (
+            # «pantalón» encuentra «Pantalones» sin distinguir acentos (#1833).
+            ({}, 1), ({"limit": 2}, 2), ({"q": "cam", "limit": 2}, 2), ({"q": "pantalón"}, 1),
+            ({"q": "pantalón", "limit": 2}, 2),
+        ):
             with self.subTest(params=params), CaptureQueriesContext(connection) as ctx:
                 self.client_api.get(self.PROD_SERV, params)
             self.assertEqual(len([q for q in ctx.captured_queries if "sat_clave_prodserv" in q["sql"]]), consultas)

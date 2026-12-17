@@ -487,7 +487,7 @@ Recupera todos los catálogos fiscales necesarios para llenar formularios de fac
 ### Claves de Producto/Servicio SAT
 
 Catálogo extenso (52,513 registros, ~5.7 MB completo) para clasificar productos.
-**Nota**: Soporta búsqueda por código o descripción (contiene, sin distinguir mayúsculas; índice GIN trigram).
+**Nota**: Soporta búsqueda por código o descripción (contiene, sin distinguir mayúsculas ni acentos: á, é, í, ó, ú, ü y ñ cuentan como su letra sin acento, así que `camion` encuentra «Camión» y `nino` encuentra «Niño», #1833; índices GIN trigram). Otros signos (à, ç, ö…) sí se distinguen.
 
 - **Endpoint**: `GET /api/v1/nucleo/sat/prod-serv/?q={busqueda}&limit={n}&offset={m}`
 - **Ejemplo**: `/api/v1/nucleo/sat/prod-serv/?q=computadora&limit=20`
@@ -512,7 +512,7 @@ Catálogo extenso (52,513 registros, ~5.7 MB completo) para clasificar productos
 ### Claves de Unidad SAT
 
 Catálogo de unidades de medida (H87, KGM, etc.; 2,418 registros).
-**Nota**: Soporta búsqueda por código o descripción, y la misma paginación opcional (`limit`/`offset`, #1661) y el mismo `?ordering=` con desempate por código (#1834) que prod-serv.
+**Nota**: Soporta búsqueda por código o descripción (sin distinguir mayúsculas ni acentos, #1833), y la misma paginación opcional (`limit`/`offset`, #1661) y el mismo `?ordering=` con desempate por código (#1834) que prod-serv.
 
 - **Endpoint**: `GET /api/v1/nucleo/sat/unidades/?q={busqueda}&limit={n}`
 - **Ejemplo**: `/api/v1/nucleo/sat/unidades/?q=pieza`
