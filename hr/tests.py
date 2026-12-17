@@ -19,7 +19,9 @@ from drf_spectacular.generators import SchemaGenerator
 from rest_framework.serializers import ModelSerializer
 from rest_framework.test import APIClient
 
-from hr.api.serializers import AsistenciaSerializer, ContratoSerializer, NominaSerializer
+from hr.api.serializers import (
+    AsistenciaSerializer, ContratoSerializer, EmpleadoSerializer, NominaSerializer, PuestoSerializer,
+)
 from hr.api.views import NominaViewSet
 from hr.models import (
     Area, Asistencia, Calendario, Capacitacion, Contrato, ControlHoras, Empleado, Evaluacion, Incidencia,
@@ -2340,6 +2342,143 @@ class PuestoSelectorTests(_ConsultasMixin, HrBase):
 
         self.assertEqual(resp.json()["count"], 6)  # los activos
         self.assertEqual(antes, despues)
+
+
+# #1666: copia literal (no la constante) de las llaves que publicaba ``'__all__'``, en su
+# orden, para que cualquier cambio al contrato de ``puestos/`` y ``empleados/`` sea deliberado.
+LLAVES_PUESTO = ("id", "area_nombre", "activo", "nombre", "descripcion", "salario_base", "empresa", "area")
+LLAVES_EMPLEADO = (
+    "id", "puesto_nombre", "departamento_nombre", "sucursal_nombre", "turno_nombre", "activo",
+    "numero_empleado", "es_chofer", "nombre", "apellido_paterno", "apellido_materno",
+    "fecha_nacimiento", "sexo", "estado_civil", "nacionalidad", "lugar_nacimiento",
+    "curp", "rfc", "nss", "infonavit", "tipo_sangre", "alergias", "enfermedades_cronicas",
+    "email", "telefono",
+    "calle", "numero_exterior", "numero_interior", "colonia", "codigo_postal", "ciudad", "estado",
+    "banco", "cuenta_bancaria", "clabe", "moneda_pago",
+    "nombre_emergencia", "parentesco_emergencia", "telefono_emergencia", "email_emergencia",
+    "foto_url", "observaciones", "fecha_ingreso", "fecha_baja",
+    "empresa", "sucursal", "departamento", "puesto", "turno",
+)
+SOLO_LECTURA_EMPLEADO = {"id", "puesto_nombre", "departamento_nombre", "sucursal_nombre", "turno_nombre"}
+REQUERIDOS_EMPLEADO = {
+    "numero_empleado", "nombre", "apellido_paterno", "fecha_ingreso", "empresa", "sucursal", "departamento", "puesto",
+}
+
+
+class CamposExplicitosPuestoEmpleadoTests(HrBase):
+    """#1666: ``puestos/`` y ``empleados/`` publican una lista explícita y no ``'__all__'``,
+    sin cambiar el contrato: mismas llaves y orden, de solo lectura, requeridas y
+    validadores de unicidad. Un campo nuevo del modelo ya no sale solo en la API."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.turno = Turno.objects.create(
+            empresa=cls.a["empresa"], nombre="Matutino", hora_entrada=time(8), hora_salida=time(16),
+        )
+
+    def _alta_completa(self, **cambios):
+        """Cuerpo con TODOS los campos escribibles de ``empleados/``."""
+        return {
+            "activo": True, "numero_empleado": "E-777", "es_chofer": True, "nombre": "Ana",
+            "apellido_paterno": "López", "apellido_materno": "Martínez", "fecha_nacimiento": "1995-06-20",
+            "sexo": "F", "estado_civil": "casado", "nacionalidad": "Mexicana", "lugar_nacimiento": "Guadalajara",
+            "curp": "LOMA950620MJCSNN09", "rfc": "LOMA950620AB1", "nss": "98765432101", "infonavit": "INF-987",
+            "tipo_sangre": "A+", "alergias": "Ninguna", "enfermedades_cronicas": "Asma", "email": "ana@acme.test",
+            "telefono": "3312345678", "calle": "Av. Revolución", "numero_exterior": "456", "numero_interior": "2B",
+            "colonia": "Centro", "codigo_postal": "44620", "ciudad": "Guadalajara", "estado": "Jalisco",
+            "banco": "BBVA", "cuenta_bancaria": "0123456789", "clabe": "012180012345678901", "moneda_pago": "USD",
+            "nombre_emergencia": "Carlos López", "parentesco_emergencia": "Padre",
+            "telefono_emergencia": "3387654321", "email_emergencia": "carlos@acme.test",
+            "foto_url": "https://fotos/e777.jpg", "observaciones": "Alta de prueba",
+            "fecha_ingreso": "2025-02-03", "fecha_baja": "2026-12-31",
+            "empresa": self.a["empresa"].pk, "sucursal": self.a["sucursal"].pk,
+            "departamento": self.a["departamento"].pk, "puesto": self.a["puesto"].pk, "turno": self.turno.pk,
+            **cambios,
+        }
+
+    def test_meta_fields_es_una_lista_explicita(self):
+        self.assertEqual(PuestoSerializer.Meta.fields, LLAVES_PUESTO)
+        self.assertEqual(EmpleadoSerializer.Meta.fields, LLAVES_EMPLEADO)
+
+    def test_llaves_de_listado_y_detalle_en_su_orden(self):
+        client = self._client()
+        for url, llaves, pk in (
+            ("/api/v1/hr/puestos/", LLAVES_PUESTO, self.a["puesto"].pk),
+            ("/api/v1/hr/empleados/", LLAVES_EMPLEADO, self.empleado.pk),
+        ):
+            with self.subTest(url=url):
+                listado = client.get(url)
+                self.assertEqual(listado.status_code, 200, listado.content)
+                self.assertEqual(tuple(_filas(listado)[0]), llaves)
+                detalle = client.get(f"{url}{pk}/")
+                self.assertEqual(detalle.status_code, 200, detalle.content)
+                self.assertEqual(tuple(detalle.json()), llaves)
+
+    def test_solo_lectura_y_requeridos(self):
+        casos = (
+            (PuestoSerializer, {"id", "area_nombre"}, {"nombre", "empresa"}),
+            (EmpleadoSerializer, SOLO_LECTURA_EMPLEADO, REQUERIDOS_EMPLEADO),
+        )
+        for clase, solo_lectura, requeridos in casos:
+            with self.subTest(serializer=clase.__name__):
+                campos = clase().fields
+                self.assertEqual({k for k, campo in campos.items() if campo.read_only}, solo_lectura)
+                self.assertEqual({k for k, campo in campos.items() if campo.required}, requeridos)
+        for url, requeridos in (("/api/v1/hr/puestos/", {"nombre", "empresa"}), ("/api/v1/hr/empleados/", REQUERIDOS_EMPLEADO)):
+            with self.subTest(url=url):
+                resp = self._client().post(url, {}, format="json")
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(set(resp.json()), requeridos)
+
+    def test_alta_y_edicion_escriben_cada_campo(self):
+        """Una llave que faltara en la lista se ignoraría en silencio al escribir."""
+        cuerpo = self._alta_completa()
+        self.assertEqual(set(cuerpo), set(LLAVES_EMPLEADO) - SOLO_LECTURA_EMPLEADO)
+        resp = self._client().post(
+            "/api/v1/hr/empleados/", {**cuerpo, "puesto_nombre": "Otro", "turno_nombre": "Otro"}, format="json",
+        )
+        self.assertEqual(resp.status_code, 201, resp.content)
+        url = f"/api/v1/hr/empleados/{resp.json()['id']}/"
+        guardado = self._client().get(url).json()
+        self.assertEqual({k: guardado[k] for k in cuerpo}, cuerpo)
+        self.assertEqual((guardado["puesto_nombre"], guardado["turno_nombre"]), ("Operador", "Matutino"))
+
+        resp = self._client().patch(url, {"es_chofer": False, "activo": False}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(
+            Empleado.objects.filter(pk=guardado["id"]).values_list("es_chofer", "activo").get(), (False, False),
+        )
+
+        puesto = {"nombre": "Chofer", "descripcion": "Reparto local", "salario_base": "9000.50",
+                  "empresa": self.a["empresa"].pk, "area": None, "activo": True}
+        resp = self._client().post("/api/v1/hr/puestos/", {**puesto, "area_nombre": "Otra"}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual({k: resp.json()[k] for k in puesto}, puesto)
+        self.assertIsNone(resp.json()["area_nombre"])
+
+    def test_unicidad_de_numero_curp_rfc_y_nss(self):
+        Empleado.objects.filter(pk=self.empleado.pk).update(
+            curp="PEPJ800101HNLRRN09", rfc="PEPJ800101AB1", nss="12345678901",
+        )
+        client = self._client()
+        resp = client.post("/api/v1/hr/empleados/", self._alta_completa(numero_empleado="E-001"), format="json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {
+            "non_field_errors": ["Los campos empresa, numero_empleado deben formar un conjunto único."],
+        })
+        for campo, valor in (("curp", "PEPJ800101HNLRRN09"), ("rfc", "PEPJ800101AB1"), ("nss", "12345678901")):
+            with self.subTest(campo=campo):
+                resp = client.post("/api/v1/hr/empleados/", self._alta_completa(**{campo: valor}), format="json")
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(set(resp.json()), {campo})
+        # El número es único por empresa: otra empresa puede repetirlo.
+        otra = self._alta_completa(
+            numero_empleado="E-001", empresa=self.b["empresa"].pk, sucursal=self.b["sucursal"].pk,
+            departamento=self.b["departamento"].pk, puesto=self.b["puesto"].pk, turno=None,
+        )
+        resp = self._client(self.b["usuario"]).post("/api/v1/hr/empleados/", otra, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
 
 
 class NombresEnRespuestasHrTests(_ConsultasMixin, HrBase):

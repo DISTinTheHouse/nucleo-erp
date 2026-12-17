@@ -152,12 +152,37 @@ class EmpresaScopedSerializerMixin:
         return meta_unidad
 
 
+# Llaves de ``puestos/`` y ``empleados/`` (#1666): las que publicaba ``'__all__'``, en el
+# mismo orden. Un campo nuevo del modelo sólo sale en la API si se agrega aquí (los datos
+# sensibles por rol son EC-40). ``es_chofer`` no lo usa el front, pero WMS lee con él los
+# choferes del despacho local y ésta es la única API que lo escribe.
+CAMPOS_PUESTO = ('id', 'area_nombre', 'activo', 'nombre', 'descripcion', 'salario_base', 'empresa', 'area')
+CAMPOS_EMPLEADO = (
+    'id', 'puesto_nombre', 'departamento_nombre', 'sucursal_nombre', 'turno_nombre', 'activo',
+    'numero_empleado', 'es_chofer', 'nombre', 'apellido_paterno', 'apellido_materno',
+    'fecha_nacimiento', 'sexo', 'estado_civil', 'nacionalidad', 'lugar_nacimiento',
+    'curp', 'rfc', 'nss', 'infonavit', 'tipo_sangre', 'alergias', 'enfermedades_cronicas',
+    'email', 'telefono',
+    'calle', 'numero_exterior', 'numero_interior', 'colonia', 'codigo_postal', 'ciudad', 'estado',
+    'banco', 'cuenta_bancaria', 'clabe', 'moneda_pago',
+    'nombre_emergencia', 'parentesco_emergencia', 'telefono_emergencia', 'email_emergencia',
+    'foto_url', 'observaciones', 'fecha_ingreso', 'fecha_baja',
+    'empresa', 'sucursal', 'departamento', 'puesto', 'turno',
+)
+# Columnas que leen los selectores (EC-1036), para el ``.only()`` de sus querysets.
+CAMPOS_EMPLEADO_SELECTOR = (
+    'id', 'numero_empleado', 'nombre', 'apellido_paterno', 'apellido_materno', 'activo',
+    'sucursal', 'departamento', 'puesto', 'turno',
+)
+CAMPOS_PUESTO_SELECTOR = ('id', 'nombre', 'area', 'activo')
+
+
 class PuestoSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerializer):
     # Nombres de solo lectura (EC-1036).
     area_nombre = NombreField(source='area', allow_null=True)
     class Meta:
         model = Puesto
-        fields = '__all__'
+        fields = CAMPOS_PUESTO
 
     def validate_area(self, area):
         if area is None:
@@ -177,7 +202,7 @@ class EmpleadoSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerializ
     turno_nombre = NombreField(source='turno', allow_null=True)
     class Meta:
         model = Empleado
-        fields = '__all__'
+        fields = CAMPOS_EMPLEADO
 
     def validate_nss(self, value):
         if value and len(value) != 11:
@@ -783,14 +808,6 @@ class ProductividadDetalleSerializer(EmpresaScopedSerializerMixin, serializers.M
             "La productividad no pertenece a la empresa del usuario.",
         )
         return productividad
-
-
-# Columnas que leen los selectores (EC-1036), para el ``.only()`` de sus querysets.
-CAMPOS_EMPLEADO_SELECTOR = (
-    'id', 'numero_empleado', 'nombre', 'apellido_paterno', 'apellido_materno', 'activo',
-    'sucursal', 'departamento', 'puesto', 'turno',
-)
-CAMPOS_PUESTO_SELECTOR = ('id', 'nombre', 'area', 'activo')
 
 
 class EmpleadoSelectorSerializer(serializers.ModelSerializer):
