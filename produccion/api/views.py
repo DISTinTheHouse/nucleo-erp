@@ -1567,7 +1567,11 @@ class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
             # La OP primero y su estatus leído DESPUÉS del candado (EC-1130): un
             # ``estatus/`` simultáneo (Detenido, Cancelado) no se cruza con el 409
             # ni con el paso automático a Preparación. Mismo orden que ``estatus/``.
-            op = OrdenProduccion.objects.select_for_update().get(pk=op.pk)
+            # ``op`` ya salió del alcance del usuario; aquí se revalida que siga activa:
+            # dada de baja entre la búsqueda y el candado, 404 sin escribir nada.
+            op = OrdenProduccion.objects.select_for_update().filter(pk=op.pk, activo=True).first()
+            if op is None:
+                return Response({'msg': 'Orden de producción no encontrada'}, status=status.HTTP_404_NOT_FOUND)
             if op.estatus_op in (
                 OrdenProduccion.EstatusOrdenProduccion.COMPLETADO,
                 OrdenProduccion.EstatusOrdenProduccion.CANCELADO,

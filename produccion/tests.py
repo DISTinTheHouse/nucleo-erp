@@ -5584,6 +5584,20 @@ class RutaCriticaPasaAPreparacionTests(TestCase):
         self.assertFalse(OrdenProduccionRutaCritica.objects.filter(op=otra).exists())
         self.assertEqual(self._estatus(), self.E.CANCELADO)
 
+    def test_op_dada_de_baja_antes_del_candado_es_404(self):
+        original = OrdenProduccion.objects.select_for_update
+
+        def baja_al_bloquear(*args, **kwargs):
+            OrdenProduccion.objects.filter(pk=self.op.pk).update(activo=False)
+            return original(*args, **kwargs)
+
+        with mock.patch.object(OrdenProduccion.objects, "select_for_update", side_effect=baja_al_bloquear):
+            resp = self._patch({"kit_completo": True})
+        self.assertEqual(resp.status_code, 404, resp.data)
+        self.assertFalse(OrdenProduccionRutaCritica.objects.filter(op=self.op).exists())
+        self.assertEqual(self._estatus(), self.E.PENDIENTE)
+        self.assertFalse(self._eventos().exists())
+
     def test_consultas_del_patch(self):
         """Capturar sin transición: 10 consultas, una más que antes de EC-1130 (el
         candado de la OP). La transición suma 6: el UPDATE de la OP, su histórico, la
