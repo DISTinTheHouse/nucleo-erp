@@ -2747,9 +2747,9 @@ Es el mismo cálculo con el que el `PATCH` valida la existencia: lo que la panta
     }
   }
   ```
-- `programacion_conf` también viaja tal cual en `GET /api/v1/ventas/pedidos/{id}/` (es de solo lectura ahí — ver nota en el `Meta` de `PedidoSerializer` — así que un `PATCH` genérico al pedido no puede pisarlo; solo este endpoint lo escribe).
+- `programacion_conf` también viaja tal cual en `GET /api/v1/ventas/pedidos/{id}/` (es de solo lectura ahí — ver nota en el `Meta` de `PedidoSerializer` — así que un `PATCH` genérico al pedido no puede pisarlo; solo este endpoint lo escribe). El listado `GET /pedidos/` **no** lo trae desde #1741: ahí la programación va sólo en `parcialidades`.
 - **`total_parcialidades`**: cuántos renglones tiene `programacion_conf.programaciones` (`0` si no se ha programado nada). No es un campo nuevo en BD, se cuenta al vuelo. **Ya viene incluido** en `GET`/`PATCH` de `/pedidos/{id}/` y en el listado `GET /pedidos/` (la pestaña de "Programación de pedidos") — no hace falta llamar a `/programar/` para verlo.
-- **`parcialidades`**: el mismo arreglo `programacion_conf.programaciones`, expuesto también como campo de nivel superior (`[]` si no se ha programado nada) — para que el frontend pinte "una línea por parcialidad" sin tener que leer el JSON anidado de `programacion_conf`. Cada item: `{ "destino", "cantidad", "comentarios", "fecha", "usuario_id", "usuario_nombre" }`. Disponible en `GET`/`PATCH` de `/pedidos/{id}/` y en el listado `GET /pedidos/` — **no** en la respuesta de `PATCH /pedidos/{id}/programar/` (esa solo devuelve `programacion_conf`, no el serializer completo del pedido).
+- **`parcialidades`**: el mismo arreglo `programacion_conf.programaciones`, expuesto también como campo de nivel superior (`[]` si no se ha programado nada) — para que el frontend pinte "una línea por parcialidad" sin tener que leer el JSON anidado de `programacion_conf`. Cada item: `{ "destino", "cantidad", "comentarios", "fecha", "usuario_id", "usuario_nombre" }`. Disponible en `GET`/`PATCH` de `/pedidos/{id}/` y en el listado `GET /pedidos/` (donde es la única copia de la programación, #1741) — **no** en la respuesta de `PATCH /pedidos/{id}/programar/` (esa solo devuelve `programacion_conf`, no el serializer completo del pedido).
 - **`destinos_aplicables`** (solo en `GET /api/v1/ventas/pedidos/{id}/`, detalle — no en el listado): arreglo con los destinos que tiene sentido ofrecer para ESE pedido, según lo que realmente lleva. `EMBARQUE`/`APARTADO` siempre están; `BORDADO`/`REFLEJANTE`/`CORTE_MANGA` solo si el pedido tiene al menos una talla con ese servicio marcado. Ejemplo, un pedido que solo lleva corte de manga:
   ```json
   { "destinos_aplicables": ["CORTE_MANGA", "EMBARQUE", "APARTADO"] }
@@ -2881,21 +2881,16 @@ Pantalla de cola para mesa de control: una tabla con todos los pedidos y su esta
     "total_parcialidades": 1,
     "parcialidades": [
       { "destino": "BORDADO", "cantidad": 150, "comentarios": "urgente", "fecha": "...", "usuario_id": 12, "usuario_nombre": "Ana Torres" }
-    ],
-    "programacion_conf": {
-      "programaciones": [
-        { "destino": "BORDADO", "cantidad": 150, "comentarios": "urgente", "fecha": "...", "usuario_id": 12, "usuario_nombre": "Ana Torres" }
-      ]
-    }
+    ]
   }
   ```
   - `clasificacion`/`clasificacion_display`/`fecha_confirmacion`/`fecha_entrega_min`/`fecha_entrega_max`: mismo significado y mismo cálculo que en el detalle del pedido (ver "Clasificar pedido" arriba) — `null` si el pedido aún no tiene clasificación.
-  - `programacion_conf`: el JSON crudo de `PATCH /pedidos/{id}/programar/`, tal cual (cada renglón incluye `comentarios`) — `{"programaciones": []}` si no se ha programado nada.
+  - Sin `programacion_conf` (#1741): era el mismo arreglo que `parcialidades` y la programación viajaba dos veces por pedido. El JSON crudo sigue en el detalle `GET /pedidos/{id}/` y en `GET`/`PATCH /pedidos/{id}/programar/`.
   - `piezas_programables`: total de piezas programables del pedido, **muestras incluidas** — el mismo `total_piezas` que regresa `GET`/`PATCH /pedidos/{id}/programar/`. Para mostrar "programado X de Y" (X = suma de `parcialidades[].cantidad`). Hoy coincide con `piezas`.
   - `piezas_muestra`: piezas de líneas de muestra (`es_muestra`), `0` si no tiene. `piezas_muestra == piezas` (y > 0) → "Solo muestras"; `0 < piezas_muestra < piezas` → "Con muestras".
   - `piezas_surtidas`: entero, suma de lo surtido por todos los pickings del pedido (picking y renglón no cancelados) — el mismo número que `tracker_picking.total_surtido` del detalle. `0` si no se ha surtido nada. Se calcula en la misma consulta del listado.
-  - `total_parcialidades`: cuántos renglones tiene `programacion_conf.programaciones` — para no obligar al frontend a contar el arreglo él mismo.
-  - **`parcialidades`**: el mismo arreglo que `programacion_conf.programaciones` pero en top-level (`[]` si no se ha programado nada) — **para armar la tabla de "Programación de pedidos" con una línea por parcialidad**: por cada pedido con `total_parcialidades > 1`, itera `parcialidades` y pinta un renglón por cada una (repitiendo `folio`/`cliente_nombre`/etc. del pedido padre), en vez de una sola línea por pedido. `programacion_conf` se mantiene por compatibilidad, pero para este caso de uso es más directo consumir `parcialidades`.
+  - `total_parcialidades`: cuántos renglones tiene `parcialidades` — para no obligar al frontend a contar el arreglo él mismo.
+  - **`parcialidades`**: `programacion_conf.programaciones` tal cual, en top-level (`[]` si no se ha programado nada; cada renglón incluye `comentarios`) — **para armar la tabla de "Programación de pedidos" con una línea por parcialidad**: por cada pedido con `total_parcialidades > 1`, itera `parcialidades` y pinta un renglón por cada una (repitiendo `folio`/`cliente_nombre`/etc. del pedido padre), en vez de una sola línea por pedido. Es la única copia de la programación en el listado (#1741).
 - **Filtros nuevos** (solo aplican en este listado, `?query_param` de siempre — no rompen el detalle del pedido):
   - `?estatus=3` o `?estatus=3,4` — uno o varios estatus separados por coma (mismos códigos de `Pedido.CHOICES_ESTATUS`: 1 BORRADOR, 2 POR AUTORIZAR, 3 AUTORIZADA, 4 EN PROCESO, 5 CANCELADO). Un valor no entero responde `400 {"estatus": ["Debe ser un entero válido."]}` y uno inexistente `400 {"estatus": ["Estatus inexistente."]}` (`estatus_param`).
   - `?sin_clasificar=true` — solo pedidos con `clasificacion` vacía (la cola de "pendientes por clasificar").
@@ -2907,7 +2902,7 @@ Pantalla de cola para mesa de control: una tabla con todos los pedidos y su esta
   - Se pueden combinar entre sí y con los filtros que ya existían (`?q=`/`?folio=`, `?mis_pedidos=true`). Todos están en el OpenAPI (`/api/schema/`).
 - **Dos vistas típicas para el frontend, misma llamada**:
   - **Cola de pendientes** (todo lo que falta atender): `GET /pedidos/?estatus=3,4` — clasificación y programación pueden venir vacías, esa es la tabla de "qué falta".
-  - **Tabla separada de ya programados**: `GET /pedidos/?estatus=3,4&programado=true` — solo los que ya tienen algo en `programacion_conf`, con su info completa (destino, cantidad, quién y cuándo lo programó).
+  - **Tabla separada de ya programados**: `GET /pedidos/?estatus=3,4&programado=true` — solo los que ya tienen algo en `programacion_conf`, con su info completa en `parcialidades` (destino, cantidad, quién y cuándo lo programó).
 - Cada renglón es de solo lectura en estas tablas; para editar (clasificar, confirmar fecha, programar), se abre el detalle del pedido y se usa el `PATCH`/`programar` normal descritos arriba.
 
 ---

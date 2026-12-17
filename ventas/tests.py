@@ -3302,6 +3302,31 @@ class PedidoProgramarTests(TestCase):
         self.assertEqual(fila["parcialidades"], esperado)
         self.assertEqual(fila["total_parcialidades"], 2)
 
+    def test_listado_manda_la_programacion_una_sola_vez(self):
+        """#1741: cada fila del listado trae la programación sólo en ``parcialidades``
+        (y su ``total_parcialidades``), sin repetirla en ``programacion_conf``. El
+        detalle y ``GET``/``PATCH programar/`` siguen trayendo ``programacion_conf``."""
+        self._con_existencia()
+        guardado = self._patch(self.admin_mesa, {"programaciones": [{"destino": "BORDADO", "cantidad": 50}]})
+        self.assertEqual(guardado.status_code, 200, guardado.json())
+        conf = self._programacion_db()
+        self.assertEqual(guardado.json()["programacion_conf"], conf)
+
+        client = APIClient()
+        client.force_authenticate(user=self.admin_mesa)
+        listado = client.get(PEDIDOS_URL)
+        self.assertEqual(listado.status_code, 200, listado.content)
+        for fila in listado.json():
+            self.assertNotIn("programacion_conf", fila)
+            self.assertIn("total_parcialidades", fila)
+        fila = next(p for p in listado.json() if p["id"] == self.pedido.pk)
+        self.assertEqual((fila["parcialidades"], fila["total_parcialidades"]), (conf["programaciones"], 1))
+
+        detalle = client.get(f"{PEDIDOS_URL}{self.pedido.pk}/")
+        self.assertEqual(detalle.status_code, 200, detalle.content)
+        self.assertEqual(detalle.json()["programacion_conf"], conf)
+        self.assertEqual(self._get(self.admin_mesa).json()["programacion_conf"], conf)
+
     def test_parcialidades_vacio_si_no_tiene_programacion(self):
         client = APIClient()
         client.force_authenticate(user=self.admin_mesa)
@@ -16306,11 +16331,12 @@ PARCIALIDADES_URL = "/api/v1/ventas/pedidos/parcialidades/"
 
 
 def _aplanar_como_el_front(pedidos):
-    """``flattenScheduledParcialidades`` del front: una fila por elemento-objeto de
-    ``programacion_conf.programaciones``, ``indice`` entre los válidos."""
+    """``flattenScheduledParcialidades`` del front: una fila por elemento-objeto de las
+    ``parcialidades`` de cada pedido del listado (``programacion_conf.programaciones``,
+    la única copia que trae desde #1741), ``indice`` entre los válidos."""
     filas = []
     for pedido in pedidos:
-        programaciones = (pedido.get("programacion_conf") or {}).get("programaciones")
+        programaciones = pedido.get("parcialidades")
         validas = [p for p in programaciones if isinstance(p, dict)] if isinstance(programaciones, list) else []
         for indice, p in enumerate(validas):
             filas.append({

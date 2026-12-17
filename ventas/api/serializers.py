@@ -771,10 +771,12 @@ class PedidoListSerializer(serializers.ModelSerializer):
     tiempo de respuesta de ~15s a <1s. Campos explícitos, no ``__all__``.
 
     ``estatus_display``/``clasificacion``/``clasificacion_display``/
-    ``fecha_entrega_min``/``fecha_entrega_max``/``programacion_conf``/
+    ``fecha_entrega_min``/``fecha_entrega_max``/``parcialidades``/
     ``total_parcialidades`` se agregaron para la pestaña de "Programación de
     pedidos" de mesa de control: le basta este mismo listado para armar su
-    tabla, sin pedir el detalle completo de cada pedido uno por uno.
+    tabla, sin pedir el detalle completo de cada pedido uno por uno. La
+    programación viaja una sola vez, en ``parcialidades`` (#1741): el JSON
+    completo ``programacion_conf`` sólo lo traen el detalle y ``programar/``.
     """
 
     estatus_display = serializers.CharField(source="get_estatus_display", read_only=True)
@@ -784,11 +786,11 @@ class PedidoListSerializer(serializers.ModelSerializer):
     fecha_entrega_min = serializers.SerializerMethodField()
     fecha_entrega_max = serializers.SerializerMethodField()
     total_parcialidades = serializers.SerializerMethodField()
-    # Mismos datos que ``programacion_conf.programaciones``, expuestos aparte
-    # en top-level para que el frontend arme "1 línea por parcialidad" en la
-    # pestaña de Programación de pedidos sin tener que leer el JSON interno
-    # de ``programacion_conf``. Cada item: destino/cantidad/comentarios/
-    # fecha/usuario_id/usuario_nombre (mismo shape que arma ``programar``).
+    # ``programacion_conf.programaciones`` en top-level, para que el frontend
+    # arme "1 línea por parcialidad" sin leer el JSON interno. Es la única copia
+    # de la programación en el listado (#1741: antes también iba
+    # ``programacion_conf`` y viajaba dos veces). Cada item: destino/cantidad/
+    # comentarios/fecha/usuario_id/usuario_nombre (mismo shape que arma ``programar``).
     parcialidades = serializers.SerializerMethodField()
     # EC-571, PE-01. ``piezas`` y ``vendedor_nombre`` (de ``cotizacion.vendedor``) los
     # anota ``PedidoViewSet.get_queryset`` en el listado (``pedidos_listado``):
@@ -848,7 +850,6 @@ class PedidoListSerializer(serializers.ModelSerializer):
             "clasificacion_display",
             "fecha_entrega_min",
             "fecha_entrega_max",
-            "programacion_conf",
             "total_parcialidades",
             "parcialidades",
             "activo",

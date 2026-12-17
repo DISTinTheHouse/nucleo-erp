@@ -3096,7 +3096,7 @@ class PedidoViewSet(viewsets.ModelViewSet):
     search_fields = list(CAMPOS_BUSQUEDA)
 
     def get_serializer_class(self):
-        # Listado: serializer minimalista (9 campos escalares). Resto de acciones
+        # Listado: serializer minimalista (escalares y ``parcialidades``). Resto de acciones
         # (retrieve/create/update/...): ``PedidoSerializer`` completo con
         # ``detalles``/``servicios_extras``/``documentos``.
         if getattr(self, "action", None) == "list":
@@ -3660,7 +3660,7 @@ class PedidoViewSet(viewsets.ModelViewSet):
                 qs = pedidos_listado.anotar_columnas(qs)
         # El shape de detalle (retrieve/create/update) serializa ``detalles`` +
         # ``tallas`` vía ``PedidoSerializer``: se prefetchean para evitar el N+1.
-        # El listado usa ``PedidoListSerializer`` (9 campos escalares) y NO los
+        # El listado usa ``PedidoListSerializer`` (escalares y ``parcialidades``) y NO los
         # toca, así que ahí se omite el prefetch — es lo que baja el tiempo del
         # listado de ~15s a <1s. ``documentos`` sólo lo añade ``retrieve()``.
         # ``editar-mesa-control-contexto`` tampoco: sólo lee ``pk`` y ``folio``
