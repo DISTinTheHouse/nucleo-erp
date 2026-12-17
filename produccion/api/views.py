@@ -1001,7 +1001,7 @@ class PaginacionOpcional(PageNumberPagination):
     OpenApiParameter("ordering", OpenApiTypes.STR, description=(
         "EC-1063: columnas separadas por coma, `-` para descendente: `folio_op`, `pedido` (folio del "
         "pedido principal), `centro_confeccion` (sin centro, `Interno`), `fecha_pedido`, `fecha_vence`, "
-        "`cantidad_total`, `ruta_critica` (etapas completas, 0 a 5), `fecha_inicio`, `fecha_fin`, "
+        "`cantidad_total`, `ruta_critica` (etapas completas, 0 a 4), `fecha_inicio`, `fecha_fin`, "
         "`estatus_op`, `prioridad`, `pedido__folio`, `sucursal__nombre`. Nulos al final y desempate "
         "`-op_id`. Otro nombre → 400. Un parámetro que el listado no soporta también → 400.")),
     OpenApiParameter("page", OpenApiTypes.INT, description="Con `page` o `page_size`, `{count, results}`."),
@@ -1563,21 +1563,36 @@ class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
         # ruta crítica -- mismo patrón que ``exigir_mesa_control`` en
         # ``ventas.api.views`` para ``Pedido.clasificacion``/``fecha_confirmacion``.
         self._require_produccion(request.user)
-        if op.estatus_op in (
-            OrdenProduccion.EstatusOrdenProduccion.COMPLETADO,
-            OrdenProduccion.EstatusOrdenProduccion.CANCELADO,
-        ):
-            return Response(
-                {'msg': f'La OP tiene estatus «{op.get_estatus_op_display()}»: su ruta crítica ya no se puede editar.'},
-                status=status.HTTP_409_CONFLICT,
-            )
-        # Bloqueo de fila: dos PATCH simultáneos no se pisan el sellado de fechas.
         with transaction.atomic():
+            # La OP primero y su estatus leído DESPUÉS del candado (EC-1130): un
+            # ``estatus/`` simultáneo (Detenido, Cancelado) no se cruza con el 409
+            # ni con el paso automático a Preparación. Mismo orden que ``estatus/``.
+            # ``op`` ya salió del alcance del usuario; aquí se revalida que siga activa:
+            # dada de baja entre la búsqueda y el candado, 404 sin escribir nada.
+            op = OrdenProduccion.objects.select_for_update().filter(pk=op.pk, activo=True).first()
+            if op is None:
+                return Response({'msg': 'Orden de producción no encontrada'}, status=status.HTTP_404_NOT_FOUND)
+            if op.estatus_op in (
+                OrdenProduccion.EstatusOrdenProduccion.COMPLETADO,
+                OrdenProduccion.EstatusOrdenProduccion.CANCELADO,
+            ):
+                return Response(
+                    {'msg': f'La OP tiene estatus «{op.get_estatus_op_display()}»: su ruta crítica ya no se puede editar.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            # Bloqueo de fila: dos PATCH simultáneos no se pisan el sellado de fechas.
             OrdenProduccionRutaCritica.objects.get_or_create(op=op)
             instance = OrdenProduccionRutaCritica.objects.select_for_update().get(op=op)
+            antes = {campo: getattr(instance, campo) for campo in estatus_op_service.CAPTURE_FIELDS}
             serializer = OrdenProduccionRutaCriticaSerializer(instance, data=request.data, partial=True)
             serializer.is_valid(raise_exception=True)
             serializer.save()
+            # Capturar las etapas 2 a 5 saca a la OP de Pendiente (EC-1130).
+            capturados = estatus_op_service.captured_fields(antes, instance)
+            if capturados:
+                estatus_op_service.move_to_preparation_on_capture(
+                    op, instance, request.user, capturados, request=request,
+                )
         return Response(serializer.data)
 
     @action(detail=True, methods=['get', 'post'], url_path='estatus')
@@ -5261,8 +5276,10 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
 
     @action(detail=False, methods=["get"], url_path="catalogo-resurtido")
     def catalogo_resurtido(self, request):
-        """Buscador paginado para el alta de resurtido: ``?q=`` (nombre, código,
-        clave Proscai o SKU), ``?tipo=MP,PT,COMPRAS``, ``?limit=`` (50, tope 200)
+        """Buscador paginado para el alta de resurtido: ``?q=`` (del producto: nombre,
+        código, clave Proscai o descripción; de sus variantes activas: SKU o clave
+        Proscai; o el SKU de producción de una muestra dada de alta en catálogo,
+        EC-1130), ``?tipo=MP,PT,COMPRAS``, ``?limit=`` (50, tope 200)
         y ``?offset=``. Un renglón por producto con sus variantes activas y el
         ``tipo_linea`` de cada una (``fabricado``/``compra``/``null``). 4 consultas.
 
@@ -5277,7 +5294,7 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
         sus variantes listadas tiene BOM; ``compra``, el producto es de compra. La
         regla es la de ``tipo_linea``. Las variantes de cada producto no se filtran
         (cada una trae su ``tipo_linea``). Otro valor → 400."""
-        from catalogo.models import Producto, ProductoVariante
+        from catalogo.models import Producto, ProductoVariante, VarianteProductoProduccion
         from produccion.services.pre_orden_service import (
             boms_que_fabrican, clasificar_variantes, es_comprable, q_producto_comprable,
         )
@@ -5291,10 +5308,27 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
             qs = qs.filter(tipo__codigo__in=tipos)
         q = (p.get("q") or "").strip()
         if q:
-            qs = qs.filter(
+            # Variantes y SKU de producción en subconsultas sin correlación (``pk IN``),
+            # que PostgreSQL resuelve una vez con sus índices trigram; el ``Exists``
+            # correlacionado dentro del OR recorría las variantes por producto (~0.3 s
+            # con el catálogo oficial, EC-1130). ``pk IN`` no duplica productos.
+            busqueda = (
                 Q(nombre__icontains=q) | Q(codigo__icontains=q) | Q(cod_proscai__icontains=q)
-                | Exists(ProductoVariante.objects.filter(producto_id=OuterRef("pk"), activo=True, sku__icontains=q))
+                | Q(descripcion__icontains=q)
             )
+            # Con menos de 3 caracteres pg_trgm no tiene trigramas y las subconsultas
+            # recorrerían todas las variantes: solo los campos del producto.
+            if len(q) >= 3:
+                busqueda |= (
+                    Q(pk__in=ProductoVariante.objects.filter(empresa=empresa, activo=True).filter(
+                        Q(sku__icontains=q) | Q(cod_proscai__icontains=q)).values("producto_id"))
+                    # SKU de producción: el de una muestra promovida a catálogo (la misma
+                    # regla que ``sku_produccion`` del catálogo de variantes).
+                    | Q(pk__in=VarianteProductoProduccion.objects.filter(
+                        empresa=empresa, activo=True, aplica_catalogo=True, producto_base__isnull=False,
+                        sku__icontains=q).values("producto_base_id"))
+                )
+            qs = qs.filter(busqueda)
         skus = list(dict.fromkeys(s for s in re.split(r"[\s,;]+", p.get("skus") or "") if s))
         if len(skus) > 200:
             # Antes se recortaba en silencio y los sobrantes no salían ni en

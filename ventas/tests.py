@@ -6468,7 +6468,7 @@ class PedidoTrazabilidadTests(TestCase):
         )
         op_proceso = self._proceso(self._data(pedido), "op")
         self.assertEqual(op_proceso["estado"], "en_proceso")
-        self.assertEqual(op_proceso["pct"], 33.3)  # 2 de 6
+        self.assertEqual(op_proceso["pct"], 40.0)  # 2 de 5 (EC-1130: sin paquete técnico)
 
     # --- almacén y finanzas -----------------------------------------------
 

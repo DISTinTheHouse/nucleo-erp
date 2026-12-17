@@ -256,27 +256,32 @@ def requeridos(pre_ids, empresa_id):
         "pre_orden_id", "variante_produccion_id", "producto_variante_id", "cantidad"
     ):
         piezas[pid][("vp", vid) if vid else ("pv", pvid)] = Decimal(str(cant))
-    vps = {v for d in piezas.values() for t, v in d if t == "vp"}
-    pvs = {v for d in piezas.values() for t, v in d if t == "pv"}
+    vps = {v for d in piezas.values() for t, v in d if t == "vp"} - {None}
+    pvs = {v for d in piezas.values() for t, v in d if t == "pv"} - {None}
+    # Un renglón de catálogo toma cualquier BOM activo de su variante, también el de
+    # una muestra dada de alta en catálogo (que trae las dos FK): la misma regla que
+    # ``boms_que_fabrican`` (EC-1130). Ese BOM puede servir a la vez a un renglón de
+    # muestra ("vp") y a uno de catálogo ("pv"), así que cuenta para las dos llaves.
     filas = list(
         BomDetalle.objects.filter(
-            Q(bom__variante_produccion_id__in=list(vps)) | Q(bom__producto_variante_id__in=list(pvs), bom__variante_produccion__isnull=True),
+            Q(bom__variante_produccion_id__in=list(vps)) | Q(bom__producto_variante_id__in=list(pvs)),
             bom__activo=True, bom__empresa_id=empresa_id, activo=True, componente__isnull=False,
         ).values(
             "bom_id", "bom__variante_produccion_id", "bom__producto_variante_id", "componente_id", "componente__nombre",
             "componente__codigo", "componente__cod_proscai", "unidad_id", "unidad__clave", "cantidad", "desperdicio",
         )
     )
+    por_llave = defaultdict(list)
     for f in filas:
-        f["llave"] = ("vp", f["bom__variante_produccion_id"]) if f["bom__variante_produccion_id"] else ("pv", f["bom__producto_variante_id"])
+        if f["bom__variante_produccion_id"] in vps:
+            por_llave[("vp", f["bom__variante_produccion_id"])].append(f)
+        if f["bom__producto_variante_id"] in pvs:
+            por_llave[("pv", f["bom__producto_variante_id"])].append(f)
     # BOM vigente por variante: el más reciente activo (mismo criterio que el onboarding de OP).
-    vigente = {}
-    for f in filas:
-        vigente[f["llave"]] = max(vigente.get(f["llave"], 0), f["bom_id"])
-    por_variante = defaultdict(list)
-    for f in filas:
-        if f["bom_id"] == vigente[f["llave"]]:
-            por_variante[f["llave"]].append(f)
+    por_variante = {}
+    for llave, renglones in por_llave.items():
+        vigente = max(f["bom_id"] for f in renglones)
+        por_variante[llave] = [f for f in renglones if f["bom_id"] == vigente]
     out = {}
     for pid, vs in piezas.items():
         req = {}
@@ -828,13 +833,18 @@ def rechazar(pre_id, user, motivo):
 
 
 def boms_que_fabrican(empresa_id):
-    """BOM activos con materiales de la empresa: la variante que tiene uno se fabrica.
-    Una sola regla para ``clasificar_variantes`` y ``?tipo_linea=`` de
-    ``catalogo-resurtido`` (#1727)."""
+    """BOM activos con materiales de la empresa ligados a una variante de catálogo:
+    la variante que tiene uno se fabrica. Una sola regla para ``clasificar_variantes``
+    y ``?tipo_linea=`` de ``catalogo-resurtido`` (#1727).
+
+    Incluye el BOM de una muestra dada de alta en catálogo (``variante_produccion`` y
+    ``producto_variante``, EC-1130): esa muestra se puede resurtir. Una muestra sin
+    catálogo no tiene ``producto_variante`` y queda fuera. ``requeridos`` toma los
+    mismos BOM para los renglones de catálogo."""
     from produccion.models import ListaMaterialBom
     # Las dos condiciones del renglón en el mismo ``filter``: las cumple el mismo material.
     return ListaMaterialBom.objects.filter(
-        empresa_id=empresa_id, activo=True, variante_produccion__isnull=True,
+        empresa_id=empresa_id, activo=True, producto_variante__isnull=False,
         materia_prima_detalle__activo=True, materia_prima_detalle__componente__isnull=False,
     )
 

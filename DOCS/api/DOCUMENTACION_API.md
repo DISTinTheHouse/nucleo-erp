@@ -2316,7 +2316,7 @@ En qué paso va el pedido, cuánto lleva y si va a tiempo. Todo se calcula en el
   - Confirmado: pedido autorizado + `clasificacion` + `fecha_confirmacion` (falta alguna → `en_proceso`, `pct: 50`).
   - Programado: suma de `programacion_conf.programaciones[].cantidad`.
   - Surtido: piezas con folio de picking (no cancelado).
-  - Maquila: promedio de sus procesos. Bordado/reflejante: piezas avanzadas (avances capturados; una orden finalizada cuenta completa). Corte de manga: solo órdenes completadas (no tiene avances). OP: hitos de ruta crítica (5 hitos + completada). `sin_orden` = piezas que llevan el proceso y aún no tienen orden de trabajo.
+  - Maquila: promedio de sus procesos. Bordado/reflejante: piezas avanzadas (avances capturados; una orden finalizada cuenta completa). Corte de manga: solo órdenes completadas (no tiene avances). OP: hitos de ruta crítica (4 hitos: kit completo, trazo, corte y corte recibido, + completada; el paquete técnico dejó de ser hito en EC-1130). `sin_orden` = piezas que llevan el proceso y aún no tienen orden de trabajo.
   - Empacado: piezas empacadas. Embarcado: piezas empacadas que ya tienen despacho.
   - `facturado_pct`: piezas en facturas emitidas.
 - **Semáforo** (plazo = `fecha_confirmacion` → `fecha_compromiso`): rojo si ya venció o el avance va 30+ puntos atrás del plazo consumido; amarillo si va 10+ puntos atrás, hay una orden detenida, o quedan piezas sin orden de trabajo con más del 25% del plazo consumido; si no, verde.
@@ -5242,7 +5242,7 @@ Siguen siendo baja lógica (`activo=false`), pensadas para errores de captura. A
   - **Pre-órdenes**: `referencia`, `cliente_nombre`, `estatus_display`, `semaforo` (rojo, amarillo, verde y al final sin semáforo, también con `-semaforo`: verde, amarillo, rojo y sin semáforo; antes de #1783 las canceladas iban primero en descendente), `fecha_compromiso`, `fecha_estimada_material`, `materiales_faltantes`, `dias_en_estatus`, `piezas_total`, `op_folio`, `estatus`, `pedido__folio`, `op__folio_op`, `sucursal__nombre`.
   - **Pedidos especiales**: `folio`, `cliente_nombre`, `clasificacion`, `fecha_compromiso`, `piezas_total`, `siguiente_paso` (por etapa: sku, validar, material, op, producción, terminado), `pre_orden` (por etapa del estatus de la pre-orden vigente, no por su etiqueta), `sku_avance` (`tallas_con_sku / tallas_total`; sin tallas, al final), `fecha_confirmacion`, `atrasado`. `-atrasado` ya se combina (`-atrasado,folio`); solo, responde igual que antes.
   - **SM**: `folio`, `origen` (folio de la OB, OR u OP), `centro_confeccion_nombre`, `fecha_envio`, `fecha_compromiso`, `total_piezas`, `recepcion_folio` y `total`. `total` sin `R-PRODUCCION-COSTOS` → ``400 {"ordering": ["Ordenar por `total` requiere el permiso R-PRODUCCION-COSTOS."]}``. Antes el listado de SM no aplicaba `ordering` (siempre `-id`); `detalles` no se admite.
-  - **OP**: `folio_op`, `pedido` (folio del pedido principal; sin él, al final), `centro_confeccion` (`Interno` sin centro), `fecha_pedido`, `fecha_vence`, `cantidad_total`, `ruta_critica` (etapas en `completo`, 0 a 5), `fecha_inicio`, `fecha_fin`, `estatus_op`, `prioridad`, `pedido__folio`, `sucursal__nombre`.
+  - **OP**: `folio_op`, `pedido` (folio del pedido principal; sin él, al final), `centro_confeccion` (`Interno` sin centro), `fecha_pedido`, `fecha_vence`, `cantidad_total`, `ruta_critica` (etapas en `completo`, 0 a 4; desarrollo de producto ya no cuenta, EC-1130), `fecha_inicio`, `fecha_fin`, `estatus_op`, `prioridad`, `pedido__folio`, `sucursal__nombre`.
 - **Resúmenes**: `resumen/` de OP, OB, OR, OCM, SM y pedidos especiales, y `resumen-estatus/` de pre-órdenes, aceptan los mismos filtros que su listado (con la misma regla), salvo el de estatus o pestaña (`estatus*`, `completo`, `urgente`) y los de forma (`ordering`, `limit`, `offset`, `ligero`, `page`, `page_size`); otro parámetro → `400`. `pre-ordenes/resumen/` (badges) no cambia y está **deprecado** (#1784, `deprecated` en el OpenAPI). Usa `resumen-estatus/`:
   - `resumen/` no es estricto: solo lee `origen` e ignora cualquier otro parámetro;
   - su `urgentes` cuenta solo el semáforo rojo, no la regla de `?urgente=true`;
@@ -5251,8 +5251,9 @@ Siguen siendo baja lógica (`activo=false`), pensadas para errores de captura. A
 - **Listado estricto (#1748)**: en el `list` de esos siete endpoints, un parámetro que el listado no soporta → `400 {"parametros": ["Parámetros no soportados: … Soportados: …"]}` (antes se ignoraba y la respuesta parecía filtrada). `format` siempre pasa. No aplica al detalle ni a las acciones. Admitidos: sus filtros, `search`, `ordering` y `limit`/`offset` (OB/OR/OCM además `ligero`; OP `page`, `page_size` y `kpi`, no `limit`/`offset`).
 - **`?cobertura=true|false`** (OB y OR): `true` = `cobertura_completa`; `false` = no completa (parcial, cancelada o sin piezas contratadas, como el filtro "Parcial" del frontend). Otro valor → `400`. También en su `resumen/`.
 - **Pre-órdenes `?origen=`**: `pedido`, `resurtido` o ambos separados por coma; otro valor → `400 {"origen": ["Origen inexistente. Válidos: pedido, resurtido."]}` en el listado, `resumen/` y `resumen-estatus/` (#1749; antes `200 []`).
+- **`pre-ordenes/catalogo-resurtido/?q=`** (EC-1130): busca (sin distinguir mayúsculas, por subcadena) en el producto (`nombre`, `codigo`, `cod_proscai`, `descripcion`), en sus variantes activas (`sku`, `cod_proscai`) y en el SKU de producción de una muestra dada de alta en catálogo (`VarianteProductoProduccion.sku` activa con `aplica_catalogo`, por su `producto_base`). Con menos de 3 caracteres solo busca en los campos del producto (sin trigramas, las variantes se recorrerían completas). Todo de la empresa del usuario; un renglón por producto aunque casen varias variantes. Las mismas consultas con o sin `q` (~10 ms con 5,900 productos; antes ~0.3 s).
 - **`pre-ordenes/catalogo-resurtido/?tipo_linea=fabricado|compra`** (#1727, opcional): solo los productos con alguna línea de ese tipo, filtrados antes de contar y paginar. Antes `count` incluía productos sin variantes fabricables, que el buscador del resurtido descarta.
-  - `fabricado`: alguna de sus variantes listadas tiene BOM activo con materiales (con `?skus=`, cuentan solo esas variantes).
+  - `fabricado`: alguna de sus variantes listadas tiene BOM activo con materiales (con `?skus=`, cuentan solo esas variantes). Desde EC-1130 cuenta también el BOM de una muestra dada de alta en catálogo (trae `variante_produccion` y `producto_variante`): esa muestra se resurte como fabricada y la pre-orden toma sus materiales. Una muestra sin catálogo no tiene variante de catálogo y no se puede resurtir.
   - `compra`: el producto es de compra (`es_compras` o tipo MP/COMPRAS).
   - Es la regla del `tipo_linea` de la respuesta. Las variantes de cada producto no se filtran.
   - Otro valor → `400 {"tipo_linea": ["Tipo de línea inexistente. Válidos: fabricado, compra."]}`. Sin el parámetro la respuesta no cambia, y las consultas son las mismas.
@@ -5405,13 +5406,17 @@ Siguen siendo baja lógica (`activo=false`), pensadas para errores de captura. A
 
 ### 6.1) Ruta Crítica de Orden de Producción
 
-Seguimiento de los subprocesos de la OP (desarrollo de producto, telas & avíos, trazo, corte, producción). Compras queda pendiente hasta nuevo aviso. Es un renglón por OP (no por línea/variante), en tabla separada de `OrdenProduccion` para que el `GET`/`PATCH` sea barato — no toca el serializer pesado con BOM/detalles anidados.
+Seguimiento de los subprocesos de la OP (telas & avíos, trazo, corte, producción). Compras queda pendiente hasta nuevo aviso.
+
+**Desarrollo de producto ya no es etapa (EC-1130).** `fecha_liberacion_paquete_tecnico` y `estatus_paquete_tecnico` se siguen exponiendo y aceptando aquí (las columnas no se borran), pero no son requisito para pasar a En produccion (§6.1.1), no cuentan en el semáforo y no son hito de la trazabilidad del pedido. **Cambio de contrato**: el `ruta_critica` del listado de OP (`GET /orden-produccion/`) ya no trae la llave `desarrollo`; son 4 etapas, `{"telas_avios", "trazo", "corte", "produccion"}`, cada una `pendiente` | `en_proceso` | `completo`, y `?ordering=ruta_critica` ordena por cuántas están en `completo` (0 a 4). Es un renglón por OP (no por línea/variante), en tabla separada de `OrdenProduccion` para que el `GET`/`PATCH` sea barato — no toca el serializer pesado con BOM/detalles anidados.
 
 - **Endpoint**: `GET|PATCH /api/v1/produccion/orden-produccion/{op_id}/ruta-critica/`
 - **GET** (y `HEAD`): pide `R-PRODUCCION-OP`; sin él, `403 {"detail": "No tienes permiso para consultar esta información."}` antes de buscar la OP. Mismo alcance que el detalle de la OP (scope multi-tenant). Si la OP no tiene ruta crítica capturada, devuelve los valores por defecto **sin crear nada** (`updated_at: null`); el renglón se crea en el primer `PATCH`.
 - **Varias OPs**: `GET /api/v1/produccion/orden-produccion/ruta-critica/?op_id=1,2,3` → arreglo, una fila por OP (con `op_id`). Máx. 200 ids; ids de otra empresa o inexistentes se omiten; `op_id` faltante o no numérico → `400`.
 - **PATCH**: solo usuarios del departamento **Producción** (o superuser/admin_empresa). `400 {"permiso": "Acción disponible solo para producción."}` para el resto. No pide `R-PRODUCCION-OP` (#1873): antes respondía `403` sin él aunque el usuario fuera de Producción. OP Completada (5) o Cancelada (7) → `409 {"msg": "..."}`.
 - Acepta `PATCH` parcial — solo manda los campos que cambian.
+- **Pasa la OP de Pendiente a Preparacion (EC-1130)** cuando al menos un campo de las etapas 2 a 5 (todos los editables de la tabla salvo los dos de desarrollo de producto) termina con valor y distinto del que tenía. Con valor: un bool en `true`, una fecha, una cantidad (`0` cuenta) o un texto con algo más que espacios. No la mueven: el cuerpo vacío, reenviar los mismos valores, un `PATCH` que solo limpia (`null`/`false`/texto en blanco), cambiar solo desarrollo de producto, ni `recalcular-consumos/` (aunque guarde `cantidad_real_corte`). Solo sale de Pendiente (Preparacion, En produccion, Revision y Detenido no se tocan) y limpiar una captura nunca la regresa a Pendiente. El cambio queda en auditoría igual que el de `estatus/` (§6.1.1), con `"origen": "ruta_critica"` y `campos_capturados`. La respuesta sigue siendo la ruta crítica (sin `estatus_op`): el cliente vuelve a pedir la OP o su `estatus/` para verlo.
+- El `PATCH` bloquea la OP (y luego su ruta) antes de leer su estatus: el `409` y el paso a Preparacion usan el estatus leído con el candado. Cuesta 10 consultas; 16 cuando pasa a Preparacion.
 - Los campos `fecha_existencia_*` y `fecha_kit_completo` son de solo lectura: el backend los sella con la fecha/hora actual al **marcar** su checkbox y los limpia (`null`) al **desmarcarlo**. Reenviar el mismo valor no los toca. La regla vive en el modelo, así que aplica también a escrituras fuera de la API; un renglón anterior con `kit_completo=true` y `fecha_kit_completo=null` se queda así hasta que se desmarque y vuelva a marcar. El PATCH bloquea la fila, y en OP completada/cancelada responde `409 {"msg": "La OP tiene estatus «Completado»: su ruta crítica ya no se puede editar."}`.
 - Toda respuesta incluye `op_id`.
 
@@ -5419,8 +5424,8 @@ Seguimiento de los subprocesos de la OP (desarrollo de producto, telas & avíos,
 
 | Campo | Tipo | Subproceso |
 |---|---|---|
-| `fecha_liberacion_paquete_tecnico` | date | Desarrollo de producto |
-| `estatus_paquete_tecnico` | choice: `actualizada`\|`nueva`\|`espera_muestra` | Desarrollo de producto |
+| `fecha_liberacion_paquete_tecnico` | date | Desarrollo de producto (fuera del flujo, EC-1130) |
+| `estatus_paquete_tecnico` | choice: `actualizada`\|`nueva`\|`espera_muestra` | Desarrollo de producto (fuera del flujo, EC-1130) |
 | `existencia_tela` / `sin_existencia_tela` | bool (independientes) | Telas & avíos |
 | `existencia_avios` / `sin_existencia_avios` | bool (independientes) | Telas & avíos |
 | `fecha_existencia_tela` / `fecha_sin_existencia_tela` / `fecha_existencia_avios` / `fecha_sin_existencia_avios` | datetime, **read-only** | Telas & avíos |
@@ -5492,8 +5497,7 @@ Seguimiento de los subprocesos de la OP (desarrollo de producto, telas & avíos,
   "opciones": [
     {"estatus_op": 3, "etiqueta": "En produccion", "requiere_motivo": false,
      "permitido": false, "se_puede_forzar": true,
-     "bloqueos": ["Desarrollo de producto: falta liberar el paquete técnico.",
-                  "Telas y avíos: falta marcar el kit completo."]},
+     "bloqueos": ["Telas y avíos: falta marcar el kit completo."]},
     {"estatus_op": 6, "etiqueta": "Detenido", "requiere_motivo": true,
      "permitido": true, "se_puede_forzar": false, "bloqueos": []},
     {"estatus_op": 7, "etiqueta": "Cancelado", "requiere_motivo": true,
@@ -5523,18 +5527,18 @@ Respuesta `200`: `{"msg": "Estatus actualizado", "op_id", "estatus_op", "estatus
 
 | Desde | Puede pasar a |
 |---|---|
-| Pendiente | Preparacion, Detenido, Cancelado |
+| Pendiente | Preparacion (también sola al capturar la ruta crítica, §6.1), Detenido, Cancelado |
 | Preparacion | En produccion*, Detenido, Cancelado |
 | En produccion | Revision, Preparacion, Detenido, Cancelado |
 | Revision | Completado, En produccion, Detenido, Cancelado |
 | Detenido | Preparacion, En produccion*, Revision, Cancelado |
 | Completado / Cancelado | — |
 
-\* **Entrar a En produccion** exige de la ruta crítica (§6.1): `fecha_liberacion_paquete_tecnico` capturada y `estatus_paquete_tecnico` distinto de `espera_muestra`, y `kit_completo = true`. Superuser/admin_empresa pueden mandar `"forzar": true` para saltarse el requisito; queda marcado en auditoría.
+\* **Entrar a En produccion** exige de la ruta crítica (§6.1) solo `kit_completo = true` (un bloqueo). Desde EC-1130 el paquete técnico (`fecha_liberacion_paquete_tecnico`, `estatus_paquete_tecnico`, incluida la espera de muestra) ya no es requisito. Superuser/admin_empresa pueden mandar `"forzar": true` para saltarse el requisito; queda marcado en auditoría.
 
 **Efectos**: al pasar a Completado se sella `fecha_fin` (si estaba vacía), que es lo que usa el KPI de cumplimiento a tiempo (§6.2). Ruta crítica ya no es editable en Completado/Cancelado (sin cambios).
 
-**Auditoría**: cada cambio crea un `AuditoriaEvento` (`modulo="produccion"`, `accion="CAMBIO_ESTATUS"`, `tabla="ordenes_produccion"`, `id_registro=op_id`) con `usuario`, `ip`, `antes_json` (`estatus_op`, `estatus`), `despues_json` (`estatus_op`, `estatus`, `motivo`, `forzado`, `bloqueos_omitidos`).
+**Auditoría**: cada cambio crea un `AuditoriaEvento` (`modulo="produccion"`, `accion="CAMBIO_ESTATUS"`, `tabla="ordenes_produccion"`, `id_registro=op_id`) con `usuario`, `ip`, `antes_json` (`estatus_op`, `estatus`), `despues_json` (`estatus_op`, `estatus`, `motivo`, `forzado`, `bloqueos_omitidos`). El paso automático de Pendiente a Preparacion al capturar la ruta crítica (§6.1, EC-1130) deja el mismo evento con `"origen": "ruta_critica"` y `campos_capturados` (los campos que lo dispararon).
 
 ### 6.2) KPIs de Órdenes de Producción (EC-412)
 
