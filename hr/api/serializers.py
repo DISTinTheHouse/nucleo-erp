@@ -791,6 +791,8 @@ class ProductividadSerializer(EmpresaScopedSerializerMixin, serializers.ModelSer
     empleado_activo = serializers.BooleanField(source='empleado.activo', read_only=True)
     departamento_nombre = NombreField(source='departamento', allow_null=False)
     creado_por_nombre = NombreUsuarioField(source='creado_por', allow_null=True)
+    # La unidad es del encabezado (``ProductividadDetalle`` no tiene y no se publica, #1673).
+    meta_unidad_nombre = NombreField(source='meta_unidad', allow_null=False)
     class Meta:
         model = Productividad
         fields = '__all__'

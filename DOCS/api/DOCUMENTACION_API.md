@@ -9581,9 +9581,9 @@ Response 200: misma shape que Response 201 (con totales actualizados).
 }
 ```
 
-- `meta_unidad`: FK a catálogo `UnidadMedida` del módulo inventarios (ej: 1 = pieza, 2 = docena).
+- `meta_unidad`: FK al catálogo `UnidadMedida` de `nucleo` (`/api/v1/nucleo/unidades-medida/`; ej: 1 = pieza, 2 = docena).
+- `meta_unidad_nombre` (solo lectura, #1673): el nombre de esa unidad, en listado, detalle, alta y edición, también si la unidad ya se dio de baja y el catálogo no la lista. Va en el encabezado porque la unidad es de la meta y el resultado; la API no publica renglones (`ProductividadDetalle`), así que no hay `detalles[]`. Sin consultas extra.
 - `estado`: `borrador` / `confirmado`.
-- Se puede agregar `detalles[]` análogo a nóminas por medio de `ProductividadDetalle`.
 
 ---
 

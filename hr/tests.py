@@ -2665,8 +2665,14 @@ class NombresEnRespuestasHrTests(_ConsultasMixin, HrBase):
             )
         self._verifica("/api/v1/hr/productividad/", crear, {
             "empleado_nombre": "Empleado E-001 Pérez", "empleado_activo": True,
-            "departamento_nombre": "Producción", "creado_por_nombre": None,
+            "departamento_nombre": "Producción", "creado_por_nombre": None, "meta_unidad_nombre": "Pieza",
         })
+        # #1673: el nombre de la unidad va en el encabezado (los renglones no se publican ni
+        # tienen unidad), también con la unidad dada de baja, que ``nucleo/unidades-medida/`` ya no lista.
+        UnidadMedida.objects.filter(pk=self.unidad.pk).update(activo=False)
+        productividad = Productividad.objects.filter(empleado=self.empleado).first()
+        fila = self._client().get(f"/api/v1/hr/productividad/{productividad.pk}/").json()
+        self.assertEqual((fila["meta_unidad"], fila["meta_unidad_nombre"]), (self.unidad.pk, "Pieza"))
 
     def test_productividad_no_lee_sus_lineas(self):
         """#1664: el serializer no publica ``detalles``; el prefetch era una consulta de más."""
@@ -2769,7 +2775,7 @@ class NombresNullableTests(TestCase):
                     with self.subTest(serializer=clase.__name__, campo=nombre):
                         self.assertEqual(campo.allow_null, modelo._meta.get_field(campo.source).null)
                     revisados += 1
-        self.assertEqual(revisados, 34)
+        self.assertEqual(revisados, 35)
 
     def test_esquema_nullable_por_campo(self):
         esquema = SchemaGenerator().get_schema(request=None, public=True)["components"]["schemas"]
@@ -2782,6 +2788,7 @@ class NombresNullableTests(TestCase):
             ("Calendario", "turno_nombre"): False,
             ("Asistencia", "numero_empleado"): False,
             ("Asistencia", "empleado_numero"): False,
+            ("Productividad", "meta_unidad_nombre"): False,
         }
         for (componente, campo), nulo in casos.items():
             with self.subTest(componente=componente, campo=campo):
