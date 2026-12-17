@@ -2571,15 +2571,27 @@ class NombresEnRespuestasHrTests(_ConsultasMixin, HrBase):
         self._verifica("/api/v1/hr/asistencias/", crear, {
             "turno_nombre": "Matutino", "autorizado_por_nombre": None, "empleado_activo": True,
         })
+        # #1672: ``numero_empleado``, como en ``empleados/`` y su selector; ``empleado_numero``
+        # sigue, con el mismo valor, hasta que el front migre.
+        fila = _filas(self._client().get("/api/v1/hr/asistencias/"))[0]
+        self.assertTrue(fila["numero_empleado"].startswith("N-"))
+        self.assertEqual(fila["numero_empleado"], fila["empleado_numero"])
         asistencia = Asistencia.objects.create(
             empleado=self.empleado, turno=self.turno, fecha=date(2026, 1, 6), autorizado_por=self.sin_nombre,
         )
         fila = self._client().get(f"/api/v1/hr/asistencias/{asistencia.pk}/").json()
         self.assertEqual(
-            {k: fila[k] for k in ("empleado_nombre", "empleado_numero", "autorizado_por_nombre")},
-            {"empleado_nombre": "Empleado E-001 Pérez", "empleado_numero": "E-001",
+            {k: fila[k] for k in ("empleado_nombre", "numero_empleado", "empleado_numero", "autorizado_por_nombre")},
+            {"empleado_nombre": "Empleado E-001 Pérez", "numero_empleado": "E-001", "empleado_numero": "E-001",
              "autorizado_por_nombre": "sinnombre@acme.test"},
         )
+        # De solo lectura: no se escribe ni cambia al empleado.
+        resp = self._client().patch(
+            f"/api/v1/hr/asistencias/{asistencia.pk}/", {"numero_empleado": "X-9", "empleado_numero": "X-9"}, format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual((resp.json()["numero_empleado"], resp.json()["empleado_numero"]), ("E-001", "E-001"))
+        self.assertEqual(Empleado.objects.get(pk=self.empleado.pk).numero_empleado, "E-001")
 
     def test_control_horas(self):
         def crear():
@@ -2713,6 +2725,8 @@ class ChecadorConsultasTests(AsistenciaBase):
             )
         self.assertEqual(resp.status_code, 200, resp.content)
         self.assertEqual(resp.json()["empleado_nombre"], "Empleado E-001 Pérez")
+        # #1672: el número sale con las mismas consultas, también en las checadas.
+        self.assertEqual((resp.json()["numero_empleado"], resp.json()["empleado_numero"]), ("E-001", "E-001"))
         return resp.json()
 
     def test_entrada_nueva(self):
@@ -2766,6 +2780,8 @@ class NombresNullableTests(TestCase):
             ("Empleado", "turno_nombre"): True,
             ("PuestoSelector", "area_nombre"): True,
             ("Calendario", "turno_nombre"): False,
+            ("Asistencia", "numero_empleado"): False,
+            ("Asistencia", "empleado_numero"): False,
         }
         for (componente, campo), nulo in casos.items():
             with self.subTest(componente=componente, campo=campo):
@@ -2773,3 +2789,6 @@ class NombresNullableTests(TestCase):
                 self.assertEqual(propiedad["type"], "string")
                 self.assertEqual(propiedad.get("nullable", False), nulo)
                 self.assertTrue(propiedad["readOnly"])
+        # #1672: el nombre viejo se anuncia como obsoleto y ninguno de los dos se escribe.
+        self.assertIn("Obsoleto (#1672)", esquema["Asistencia"]["properties"]["empleado_numero"]["description"])
+        self.assertTrue({"numero_empleado", "empleado_numero"}.isdisjoint(esquema["AsistenciaRequest"]["properties"]))

@@ -9107,6 +9107,7 @@ Solo se requieren los campos marcados con `*`. El resto es opcional (blank).
 - **Detalle**: `GET /api/v1/hr/asistencias/{id}/`
 - **Editar**: `PUT / PATCH /api/v1/hr/asistencias/{id}/`
 - **Eliminar (soft)**: `DELETE /api/v1/hr/asistencias/{id}/`
+- **Datos del empleado** (solo lectura, en listado, detalle, alta, edición y las respuestas del checador): `empleado_nombre`, `empleado_activo` y `numero_empleado` (#1672: el mismo nombre que en `empleados/` y su selector). `empleado_numero` trae el mismo valor y está **obsoleto**: se retira cuando el front lea `numero_empleado`.
 
 **Estados de Asistencia** (automáticos, no se envían en body):
 | Valor | Significado |

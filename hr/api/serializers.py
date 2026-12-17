@@ -380,7 +380,12 @@ class CalendarioSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerial
 class AsistenciaSerializer(EmpresaScopedSerializerMixin, serializers.ModelSerializer):
     # Nombres de solo lectura (EC-1036).
     empleado_nombre = NombreEmpleadoField(source='empleado', allow_null=False)
-    empleado_numero = serializers.CharField(source='empleado.numero_empleado', read_only=True)
+    # ``numero_empleado``, el nombre del modelo, de ``empleados/`` y de su selector (#1672).
+    numero_empleado = serializers.CharField(source='empleado.numero_empleado', read_only=True)
+    empleado_numero = serializers.CharField(
+        source='empleado.numero_empleado', read_only=True,
+        help_text='Obsoleto (#1672): usa numero_empleado; se retirará cuando el front migre.',
+    )
     empleado_activo = serializers.BooleanField(source='empleado.activo', read_only=True)
     turno_nombre = NombreField(source='turno', allow_null=False)
     autorizado_por_nombre = NombreUsuarioField(source='autorizado_por', allow_null=True)
