@@ -6,11 +6,16 @@ from rest_framework.permissions import AllowAny
 from rest_framework.exceptions import PermissionDenied
 from django.contrib.auth import authenticate
 from rest_framework.decorators import action
+from django.db.models import Exists, OuterRef, Q
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import OpenApiParameter, extend_schema
 from nucleo.borrado import BorradoProtegidoComo409Mixin
+from nucleo.listados import booleano_param
+from nucleo.selectores import PARAM_Q, PaginacionSelector, ids_param, q_param, respuesta_selector
 from nucleo.permisos import permisos_de_la_peticion, permisos_efectivos
 from nucleo.scope import empresa_ids_lectura
 from ..models import Usuario
-from .serializers import UsuarioSerializer
+from .serializers import UsuarioSelectorSerializer, UsuarioSerializer
 
 # Custom Permission
 class IsSuperUserOrReadOnly(permissions.BasePermission):
@@ -31,7 +36,8 @@ CODIGOS_USUARIOS = ("R-CONFIGURACION",)
 
 class LecturaUsuarios(permissions.BasePermission):
     """``list`` exige ``CODIGOS_USUARIOS``; ``retrieve`` también, salvo el propio
-    perfil. ``catalogo`` (id y nombre) queda abierto a cualquier autenticado."""
+    perfil. ``catalogo`` (id y nombre) y ``selector`` (EC-1141) quedan abiertos a
+    cualquier autenticado."""
 
     message = "No tienes permiso para consultar usuarios."
 
@@ -132,6 +138,54 @@ class UsuarioViewSet(BorradoProtegidoComo409Mixin, viewsets.ModelViewSet):
             {"id": pk, "nombre_completo": f"{fn or ''} {ln or ''}".strip() or em}
             for pk, fn, ln, em in filas
         ])
+
+    @extend_schema(
+        summary="Usuarios para selectores (ligero y paginado)",
+        description=(
+            "EC-1141. Contrato de los `selector/` (EC-886): `q` busca cada palabra en "
+            "nombre, apellido o correo; `limit` (50 por defecto, máx. 500), `offset` e `ids`. "
+            "Sólo usuarios activos de la empresa activa, en orden `first_name, last_name, id`. "
+            "Mismo acceso que `catalogo/`: cualquier autenticado."
+        ),
+        parameters=[
+            PARAM_Q,
+            OpenApiParameter("ids", OpenApiTypes.STR, description=(
+                "Ids separados por comas (máx. 500), para resolver la etiqueta de lo ya "
+                "elegido: regresa los de la empresa activa, también inactivos, sin aplicar "
+                "`q` ni `es_vendedor`; sin `limit` todos caben en una página."
+            )),
+            OpenApiParameter("es_vendedor", OpenApiTypes.BOOL, description=(
+                "`true`: sólo vendedores, es decir, vendedor de alguna cotización o asignado a "
+                "algún cliente de la empresa activa (los dos pasos de la regla del vendedor de "
+                "una factura). Sin él o `false`, no filtra."
+            )),
+        ],
+        responses=UsuarioSelectorSerializer(many=True),
+    )
+    @action(detail=False, methods=["get"], pagination_class=PaginacionSelector)
+    def selector(self, request):
+        """Usuarios para selectores con búsqueda en servidor (EC-1141). Sólo la empresa
+        activa (``empresa_ids_lectura``, también para el superusuario); vacío sin ella."""
+        # Se validan siempre, también con ``ids``: un parámetro inválido es 400.
+        ids = ids_param(request)
+        q = q_param(request)
+        es_vendedor = booleano_param(request, "es_vendedor", False)
+        empresa_ids = empresa_ids_lectura(request.user)
+        qs = (
+            Usuario.objects.filter(empresa_id__in=empresa_ids)
+            .only("id", "first_name", "last_name", "email", "is_active")
+            .order_by("first_name", "last_name", "id")
+        )
+        if ids is not None:
+            return respuesta_selector(self, qs.filter(pk__in=ids), UsuarioSelectorSerializer)
+        qs = qs.filter(is_active=True)
+        if es_vendedor:
+            qs = qs.filter(_es_vendedor_en(empresa_ids))
+        for palabra in q.split():
+            qs = qs.filter(
+                Q(first_name__icontains=palabra) | Q(last_name__icontains=palabra) | Q(email__icontains=palabra)
+            )
+        return respuesta_selector(self, qs, UsuarioSelectorSerializer)
 
     def get_queryset(self):
         user = self.request.user
@@ -239,3 +293,17 @@ class UsuarioViewSet(BorradoProtegidoComo409Mixin, viewsets.ModelViewSet):
         # calidad que alcanza su FK ``usuario`` en CASCADE, EC-1040), ``collect`` falla
         # antes de borrar nada y ``BorradoProtegidoComo409Mixin`` responde 409.
         super().perform_destroy(instance)
+
+
+def _es_vendedor_en(empresa_ids):
+    """``Q`` de los usuarios que pueden ser el vendedor de una factura (EC-1141): vendedor
+    de alguna cotización o asignado a algún cliente, los dos pasos de
+    ``finanzas.services.factura_vendedor``. Sólo cuentan cotizaciones y clientes de
+    ``empresa_ids`` (la empresa activa): una relación en otra empresa no hace vendedor a
+    nadie aquí. ``EXISTS``: un usuario con varias cotizaciones o clientes sale una vez."""
+    from terceros.models import Cliente
+    from ventas.models import Cotizacion
+
+    return Q(Exists(Cotizacion.objects.filter(vendedor=OuterRef("pk"), empresa_id__in=empresa_ids))) | Q(
+        Exists(Cliente.objects.filter(vendedores=OuterRef("pk"), empresa_id__in=empresa_ids))
+    )

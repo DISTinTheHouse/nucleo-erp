@@ -1332,3 +1332,130 @@ class CatalogoYLecturaUsuariosTests(_DosEmpresasMixin, TestCase):
         resp = self._api(self.lector).get(url)
         self.assertEqual(resp.status_code, 200, resp.content)
         self.assertEqual(resp.json()["id"], self.ana.pk)
+
+
+class UsuarioSelectorTests(_DosEmpresasMixin, TestCase):
+    """``GET /api/v1/usuarios/selector/`` (EC-1141): contrato de los ``selector/``
+    (EC-886) sobre los usuarios de la empresa activa, abierto como ``catalogo/``, y
+    ``es_vendedor`` con cotizaciones y clientes de la empresa activa."""
+
+    URL = "/api/v1/usuarios/selector/"
+
+    @classmethod
+    def setUpTestData(cls):
+        from nucleo.models import Moneda
+        from terceros.models import Cliente
+        from ventas.models import Cotizacion
+
+        cls._crear_empresas()
+
+        def usuario(nombre, empresa=None, sucursal=None, **extra):
+            empresa = empresa or cls.empresa
+            return Usuario.objects.create(
+                username=nombre, email=f"{nombre}@{empresa.codigo}.test", empresa=empresa,
+                sucursal_default=sucursal or cls.sucursal, **extra,
+            )
+
+        cls.ana = usuario("ana", first_name="Ana", last_name="Pérez")
+        cls.beto = usuario("beto", first_name="Beto", last_name="Ruiz")
+        cls.carla = usuario("carla", first_name="Carla", last_name="Soto")
+        cls.dani = usuario("dani", first_name="Dani")
+        cls.baja = usuario("baja", first_name="Baja", estatus=Usuario.Estatus.BLOQUEADO)
+        cls.ajeno = usuario("ajeno", cls.ajena, cls.sucursal_ajena, first_name="Ajeno")
+
+        moneda = Moneda.objects.create(codigo_iso="MXN", nombre="Peso")
+        cliente = Cliente.objects.create(empresa=cls.empresa, nombre="Cliente A")
+        cliente_ajeno = Cliente.objects.create(empresa=cls.ajena, nombre="Cliente B")
+
+        def cotizacion(vendedor, empresa, sucursal, cliente):
+            Cotizacion.objects.create(
+                empresa=empresa, sucursal=sucursal, cliente=cliente, moneda=moneda, vendedor=vendedor,
+            )
+
+        # Ana: dos cotizaciones y un cliente (sale una vez). Beto: sólo un cliente.
+        cotizacion(cls.ana, cls.empresa, cls.sucursal, cliente)
+        cotizacion(cls.ana, cls.empresa, cls.sucursal, cliente)
+        cliente.vendedores.add(cls.ana, cls.beto, cls.ajeno)
+        cotizacion(cls.baja, cls.empresa, cls.sucursal, cliente)
+        # Dani y Ajeno: relaciones sólo en la otra empresa (no cuentan en la activa).
+        cotizacion(cls.dani, cls.ajena, cls.sucursal_ajena, cliente_ajeno)
+        cliente_ajeno.vendedores.add(cls.dani)
+        cotizacion(cls.ajeno, cls.empresa, cls.sucursal, cliente)
+
+    def _get(self, user, query=""):
+        api = APIClient()
+        api.force_authenticate(user=user)
+        return api.get(f"{self.URL}{query}")
+
+    def _ids(self, resp):
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return [f["id"] for f in resp.json()["results"]]
+
+    def test_contrato_activos_de_la_empresa_y_fila_ligera(self):
+        resp = self._get(self.carla)
+
+        datos = resp.json()
+        self.assertEqual(set(datos), {"count", "next", "previous", "results"})
+        self.assertEqual(self._ids(resp), [self.ana.pk, self.beto.pk, self.carla.pk, self.dani.pk])
+        self.assertEqual(datos["results"][0], {
+            "id": self.ana.pk, "nombre_completo": "Ana Pérez", "email": "ana@acme.test", "activo": True,
+        })
+
+    def test_q_busca_en_nombre_apellido_y_correo(self):
+        casos = {"ana": [self.ana.pk], "ruiz": [self.beto.pk], "carla@acme": [self.carla.pk], "ana soto": []}
+        for q, esperado in casos.items():
+            with self.subTest(q=q):
+                self.assertEqual(self._ids(self._get(self.carla, f"?q={q}")), esperado)
+
+    def test_paginacion_limit_offset(self):
+        datos = self._get(self.carla, "?limit=3").json()
+        self.assertEqual(datos["count"], 4)
+        self.assertIn("offset=3", datos["next"])
+        self.assertEqual(self._ids(self._get(self.carla, "?limit=3&offset=3")), [self.dani.pk])
+
+    def test_es_vendedor_solo_con_cotizacion_o_cliente_de_la_empresa_activa(self):
+        self.assertEqual(self._ids(self._get(self.carla, "?es_vendedor=true")), [self.ana.pk, self.beto.pk])
+        self.assertEqual(self._ids(self._get(self.carla, "?es_vendedor=true&q=beto")), [self.beto.pk])
+        self.assertEqual(len(self._ids(self._get(self.carla, "?es_vendedor=false"))), 4)
+        # Desde la otra empresa: Dani es vendedor allá, pero es usuario de ACME.
+        self.assertEqual(self._ids(self._get(self.ajeno, "?es_vendedor=true")), [])
+        self.assertEqual(self._get(self.carla, "?es_vendedor=quiza").status_code, 400)
+
+    def test_ids_resuelve_inactivos_sin_q_ni_es_vendedor(self):
+        resp = self._get(self.carla, f"?ids={self.baja.pk},{self.carla.pk}&q=zzz&es_vendedor=true")
+
+        self.assertEqual(self._ids(resp), [self.baja.pk, self.carla.pk])
+        self.assertFalse(resp.json()["results"][0]["activo"])
+
+    def test_aislamiento_por_empresa(self):
+        self.assertEqual(self._ids(self._get(self.carla, f"?ids={self.ajeno.pk}")), [])
+        self.assertEqual(self._ids(self._get(self.carla, "?q=ajeno")), [])
+        self.assertEqual(self._ids(self._get(self.ajeno, f"?ids={self.ana.pk},{self.baja.pk}")), [])
+        self.assertEqual(self._ids(self._get(self.ajeno)), [self.ajeno.pk])
+        sin_empresa = Usuario.objects.create(username="nadie", email="nadie@x.test")
+        self.assertEqual(self._ids(self._get(sin_empresa, f"?ids={self.ana.pk}")), [])
+        # Superusuario: también sólo su empresa activa.
+        su = Usuario.objects.create(username="su", email="su@x.test", empresa=self.ajena, is_superuser=True)
+        self.assertEqual(self._ids(self._get(su, f"?ids={self.ana.pk}")), [])
+
+    def test_sin_sesion_401(self):
+        self.assertEqual(APIClient().get(self.URL).status_code, 401)
+
+    def test_consultas_constantes(self):
+        def consultas():
+            self._get(self.carla, "?es_vendedor=true&limit=500")
+            with CaptureQueriesContext(connection) as ctx:
+                resp = self._get(self.carla, "?es_vendedor=true&limit=500")
+            return len(resp.json()["results"]), len(ctx)
+
+        filas_antes, antes = consultas()
+        from terceros.models import Cliente
+
+        cliente = Cliente.objects.create(empresa=self.empresa, nombre="Otro")
+        for i in range(8):
+            cliente.vendedores.add(Usuario.objects.create(
+                username=f"v{i}", email=f"v{i}@acme.test", empresa=self.empresa, sucursal_default=self.sucursal,
+            ))
+        filas_despues, despues = consultas()
+        self.assertEqual((filas_antes, filas_despues), (2, 10))
+        self.assertEqual(antes, despues)

@@ -23,6 +23,7 @@ from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_sche
 from terceros.models import Proveedor, Cliente, DireccionCliente
 from terceros.api.serializers import (
     ClienteConUltimaCompraSerializer,
+    ClienteSelectorSerializer,
     ClienteSerializer,
     DireccionClienteSerializer,
     ProveedorSerializer,
@@ -30,6 +31,7 @@ from terceros.api.serializers import (
     verificar_rfc_cliente,
 )
 from nucleo.kpis import entero_param, error_de_parametro, rango_fechas, TOPE_DRILL_DOWN, validar_parametros
+from nucleo.selectores import PARAM_Q, PaginacionSelector, ids_param, q_param, respuesta_selector
 from nucleo.listados import (
     OrdenamientoEstableFilter,
     OrdenamientoPorColumnas,
@@ -45,7 +47,7 @@ from terceros.scope import clientes_base, clientes_con_cartera_visible, clientes
 import logging
 from nucleo.permisos import (
     CODIGO_CLIENTES_BORRAR, CODIGO_CLIENTES_CREAR, CODIGO_CLIENTES_EDITAR, CODIGOS_CLIENTES,
-    CODIGOS_PEDIDO_NEUTRO, LecturaPorCodigo, exigir_codigo, permisos_de_la_peticion,
+    CODIGOS_CLIENTES_SELECTOR, CODIGOS_PEDIDO_NEUTRO, LecturaPorCodigo, exigir_codigo, permisos_de_la_peticion,
 )
 
 logger = logging.getLogger(__name__)
@@ -75,6 +77,8 @@ class ClienteViewSet(viewsets.ModelViewSet):
         "list": CODIGOS_CLIENTES,
         "kpis": CODIGOS_CLIENTES,
         "retrieve": CODIGOS_CLIENTES + CODIGOS_PEDIDO_NEUTRO,
+        # EC-1141: también Facturación, que no lee el listado completo.
+        "selector": CODIGOS_CLIENTES_SELECTOR,
     }
     queryset = clientes_base()
     serializer_class = ClienteSerializer
@@ -292,6 +296,49 @@ class ClienteViewSet(viewsets.ModelViewSet):
             "cliente_existente_id": existente,
             "rfc_ya_registrado": bool(duplicados is not None and duplicados.exists()),
         })
+
+    @extend_schema(
+        summary="Clientes para selectores (ligero y paginado)",
+        description=(
+            "EC-1141. Contrato de los `selector/` (EC-886): `q` busca cada palabra en "
+            "nombre, razón social, RFC o clave; `limit` (50 por defecto, máx. 500), `offset` "
+            "e `ids`. Sólo clientes activos, en orden `nombre, id`, con el alcance del listado "
+            "(`clientes_visibles`). Lo leen los códigos del listado más "
+            "`R-CONTABILIDAD-FACTURACION`."
+        ),
+        parameters=[
+            PARAM_Q,
+            OpenApiParameter("ids", OpenApiTypes.STR, description=(
+                "Ids separados por comas (máx. 500), para resolver la etiqueta de lo ya "
+                "elegido: regresa los que el usuario puede ver, también los dados de baja, "
+                "sin aplicar `q`; sin `limit` todos caben en una página."
+            )),
+        ],
+        responses=ClienteSelectorSerializer(many=True),
+    )
+    @action(detail=False, methods=["get"], pagination_class=PaginacionSelector)
+    def selector(self, request):
+        """Clientes para selectores con búsqueda en servidor (EC-1141).
+
+        No parte de ``get_queryset``: ése excluye los dados de baja, que ``?ids=`` sí
+        resuelve, y anota ``vendedores``, que la fila no lleva. El alcance es el mismo
+        ``clientes_visibles`` (empresa activa y, a quien no ve todos, sus asignados), así
+        que ``ids`` nunca trae un cliente que el listado no mostraría por alcance."""
+        ids = ids_param(request)
+        q = q_param(request)
+        qs = clientes_visibles(Cliente.objects.all(), request.user).only(
+            "id", "nombre", "razon_social", "rfc", "clave", "activo",
+        ).order_by("nombre", "id")
+        if ids is not None:
+            qs = qs.filter(pk__in=ids)
+        else:
+            qs = qs.filter(activo=True)
+            for palabra in q.split():
+                qs = qs.filter(
+                    Q(nombre__icontains=palabra) | Q(razon_social__icontains=palabra)
+                    | Q(rfc__icontains=palabra) | Q(clave__icontains=palabra)
+                )
+        return respuesta_selector(self, qs, ClienteSelectorSerializer)
 
     # ``detail=False`` fuera de ``get_queryset()`` a propósito (EC-422): mismo
     # criterio que los demás ``kpis`` -- todo con ``aggregate()``/``Sum``/

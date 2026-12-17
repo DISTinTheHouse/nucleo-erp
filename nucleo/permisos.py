@@ -300,6 +300,12 @@ CODIGOS_CLIENTES = (
     "R-MESACONTROL", "R-MESACONTROL-CLIENTES",
     "R-CONTABILIDAD", "R-CONTABILIDAD-CLIENTES", "R-CONTABILIDAD-CXC",
 )
+# ``clientes/selector/`` (EC-1141): los de ``CODIGOS_CLIENTES`` más los de las pantallas de
+# Finanzas que filtran o eligen cliente con él. CxC y cobros son una sección
+# (``R-CONTABILIDAD-CXC``, ya incluido); notas de crédito y pagos sólo se leen con
+# ``R-CONTABILIDAD`` (ya incluido); falta Facturación. Constante aparte: el listado,
+# el detalle y los KPIs de clientes siguen con ``CODIGOS_CLIENTES``.
+CODIGOS_CLIENTES_SELECTOR = (*CODIGOS_CLIENTES, "R-CONTABILIDAD-FACTURACION")
 # Escrituras de clientes (#1896): los códigos con que el frontend muestra el alta, la
 # edición y la baja (``CustomerList``, ``QuickActions``). ``ClienteViewSet`` y la
 # herramienta ``create_cliente`` del asistente los exigen con ``exigir_codigo``.
