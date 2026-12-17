@@ -21,10 +21,11 @@ from .serializers import (
     EmpresaSerializer, SucursalSerializer, DepartamentoSerializer, MonedaSerializer, SerieFolioSerializer,
     CambiarEmpresaSerializer, UserEmpresaSerializer,
 )
+from django_filters.rest_framework import DjangoFilterBackend
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from seguridad.api.api_views import IsSuperUserOrReadOnly
-from ..listados import PaginacionOpcionalDocumentada
+from ..listados import BusquedaSoloListadoFilter, OrdenamientoPorCodigoFilter, PaginacionOpcionalDocumentada
 from ..scope import empresas_activas
 from ..selectores import q_param
 
@@ -196,7 +197,8 @@ _PARAMS_CATALOGO_SAT = [
 class _CatalogoSatViewSet(viewsets.ReadOnlyModelViewSet):
     """Catálogo SAT de solo lectura: ``?q=`` en código o descripción y paginación
     opcional con ``?limit=``/``?offset=`` (#1661), en orden de código (único, así que
-    las páginas no repiten ni pierden filas).
+    las páginas no repiten ni pierden filas). ``?ordering=`` desempata por código en
+    la dirección del primer campo (#1834): ``descripcion`` = ``descripcion,codigo``.
 
     El listado se arma con ``values()`` de los mismos campos del serializer: el de
     prod-serv tiene 52 mil filas y armar un objeto por fila era la mayor parte de
@@ -204,6 +206,11 @@ class _CatalogoSatViewSet(viewsets.ReadOnlyModelViewSet):
 
     permission_classes = [permissions.IsAuthenticated]
     pagination_class = PaginacionOpcionalDocumentada
+    # Los filtros globales, en el mismo orden, con el ``OrderingFilter`` cambiado por
+    # uno que desempata por ``codigo``: estos modelos no tienen ``id`` (#1834). Sin
+    # ``ordering_fields``: la lista blanca sigue siendo la del serializer y un campo
+    # inválido se sigue ignorando (sin 400).
+    filter_backends = [DjangoFilterBackend, BusquedaSoloListadoFilter, OrdenamientoPorCodigoFilter]
 
     def get_queryset(self):
         qs = super().get_queryset().order_by("codigo")
@@ -214,7 +221,7 @@ class _CatalogoSatViewSet(viewsets.ReadOnlyModelViewSet):
 
     @extend_schema(parameters=_PARAMS_CATALOGO_SAT)
     def list(self, request, *args, **kwargs):
-        # ``filter_queryset``: ``?ordering=`` sigue valiendo como antes (filtros globales).
+        # ``filter_queryset``: ``?ordering=`` con desempate por código (#1834).
         filas = self.filter_queryset(self.get_queryset()).values(*self.get_serializer_class().Meta.fields)
         pagina = self.paginate_queryset(filas)
         if pagina is not None:

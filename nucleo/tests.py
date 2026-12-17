@@ -3192,6 +3192,97 @@ class CatalogosSatPaginacionTests(TestCase):
         data = self._get(self.PROD_SERV, ordering="-descripcion", limit=2)
         self.assertEqual([f["descripcion"] for f in data["results"]], ["Pantalones", "Computadoras"])
 
+    def test_ordering_desempata_por_codigo(self):
+        """#1834: ``?ordering=descripcion`` reemplazaba el orden por código sin desempate:
+        con descripciones repetidas y ``limit``/``offset`` las filas se repetían o se
+        perdían entre páginas. Desempata por ``codigo`` (único) en la dirección del primer
+        campo; lo que ya manda el front (``-descripcion,codigo``) no cambia."""
+        from nucleo.models import SatClaveProdServ, SatClaveUnidad
+
+        # Fuera del orden de código: sin desempate salían en el orden físico.
+        for codigo in ("99999999", "11111111", "55555555"):
+            SatClaveProdServ.objects.create(codigo=codigo, descripcion="Servicio repetido")
+        for codigo in ("ZZ1", "AA1"):
+            SatClaveUnidad.objects.create(codigo=codigo, descripcion="Unidad repetida")
+        for url, codigos in ((self.PROD_SERV, ["11111111", "55555555", "99999999"]), (self.UNIDADES, ["AA1", "ZZ1"])):
+            for ordering, esperado in (
+                ("descripcion", codigos), ("-descripcion", codigos[::-1]), ("-descripcion,codigo", codigos),
+            ):
+                with self.subTest(url=url, ordering=ordering):
+                    paginas = [
+                        self._get(url, q="repetid", ordering=ordering, limit=1, offset=i)
+                        for i in range(len(codigos))
+                    ]
+                    self.assertEqual([p["count"] for p in paginas], [len(codigos)] * len(codigos))
+                    self.assertEqual([f["codigo"] for p in paginas for f in p["results"]], esperado)
+                    self.assertEqual([f["codigo"] for f in self._get(url, q="repetid", ordering=ordering)], esperado)
+
+    def test_ordering_del_front_activo_e_invalido(self):
+        """#1834: ``codigo``/``-codigo`` y ``descripcion,codigo`` (lo que manda el front)
+        ordenan como antes; ``activo`` (constante: sólo hay activas) sale por código en
+        su dirección, y un campo inválido se sigue ignorando, sin 400."""
+        por_descripcion = ["10101500", "53101600", "43211500", "53101500"]
+        por_codigo = sorted(por_descripcion)
+        for ordering, esperado in (
+            ("descripcion,codigo", por_descripcion), ("-descripcion,codigo", por_descripcion[::-1]),
+            ("codigo", por_codigo), ("-codigo", por_codigo[::-1]),
+            ("activo", por_codigo), ("-activo", por_codigo[::-1]), ("noexiste", por_codigo),
+        ):
+            with self.subTest(ordering=ordering):
+                self.assertEqual([f["codigo"] for f in self._get(self.PROD_SERV, ordering=ordering)], esperado)
+
+    def test_backends_y_order_by_con_desempate_por_codigo(self):
+        """#1834: los filtros globales, en el mismo orden, con ``OrderingFilter`` cambiado
+        por ``OrdenamientoPorCodigoFilter`` (sin ``ordering_fields``: la lista blanca sigue
+        siendo la del serializer). ``codigo`` se agrega sólo si no viene."""
+        from django_filters.rest_framework import DjangoFilterBackend
+        from rest_framework.request import Request
+        from rest_framework.test import APIRequestFactory
+
+        from nucleo.api.api_views import SatClaveProdServViewSet, SatClaveUnidadViewSet
+        from nucleo.listados import BusquedaSoloListadoFilter, OrdenamientoPorCodigoFilter
+        from nucleo.models import SatClaveProdServ
+
+        for viewset in (SatClaveProdServViewSet, SatClaveUnidadViewSet):
+            with self.subTest(viewset=viewset.__name__):
+                self.assertEqual(
+                    tuple(viewset.filter_backends),
+                    (DjangoFilterBackend, BusquedaSoloListadoFilter, OrdenamientoPorCodigoFilter),
+                )
+        base = SatClaveProdServ.objects.order_by("codigo")
+        for ordering, terminos in (
+            ("descripcion", ("descripcion", "codigo")), ("-descripcion", ("-descripcion", "-codigo")),
+            ("descripcion,codigo", ("descripcion", "codigo")), ("-descripcion,codigo", ("-descripcion", "codigo")),
+            ("-codigo", ("-codigo",)), ("activo", ("activo", "codigo")), ("noexiste", ("codigo",)),
+        ):
+            with self.subTest(ordering=ordering):
+                request = Request(APIRequestFactory().get("/", {"ordering": ordering}))
+                qs = OrdenamientoPorCodigoFilter().filter_queryset(request, base, SatClaveProdServViewSet())
+                self.assertEqual(str(qs.query), str(base.order_by(*terminos).query))
+
+    def test_desempate_por_omision_sigue_siendo_id(self):
+        """#1834: ``campo_desempate`` vale ``id`` por omisión: los listados que ya usaban
+        ``OrdenamientoEstableFilter`` (o una subclase) dan el mismo SQL que antes. Aquí el
+        de notificaciones contra la regla de siempre: ``id`` en la dirección del primer
+        campo, salvo que ya venga ``id``/``pk``."""
+        from rest_framework.request import Request
+        from rest_framework.test import APIRequestFactory
+
+        from notificaciones.api.views import NotificacionViewSet
+        from notificaciones.models import Notificacion
+        from nucleo.listados import OrdenamientoEstableFilter
+
+        self.assertEqual(OrdenamientoEstableFilter.campo_desempate, "id")
+        base = Notificacion.objects.order_by("-created_at")
+        for ordering, terminos in (
+            ("leido", ("leido", "id")), ("-modulo,titulo", ("-modulo", "titulo", "-id")),
+            ("titulo,-id", ("titulo", "-id")), ("-id", ("-id",)), ("noexiste", ("-created_at",)),
+        ):
+            with self.subTest(ordering=ordering):
+                request = Request(APIRequestFactory().get("/", {"ordering": ordering}))
+                qs = OrdenamientoEstableFilter().filter_queryset(request, base, NotificacionViewSet())
+                self.assertEqual(str(qs.query), str(base.order_by(*terminos).query))
+
     def test_el_detalle_no_cambia(self):
         from nucleo.models import SatClaveProdServ
 

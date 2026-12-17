@@ -491,7 +491,7 @@ Catálogo extenso (52,513 registros, ~5.7 MB completo) para clasificar productos
 
 - **Endpoint**: `GET /api/v1/nucleo/sat/prod-serv/?q={busqueda}&limit={n}&offset={m}`
 - **Ejemplo**: `/api/v1/nucleo/sat/prod-serv/?q=computadora&limit=20`
-- **Paginación opcional (#1661)**: sin `limit`, el arreglo completo como siempre (evítalo: son 52 mil filas). Con `limit` (máximo 500) responde `{count, next, previous, results}`. Va en orden de código, y `?ordering=` sigue valiendo. Un `limit` que no es entero positivo, o un `offset` negativo o no entero, responde `400 {"limit"|"offset": [...]}`.
+- **Paginación opcional (#1661)**: sin `limit`, el arreglo completo como siempre (evítalo: son 52 mil filas). Con `limit` (máximo 500) responde `{count, next, previous, results}`. Va en orden de código. `?ordering=` (campos de la respuesta; uno inválido se ignora) desempata por código en la dirección del primer campo (#1834): `descripcion` ordena como `descripcion,codigo` y `-descripcion` como `-descripcion,-codigo`, así que las páginas no repiten ni pierden filas. Un `limit` que no es entero positivo, o un `offset` negativo o no entero, responde `400 {"limit"|"offset": [...]}`.
 - **Respuesta** (con `limit`):
   ```json
   {
@@ -512,7 +512,7 @@ Catálogo extenso (52,513 registros, ~5.7 MB completo) para clasificar productos
 ### Claves de Unidad SAT
 
 Catálogo de unidades de medida (H87, KGM, etc.; 2,418 registros).
-**Nota**: Soporta búsqueda por código o descripción, y la misma paginación opcional que prod-serv (`limit`/`offset`, #1661).
+**Nota**: Soporta búsqueda por código o descripción, y la misma paginación opcional (`limit`/`offset`, #1661) y el mismo `?ordering=` con desempate por código (#1834) que prod-serv.
 
 - **Endpoint**: `GET /api/v1/nucleo/sat/unidades/?q={busqueda}&limit={n}`
 - **Ejemplo**: `/api/v1/nucleo/sat/unidades/?q=pieza`
