@@ -571,7 +571,8 @@ class ProductoVarianteViewSet(viewsets.ModelViewSet):
     pagination_class = PaginacionOpcionalCatalogo
     filter_backends = [*FILTROS_CON_ORDEN_ESTABLE[:-1], OrdenamientoTallaCanonica]
     # Sin ``?ordering=`` válido manda ``-id`` (``get_queryset``). ``producto__cod_proscai``
-    # es el ``cod_proscai`` que publica el serializer; ``cod_proscai`` es el de la variante.
+    # es el ``cod_proscai``/``producto_cod_proscai`` que publica el serializer (el del
+    # producto); ``cod_proscai`` es el de la variante, ``variante_cod_proscai`` (#1683).
     ordering_fields = [
         "id", "sku", "nombre", "cod_proscai", "precio_base", "activo", "sku_produccion",
         "producto", "producto__nombre", "producto__cod_proscai", "color__nombre", "talla__nombre",
@@ -685,7 +686,9 @@ class ProductoVarianteViewSet(viewsets.ModelViewSet):
         50 por defecto, tope 500). Mismo alcance, filtros (``con_bom``, ``producto``,
         ``color``, ``talla``, ``q``; no ``activo`` ni los de precio) y
         ``?ordering=`` que el listado, con ``id, sku, nombre, cod_proscai,
-        sku_produccion, tiene_bom, activo``.
+        producto_cod_proscai, variante_cod_proscai, sku_produccion, tiene_bom, activo``
+        (``cod_proscai`` y ``producto_cod_proscai``, el del producto;
+        ``variante_cod_proscai``, el de la variante, #1683).
 
         Sólo variantes activas de productos activos, salvo con ``?ids=1,2``: entonces
         regresa esas, activas o no y sin aplicar ``q`` ni los demás filtros,
@@ -697,9 +700,10 @@ class ProductoVarianteViewSet(viewsets.ModelViewSet):
             qs = qs.filter(pk__in=ids)
         else:
             qs = self._filtrar(qs).filter(activo=True, producto__activo=True)
-        # Sólo las columnas que se publican: del producto basta su ``cod_proscai``,
+        # Sólo las columnas que se publican (``cod_proscai``, el de la variante, #1683;
+        # sin él, una consulta por fila): del producto basta su ``cod_proscai``,
         # anotado; sin JOIN que traiga la fila completa de producto, color y talla.
-        qs = qs.select_related(None).only('id', 'sku', 'nombre', 'activo').annotate(
+        qs = qs.select_related(None).only('id', 'sku', 'nombre', 'activo', 'cod_proscai').annotate(
             tiene_bom=Exists(self._bom_activo()),
             producto_cod_proscai=F('producto__cod_proscai'),
         )

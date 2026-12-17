@@ -1273,6 +1273,11 @@ Gestiona las combinaciones específicas (SKU, color, talla, precio).
   - `precio_base_min` / `precio_base_max` (opcionales, EC-896): rango de `precio_base`, mínimo inclusivo y máximo exclusivo; inválido → `400 {"precio_base_max": ["..."]}`.
   - `limit` / `offset` (opcionales, EC-886): sin `limit`, el arreglo plano de siempre; con él, `{count, next, previous, results}` (tope 500). Orden por defecto `-id`; `ordering` con lista blanca (`sku`, `producto__nombre`, `color__nombre`, `talla__nombre`, `precio_base`, `activo`, …) y desempate por `id`.
   - Los filtros sólo se aplican al listado: en detalle, edición y baja se ignoran (EC-896). `selector/` comparte `con_bom`, `producto`, `color`, `talla` y `q`, pero no `activo` ni los de precio (sólo ofrece activas); con `?ids=` ignora todos.
+- **Códigos Proscai** (#1683): el listado, el detalle, `selector/`, la respuesta de `onboarding/` y el `producto_variante` del detalle de OP publican tres, de sólo lectura (en `POST`/`PATCH` se ignoran) y siempre cadena (`""` sin código):
+  - `cod_proscai`: el del **producto**, no el de la variante. Alias de compatibilidad (así lo lee el front desde EC-1054); no cambia de significado.
+  - `producto_cod_proscai`: el mismo valor, con nombre explícito.
+  - `variante_cod_proscai`: el propio de la variante. En el catálogo oficial es igual al SKU (lo guarda `onboarding/`, EC-1057); en el de desarrollo `onboarding/` no lo llena.
+  - `?ordering=cod_proscai` ordena por el de la variante (`variante_cod_proscai`); `?ordering=producto__cod_proscai`, por el del producto.
 - **Respuesta**:
   ```json
   [
@@ -1317,7 +1322,7 @@ Flujo guiado para que producción dé de alta un Producto y su(s) variante(s) (S
 - Body: `{ "producto", "color", "talla", "precio_base" }`.
 - El servidor arma el SKU:
   - Producto con `codigo` (desarrollo): `codigo_producto-codigo_color-talla.nombre` (ej. `"10000-70-CH"`).
-  - Producto sin `codigo` y con `cod_proscai` (catálogo oficial, EC-1057): `cod_proscai` + `color.cod_proscai` + `talla.cod_proscai`, sin separador, igual que los SKU cargados de Proscai (ej. `"A00007MAR2XC"`, `"B00066M/RM"`). La variante guarda ese SKU también en `cod_proscai`. Si el color o la talla no tienen clave Proscai, `400` bajo `color`/`talla`.
+  - Producto sin `codigo` y con `cod_proscai` (catálogo oficial, EC-1057): `cod_proscai` + `color.cod_proscai` + `talla.cod_proscai`, sin separador, igual que los SKU cargados de Proscai (ej. `"A00007MAR2XC"`, `"B00066M/RM"`). La variante guarda ese SKU también en su `cod_proscai`, que la API publica como `variante_cod_proscai` (el `cod_proscai` de la respuesta es el del producto, #1683). Si el color o la talla no tienen clave Proscai, `400` bajo `color`/`talla`.
   - Sin `codigo` ni `cod_proscai`: `400` bajo `producto`.
 - Valida que la `talla` esté permitida para la categoría del `producto` (tabla puente `CategoriaProductoTalla`, ver abajo) — si no está permitida, `400`. Si la categoría no tiene ninguna talla configurada, **cualquier** talla se rechaza hasta que se configure.
 - Rechaza (`400` bajo `sku`) si ya hay una variante del producto con ese color y talla (en cualquier formato de SKU) o si el SKU resultante ya existe, también cuando otra alta lo gana a la vez.
