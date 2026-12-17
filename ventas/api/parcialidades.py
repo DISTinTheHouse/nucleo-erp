@@ -15,7 +15,8 @@ navegador (``flattenScheduledParcialidades``): mismas filas, mismo ``indice`` y
 - Importes (``subtotal``) con la regla de lectura del pedido (``puede_ver_contabilidad``,
   EC-784): a quien no los ve se le quita el campo de cada fila, como en el listado de
   pedidos, y se ignoran en silencio ``subtotal_min``/``subtotal_max`` y el orden por
-  ``subtotal`` (#837).
+  ``subtotal`` (#837). ``moneda`` (#1762) no revela importes y aplica siempre: acotar a
+  una moneda es lo que deja comparar el rango y el orden por ``subtotal``.
 - Parámetro desconocido, valor fuera de catálogo u orden fuera de la lista blanca → 400.
 
 Consultas por petición: los permisos, un ``aggregate`` (``count`` + ``total_pedidos``) y
@@ -41,6 +42,7 @@ from nucleo.listados import PaginacionOpcionalLimitOffset, filtrar_rango
 from nucleo.opciones_filtros import clave_orden, mes_param, opciones_meses
 from nucleo.permisos import CODIGOS_PEDIDOS_PROGRAMADOS, LecturaPorCodigo
 from nucleo.selectores import q_param
+from ventas.api.pedidos_listado import monedas_agregadas, opciones_moneda
 from ventas.api.serializers import DESTINOS_PROGRAMACION
 from ventas.models import Pedido, PedidoParcialidad
 from ventas.scope import pedidos_base, pedidos_visibles
@@ -103,7 +105,7 @@ ORDEN_POR_DEFECTO = (
 
 PARAMETROS_LISTADO = frozenset({
     "limit", "offset", "ordering", "search", "q",
-    "cliente", "clasificacion", "mes", "mes_entrega", "mes_programacion",
+    "cliente", "moneda", "clasificacion", "mes", "mes_entrega", "mes_programacion",
     "destino", "parcialidades", "comentarios", "cantidad_min", "cantidad_max",
     "subtotal_min", "subtotal_max",
 })
@@ -178,6 +180,10 @@ def filtrar_pedidos(request, ver_importes):
     cliente = entero_param(request, "cliente")
     if cliente is not None:
         qs = qs.filter(cliente_id=cliente)
+    # Id, como el listado de pedidos (#1762); con o sin permiso de importes.
+    moneda = entero_param(request, "moneda")
+    if moneda is not None:
+        qs = qs.filter(moneda_id=moneda)
     clasificaciones = _clasificaciones(request)
     if clasificaciones:
         qs = qs.filter(clasificacion__in=clasificaciones)
@@ -336,6 +342,9 @@ def _parametros_listado():
             "``-created_at, -pedido_id, indice``. ``subtotal`` se ignora sin permiso de importes."
         )),
         p("cliente", OpenApiTypes.INT, "Id del cliente del pedido."),
+        p("moneda", OpenApiTypes.INT, (
+            "Id de la moneda del pedido (``moneda`` de ``opciones/``); aplica también sin permiso de importes."
+        )),
         p("clasificacion", OpenApiTypes.STR, "Una o varias, separadas por coma."),
         p("mes", OpenApiTypes.STR, "Mes de creación del pedido, ``AAAA-MM``."),
         p("mes_entrega", OpenApiTypes.STR, "Mes de ``fecha_entrega_min``, ``AAAA-MM`` o ``sin_fecha``."),
@@ -384,9 +393,9 @@ class PedidoParcialidadViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
     )
     @action(detail=False, methods=["get"], url_path="opciones", pagination_class=None)
     def opciones(self, request):
-        """Clientes, clasificaciones, meses (creación, entrega y programación) y destinos
-        presentes en todas las parcialidades visibles, en una consulta. No reaccionan a
-        los filtros, como ``pedidos/opciones/``."""
+        """Clientes, clasificaciones, meses (creación, entrega y programación), destinos y
+        monedas (#1762) presentes en todas las parcialidades visibles, en una consulta. No
+        reaccionan a los filtros, como ``pedidos/opciones/``."""
         validar_parametros(request, set())
         qs = parcialidades_visibles(request.user).annotate(fecha_entrega_min=rango_fecha_entrega_sql("pedido__")[0])
         datos = qs.order_by().aggregate(
@@ -416,6 +425,7 @@ class PedidoParcialidadViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
             ),
             sin_programacion=Count("id", filter=Q(ultima_programacion__isnull=True)),
             destinos=ArrayAgg("destino", distinct=True, filter=Q(destino__isnull=False)),
+            monedas=monedas_agregadas("pedido__"),
         )
         clasificaciones = dict(Pedido.Clasificacion.choices)
         mes_entrega = opciones_meses(datos["meses_entrega"])
@@ -441,5 +451,6 @@ class PedidoParcialidadViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
             "destino": [
                 {"value": d, "label": DESTINO_ETIQUETAS[d]} for d in DESTINOS_PROGRAMACION if d in destinos
             ] + [{"value": d, "label": d} for d in sorted(destinos - set(DESTINOS_PROGRAMACION))],
+            "moneda": opciones_moneda(datos["monedas"]),
             "puede_ver_importes": puede_ver_contabilidad(request.user),
         })

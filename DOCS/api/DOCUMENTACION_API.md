@@ -1994,9 +1994,11 @@ Valores de los filtros de encabezado, en el estilo de `existencias/por-almacen/r
   "vendedor": [{ "value": 7, "label": "Ana López" }],
   "mes": [{ "value": "2026-10", "label": "Octubre 2026" }],
   "mes_confirmacion": [{ "value": "2026-10", "label": "Octubre 2026" }, { "value": "sin_confirmar", "label": "Sin confirmar" }],
-  "clasificacion": [{ "value": "A", "label": "A - 2 a 5 días" }] }
+  "clasificacion": [{ "value": "A", "label": "A - 2 a 5 días" }],
+  "moneda": [{ "value": 1, "label": "MXN" }, { "value": 7, "label": "USD" }] }
 ```
 
+- `moneda` (#1762): las monedas de los pedidos visibles; `value` es el id que va en `?moneda=` y `label` el código. Si dos comparten código (la global y una propia de la empresa), cada etiqueta lleva además el nombre: `MXN (Peso mexicano)`. En orden alfabético, en la misma consulta.
 - `cliente`: id y nombre del **catálogo** de clientes (razón social o, si está vacía, nombre), uno por id; `value` va en `?cliente=`. `vendedor`: el de la cotización de origen (nombre completo o correo), `value` va en `?vendedor=`. Ambos en orden alfabético.
 - `mes` / `mes_confirmacion`: más reciente primero, en hora de México; `sin_confirmar` aparece solo si hay pedidos sin confirmar. `clasificacion`: solo las presentes.
 
@@ -2926,6 +2928,7 @@ Una fila por **parcialidad** (un elemento de `programacion_conf.programaciones`)
 | Parámetro | Valor | Sobre |
 | --- | --- | --- |
 | `cliente` | id | cliente del pedido |
+| `moneda` | id (el `value` de `opciones/`) | moneda del pedido (#1762); aplica también sin permiso de importes |
 | `clasificacion` | una o varias, `A,D` | pedido |
 | `mes` | `AAAA-MM` | creación del pedido |
 | `mes_entrega` | `AAAA-MM` o `sin_fecha` | `fecha_entrega_min` |
@@ -2935,6 +2938,8 @@ Una fila por **parcialidad** (un elemento de `programacion_conf.programaciones`)
 | `comentarios` | `con` / `sin` | con texto que no sea sólo espacios / sin él |
 | `cantidad_min` / `cantidad_max` | entero | parcialidad; mínimo inclusivo, máximo exclusivo |
 | `subtotal_min` / `subtotal_max` | número | subtotal del pedido; se **ignoran** sin permiso de importes |
+
+El subtotal no se convierte entre monedas (el pedido no guarda tipo de cambio): con pedidos en varias monedas, el rango y el orden por `subtotal` sólo comparan cifras equivalentes si se acota con `moneda` (#1762).
 
 - **Orden** — `?ordering=` con uno o varios de `folio`, `destino`, `cantidad`, `cliente`, `entrega` (`fecha_entrega_min`), `clasificacion`, `programacion` (`ultima_programacion`), `created_at`, `subtotal` (`-` descendente; NULL al final en ambos sentidos). Otro campo → `400`. `subtotal` se ignora sin permiso de importes. Siempre desempata con el orden por defecto **`-created_at, -pedido_id, indice`**: las parcialidades de un pedido quedan juntas y en orden, y las páginas no repiten ni pierden filas.
 - **Consultas**: permisos, un `aggregate` (`count` y `total_pedidos`) y la página; no crecen con las filas.
@@ -2951,11 +2956,12 @@ Mismo permiso. Sobre **todas** las parcialidades visibles (no reaccionan a los f
   "mes_entrega": [{"value": "2026-12", "label": "Diciembre 2026"}, {"value": "sin_fecha", "label": "Sin fecha de entrega"}],
   "mes_programacion": [{"value": "2026-11", "label": "Noviembre 2026"}, {"value": "sin_fecha", "label": "Sin guardar"}],
   "destino": [{"value": "CORTE_MANGA", "label": "Corte de manga"}],
+  "moneda": [{"value": 1, "label": "MXN"}],
   "puede_ver_importes": true
 }
 ```
 
-`sin_fecha` aparece sólo si hay filas sin esa fecha. Los meses van del más reciente al más antiguo; los destinos, en el orden del catálogo.
+`sin_fecha` aparece sólo si hay filas sin esa fecha. Los meses van del más reciente al más antiguo; los destinos, en el orden del catálogo. `moneda` (#1762), como en `pedidos/opciones/`: `value` es el id de `?moneda=` y `label` el código (con el nombre si dos monedas comparten código), en orden alfabético.
 
 ## 🔐 Seguridad y Reglas
 

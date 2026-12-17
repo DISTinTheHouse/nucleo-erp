@@ -13359,6 +13359,24 @@ class PedidoOpcionesFiltrosTests(_PedidosModoServidorBase, TestCase):
         self.assertEqual([c["value"] for c in data["clasificacion"]], ["A", "B"])
         self.assertEqual(data["clasificacion"][0]["label"], "A - 2 a 5 días")
 
+    def test_opciones_moneda(self):
+        """#1762: ``moneda`` con la regla de ``parcialidades/opciones/``: ``value`` = id (el
+        de ``?moneda=``), ``label`` = código y, si dos comparten código, con su nombre.
+        Sólo las de los pedidos visibles; ``test_una_consulta`` sigue en 1."""
+        self.assertEqual(self._get(self.URL).json()["moneda"], [
+            {"value": self.mxn.pk, "label": "MXN"}, {"value": self.usd.pk, "label": "USD"},
+        ])
+        privada = Moneda.objects.create(codigo_iso="MXN", nombre="Peso ACME", empresa=self.empresa)
+        priv = self._pedido("P-782-PRIV", self.cliente_a, privada)
+        self.assertEqual(self._get(self.URL).json()["moneda"], [
+            {"value": privada.pk, "label": "MXN (Peso ACME)"},
+            {"value": self.mxn.pk, "label": "MXN (Peso)"},
+            {"value": self.usd.pk, "label": "USD"},
+        ])
+        self.assertEqual(self._ids({"moneda": privada.pk}), [priv.pk])
+        # La otra empresa sólo ve la suya, sin repetidos ni nombre.
+        self.assertEqual(self._get(self.URL, user=self.admin_b).json()["moneda"], [{"value": self.mxn.pk, "label": "MXN"}])
+
     def test_opciones_incluyen_meses_y_clasificaciones_de_cancelados(self):
         # #1195: un cancelado queda ``activo=False``, pero el filtro «Cancelado» debe poder elegir su mes.
         cancelado = self._pedido(
@@ -16495,6 +16513,29 @@ class PedidoParcialidadesTests(TestCase):
         # ``mes_entrega`` del pedido p1 sale de ``fecha_entrega_min``, la misma del listado.
         self.assertEqual(self._get(mes_entrega="2026-10")["results"][0]["fecha_entrega_min"][:7], "2026-10")
 
+    def test_filtro_por_moneda(self):
+        """#1762: ``?moneda=<id>`` (como el listado de pedidos) acota a los pedidos de esa
+        moneda antes de expandir, así el rango de importe compara cifras de una sola
+        moneda. No revela importes: aplica también a quien no los ve."""
+        xpq = Moneda.objects.create(codigo_iso="XPQ", nombre="Otra moneda EC-1048")
+        p4 = self._pedido("PED-XPQ", [self._p("BORDADO", 3)], subtotal="30000.00")
+        Pedido.objects.filter(pk=p4.pk).update(moneda=xpq)
+        p1, p2, p3 = self.p1.pk, self.p2.pk, self.p3.pk
+        casos = [
+            ({"moneda": xpq.pk}, {p4.pk}),
+            ({"moneda": self.moneda.pk}, {p1, p2, p3}),
+            ({"moneda": xpq.pk, "subtotal_min": "20000"}, {p4.pk}),
+            ({"moneda": self.moneda.pk, "subtotal_min": "20000"}, {p2, p3}),
+            ({"moneda": 999999999}, set()),
+        ]
+        for params, esperado in casos:
+            with self.subTest(**params):
+                self.assertEqual({f["pedido_id"] for f in self._get(limit=500, **params)["results"]}, esperado)
+        self.assertEqual(self._ids(self.sin_importes, moneda=xpq.pk), [f"{p4.pk}-0"])
+        # Sobre el alcance: la otra empresa sólo ve lo suyo en esa moneda.
+        self.assertEqual(self._ids(self.mesa_otra, moneda=self.moneda.pk), [f"{self.p_otra.pk}-0"])
+        self.assertEqual(self._get(estado=400, moneda="abc"), {"moneda": ["Debe ser un entero válido."]})
+
     def test_mes_programacion_sin_fecha(self):
         pedido = self._pedido("PED-SF", [{"destino": "EMBARQUE", "cantidad": 3}])
         self.assertEqual(self._ids(mes_programacion="sin_fecha"), [f"{pedido.pk}-0"])
@@ -16666,6 +16707,34 @@ class PedidoParcialidadesTests(TestCase):
         self._get(url=PARCIALIDADES_URL + "opciones/", estado=400, cliente=1)
         vacio = self._get(self.super_sin_empresa, url=PARCIALIDADES_URL + "opciones/")
         self.assertEqual((vacio["cliente"], vacio["destino"], vacio["mes"]), ([], [], []))
+
+    def test_opciones_moneda(self):
+        """#1762: ``moneda`` en ``opciones/``: las monedas de las parcialidades visibles,
+        ``value`` = id (el de ``?moneda=``) y ``label`` = código; si dos comparten código
+        (la global y una de la empresa), la etiqueta lleva el nombre. En la misma consulta."""
+        url = PARCIALIDADES_URL + "opciones/"
+        self.assertEqual(self._get(url=url)["moneda"], [{"value": self.moneda.pk, "label": "XPP"}])
+        privada = Moneda.objects.create(codigo_iso="XPP", nombre="Peso de la empresa", empresa=self.empresa)
+        xpu = Moneda.objects.create(codigo_iso="XPU", nombre="Dólar EC-1048")
+        for folio, moneda in (("PED-PRIV", privada), ("PED-XPU", xpu)):
+            pedido = self._pedido(folio, [self._p("BORDADO", 1)])
+            Pedido.objects.filter(pk=pedido.pk).update(moneda=moneda)
+        # Fuera del conjunto (borrador): su moneda no se ofrece.
+        borrador = self._pedido("PED-BOR-XPZ", [self._p("BORDADO", 1)], estatus=Pedido.ESTATUS_BORRADOR)
+        Pedido.objects.filter(pk=borrador.pk).update(moneda=Moneda.objects.create(codigo_iso="XPZ", nombre="Z"))
+        with CaptureQueriesContext(connection) as ctx:
+            datos = self._get(url=url)
+        self.assertEqual(datos["moneda"], [
+            {"value": self.moneda.pk, "label": "XPP (Moneda EC-1048)"},
+            {"value": privada.pk, "label": "XPP (Peso de la empresa)"},
+            {"value": xpu.pk, "label": "XPU"},
+        ])
+        vista = [q["sql"] for q in ctx.captured_queries if "pedido_parcialidades" in q["sql"]]
+        self.assertEqual(len(vista), 1)
+        self.assertIn('"monedas"', vista[0])
+        # Cada empresa, las suyas: la otra sólo tiene la global, sin nombre.
+        self.assertEqual(self._get(self.mesa_otra, url=url)["moneda"], [{"value": self.moneda.pk, "label": "XPP"}])
+        self.assertEqual(self._get(self.super_sin_empresa, url=url)["moneda"], [])
 
 
 class RangoFechaEntregaSqlTests(TestCase):

@@ -5126,9 +5126,10 @@ class PedidoViewSet(viewsets.ModelViewSet):
     )
     @action(detail=False, methods=["get"], url_path="opciones")
     def opciones(self, request):
-        """Clientes, vendedores, meses de creación y de confirmación y
-        clasificaciones presentes en los pedidos que el usuario ve, en una
-        consulta. No reaccionan a los filtros (como ``por-almacen/resumen/``)."""
+        """Clientes, vendedores, meses de creación y de confirmación,
+        clasificaciones y monedas (#1762) presentes en los pedidos que el usuario
+        ve, en una consulta. No reaccionan a los filtros (como
+        ``por-almacen/resumen/``)."""
         validar_parametros(request, {"mis_pedidos"})
         # Incluye cancelados (activo=False, #1118): el filtro estatus=5 debe poder ofrecer sus meses (#1195).
         qs = pedidos_visibles(Pedido.objects.filter(Q(activo=True) | Q(estatus=Pedido.ESTATUS_CANCELADO)), request.user)

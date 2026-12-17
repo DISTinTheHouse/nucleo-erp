@@ -29,6 +29,7 @@ Todo se resuelve en la consulta del listado (subconsultas por FK indexada) o en
 una sola consulta agregada: nada por fila.
 """
 
+from collections import Counter
 from decimal import Decimal
 
 from django.contrib.postgres.aggregates import ArrayAgg
@@ -333,11 +334,39 @@ def kpis_mesa(qs, ver_importes):
 # --- Opciones de filtros -----------------------------------------------------------
 
 
+def monedas_agregadas(prefijo=""):
+    """Monedas distintas del conjunto (id, código y nombre) para ``opciones_moneda``
+    (#1762), dentro del ``aggregate`` de cada ``opciones/``: un JOIN a ``monedas`` en la
+    misma consulta. ``prefijo``: la ruta al pedido (``"pedido__"`` en parcialidades)."""
+    return ArrayAgg(
+        JSONObject(
+            value=F(f"{prefijo}moneda_id"),
+            codigo=F(f"{prefijo}moneda__codigo_iso"),
+            nombre=F(f"{prefijo}moneda__nombre"),
+        ),
+        distinct=True,
+    )
+
+
+def opciones_moneda(monedas):
+    """``[{value, label}]`` de ``monedas_agregadas`` (#1762), por etiqueta: ``value`` es el
+    id de ``?moneda=`` y ``label`` el código. Si dos comparten código (la global y una de
+    la empresa), cada una lleva además su nombre, ``"MXN (Peso)"``, sin otra consulta."""
+    monedas = monedas or []
+    repetidos = Counter((m["codigo"] or "").strip() for m in monedas)
+    filas = []
+    for m in monedas:
+        codigo = (m["codigo"] or "").strip()
+        etiqueta = f"{codigo} ({(m['nombre'] or '').strip()})" if repetidos[codigo] > 1 else codigo
+        filas.append({"value": m["value"], "label": etiqueta})
+    return sorted(filas, key=lambda o: (clave_orden(o["label"]), o["value"]))
+
+
 def opciones(qs):
     """Opciones de los filtros de encabezado sobre el conjunto visible completo (no
     reaccionan a filtros, como ``por-almacen/resumen/`` de EC-774), en UNA consulta.
     Los nombres de cliente y vendedor salen de su catálogo (una etiqueta por id),
-    no del snapshot de cada pedido."""
+    no del snapshot de cada pedido. ``moneda``: ``opciones_moneda`` (#1762)."""
     datos = qs.order_by().aggregate(
         clientes=ArrayAgg(
             JSONObject(
@@ -368,6 +397,7 @@ def opciones(qs):
         ),
         sin_confirmar=Count("id", filter=Q(fecha_confirmacion__isnull=True)),
         clasificaciones=ArrayAgg("clasificacion", distinct=True, filter=Q(clasificacion__isnull=False)),
+        monedas=monedas_agregadas(),
     )
     from ventas.utils.helpers import nombre_para_mostrar
 
@@ -394,4 +424,5 @@ def opciones(qs):
         "clasificacion": [
             {"value": c, "label": etiquetas.get(c, c)} for c in sorted(datos["clasificaciones"] or [])
         ],
+        "moneda": opciones_moneda(datos["monedas"]),
     }
