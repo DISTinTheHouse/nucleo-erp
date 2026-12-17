@@ -3973,6 +3973,10 @@ CLAVES_LINEA_ONBOARDING_BASE = {
     "tipos_servicio_display",
 }
 
+# Los códigos Proscai del producto y de la variante por separado (#1684), en las líneas
+# que publican ``sku``/``sku_proscai`` (OB, OR y OCM).
+CLAVES_CODIGOS_PROSCAI = {"producto_cod_proscai", "variante_cod_proscai"}
+
 
 class OnboardingReflejanteConfigCrudoTests(TestCase):
     """El GET de onboarding de OR publica el ``reflejante_config`` ÍNTEGRO.
@@ -4140,10 +4144,11 @@ class OnboardingReflejanteConfigCrudoTests(TestCase):
             "/api/v1/produccion/orden-bordado/onboarding/", pedido
         )
 
-        # Bordado suma sku/sku_proscai/existencias sobre la base.
+        # Bordado suma sku/sku_proscai/existencias sobre la base (y los dos códigos
+        # Proscai por separado, #1684).
         self.assertEqual(
             set(lineas[0].keys()),
-            CLAVES_LINEA_ONBOARDING_BASE | {"sku", "sku_proscai", "existencias"},
+            CLAVES_LINEA_ONBOARDING_BASE | {"sku", "sku_proscai", "existencias"} | CLAVES_CODIGOS_PROSCAI,
         )
         self.assertNotIn("bordado_config", lineas[0])
         # Y lo que ya publicaba sigue igual.
@@ -4162,7 +4167,7 @@ class OnboardingReflejanteConfigCrudoTests(TestCase):
         # Corte de manga suma sku/sku_proscai/producto_nombre_externo (EC-964), sin existencias.
         self.assertEqual(
             set(lineas[0].keys()),
-            CLAVES_LINEA_ONBOARDING_BASE | {"sku", "sku_proscai", "producto_nombre_externo"},
+            CLAVES_LINEA_ONBOARDING_BASE | {"sku", "sku_proscai", "producto_nombre_externo"} | CLAVES_CODIGOS_PROSCAI,
         )
         self.assertNotIn("corte_manga_config", lineas[0])
 
@@ -4184,7 +4189,8 @@ class OnboardingReflejanteConfigCrudoTests(TestCase):
         self.assertEqual(
             set(lineas[0].keys()),
             CLAVES_LINEA_ONBOARDING_BASE
-            | {"reflejante_config", "sku", "sku_proscai", "producto_nombre_externo"},  # EC-964
+            | {"reflejante_config", "sku", "sku_proscai", "producto_nombre_externo"}  # EC-964
+            | CLAVES_CODIGOS_PROSCAI,
         )
 
 
@@ -5064,6 +5070,95 @@ class _OrdenTrabajoMuestraTests:
         else:
             self.assertEqual(linea["producto_nombre_externo"], "ZXCZX")
             self.assertNotIn("existencias", linea)
+
+    def _linea_proscai(self, talla, variante=None, producto=None):
+        """Línea de catálogo de ``producto`` (con ``variante`` o sin ella) en el pedido
+        del fixture, con los tres flags y una talla propia."""
+        detalle = PedidoDetalle.objects.create(pedido=self.pedido, producto=producto)
+        return PedidoDetalleTalla.objects.create(
+            pedido_detalle=detalle, talla=talla, cantidad=1, variante=variante,
+            lleva_bordado=True, lleva_reflejante=True, lleva_corte_manga=True,
+        )
+
+    def _lineas_por_pdt(self):
+        data = self._client().get(self.URL).json()
+        pedido = next(p for p in data["pedidos"] if p["id"] == self.pedido.pk)
+        return {l["pedido_detalle_talla_id"]: l for l in pedido["detalles"]}
+
+    def test_codigos_proscai_del_producto_y_de_la_variante(self):
+        """#1684: con los dos códigos llenos y distintos, ``sku_proscai`` sigue siendo
+        el del producto (EC-1054); ``producto_cod_proscai`` y ``variante_cod_proscai``
+        los publican por separado. Sin variante, sólo el del producto; en muestras,
+        ninguno."""
+        producto = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=self.empresa, nombre="Bata", cod_proscai="B00066",
+        )
+        variante = ProductoVariante.objects.create(
+            producto=producto, empresa=self.empresa, color=Color.objects.create(nombre="Arena"),
+            talla=self.talla, sku="B00066ARE2XC", cod_proscai="B00066ARE2XC", precio_base=1,
+        )
+        con_variante = self._linea_proscai(self.talla, variante, producto)
+        sin_variante = self._linea_proscai(Talla.objects.create(nombre="M"), producto=producto)
+        PedidoDetalleTalla.objects.filter(pk=self.pdt.pk).update(sku_muestra="MUE-001")
+
+        lineas = self._lineas_por_pdt()
+
+        claves = ("sku", "sku_proscai", "producto_cod_proscai", "variante_cod_proscai")
+        self.assertEqual(
+            [lineas[con_variante.pk][c] for c in claves], ["B00066ARE2XC", "B00066", "B00066", "B00066ARE2XC"],
+        )
+        self.assertEqual([lineas[sin_variante.pk][c] for c in claves], [None, None, "B00066", None])
+        self.assertEqual([lineas[self.pdt.pk][c] for c in claves], ["MUE-001", None, None, None])
+
+    def test_codigos_proscai_vacios_son_null(self):
+        """#1684: un código vacío sale ``null``, como ``sku_proscai``; sin el del
+        producto, ``sku_proscai`` toma el de la variante (#517)."""
+        producto = Producto.objects.create(tipo=_tipo_producto(), empresa=self.empresa, nombre="Bata")
+        color = Color.objects.create(nombre="Arena")
+        sin_codigos = ProductoVariante.objects.create(
+            producto=producto, empresa=self.empresa, color=color, talla=self.talla, sku="BATA-ARE", precio_base=1,
+        )
+        oficial = ProductoVariante.objects.create(
+            producto=producto, empresa=self.empresa, color=color, talla=Talla.objects.create(nombre="M"),
+            sku="B00066AREM", cod_proscai="B00066AREM", precio_base=1,
+        )
+        pdt_sin_codigos = self._linea_proscai(self.talla, sin_codigos, producto)
+        pdt_oficial = self._linea_proscai(oficial.talla, oficial, producto)
+
+        lineas = self._lineas_por_pdt()
+
+        claves = ("sku_proscai", "producto_cod_proscai", "variante_cod_proscai")
+        self.assertEqual([lineas[pdt_sin_codigos.pk][c] for c in claves], [None, None, None])
+        self.assertEqual([lineas[pdt_oficial.pk][c] for c in claves], ["B00066AREM", None, "B00066AREM"])
+
+    def test_codigos_proscai_sin_consultas_por_linea(self):
+        """#1684: los dos códigos salen de lo que el GET ya precarga (``variante__producto``
+        y ``detalles__producto``): las consultas no crecen con las líneas con variante."""
+        producto = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=self.empresa, nombre="Bata", cod_proscai="B00066",
+        )
+        color = Color.objects.create(nombre="Arena")
+
+        def agregar(desde, n):
+            for i in range(desde, desde + n):
+                talla = Talla.objects.create(nombre=f"T{i}")
+                variante = ProductoVariante.objects.create(
+                    producto=producto, empresa=self.empresa, color=color, talla=talla,
+                    sku=f"B00066ARET{i}", cod_proscai=f"B00066ARET{i}", precio_base=1,
+                )
+                self._linea_proscai(talla, variante, producto)
+
+        def consultas():
+            client = self._client()
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(client.get(self.URL).status_code, 200)
+            return len(ctx)
+
+        agregar(0, 1)
+        con_1 = consultas()
+        agregar(1, 9)
+        self.assertEqual(consultas(), con_1)
+        self.assertEqual(len(self._lineas_por_pdt()), 10)
 
     def test_muestra_con_sku_genera_orden_sin_producto(self):
         PedidoDetalleTalla.objects.filter(pk=self.pdt.pk).update(sku_muestra="MUE-001")

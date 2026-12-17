@@ -384,9 +384,13 @@ def _payload_pedidos_onboarding(pedidos_qs, config_attr, cantidades_asignadas_fn
             if incluir_sku:
                 var = dt.variante
                 linea["sku"] = var.sku if var else dt.sku_muestra
-                # El código Proscai vive en el producto (el de la variante nunca se llena);
-                # mismo valor que publica el catálogo en ``ProductoVarianteSerializer``.
+                # El código Proscai del PRODUCTO (contrato del front desde EC-1054), con el
+                # de la variante sólo si el del producto está vacío: en el catálogo oficial
+                # el de la variante es el SKU (EC-1057). Los dos, además, por separado
+                # (#1684): el del producto de la línea (null en muestras) y el de la variante.
                 linea["sku_proscai"] = (var.producto.cod_proscai or var.cod_proscai or None) if var else None
+                linea["producto_cod_proscai"] = getattr(det.producto, "cod_proscai", None) or None
+                linea["variante_cod_proscai"] = (var.cod_proscai or None) if var else None
                 if incluir_existencias:
                     linea["existencias"] = existencias.get(dt.variante_id, 0) if var else None
             if incluir_nombre_externo:
