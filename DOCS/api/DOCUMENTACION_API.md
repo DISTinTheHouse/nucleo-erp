@@ -2920,7 +2920,7 @@ Una fila por **parcialidad** (un elemento de `programacion_conf.programaciones`)
   - Parcialidad: `id` (`"<pedido_id>-<indice>"`), `pedido_id`, `indice` (desde 0), `total_parcialidades`, `destino`, `cantidad`, `comentarios` (`""` si falta), `fecha`, `usuario_nombre` (`fecha`/`usuario_nombre` `null` en datos viejos sin sello).
   - Pedido (se repite en sus filas): `ultima_programacion` (la `fecha` más reciente de sus parcialidades) y `ultima_programacion_usuario` (el usuario de ésa), `folio`, `oc`, `estatus`, `estatus_display`, `cliente_id`, `cliente_razon_social`, `clasificacion`, `clasificacion_display`, `fecha_entrega_min`, `fecha_entrega_max` (calculadas en SQL, idénticas a las del listado), `created_at`, `fecha_confirmacion`, `subtotal`, `moneda` (id).
   - `subtotal` sólo para quien ve importes (`puede_ver_contabilidad`, EC-784); al resto se le quita del renglón, como en el listado.
-- **Búsqueda**: `search` (palabras; todas deben aparecer) y `q` (la frase completa) en folio, OC, cliente (razón social y nombre del pedido), destino (código y etiqueta: `manga` encuentra `CORTE_MANGA`) y comentarios. Un byte nulo → `400`.
+- **Búsqueda**: `search` (palabras; todas deben aparecer) y `q` (la frase completa) en folio, OC, cliente (razón social, nombre y RFC del pedido, como el `?q=` del listado de pedidos; el RFC desde #1871), destino (código y etiqueta: `manga` encuentra `CORTE_MANGA`) y comentarios. Un byte nulo → `400`.
 - **Filtros** (inválidos → `400`; cualquier otro parámetro → `400`):
 
 | Parámetro | Valor | Sobre |

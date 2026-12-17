@@ -16533,6 +16533,23 @@ class PedidoParcialidadesTests(TestCase):
                 self.assertEqual(self._ids(**params), esperado)
         self._get(estado=400, q="a\x00b")
 
+    def test_busqueda_por_rfc_de_la_foto_del_pedido(self):
+        """#1871: ``q`` y ``search`` también buscan el RFC congelado en el pedido, como el
+        ``?q=`` del listado de pedidos (``PedidoViewSet.CAMPOS_BUSQUEDA``)."""
+        Pedido.objects.filter(pk=self.p1.pk).update(cliente_rfc="ATE010101AB1")
+        p1 = [f"{self.p1.pk}-0", f"{self.p1.pk}-1"]
+        casos = [
+            ({"search": "ate0101"}, p1),
+            ({"q": "ATE010101AB1"}, p1),
+            ({"search": "ate010101ab1 urgente"}, [f"{self.p1.pk}-0"]),  # todas las palabras
+            ({"q": "XAXX010101000"}, []),
+        ]
+        for params, esperado in casos:
+            with self.subTest(**params):
+                self.assertEqual(self._ids(**params), esperado)
+        # El listado de pedidos encuentra el mismo pedido con el mismo texto.
+        self.assertEqual([p["id"] for p in self._get(url=PEDIDOS_URL, q="ATE010101AB1")], [self.p1.pk])
+
     # --- Orden -------------------------------------------------------------------
 
     def test_orden_y_desempate(self):

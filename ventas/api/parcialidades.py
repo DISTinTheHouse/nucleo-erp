@@ -72,10 +72,11 @@ ESPACIOS_TRIM_JS = (
 CON_COMENTARIO_REGEX = f"[^{ESPACIOS_TRIM_JS}]"
 
 # ``search`` (por palabras, todas deben aparecer) y ``q`` (la frase completa) buscan en
-# folio, OC y cliente del pedido (el snapshot congelado en ``pedidos``, como el
-# listado), y en destino (código y etiqueta) y comentarios de la parcialidad.
+# folio, OC y cliente del pedido (razón social, nombre y RFC del snapshot congelado en
+# ``pedidos``, como el listado, #1871), y en destino (código y etiqueta) y comentarios
+# de la parcialidad.
 CAMPOS_BUSQUEDA = (
-    "pedido__folio", "pedido__oc", "pedido__cliente_razon_social", "pedido__cliente_nombre",
+    "pedido__folio", "pedido__oc", "pedido__cliente_razon_social", "pedido__cliente_nombre", "pedido__cliente_rfc",
     "destino", "destino_etiqueta", "comentarios",
 )
 
@@ -326,7 +327,9 @@ def _parametros_listado():
     return [
         p("limit", OpenApiTypes.INT, "Filas por página (50 por defecto, tope 500)."),
         p("offset", OpenApiTypes.INT, "Desplazamiento."),
-        p("search", OpenApiTypes.STR, "Palabras (todas): folio, OC, cliente, destino o comentarios."),
+        p("search", OpenApiTypes.STR, (
+            "Palabras (todas): folio, OC, cliente (razón social, nombre o RFC del pedido), destino o comentarios."
+        )),
         p("q", OpenApiTypes.STR, "Frase completa, mismos campos que ``search``."),
         p("ordering", OpenApiTypes.STR, (
             f"Uno o varios de {', '.join(ORDEN)} (``-`` descendente). Siempre desempata por "
