@@ -1715,12 +1715,19 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
             # sumar ``updated_at``: si ``soft_delete()`` cambia, mantener esto igual.
             oc.activo = False
             oc.save(update_fields=["activo", "updated_at"])
+            # EC-1143: igual que al cancelar, sus necesidades de pre-orden vuelven a
+            # Pendiente (o se cancelan); si no, quedaban ``en_oc`` en una OC dada de baja.
+            from produccion.services.pre_orden_service import liberar_necesidades_oc
+            pendientes, canceladas = liberar_necesidades_oc(oc.pk)
+            despues = {"estatus": oc.estatus, "activo": False}
+            if pendientes or canceladas:
+                despues.update(necesidades_pendientes=pendientes, necesidades_canceladas=canceladas)
             self._auditar_orden_compra(
                 request,
                 oc,
                 "DELETE",
                 {"estatus": oc.estatus, "activo": True},
-                {"estatus": oc.estatus, "activo": False},
+                despues,
             )
         return Response(status=status.HTTP_204_NO_CONTENT)
 
