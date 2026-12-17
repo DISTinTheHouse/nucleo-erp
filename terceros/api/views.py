@@ -528,7 +528,10 @@ class ClienteViewSet(viewsets.ModelViewSet):
         ).count()
         return {
             "disponible": True,
-            "criterio": "Clientes activos dados de alta en el mes en curso (hora del centro de México).",
+            "criterio": (
+                "Clientes dados de alta en el mes en curso (hora del centro de México); "
+                "no exige compras ni cuenta los dados de baja."
+            ),
             "total": total,
             "mes": desde.strftime("%Y-%m"),
             "desde": desde,
