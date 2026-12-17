@@ -14,9 +14,11 @@ from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 
 from nucleo.borrado import ERRORES_DE_BORRADO, BorradoConDependencias, mensaje_borrado_protegido
-from nucleo.kpis import error_de_parametro
 from nucleo.listados import BusquedaSoloListadoFilter
-from nucleo.selectores import PARAM_Q, PaginacionSelectorPadron, ids_filtro, ids_param, q_param, respuesta_selector
+from nucleo.selectores import (
+    PARAM_ACTIVO, PARAM_Q, PaginacionSelectorPadron, filtro_activo, ids_filtro, ids_param, q_param,
+    respuesta_selector,
+)
 from nucleo.permisos import permisos_efectivos
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -139,10 +141,6 @@ PARAM_IDS_SELECTOR = OpenApiParameter("ids", OpenApiTypes.STR, description=(
     "Regresa cada id de la empresa activa, activo o no, sin aplicar `q` ni los demás "
     "filtros; sin `limit` todos caben en una página."
 ))
-PARAM_ACTIVO_SELECTOR = OpenApiParameter("activo", OpenApiTypes.STR, enum=["true", "false", "todos"], description=(
-    "Sin él o `true`, sólo activos (como los selectores de EC-886); `false`, sólo "
-    "inactivos; `todos`, ambos. `1`/`0` equivalen a `true`/`false`."
-))
 
 
 def _selector_de_la_empresa(view, qs, buscar, serializer_class, filtros=()):
@@ -175,19 +173,6 @@ def _selector_de_la_empresa(view, qs, buscar, serializer_class, filtros=()):
         if q:
             qs = qs.filter(buscar(q))
     return respuesta_selector(view, qs, serializer_class)
-
-
-def _filtro_activo(request):
-    """``?activo=`` de los selectores: sólo activos por defecto, como los de EC-886;
-    ``todos`` quita el filtro (los filtros de cabecera marcan a los inactivos)."""
-    valor = (request.query_params.get("activo") or "").strip().lower()
-    if valor == "todos":
-        return {}
-    if valor in ("", "true", "1"):
-        return {"activo": True}
-    if valor in ("false", "0"):
-        return {"activo": False}
-    raise error_de_parametro("activo", "Debe ser true, false o todos.")
 
 
 def _filtro_sucursal(request):
@@ -243,7 +228,7 @@ class PuestoViewSet(
             "Siempre paginado: `limit` (50 por defecto, máx. 500) y `offset`; `limit=all` "
             "regresa todos los que cumplen los filtros en una sola página (#1670)."
         ),
-        parameters=[PARAM_Q, PARAM_IDS_SELECTOR, PARAM_ACTIVO_SELECTOR],
+        parameters=[PARAM_Q, PARAM_IDS_SELECTOR, PARAM_ACTIVO],
         responses=PuestoSelectorSerializer(many=True),
     )
     @action(detail=False, methods=['get'], pagination_class=PaginacionSelectorPadron)
@@ -254,7 +239,7 @@ class PuestoViewSet(
             .order_by("nombre", "id")
         )
         return _selector_de_la_empresa(
-            self, qs, lambda q: Q(nombre__icontains=q), PuestoSelectorSerializer, filtros=(_filtro_activo,),
+            self, qs, lambda q: Q(nombre__icontains=q), PuestoSelectorSerializer, filtros=(filtro_activo,),
         )
 
 
@@ -295,7 +280,7 @@ class EmpleadoViewSet(
             "todos los que cumplen los filtros en una sola página (#1670)."
         ),
         parameters=[
-            PARAM_Q, PARAM_IDS_SELECTOR, PARAM_ACTIVO_SELECTOR,
+            PARAM_Q, PARAM_IDS_SELECTOR, PARAM_ACTIVO,
             OpenApiParameter("sucursal", OpenApiTypes.STR, description=(
                 "Uno o varios ids de sucursal: `sucursal=3`, `sucursal=1,3` o el parámetro "
                 "repetido (máx. 500)."
@@ -307,7 +292,7 @@ class EmpleadoViewSet(
     def selector(self, request):
         qs = Empleado.objects.only(*CAMPOS_EMPLEADO_SELECTOR).order_by("apellido_paterno", "nombre", "id")
         return _selector_de_la_empresa(
-            self, qs, _buscar_empleado, EmpleadoSelectorSerializer, filtros=(_filtro_activo, _filtro_sucursal),
+            self, qs, _buscar_empleado, EmpleadoSelectorSerializer, filtros=(filtro_activo, _filtro_sucursal),
         )
 
 

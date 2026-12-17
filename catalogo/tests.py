@@ -193,6 +193,111 @@ class TallaViewSetOrdenTests(TestCase):
         self.assertEqual(self._get(f"{TALLAS_URL}{talla.pk}/")["nombre"], "UNI")
 
 
+class TallaActivoTests(TestCase):
+    """#1831: ``?activo=`` del listado de tallas. Sin él, sólo activas (los selectores de
+    captura); ``todos``, el catálogo completo en orden canónico, con las inactivas en su
+    lugar y no al final; ``false``, sólo inactivas. Detalle y escrituras siguen sin ver
+    las inactivas."""
+
+    INACTIVAS = ("XCH", "23")
+
+    @classmethod
+    def setUpTestData(cls):
+        revueltas = list(ORDEN_CANONICO_REAL)
+        random.Random(7).shuffle(revueltas)
+        for nombre in revueltas:
+            Talla.objects.create(nombre=nombre, activo=nombre not in cls.INACTIVAS)
+        cls.empresa = Empresa.objects.create(codigo="tal-a", razon_social="Tallas SA")
+        otra = Empresa.objects.create(codigo="tal-b", razon_social="Otra SA")
+        cls.categoria = CategoriaProducto.objects.create(empresa=cls.empresa, nombre="Playeras", codigo="PLY")
+        cls.ajena = CategoriaProducto.objects.create(empresa=otra, nombre="Playeras", codigo="PLY")
+        for nombre in ("M", "XCH", "CH"):
+            talla = Talla.objects.get(nombre=nombre)
+            CategoriaProductoTalla.objects.create(categoria_producto=cls.categoria, talla=talla)
+            CategoriaProductoTalla.objects.create(categoria_producto=cls.ajena, talla=talla)
+        cls.usuario = Usuario.objects.create(username="tallas@x.test", email="tallas@x.test", empresa=cls.empresa)
+        cls.superusuario = Usuario.objects.create(
+            username="su-tallas@x.test", email="su-tallas@x.test", empresa=cls.empresa, is_superuser=True,
+        )
+        cls.inactiva = Talla.objects.get(nombre="XCH")
+
+    def _client(self, user=None):
+        client = APIClient()
+        client.force_authenticate(user=user or self.usuario)
+        return client
+
+    def _nombres(self, params):
+        resp = self._client().get(TALLAS_URL, params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return [t["nombre"] for t in resp.json()]
+
+    def test_sin_activo_o_true_solo_activas(self):
+        activas = [n for n in ORDEN_CANONICO_REAL if n not in self.INACTIVAS]
+        for params in ({}, {"activo": ""}, {"activo": "true"}, {"activo": "1"}):
+            with self.subTest(params=params):
+                self.assertEqual(self._nombres(params), activas)
+
+    def test_todos_trae_las_inactivas_en_su_lugar(self):
+        for valor in ("todos", "TODOS"):
+            with self.subTest(activo=valor):
+                self.assertEqual(self._nombres({"activo": valor}), ORDEN_CANONICO_REAL)
+        fila = self._client().get(TALLAS_URL, {"activo": "todos"}).json()[0]
+        self.assertNotIn("activo", fila)  # el serializer no lo publica
+
+    def test_false_solo_inactivas(self):
+        for valor in ("false", "0"):
+            with self.subTest(activo=valor):
+                self.assertEqual(self._nombres({"activo": valor}), ["XCH", "23"])
+
+    def test_valor_invalido_es_400(self):
+        for valor in ("si", "todas", "2"):
+            with self.subTest(activo=valor):
+                resp = self._client().get(TALLAS_URL, {"activo": valor})
+                self.assertEqual((resp.status_code, resp.json()), (400, {"activo": ["Debe ser true, false o todos."]}))
+
+    def test_con_categoria_producto_y_ordering(self):
+        casos = (
+            ({"categoria_producto": self.categoria.pk}, ["CH", "M"]),
+            ({"categoria_producto": self.categoria.pk, "activo": "todos"}, ["XCH", "CH", "M"]),
+            ({"categoria_producto": self.categoria.pk, "activo": "false"}, ["XCH"]),
+            # La categoría de otra empresa sigue sin tallas, también con ``todos`` (#760).
+            ({"categoria_producto": self.ajena.pk, "activo": "todos"}, []),
+        )
+        for params, esperados in casos:
+            with self.subTest(params=params):
+                self.assertEqual(self._nombres(params), esperados)
+        ids = [t["id"] for t in self._client().get(TALLAS_URL, {"activo": "todos", "ordering": "-id"}).json()]
+        self.assertEqual(ids, sorted(Talla.objects.values_list("id", flat=True), reverse=True))
+
+    def test_detalle_y_escrituras_no_ven_inactivas(self):
+        url = f"{TALLAS_URL}{self.inactiva.pk}/?activo=todos"
+        client = self._client(self.superusuario)
+        self.assertEqual(client.get(url).status_code, 404)
+        self.assertEqual(client.patch(url, {"nombre": "XCH2"}, format="json").status_code, 404)
+        self.assertEqual(client.delete(url).status_code, 404)
+        self.inactiva.refresh_from_db()
+        self.assertEqual((self.inactiva.nombre, self.inactiva.activo), ("XCH", False))
+
+    def test_una_consulta_con_o_sin_inactivas(self):
+        client = self._client()
+        for params in ({}, {"activo": "todos"}):
+            with self.subTest(params=params):
+                client.get(TALLAS_URL, params)
+                with self.assertNumQueries(1):
+                    client.get(TALLAS_URL, params)
+
+    def test_esquema(self):
+        from drf_spectacular.generators import SchemaGenerator
+
+        paths = SchemaGenerator().get_schema(request=None, public=True)["paths"]
+        parametros = {p["name"]: p for p in paths[TALLAS_URL]["get"]["parameters"]}
+        activo = parametros["activo"]["schema"]
+        self.assertEqual((activo["type"], sorted(activo["enum"])), ("string", ["false", "todos", "true"]))
+        self.assertEqual(parametros["categoria_producto"]["schema"], {"type": "integer"})
+        detalle = {p["name"] for p in paths[TALLAS_URL + "{id}/"]["get"]["parameters"]}
+        self.assertTrue({"activo", "categoria_producto"}.isdisjoint(detalle))
+
+
 class ColorViewSetOrdenTests(TestCase):
     @classmethod
     def setUpTestData(cls):

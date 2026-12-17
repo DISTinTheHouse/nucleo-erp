@@ -32,9 +32,10 @@ def palabras_q(q):
 
 
 def activo_param(request):
-    """``?activo=`` de los selectores, con los valores y el 400 de ``_filtro_activo`` de RH
-    (EC-1036): sin él, ``true`` o ``1`` → ``True`` (sólo activos, como EC-886);
-    ``false``/``0`` → ``False``; ``todos`` → ``None`` (sin filtro)."""
+    """``?activo=`` de los selectores de clientes y usuarios y, a través de ``filtro_activo``,
+    de los de RH y del listado de tallas (#1831), con los valores y el 400 de EC-1036: sin
+    él, ``true`` o ``1`` → ``True`` (sólo activos, como EC-886); ``false``/``0`` → ``False``;
+    ``todos`` → ``None`` (sin filtro)."""
     valor = (request.query_params.get("activo") or "").strip().lower()
     if valor == "todos":
         return None
@@ -162,3 +163,11 @@ class PaginacionSelectorPadron(PaginacionSelector):
                     "los filtros en una sola página, sin tope (con `all`, `offset` no aplica)."
                 )
         return parametros
+
+
+def filtro_activo(request):
+    """El ``dict`` del ``filter`` con la regla de ``activo_param`` (#1831): sin él, ``true``
+    o ``1``, sólo activos; ``false``/``0``, sólo inactivos; ``todos``, sin filtro (``{}``);
+    otro valor → 400. Lo usan los selectores de RH y el listado de tallas."""
+    activo = activo_param(request)
+    return {} if activo is None else {"activo": activo}

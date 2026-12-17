@@ -27,6 +27,7 @@ from nucleo.permisos import permisos_de_la_peticion
 from nucleo.selectores import (
     PARAM_Q,
     PaginacionSelector,
+    filtro_activo,
     ids_filtro,
     ids_param,
     q_param,
@@ -295,6 +296,16 @@ class ColorViewSet(viewsets.ModelViewSet):
         instance.activo = False
         instance.save(update_fields=["activo"])
 
+@extend_schema_view(list=extend_schema(parameters=[
+    OpenApiParameter("activo", OpenApiTypes.STR, enum=["true", "false", "todos"], description=(
+        "Sin él o `true`, sólo las activas; `false`, sólo las inactivas; `todos`, el catálogo "
+        "completo en orden canónico. `1`/`0` equivalen a `true`/`false`; otro valor → 400 (#1831)."
+    )),
+    OpenApiParameter("categoria_producto", OpenApiTypes.INT, description=(
+        "Sólo las tallas permitidas para esa categoría (de la empresa activa; una ajena o "
+        "inexistente responde `[]`)."
+    )),
+]))
 class TallaViewSet(viewsets.ModelViewSet):
     serializer_class = TallaSerializer
     permission_classes = [IsAuthenticated, SoloSuperusuarioEscribe]
@@ -305,7 +316,11 @@ class TallaViewSet(viewsets.ModelViewSet):
         instance.save(update_fields=["activo"])
 
     def get_queryset(self):
-        qs = Talla.objects.filter(activo=True)
+        # ``?activo=`` sólo en el listado (#1831): ``todos`` es el catálogo completo en
+        # orden canónico, con las inactivas en su lugar. Detalle y escrituras siguen
+        # sólo con las activas (una inactiva es 404).
+        filtro = filtro_activo(self.request) if self.action == "list" else {"activo": True}
+        qs = Talla.objects.filter(**filtro)
         categoria_id = self.request.query_params.get('categoria_producto')
         if categoria_id:
             try:
