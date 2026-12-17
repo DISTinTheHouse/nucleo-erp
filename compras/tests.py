@@ -2068,6 +2068,229 @@ class OrdenCompraCancelacionTests(TestCase):
             oc, self._estado(oc), status_code=404,
         )
 
+    # --- necesidades de pre-orden al eliminar o cancelar (EC-1143) -------------------
+
+    def _necesidades_en_oc(self, n=2, estatus_pre=None):
+        """OC consolidada por ``desde-necesidades/`` (nace en Borrador) con ``n``
+        necesidades ``en_oc`` de una pre-orden en ``estatus_pre`` (abierta por omisión)."""
+        from compras.models import NecesidadCompra
+        from produccion.models import PreOrdenProduccion
+
+        pre = PreOrdenProduccion.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], estatus=PreOrdenProduccion.Estatus.EN_COMPRA,
+        )
+        necesidades = [
+            NecesidadCompra.objects.create(
+                empresa=self.a["empresa"], sucursal=self.a["sucursal"], producto=self.a["producto"],
+                cantidad=Decimal("5"), pre_orden=pre,
+            ).pk
+            for _ in range(n)
+        ]
+        oc_id = self._desde_necesidades(necesidades)
+        if estatus_pre is not None:
+            PreOrdenProduccion.objects.filter(pk=pre.pk).update(estatus=estatus_pre)
+        return OrdenCompra.objects.get(pk=oc_id), necesidades
+
+    def _desde_necesidades(self, necesidades):
+        resp = self._client().post(
+            f"{ORDENES_URL}desde-necesidades/",
+            {"proveedor": self.a["proveedor"].pk, "necesidades": necesidades}, format="json",
+        )
+        self.assertEqual(resp.status_code, 201, resp.content)
+        return resp.json()["orden_compra"]["id"]
+
+    def _necesidades(self, ids):
+        from compras.models import NecesidadCompra
+
+        return list(
+            NecesidadCompra.objects.filter(pk__in=ids).order_by("pk")
+            .values_list("estatus", "orden_compra_id", "orden_compra_detalle_id")
+        )
+
+    def test_delete_libera_necesidades_con_pre_orden_abierta(self):
+        for estatus in (Estatus.BORRADOR, Estatus.POR_AUTORIZAR):
+            with self.subTest(estatus=estatus):
+                oc, necesidades = self._necesidades_en_oc()
+                OrdenCompra.objects.filter(pk=oc.pk).update(estatus=estatus)
+
+                resp = self._eliminar(oc)
+
+                self.assertEqual(resp.status_code, 204, resp.content)
+                self.assertEqual(self._estado(oc), (estatus, None, False))
+                self.assertEqual(self._necesidades(necesidades), [("pendiente", None, None)] * 2)
+                self.assertEqual(self._eventos(oc, "DELETE").get().despues_json, {
+                    "estatus": estatus, "activo": False, "necesidades_pendientes": 2, "necesidades_canceladas": 0,
+                })
+
+    def test_delete_cancela_necesidades_con_pre_orden_cerrada(self):
+        from compras.models import NecesidadCompra
+        from produccion.models import PreOrdenProduccion
+
+        E = PreOrdenProduccion.Estatus
+        # Convertida: la necesidad sigue en_oc. Cancelada: la pre-orden ya la dejó huérfana.
+        for estatus_pre, estatus_necesidad in ((E.CONVERTIDA, "en_oc"), (E.CANCELADA, "huerfana")):
+            with self.subTest(estatus_pre=estatus_pre):
+                oc, necesidades = self._necesidades_en_oc(estatus_pre=estatus_pre)
+                NecesidadCompra.objects.filter(pk__in=necesidades).update(estatus=estatus_necesidad)
+                detalle = OrdenCompraDetalle.objects.get(orden_compra=oc).pk
+
+                self.assertEqual(self._eliminar(oc).status_code, 204)
+
+                # Mismo criterio que ``liberar_necesidades_oc``: la cancelada conserva su OC.
+                self.assertEqual(self._necesidades(necesidades), [("cancelada", oc.pk, detalle)] * 2)
+                despues = self._eventos(oc, "DELETE").get().despues_json
+                self.assertEqual((despues["necesidades_pendientes"], despues["necesidades_canceladas"]), (0, 2))
+
+    def test_necesidades_liberadas_por_delete_se_consolidan_en_otra_oc(self):
+        oc, necesidades = self._necesidades_en_oc()
+        self.assertEqual(self._eliminar(oc).status_code, 204)
+
+        nueva = self._desde_necesidades(necesidades)
+
+        self.assertNotEqual(nueva, oc.pk)
+        self.assertEqual(
+            {(est, oc_id) for est, oc_id, _ in self._necesidades(necesidades)}, {("en_oc", nueva)},
+        )
+
+    def test_cancelar_libera_necesidades(self):
+        from produccion.models import PreOrdenProduccion
+
+        abiertas_oc, abiertas = self._necesidades_en_oc()
+        cerradas_oc, cerradas = self._necesidades_en_oc(estatus_pre=PreOrdenProduccion.Estatus.CONVERTIDA)
+        detalle = OrdenCompraDetalle.objects.get(orden_compra=cerradas_oc).pk
+
+        for oc in (abiertas_oc, cerradas_oc):
+            self.assertEqual(self._cancelar(oc).status_code, 200)
+
+        self.assertEqual(self._necesidades(abiertas), [("pendiente", None, None)] * 2)
+        self.assertEqual(self._necesidades(cerradas), [("cancelada", cerradas_oc.pk, detalle)] * 2)
+
+    def test_delete_rechazado_no_toca_necesidades(self):
+        casos = {
+            "autorizada": lambda oc: OrdenCompra.objects.filter(pk=oc.pk).update(estatus=Estatus.AUTORIZADA),
+            "con_recepcion": lambda oc: self._recepcion(oc, estatus=Recepcion.EstatusRecepcion.CANCELADA),
+        }
+        for nombre, preparar in casos.items():
+            with self.subTest(nombre):
+                oc, necesidades = self._necesidades_en_oc()
+                preparar(oc)
+                antes = self._necesidades(necesidades)
+
+                self.assertEqual(self._eliminar(oc).status_code, 400)
+
+                self.assertEqual(self._necesidades(necesidades), antes)
+                self.assertTrue(OrdenCompra.objects.get(pk=oc.pk).activo)
+
+    def test_delete_que_falla_despues_de_liberar_revierte_todo(self):
+        oc, necesidades = self._necesidades_en_oc()
+        antes = self._necesidades(necesidades)
+        vistas = []
+
+        def auditoria_que_falla(*args, **kwargs):
+            # La auditoría va al final de la transacción: para entonces la baja y la
+            # liberación ya se escribieron (si no, esto no es lo que se revierte).
+            vistas.append((self._necesidades(necesidades), OrdenCompra.objects.get(pk=oc.pk).activo))
+            raise RuntimeError("falla al auditar")
+
+        with mock.patch.object(
+            OrdenCompraViewSet, "_auditar_orden_compra", side_effect=auditoria_que_falla,
+        ), self.assertRaises(RuntimeError):
+            self._eliminar(oc)
+
+        self.assertEqual(vistas, [([("pendiente", None, None)] * 2, False)])
+        self.assertEqual(self._necesidades(necesidades), antes)
+        self.assertTrue(OrdenCompra.objects.get(pk=oc.pk).activo)
+
+    # --- sobrante, recálculo y auditoría de cancelar (EC-1143) -------------------------
+
+    def _con_sobrante(self, necesidad_id, sobrante):
+        from compras.models import NecesidadCompra
+
+        NecesidadCompra.objects.filter(pk=necesidad_id).update(sobrante=Decimal(sobrante))
+
+    def _liberar_por(self, accion, oc):
+        resp = self._eliminar(oc) if accion == "DELETE" else self._cancelar(oc)
+        self.assertIn(resp.status_code, (200, 204), resp.content)
+
+    def test_liberar_descuenta_el_sobrante(self):
+        from compras.models import NecesidadCompra
+
+        for accion in ("DELETE", "CANCELAR"):
+            with self.subTest(accion=accion):
+                NecesidadCompra.objects.filter(estatus="pendiente").update(estatus="cancelada")
+                oc, (con_sobrante, sin_sobrante) = self._necesidades_en_oc()
+                self._con_sobrante(con_sobrante, "2")
+
+                self._liberar_por(accion, oc)
+
+                self.assertEqual(
+                    list(NecesidadCompra.objects.filter(pk__in=[con_sobrante, sin_sobrante]).order_by("pk")
+                         .values_list("estatus", "cantidad", "sobrante", "orden_compra_id")),
+                    [("pendiente", Decimal("3"), Decimal("0"), None), ("pendiente", Decimal("5"), Decimal("0"), None)],
+                )
+                agrupadas = self._client().get("/api/v1/compras/necesidades/agrupadas/")
+                self.assertEqual(agrupadas.status_code, 200, agrupadas.content)
+                self.assertEqual([f["total_requerido"] for f in agrupadas.json()], [8])
+                self.assertEqual(
+                    sorted(n["cantidad"] for n in agrupadas.json()[0]["necesidades"]), [3, 5],
+                )
+
+    def test_liberar_cancela_la_necesidad_sin_faltante(self):
+        from compras.models import NecesidadCompra
+
+        for accion in ("DELETE", "CANCELAR"):
+            for sobrante in ("5", "6"):  # igual a ``cantidad`` (5) y mayor
+                with self.subTest(accion=accion, sobrante=sobrante):
+                    oc, (sin_faltante, con_faltante) = self._necesidades_en_oc()
+                    self._con_sobrante(sin_faltante, sobrante)
+
+                    self._liberar_por(accion, oc)
+
+                    self.assertEqual(
+                        list(NecesidadCompra.objects.filter(pk__in=[sin_faltante, con_faltante]).order_by("pk")
+                             .values_list("estatus", "orden_compra_id")),
+                        [("cancelada", oc.pk), ("pendiente", None)],
+                    )
+                    evento = self._eventos(oc, accion).get()
+                    self.assertEqual(
+                        (evento.despues_json["necesidades_pendientes"], evento.despues_json["necesidades_canceladas"]),
+                        (1, 1),
+                    )
+
+    def test_liberar_recalcula_las_pre_ordenes_al_confirmar(self):
+        for accion in ("DELETE", "CANCELAR"):
+            with self.subTest(accion=accion):
+                oc, necesidades = self._necesidades_en_oc()
+                pre_orden = OrdenCompra.objects.get(pk=oc.pk).necesidades.values_list("pre_orden_id", flat=True)[0]
+
+                with mock.patch("produccion.services.pre_orden_service.recalcular_ids") as recalcular:
+                    with self.captureOnCommitCallbacks(execute=False) as callbacks:
+                        self._liberar_por(accion, oc)
+                    recalcular.assert_not_called()  # no antes de confirmar
+                    for callback in callbacks:
+                        callback()
+
+                recalcular.assert_called_once_with([pre_orden])
+
+    def test_oc_sin_necesidades_no_programa_recalculo(self):
+        for accion in ("DELETE", "CANCELAR"):
+            with self.subTest(accion=accion):
+                oc = self._oc(Estatus.BORRADOR)
+                with mock.patch("produccion.services.pre_orden_service.recalcular_ids") as recalcular, \
+                        self.captureOnCommitCallbacks(execute=True):
+                    self._liberar_por(accion, oc)
+                recalcular.assert_not_called()
+
+    def test_cancelar_audita_las_necesidades(self):
+        oc, _ = self._necesidades_en_oc()
+
+        self._liberar_por("CANCELAR", oc)
+
+        self.assertEqual(self._eventos(oc, "CANCELAR").get().despues_json, {
+            "estatus": Estatus.CANCELADA, "motivo_cancelacion": "Proveedor sin stock",
+            "necesidades_pendientes": 2, "necesidades_canceladas": 0,
+        })
+
 
 
 class CalidadDetalleResultadoSinDefault1881Tests(SimpleTestCase):

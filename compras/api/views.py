@@ -399,6 +399,21 @@ def _liberar_saldo_necesidades(oc):
     return nuevas
 
 
+def _liberar_necesidades_de_oc(oc, despues):
+    """Cancelar o eliminar la OC (EC-1143): libera sus necesidades de pre-orden
+    (``liberar_necesidades_oc``), recalcula al confirmar las pre-órdenes afectadas
+    (estatus y semáforo) y suma a ``despues`` (la auditoría) cuántas volvieron a
+    Pendiente y cuántas se cancelaron, solo si la OC tenía necesidades."""
+    from produccion.services.pre_orden_service import liberar_necesidades_oc, recalcular_ids
+
+    pendientes, canceladas, pre_ordenes = liberar_necesidades_oc(oc.pk)
+    if pre_ordenes:
+        transaction.on_commit(lambda ids=pre_ordenes: recalcular_ids(ids))
+    if pendientes or canceladas:
+        despues = {**despues, "necesidades_pendientes": pendientes, "necesidades_canceladas": canceladas}
+    return despues
+
+
 class _AltaComprasIdempotenteMixin(ConcurrencyConflictsAs409Mixin, CodigoDeErrorEnEncabezadoMixin, AltaIdempotenteBase):
     """``Idempotency-Key`` (opcional) en las altas de Compras que crean documento con folio
     (verificación de Compras, 11 dic 2026; #1850). Un timeout del front con reintento creaba
@@ -691,15 +706,10 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
             oc.motivo_cancelacion = motivo
             oc.save(update_fields=["estatus", "motivo_cancelacion", "updated_at"])
             # Necesidades de pre-órdenes: vuelven a Pendiente o se cancelan (no quedan huérfanas).
-            from produccion.services.pre_orden_service import liberar_necesidades_oc
-            liberar_necesidades_oc(oc.pk)
-            self._auditar_orden_compra(
-                request,
-                oc,
-                "CANCELAR",
-                antes,
-                {"estatus": oc.estatus, "motivo_cancelacion": oc.motivo_cancelacion},
+            despues = _liberar_necesidades_de_oc(
+                oc, {"estatus": oc.estatus, "motivo_cancelacion": oc.motivo_cancelacion},
             )
+            self._auditar_orden_compra(request, oc, "CANCELAR", antes, despues)
 
         # El ``get_object`` de arriba va sin prefetch (solo acota empresa/404);
         # la forma del retrieve se carga una sola vez, ya con la OC cancelada.
@@ -1717,12 +1727,15 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
             # sumar ``updated_at``: si ``soft_delete()`` cambia, mantener esto igual.
             oc.activo = False
             oc.save(update_fields=["activo", "updated_at"])
+            # EC-1143: igual que al cancelar, sus necesidades de pre-orden vuelven a
+            # Pendiente (o se cancelan); si no, quedaban ``en_oc`` en una OC dada de baja.
+            despues = _liberar_necesidades_de_oc(oc, {"estatus": oc.estatus, "activo": False})
             self._auditar_orden_compra(
                 request,
                 oc,
                 "DELETE",
                 {"estatus": oc.estatus, "activo": True},
-                {"estatus": oc.estatus, "activo": False},
+                despues,
             )
         return Response(status=status.HTTP_204_NO_CONTENT)
 
