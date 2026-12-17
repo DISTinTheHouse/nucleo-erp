@@ -11472,6 +11472,24 @@ class ResurtidoMuestraConCatalogoTests(TestCase):
                          Decimal("6"))
         self.assertEqual(requeridos([self.resurtido.pk], self.ajena.pk), {self.resurtido.pk: {}})
 
+    def test_requeridos_misma_preorden_con_renglon_de_muestra_y_de_catalogo(self):
+        """El mismo BOM sirve a un renglón de muestra y a uno de catálogo de la misma
+        pre-orden: cada renglón suma solo sus piezas por los materiales de ese BOM,
+        una vez, sin duplicar el total."""
+        from produccion.models import PreOrdenProduccion, PreOrdenProduccionDetalle
+        from produccion.services.pre_orden_service import requeridos
+        pre = PreOrdenProduccion.objects.create(empresa=self.empresa, sucursal=self.sucursal, origen="pedido")
+        PreOrdenProduccionDetalle.objects.create(
+            pre_orden=pre, tipo_linea="fabricado", variante_produccion=self.con_catalogo, cantidad=Decimal("1"))
+        PreOrdenProduccionDetalle.objects.create(
+            pre_orden=pre, tipo_linea="fabricado", producto_variante=self.pv, cantidad=Decimal("3"))
+        req = requeridos([pre.pk], self.empresa.pk)[pre.pk]
+        self.assertEqual(list(req), [self.tela.pk])
+        self.assertEqual(req[self.tela.pk]["requerido"], Decimal("8"))  # (1 + 3) pzs x 2 m
+        # Con las otras pre-órdenes en la misma llamada, el total de esta no cambia.
+        juntas = requeridos([pre.pk, self.resurtido.pk, self.de_pedido.pk], self.empresa.pk)
+        self.assertEqual(juntas[pre.pk][self.tela.pk]["requerido"], Decimal("8"))
+
     def test_catalogo_resurtido_la_ofrece_como_fabricada(self):
         client = APIClient()
         client.force_authenticate(self.usuario)
