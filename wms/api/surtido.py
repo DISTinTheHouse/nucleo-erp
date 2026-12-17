@@ -70,7 +70,7 @@ from nucleo.kpis import error_de_parametro
 from inventarios.models import MovimientoInventarioDetalle
 from nucleo.listados import OrdenamientoPorColumnas
 from nucleo.permisos import CODIGOS_WMS_SURTIDO_PEDIDOS, LecturaPorCodigo
-from nucleo.selectores import q_param
+from nucleo.selectores import id_de_busqueda, q_param
 from ventas.models import Pedido, PedidoDetalleTalla
 from wms.api.pickings_listado import _valores_param
 from wms.models import DespachoDetalle, Picking, PickingDetalle, PackingDetalle
@@ -335,8 +335,9 @@ def poblacion(qs, params):
 
 def filtrar(request, qs):
     """Filtros de columna del listado: ``sucursal``, ``cliente``, ``q`` (folio o
-    cliente), ``destino`` y ``etapa`` (uno o varios separados por coma; uno fuera de
-    catálogo → 400, como ``pickings_listado``)."""
+    cliente; si es un id, "123" o "#123", también ese pedido, #1864), ``destino`` y
+    ``etapa`` (uno o varios separados por coma; uno fuera de catálogo → 400, como
+    ``pickings_listado``)."""
     params = request.query_params
     for nombre in ("sucursal", "cliente"):
         valor = _id_param(params, nombre)
@@ -344,7 +345,11 @@ def filtrar(request, qs):
             qs = qs.filter(**{f"{nombre}_id": valor})
     q = q_param(request)
     if q:
-        qs = qs.filter(Q(folio__icontains=q) | Q(cliente_nombre__icontains=q))
+        condicion = Q(folio__icontains=q) | Q(cliente_nombre__icontains=q)
+        # El id va sobre ``qs``, ya acotado por empresa y sucursal (``documentos_wms_visibles``).
+        if (pk := id_de_busqueda(q)) is not None:
+            condicion |= Q(pk=pk)
+        qs = qs.filter(condicion)
     destinos = _valores_param(request, "destino", frozenset(DESTINOS), "Destino inexistente.")
     if destinos is not None:
         # Alguna programación a ese destino (``@>`` sobre el JSON).
@@ -437,7 +442,10 @@ PARAMETROS_POBLACION_OPENAPI = (
 )
 PARAMETROS_LISTADO_OPENAPI = (
     *PARAMETROS_POBLACION_OPENAPI,
-    OpenApiParameter("q", OpenApiTypes.STR, description="Contiene, en el folio o en `cliente_nombre`."),
+    OpenApiParameter("q", OpenApiTypes.STR, description=(
+        "Contiene, en el folio o en `cliente_nombre`; si son dígitos ASCII, con o sin `#` "
+        "delante y con o sin ceros a la izquierda, también el id exacto del pedido."
+    )),
     OpenApiParameter("sucursal", OpenApiTypes.INT, description="Id de la sucursal del pedido."),
     OpenApiParameter("cliente", OpenApiTypes.INT, description="Id del cliente del pedido."),
     OpenApiParameter("destino", OpenApiTypes.STR, description=(

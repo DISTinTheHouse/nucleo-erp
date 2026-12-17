@@ -2957,6 +2957,36 @@ class TextoDeBusquedaConByteNuloTests(TestCase):
                 self.assertEqual(resp.json(), {nombre: ["No se permiten caracteres nulos."]})
 
 
+class IdDeBusquedaTests(SimpleTestCase):
+    """#1864/#1863: ``id_de_busqueda`` lee el id que el front pinta como "#<id>" (un
+    pedido sin folio, una cotización) dentro de un ``?q=``: ``#`` opcional, dígitos
+    ASCII con ceros a la izquierda, dentro de bigint. Lo demás es ``None``, nunca una
+    excepción: el ``q`` sigue buscando como texto."""
+
+    def _id(self, q):
+        from nucleo.selectores import id_de_busqueda
+
+        return id_de_busqueda(q)
+
+    def test_digitos_con_o_sin_gato_y_ceros(self):
+        casos = {
+            "123": 123, "#123": 123, "# 123": 123, "#  \t123": 123, "#00123": 123, "01850": 1850,
+            "0" * 5000 + "5": 5, "#" + "0" * 5000 + "5": 5, str(2**63 - 1): 2**63 - 1,
+        }
+        for q, esperado in casos.items():
+            with self.subTest(q=q[:30]):
+                self.assertEqual(self._id(q), esperado)
+
+    def test_lo_demas_es_none_sin_excepcion(self):
+        for q in (
+            None, "", "#", "# ", "##12", "# #12", "0", "#0", "000", "12a", "a12", "1 2", "12#", "²", "١٢",
+            "\uff15", "-5", "+5", "1_0", "1.0", "1e3", "#\xa012", "9" * 19, str(2**63), "1" * 5000,
+            "#" + "1" * 5000, "#" * 5000,
+        ):
+            with self.subTest(q=(q or "")[:30]):
+                self.assertIsNone(self._id(q))
+
+
 class CatalogosSatPaginacionTests(TestCase):
     """#1661: ``sat/prod-serv/`` y ``sat/unidades/`` con paginación opcional. Sin
     ``?limit=`` el arreglo completo de siempre (mismos campos y valores); con él,

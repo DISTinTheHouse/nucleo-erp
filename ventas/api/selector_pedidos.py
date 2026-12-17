@@ -27,7 +27,7 @@ from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter
 from rest_framework import serializers
 
-from nucleo.selectores import PaginacionSelector, ids_param, q_param
+from nucleo.selectores import PaginacionSelector, id_de_busqueda, ids_param, q_param
 from ventas.scope import pedidos_leibles_q
 
 #: ``q``: folio y cliente. ``cliente__nombre`` es la etiqueta que pinta la fila (la del
@@ -43,7 +43,9 @@ CAMPOS_FILA = (
 PARAMETROS_OPENAPI = (
     OpenApiParameter("q", OpenApiTypes.STR, description=(
         "Búsqueda por subcadena, sin distinguir mayúsculas, en el folio y en el cliente "
-        "(nombre del catálogo y nombre, razón social y RFC guardados en el pedido)."
+        "(nombre del catálogo y nombre, razón social y RFC guardados en el pedido); si son "
+        "dígitos ASCII, con o sin `#` delante y con o sin ceros a la izquierda, también el "
+        "id exacto del pedido."
     )),
     OpenApiParameter("limit", OpenApiTypes.INT, description="Tamaño de página (por omisión 50, máximo 500)."),
     OpenApiParameter("offset", OpenApiTypes.INT, description="Filas a saltar (por omisión 0)."),
@@ -58,8 +60,13 @@ PARAMETROS_OPENAPI = (
 
 
 def buscar(q):
-    """``Q`` de ``?q=`` sobre ``CAMPOS_BUSQUEDA``."""
-    return reduce(operator.or_, (Q(**{f"{campo}__icontains": q}) for campo in CAMPOS_BUSQUEDA))
+    """``Q`` de ``?q=`` sobre ``CAMPOS_BUSQUEDA``; si ``q`` es un id ("123", "#123",
+    ``nucleo.selectores.id_de_busqueda``), también ese pedido (#1864). Se aplica sobre los
+    elegibles del alcance: el id nunca trae un pedido ajeno ni uno que no se puede elegir."""
+    condicion = reduce(operator.or_, (Q(**{f"{campo}__icontains": q}) for campo in CAMPOS_BUSQUEDA))
+    if (pk := id_de_busqueda(q)) is not None:
+        condicion |= Q(pk=pk)
+    return condicion
 
 
 def responder(request, alcance, elegible, orden, filas):

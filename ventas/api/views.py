@@ -144,7 +144,7 @@ from nucleo.permisos import (
 from rest_framework.permissions import IsAuthenticated
 from nucleo.importes import quitar_montos
 from nucleo.scope import exigir_empresa_activa
-from nucleo.selectores import ids_de_tokens, q_param
+from nucleo.selectores import id_de_busqueda, ids_de_tokens, q_param
 from wms.models import Estado as EstadoWms, Picking, PickingDetalle
 
 logger = logging.getLogger(__name__)
@@ -3024,8 +3024,10 @@ def _nombre_corto(nombre, largo=40):
 # publica cada backend.
 PARAMETROS_LISTADO_PEDIDOS = [
     OpenApiParameter("q", OpenApiTypes.STR, description=(
-        "Contiene la frase completa, en folio, OC y nombre, razón social o RFC del cliente. "
-        "`search` busca en los mismos campos, por palabras."
+        "Contiene la frase completa, en folio, OC y nombre, razón social o RFC del cliente; "
+        "si son dígitos ASCII, con o sin `#` delante y con o sin ceros a la izquierda, "
+        "también el id exacto (el `#<id>` de un pedido sin folio). "
+        "`search` busca en los mismos campos de texto, por palabras."
     )),
     OpenApiParameter("folio", OpenApiTypes.STR, description="Contiene, solo en el folio."),
     OpenApiParameter("cliente", OpenApiTypes.INT, description="Id del cliente."),
@@ -3582,10 +3584,15 @@ class PedidoViewSet(viewsets.ModelViewSet):
             qs = qs.filter(cotizacion__vendedor=user)
         # ``?q=`` busca en folio, OC y los datos del cliente congelados en el pedido
         # (EC-757): todo en la tabla ``pedidos``, sin JOIN, con los índices trigram
-        # de nombre y razón social. ``?folio=`` sigue buscando solo el folio.
+        # de nombre y razón social. ``?folio=`` sigue buscando solo el folio. Si ``q``
+        # es un id ("123", "#123", #1864: el "#<id>" que el front pinta en un pedido
+        # sin folio), también trae ese pedido, siempre dentro del alcance de arriba.
         q = q_param(self.request)
         if q:
-            qs = qs.filter(reduce(operator.or_, (Q(**{f"{c}__icontains": q}) for c in self.CAMPOS_BUSQUEDA)))
+            condicion = reduce(operator.or_, (Q(**{f"{c}__icontains": q}) for c in self.CAMPOS_BUSQUEDA))
+            if (pk := id_de_busqueda(q)) is not None:
+                condicion |= Q(pk=pk)
+            qs = qs.filter(condicion)
         folio = (self.request.query_params.get("folio") or "").strip()
         if folio:
             qs = qs.filter(folio__icontains=folio)

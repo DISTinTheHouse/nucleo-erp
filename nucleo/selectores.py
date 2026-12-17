@@ -5,7 +5,9 @@ paginado con ``{count, next, previous, results}``. Lo comparten los de catálogo
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter
 
-from nucleo.kpis import MENSAJE_ENTERO, entero_estricto, error_de_parametro, vacio
+from nucleo.kpis import (
+    DIGITOS_MAXIMOS, ENTERO_MAXIMO, ESPACIOS_ASCII, MENSAJE_ENTERO, entero_estricto, error_de_parametro, vacio,
+)
 from nucleo.listados import PaginacionOpcionalLimitOffset
 
 PARAM_Q = OpenApiParameter(
@@ -77,6 +79,27 @@ def q_param(request, nombre="q"):
     if "\x00" in q:
         raise error_de_parametro(nombre, "No se permiten caracteres nulos.")
     return q
+
+
+def id_de_busqueda(q):
+    """El id que ``q`` también busca (#1864, #1863): el "#<id>" que el front pinta para un
+    pedido sin folio o una cotización. Un ``#`` inicial opcional (con espacios ASCII
+    después) y luego sólo dígitos ASCII, con o sin ceros a la izquierda, dentro de un
+    bigint positivo; otra cosa → ``None``, nunca una excepción: ``q`` sigue buscando como
+    texto y el id sólo se suma con OR, sobre el queryset ya acotado.
+
+    ``str.isdigit`` acepta "²" o "١٢", que ``int()`` rechaza: por eso ASCII. Los ceros se
+    quitan antes del ``int()``, que con más de 4300 dígitos lanza ``ValueError`` (500)."""
+    texto = q or ""
+    if texto.startswith("#"):
+        texto = texto[1:].lstrip(ESPACIOS_ASCII)
+    if not (texto.isascii() and texto.isdigit()):
+        return None
+    texto = texto.lstrip("0")
+    if not texto or len(texto) > DIGITOS_MAXIMOS:
+        return None
+    numero = int(texto)
+    return numero if numero <= ENTERO_MAXIMO else None
 
 
 def ids_param(request):

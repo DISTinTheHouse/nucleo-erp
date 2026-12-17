@@ -3311,6 +3311,33 @@ class SurtidoPedidosTests(TestCase):
         r = self.api.get(SURTIDO_URL, {"q": self.d["pedido"].folio, "sucursal": self.d["sucursal"].pk})
         self.assertEqual([x["id"] for x in r.data["results"]], [self.d["pedido"].pk])
 
+    def test_q_por_id_del_pedido(self):
+        """#1864: sin folio el pedido se exporta como "#<id>"; ``q`` con ese id (con o sin
+        "#", con ceros) lo encuentra, sólo dentro del alcance y con las mismas consultas."""
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        from ventas.models import Pedido
+
+        pk = self.d["pedido"].pk
+        self.api.get(SURTIDO_URL, {"q": self.d["pedido"].folio})
+        with CaptureQueriesContext(connection) as por_folio:
+            r = self.api.get(SURTIDO_URL, {"q": self.d["pedido"].folio})
+        consultas = len(por_folio)  # antes de otra petición: cada una limpia el registro
+        self.assertEqual([x["id"] for x in r.data["results"]], [pk])
+        Pedido.objects.filter(pk=pk).update(folio=None)
+        for q in (str(pk), f"#{pk}", f"# {pk}", f"#0{pk}"):
+            with self.subTest(q=q):
+                r = self.api.get(SURTIDO_URL, {"q": q})
+                self.assertEqual([x["id"] for x in r.data["results"]], [pk])
+        with self.assertNumQueries(consultas):
+            self.api.get(SURTIDO_URL, {"q": f"#{pk}"})
+        r = self.api.get(SURTIDO_URL, {"q": f"#{self.otra['pedido'].pk}", "estatus": "todos"})
+        self.assertEqual(r.data["results"], [])
+        for q in ("²", "9" * 5000, "#"):
+            with self.subTest(q=q[:10]):
+                self.assertEqual(self.api.get(SURTIDO_URL, {"q": q}).status_code, 200)
+
     def test_alcance_multi_tenant(self):
         r = self.api.get(SURTIDO_URL, {"estatus": "todos"})
         self.assertNotIn(self.otra["pedido"].pk, [x["id"] for x in r.data["results"]])
@@ -11652,6 +11679,25 @@ class OnboardingPedidosPickingSelectorTests(TestCase):
             with self.subTest(q=q):
                 pagina = self._sel(q=q)
                 self.assertEqual(([p["id"] for p in pagina["results"]], pagina["count"]), (esperados, len(esperados)))
+
+    def test_q_por_id_del_pedido(self):
+        """#1864: sin folio la fila se pinta "Pedido #<id>"; ``q`` con ese id (con o sin
+        "#", con ceros) lo encuentra, sólo entre los elegibles de su alcance."""
+        from ventas.models import Pedido
+
+        sin_folio = self._pedido()
+        Pedido.objects.filter(pk=sin_folio.pk).update(folio=None)
+        de_otra_empresa = self._pedido(self.suc_b)
+        retenido = self._pedido(retenido=True)
+        for q in (str(sin_folio.pk), f"#{sin_folio.pk}", f"# {sin_folio.pk}", f"#0{sin_folio.pk}"):
+            with self.subTest(q=q):
+                self.assertEqual(self._ids(q=q), [sin_folio.pk])
+        self.assertEqual(self._ids(q=f"#{de_otra_empresa.pk}"), [])
+        self.assertEqual(self._ids(q=f"#{retenido.pk}"), [])
+        self.assertEqual(self._ids(self.root_b, q=f"#{de_otra_empresa.pk}"), [de_otra_empresa.pk])
+        for q in ("²", "9" * 5000):
+            with self.subTest(q=q[:10]):
+                self.assertEqual(self._ids(q=q), [])
 
     def test_paginacion_y_count_sin_el_tope_de_50(self):
         pedidos = [self._pedido() for _ in range(3)]

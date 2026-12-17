@@ -11374,6 +11374,58 @@ class PedidoListadoFiltrosTests(TestCase):
             with self.subTest(params=params):
                 self.assertEqual(self._ids(params), sorted(esperado))
 
+    def test_q_encuentra_por_id_al_pedido_sin_folio(self):
+        """#1864: un borrador sin folio se pinta "#<id>"; ``q`` con ese id (con o sin "#",
+        con ceros a la izquierda) lo encuentra en el listado, ``kpis-mesa/`` y
+        ``exportar/``. Lo demás de ``q`` (folio, OC, cliente) sigue igual."""
+        pk = self.pedido_sin_cotizacion.pk
+        Pedido.objects.filter(pk=pk).update(folio=None)
+        api = APIClient()
+        api.force_authenticate(self.admin_mesa)
+        for q in (str(pk), f"#{pk}", f"# {pk}", f"#0{pk}", f"000{pk}"):
+            with self.subTest(q=q):
+                self.assertEqual(self._ids({"q": q}), [pk])
+                self.assertEqual(api.get(f"{PEDIDOS_URL}kpis-mesa/", {"q": q}).json()["total"], 1)
+                self.assertEqual([f["id"] for f in api.get(f"{PEDIDOS_URL}exportar/", {"q": q}).json()], [pk])
+        self.assertEqual(self._ids({"q": "P-000001"}), [self.pedido.pk])
+        self.assertEqual(self._ids({"q": "acme"}), [self.pedido.pk])
+
+    def test_q_por_id_no_sale_del_alcance(self):
+        """#1864: el id se compara encima del alcance: otra empresa, o ``mis_pedidos`` de
+        otro vendedor, no traen el pedido aunque ``q`` sea su id."""
+        ajeno = Pedido.objects.create(
+            empresa=self.empresa_b, sucursal=self.sucursal_b, moneda=self.moneda, estatus=3,
+            cliente=Cliente.objects.create(empresa=self.empresa_b, nombre="Cliente Globex"),
+            persona_pagos="Pagos", correo_facturas="pagos@globex.test", telefono_pagos="8100000000",
+            forma_pago="03", metodo_pago="PUE", uso_cfdi="G03",
+        )
+        self.assertEqual(self._ids({"q": f"#{ajeno.pk}"}), [])
+        otra = APIClient()
+        otra.force_authenticate(self.admin_otra_empresa)
+        self.assertEqual([f["id"] for f in otra.get(PEDIDOS_URL, {"q": f"#{ajeno.pk}"}).json()], [ajeno.pk])
+        # El vendedor no es dueño de la cotización de ``self.pedido`` (es de ``admin_mesa``).
+        _lectura_pedidos(self.usuario_sin_permiso)
+        vendedor = APIClient()
+        vendedor.force_authenticate(self.usuario_sin_permiso)
+        q = {"q": f"#{self.pedido.pk}"}
+        self.assertEqual([f["id"] for f in vendedor.get(PEDIDOS_URL, q).json()], [self.pedido.pk])
+        self.assertEqual(vendedor.get(PEDIDOS_URL, {**q, "mis_pedidos": "true"}).json(), [])
+
+    def test_q_no_ascii_o_enorme_no_es_500_y_mismas_consultas(self):
+        api = APIClient()
+        api.force_authenticate(self.admin_mesa)
+        for url in (PEDIDOS_URL, f"{PEDIDOS_URL}kpis-mesa/", f"{PEDIDOS_URL}exportar/"):
+            for q in ("²", "١٢", "9" * 5000, "#" + "9" * 5000, "#"):
+                with self.subTest(url=url, q=q[:10]):
+                    self.assertEqual(api.get(url, {"q": q}).status_code, 200)
+        self.assertEqual(self._ids({"q": "9" * 5000}), [])
+        # Mismas consultas con un ``q`` de texto que con uno que también compara el id.
+        api.get(PEDIDOS_URL, {"q": "acme"})
+        with CaptureQueriesContext(connection) as texto:
+            api.get(PEDIDOS_URL, {"q": "acme"})
+        with self.assertNumQueries(len(texto)):
+            api.get(PEDIDOS_URL, {"q": f"#{self.pedido.pk}"})
+
     def test_invalidos_responden_400(self):
         for params in ({"cliente": "abc"}, {"vendedor": "x"}, {"sucursal": "1.5"}, {"fecha_desde": "no-es-fecha"},
                        {"cliente": "1_0"}, {"vendedor": "٣"}, {"sucursal": "-1"},  # EC-829
@@ -14411,6 +14463,23 @@ class CotizacionFiltrosBordesTests(_CotizacionesModoServidorBase, TestCase):
         self.assertEqual(self._ids({"q": "١٢"}), [])
         pk = self.c["ana_acme_mxn_1"].pk
         self.assertEqual(self._ids({"q": str(pk)}), [pk])
+
+    def test_q_con_gato_ceros_o_miles_de_digitos(self):
+        """#1864: ``q`` acepta el "#<id>" que pinta el front, con ceros a la izquierda, y
+        miles de dígitos ya no son 500 (``int()`` rechaza más de 4300). El id se compara
+        encima del alcance: la de otro vendedor o de otra empresa no aparece."""
+        pk = self.c["ana_acme_mxn_1"].pk
+        for q in (f"#{pk}", f"# {pk}", f"#0{pk}", f"000{pk}"):
+            with self.subTest(q=q):
+                self.assertEqual(self._ids({"q": q}), [pk])
+                self.assertEqual(self._ids({"q": q}, self.ana), [pk])
+        for url in self.URLS:
+            for q in ("9" * 5000, "#" + "9" * 5000, "0" * 5000 + str(pk)):
+                with self.subTest(url=url, q=q[:10]):
+                    self.assertEqual(self._get(url, {"q": q}).status_code, 200)
+        self.assertEqual(self._ids({"q": "0" * 5000 + str(pk)}), [pk])
+        self.assertEqual(self._ids({"q": f"#{self.c['beto_acme_none_3'].pk}"}, self.ana), [])
+        self.assertEqual(self._ids({"q": f"#{self.c['b_secreto_mxn_3'].pk}"}), [])
 
 
 class CotizacionEstatusFueraDeCatalogoTests(_CotizacionesModoServidorBase, TestCase):

@@ -32,7 +32,7 @@ from nucleo.listados import (
 )
 from nucleo.models import Moneda
 from nucleo.opciones_filtros import clave_orden
-from nucleo.selectores import q_param
+from nucleo.selectores import id_de_busqueda, q_param
 from terceros.models import Cliente
 from usuarios.models import Usuario
 from ventas.models import Cotizacion, CotizacionDetalleTalla
@@ -75,7 +75,8 @@ CENTAVOS = Decimal("0.01")
 # ``CotizacionParametrosFiltroTests`` falla.
 PARAMETROS_FILTRO_OPENAPI = (
     OpenApiParameter("q", OpenApiTypes.STR, description=(
-        "Contiene, en OC y nombre, razón social o RFC del cliente; si son dígitos, también el id exacto."
+        "Contiene, en OC y nombre, razón social o RFC del cliente; si son dígitos ASCII, con o "
+        "sin `#` delante y con o sin ceros a la izquierda, también el id exacto."
     )),
     OpenApiParameter("estatus", OpenApiTypes.STR, description="Uno o varios estatus (1-5) separados por coma."),
     OpenApiParameter("cliente", OpenApiTypes.STR, description=(
@@ -220,7 +221,8 @@ def filtrar(request, qs):
       Como rango aware (``>=`` medianoche de ``desde``, ``<`` medianoche del día
       siguiente a ``hasta``) y no ``created_at__date``: el cast a fecha local
       descarta el índice de ``created_at``.
-    - ``q``: OC, razón social, nombre o RFC del cliente; si es numérico, también el id.
+    - ``q``: OC, razón social, nombre o RFC del cliente; si es un id ("123", "#123",
+      ``id_de_busqueda``), también esa cotización.
     - ``moneda``: código (``MONEDA_CODIGO``: recortado; agrupa la moneda global y la
       de la empresa con ese código) o ``sin_moneda`` para las cotizaciones sin moneda
       o con código vacío (EC-1072).
@@ -264,10 +266,10 @@ def filtrar(request, qs):
             | Q(cliente__nombre__icontains=q)
             | Q(cliente__rfc__icontains=q)
         )
-        # Sólo dígitos ASCII: ``str.isdigit`` también acepta "²" o "①", que ``int()``
-        # rechaza (500).
-        if q.isascii() and q.isdigit():
-            q_filter = q_filter | Q(id=int(q))
+        # ``id_de_busqueda`` (#1864): dígitos ASCII con o sin "#"; "²", "①" o miles de
+        # dígitos no son id (``int()`` los rechazaba con 500).
+        if (pk := id_de_busqueda(q)) is not None:
+            q_filter = q_filter | Q(id=pk)
         qs = qs.filter(q_filter)
 
     moneda = moneda_param(request)
