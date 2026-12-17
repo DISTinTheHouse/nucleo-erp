@@ -1003,7 +1003,11 @@ class ClienteKpisTests(TestCase):
 
         self.assertEqual(nuevos, {
             "disponible": True,
-            "criterio": "Clientes activos dados de alta en el mes en curso (hora del centro de México).",
+            # Sin "activos": el bloque vecino ``clientes_activos`` usa esa palabra con otra regla (#1862).
+            "criterio": (
+                "Clientes dados de alta en el mes en curso (hora del centro de México); "
+                "no exige compras ni cuenta los dados de baja."
+            ),
             "total": 2,  # B y el del último minuto; A cae en octubre
             "mes": "2026-11",
             "desde": "2026-11-01",

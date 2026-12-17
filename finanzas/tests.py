@@ -765,6 +765,88 @@ class FacturaDesglose(FinanzasBase):
         self.assertEqual(resp.data["cobranza"][0]["saldo"], "116.00")
 
 
+class TallasEnOrdenCanonicoFacturacionTests(FinanzasBase):
+    """#1828: el onboarding de piezas (``GET /facturas/onboarding/?pedido=``) y el desglose
+    dan las tallas de cada línea de chica a grande (orden canónico de EC-1080), no por
+    ``id``. Solo cambia la salida: lo facturado sin talla (renglones legados) se sigue
+    repartiendo por ``id`` y ``desde-pedido`` crea los renglones en el orden de siempre."""
+
+    CAPTURA = ["M", "G", "CES", "CH", "2XCH"]  # M es la talla del fixture: la primera por id
+    CANONICO = ["2XCH", "CH", "M", "G", "CES"]
+
+    def setUp(self):
+        self.linea = self.a["detalle"]
+        tallas = {"M": self.talla, **{n: Talla.objects.create(nombre=n) for n in self.CAPTURA[1:]}}
+        self.tallas = {"M": self.a["talla_pedido"]}  # 3 piezas
+        for n in self.CAPTURA[1:]:
+            self.tallas[n] = PedidoDetalleTalla.objects.create(pedido_detalle=self.linea, talla=tallas[n], cantidad=1)
+        # Otra línea, capturada después y con sus tallas al revés.
+        self.otra = PedidoDetalle.objects.create(
+            pedido=self.a["pedido"], precio_unitario=Decimal("10.00"),
+            producto=Producto.objects.create(empresa=self.a["empresa"], nombre="Prod B", tipo=self.tipo_producto),
+        )
+        for n in reversed(self.CAPTURA):
+            PedidoDetalleTalla.objects.create(pedido_detalle=self.otra, talla=tallas[n], cantidad=2)
+        self.client_a = self._client(self.a["usuario"])
+
+    def _sin_leer_el_catalogo(self, url, params=None):
+        """Datos del GET; con la caché del orden fría hace las mismas consultas que con
+        ella caliente: la talla ya viene cargada y ordenar no lee el catálogo."""
+        from django.core.cache import cache
+
+        def consultas():
+            with CaptureQueriesContext(connection) as ctx:
+                resp = self.client_a.get(url, params)
+            self.assertEqual(resp.status_code, 200, resp.data)
+            return len(ctx), resp.data
+
+        consultas()
+        caliente, _ = consultas()
+        cache.delete("catalogo:orden_tallas")
+        fria, datos = consultas()
+        self.assertEqual(fria, caliente)
+        return datos
+
+    def test_onboarding_de_piezas_sin_cambiar_el_reparto_de_lo_legado(self):
+        # Factura de antes de la facturación por talla: 2 piezas de la línea, sin talla.
+        legado = Factura.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], cliente=self.a["cliente"],
+            moneda=self.moneda, pedido=self.a["pedido"], folio="F-LEGADO",
+        )
+        FacturaDetalle.objects.create(
+            factura=legado, pedido_detalle=self.linea, producto=self.a["producto"], cantidad=Decimal("2"),
+        )
+        datos = self._sin_leer_el_catalogo(ONBOARDING_URL, {"pedido": self.a["pedido"].pk})
+        self.assertEqual(
+            [(t["pedido_detalle"], t["talla_nombre"]) for t in datos["tallas"]],
+            [(self.linea.pk, n) for n in self.CANONICO] + [(self.otra.pk, n) for n in self.CANONICO],
+        )
+        # Lo legado lo absorbe la primera talla capturada (M), no la primera del orden.
+        facturadas = {t["pedido_detalle_talla"]: t["cantidad_facturada"] for t in datos["tallas"]}
+        self.assertEqual(facturadas[self.tallas["M"].pk], 2)
+        self.assertEqual(sum(facturadas.values()), 2)
+        self.assertEqual(datos["total_piezas_pendientes"], 3 + 4 + 10 - 2)
+
+    def test_desde_pedido_conserva_el_orden_de_sus_renglones_y_el_desglose_ordena(self):
+        resp = self.client_a.post(DESDE_PEDIDO_URL, {"pedido": self.a["pedido"].pk}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        factura = Factura.objects.get(pk=resp.data["id"])
+        # Los renglones (y los conceptos del CFDI) siguen en el orden de captura.
+        self.assertEqual(
+            list(factura.factura_detalles.order_by("id").values_list("pedido_detalle_id", "pedido_detalle_talla__talla__nombre")),
+            [(self.linea.pk, n) for n in self.CAPTURA] + [(self.otra.pk, n) for n in reversed(self.CAPTURA)],
+        )
+        # Un renglón legado (sin talla) va al final de su concepto.
+        FacturaDetalle.objects.create(
+            factura=factura, pedido_detalle=self.linea, producto=self.a["producto"], cantidad=Decimal("1"),
+        )
+        datos = self._sin_leer_el_catalogo(f"/api/v1/finanzas/facturas/{factura.pk}/desglose/")
+        self.assertEqual(
+            {c["pedido_detalle"]: [t["talla_nombre"] for t in c["tallas"]] for c in datos["conceptos"]},
+            {self.linea.pk: self.CANONICO + [None], self.otra.pk: self.CANONICO},
+        )
+
+
 class Defecto2PolizaDetalleSerializer(FinanzasBase):
     """``PolizaDetalleRelacionadoSerializer`` ya no revienta por ``source``
     redundante, y sigue devolviendo los mismos enteros."""
@@ -5953,7 +6035,7 @@ class OpenApiFiltrosFinanzasTests(TestCase):
         for ruta in (
             "/api/v1/finanzas/facturas/onboarding/", "/api/v1/finanzas/cobros/resumen/",
             "/api/v1/finanzas/cobros/{id}/", "/api/v1/finanzas/alertas-mora/", "/api/v1/finanzas/bancos/",
-            "/api/v1/produccion/pre-ordenes/resumen/", "/api/v1/produccion/orden-bordado/onboarding/",
+            "/api/v1/produccion/pre-ordenes/resumen-estatus/", "/api/v1/produccion/orden-bordado/onboarding/",
             "/api/v1/produccion/pedidos-especiales/{id}/", "/api/v1/produccion/salidas-maquila/{id}/",
         ):
             with self.subTest(ruta=ruta):
@@ -10454,6 +10536,23 @@ class TimbrarFacturaTests(EmitirFacturaTests):
         # Ya timbrada: no se vuelve a mandar.
         self.assertEqual(self._timbrar(factura).status_code, 400)
         self.assertEqual(self.facturama.create_cfdi_emision.call_count, 1)
+
+    def test_identification_number_es_el_identificador_del_producto(self):
+        """#1689: ``codigo`` aunque ``cod_proscai`` sea distinto; si ``codigo`` está vacío
+        o sólo trae espacios, ``cod_proscai`` recortado; sin ninguno, no se manda."""
+        from finanzas.services.facturama.cfdi_payload import construir_payload_cfdi
+
+        factura = self._borrador()
+        for codigo, cod_proscai, esperado in [
+            ("60001", "1FE00-NEG", "60001"),
+            ("   ", "1FE00-NEG", "1FE00-NEG"),
+            (None, " 1FE00-NEG ", "1FE00-NEG"),
+            (None, "  ", None),
+        ]:
+            with self.subTest(codigo=codigo, cod_proscai=cod_proscai):
+                Producto.objects.filter(pk=self.a["producto"].pk).update(codigo=codigo, cod_proscai=cod_proscai)
+                conceptos = construir_payload_cfdi(Factura.objects.get(pk=factura.pk))["Items"]
+                self.assertEqual([c.get("IdentificationNumber") for c in conceptos], [esperado])
 
     def test_faltan_datos_400_sin_llamar_a_facturama(self):
         Cliente.objects.filter(pk=self.a["cliente"].pk).update(rfc="")

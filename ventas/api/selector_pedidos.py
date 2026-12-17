@@ -22,28 +22,33 @@ SQL que usa su onboarding) y su fila ligera; aquí va lo común:
 from functools import reduce
 import operator
 
-from django.db.models import BooleanField, Case, Q, Value, When
+from django.db.models import BooleanField, Case, F, Q, Value, When
+from django.db.models.functions import Coalesce, NullIf, Trim
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter
 from rest_framework import serializers
 
-from nucleo.selectores import PaginacionSelector, ids_param, q_param
+from nucleo.selectores import PaginacionSelector, id_de_busqueda, ids_param, q_param
 from ventas.scope import pedidos_leibles_q
 
-#: ``q``: folio y cliente. ``cliente__nombre`` es la etiqueta que pinta la fila (la del
-#: catálogo); los otros tres son los datos del cliente que busca ``?q=`` de
-#: ``/ventas/pedidos/`` (``PedidoViewSet.CAMPOS_BUSQUEDA``, foto en el pedido).
+#: ``q``: folio y cliente. ``cliente_nombre``, ``cliente_razon_social`` y ``cliente_rfc``
+#: son la foto en el pedido que busca ``?q=`` de ``/ventas/pedidos/``
+#: (``PedidoViewSet.CAMPOS_BUSQUEDA``); ``cliente__nombre`` (catálogo) es el respaldo de
+#: la etiqueta de la fila cuando la foto está vacía (``nombre_cliente_pedido``, #1870).
 CAMPOS_BUSQUEDA = ("folio", "cliente__nombre", "cliente_nombre", "cliente_razon_social", "cliente_rfc")
 
 #: Columnas que leen las filas de los dos módulos; pide ``select_related("cliente", "sucursal")``.
 CAMPOS_FILA = (
-    "id", "folio", "cliente_id", "sucursal_id", "programacion_conf", "cliente__nombre", "sucursal__nombre",
+    "id", "folio", "cliente_id", "sucursal_id", "programacion_conf", "cliente_nombre", "cliente__nombre",
+    "sucursal__nombre",
 )
 
 PARAMETROS_OPENAPI = (
     OpenApiParameter("q", OpenApiTypes.STR, description=(
         "Búsqueda por subcadena, sin distinguir mayúsculas, en el folio y en el cliente "
-        "(nombre del catálogo y nombre, razón social y RFC guardados en el pedido)."
+        "(nombre del catálogo y nombre, razón social y RFC guardados en el pedido); si son "
+        "dígitos ASCII, con o sin `#` delante y con o sin ceros a la izquierda, también el "
+        "id exacto del pedido."
     )),
     OpenApiParameter("limit", OpenApiTypes.INT, description="Tamaño de página (por omisión 50, máximo 500)."),
     OpenApiParameter("offset", OpenApiTypes.INT, description="Filas a saltar (por omisión 0)."),
@@ -58,8 +63,13 @@ PARAMETROS_OPENAPI = (
 
 
 def buscar(q):
-    """``Q`` de ``?q=`` sobre ``CAMPOS_BUSQUEDA``."""
-    return reduce(operator.or_, (Q(**{f"{campo}__icontains": q}) for campo in CAMPOS_BUSQUEDA))
+    """``Q`` de ``?q=`` sobre ``CAMPOS_BUSQUEDA``; si ``q`` es un id ("123", "#123",
+    ``nucleo.selectores.id_de_busqueda``), también ese pedido (#1864). Se aplica sobre los
+    elegibles del alcance: el id nunca trae un pedido ajeno ni uno que no se puede elegir."""
+    condicion = reduce(operator.or_, (Q(**{f"{campo}__icontains": q}) for campo in CAMPOS_BUSQUEDA))
+    if (pk := id_de_busqueda(q)) is not None:
+        condicion |= Q(pk=pk)
+    return condicion
 
 
 def responder(request, alcance, elegible, orden, filas):
@@ -101,7 +111,9 @@ class FilaPedidoBaseSerializer(serializers.Serializer):
     id = serializers.IntegerField()
     folio = serializers.CharField(allow_null=True)
     cliente = serializers.IntegerField(allow_null=True)
-    cliente_nombre = serializers.CharField(allow_null=True)
+    cliente_nombre = serializers.CharField(allow_null=True, help_text=(
+        "Nombre del cliente congelado en el pedido (el de Ventas); vacío, el del catálogo (#1870)."
+    ))
     sucursal = serializers.IntegerField(allow_null=True)
     sucursal_nombre = serializers.CharField(allow_null=True)
     elegible = serializers.BooleanField(help_text=(
@@ -119,6 +131,31 @@ def pagina_serializer(nombre, fila_serializer):
     })
 
 
+def _texto(valor):
+    """``valor`` sin espacios a los lados; ``None`` si queda vacío."""
+    return (valor or "").strip() or None
+
+
+def nombre_cliente_pedido(pedido):
+    """Nombre del cliente de ``pedido`` (#1870): el congelado en el pedido
+    (``cliente_nombre``, el que muestran y buscan Ventas y Surtido) y, sólo si está vacío
+    o en blanco, el del catálogo. Sin espacios a los lados; ``None`` si no hay ninguno.
+    Lee ``pedido.cliente`` sólo para el respaldo: pide ``select_related("cliente")``."""
+    return _texto(pedido.cliente_nombre) or _texto(getattr(pedido.cliente, "nombre", None))
+
+
+def razon_social_cliente_pedido_sql(prefijo=""):
+    """Etiqueta del cliente de un pedido como expresión SQL (#1763), la del filtro y el
+    orden por cliente: razón social y nombre congelados en el pedido y, si los dos están
+    vacíos, razón social y nombre del catálogo. Vacío o sólo espacios cuenta como
+    faltante; ``NULL`` si no hay ninguno. ``prefijo`` lleva del modelo de la consulta al
+    pedido (``"pedido__"`` desde ``PedidoParcialidad``)."""
+    return Coalesce(*(
+        NullIf(Trim(F(f"{prefijo}{campo}")), Value(""))
+        for campo in ("cliente_razon_social", "cliente_nombre", "cliente__razon_social", "cliente__nombre")
+    ))
+
+
 def fila_base(pedido):
     """Campos comunes de la fila, con los mismos nombres que la lista ``pedidos`` de los
     onboardings. Pide ``cliente`` y ``sucursal`` en ``select_related``."""
@@ -126,7 +163,7 @@ def fila_base(pedido):
         "id": pedido.id,
         "folio": pedido.folio,
         "cliente": pedido.cliente_id,
-        "cliente_nombre": getattr(pedido.cliente, "nombre", None),
+        "cliente_nombre": nombre_cliente_pedido(pedido),
         "sucursal": pedido.sucursal_id,
         "sucursal_nombre": getattr(pedido.sucursal, "nombre", None),
         "elegible": pedido.elegible,

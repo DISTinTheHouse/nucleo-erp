@@ -22,6 +22,7 @@ from rest_framework.fields import get_error_detail
 from rest_framework.parsers import MultiPartParser
 from rest_framework.response import Response
 from rest_framework.permissions import SAFE_METHODS, BasePermission, IsAuthenticated
+from catalogo.tallas import ordenar_tallas
 from finanzas.api.idempotencia import AltaIdempotenteMixin, CodigoDeErrorEnEncabezadoMixin, PARAMETRO_IDEMPOTENCY_KEY
 from finanzas.api.permisos import permisos_de_la_peticion
 from finanzas.services import cancelacion_auditoria as canc
@@ -1470,7 +1471,13 @@ class FacturaViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, FinanzasBaseVi
         if pedido is None:
             raise NotFound('El pedido no existe o no pertenece a tu empresa.')
 
-        piezas = FacturaService.piezas_por_facturar(pedido)
+        # Por línea del pedido y, dentro, tallas de chica a grande (#1828). Solo la salida:
+        # ``piezas_por_facturar`` reparte lo facturado sin talla en su propio orden.
+        piezas = ordenar_tallas(
+            FacturaService.piezas_por_facturar(pedido),
+            talla=lambda p: p['pedido_detalle_talla'].talla,
+            grupo=lambda p: p['pedido_detalle_talla'].pedido_detalle_id,
+        )
         tallas = []
         for pieza in piezas:
             talla = pieza['pedido_detalle_talla']

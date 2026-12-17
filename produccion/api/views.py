@@ -384,9 +384,13 @@ def _payload_pedidos_onboarding(pedidos_qs, config_attr, cantidades_asignadas_fn
             if incluir_sku:
                 var = dt.variante
                 linea["sku"] = var.sku if var else dt.sku_muestra
-                # El código Proscai vive en el producto (el de la variante nunca se llena);
-                # mismo valor que publica el catálogo en ``ProductoVarianteSerializer``.
+                # El código Proscai del PRODUCTO (contrato del front desde EC-1054), con el
+                # de la variante sólo si el del producto está vacío: en el catálogo oficial
+                # el de la variante es el SKU (EC-1057). Los dos, además, por separado
+                # (#1684): el del producto de la línea (null en muestras) y el de la variante.
                 linea["sku_proscai"] = (var.producto.cod_proscai or var.cod_proscai or None) if var else None
+                linea["producto_cod_proscai"] = getattr(det.producto, "cod_proscai", None) or None
+                linea["variante_cod_proscai"] = (var.cod_proscai or None) if var else None
                 if incluir_existencias:
                     linea["existencias"] = existencias.get(dt.variante_id, 0) if var else None
             if incluir_nombre_externo:
@@ -411,7 +415,7 @@ def _payload_pedidos_onboarding(pedidos_qs, config_attr, cantidades_asignadas_fn
             "id": p.id,
             "folio": p.folio,
             "cliente": p.cliente_id,
-            "cliente_nombre": getattr(p.cliente, "nombre", None),
+            "cliente_nombre": pedidos_onboarding.selector_pedidos.nombre_cliente_pedido(p),
             "sucursal": p.sucursal_id,
             "sucursal_nombre": getattr(p.sucursal, "nombre", None),
             "detalles": lineas,
@@ -3395,10 +3399,11 @@ def _consumo_de_linea(pedido, detalle):
 
 def _matriz_consumo(estado):
     """Matriz material × talla (``ConsumoPorTallaSerializer``). ``cantidad_por_talla``
-    trae todas las tallas con BOM: ``0`` si el material no va en esa talla."""
+    trae todas las tallas con BOM: ``0`` si el material no va en esa talla. Las tallas,
+    de chica a grande (#1828; la talla ya viene cargada: no consulta)."""
     con_bom = []
     tallas = []
-    for dt in estado.tallas:
+    for dt in ordenar_tallas(estado.tallas):
         variante = estado.variantes.get(dt.talla_id)
         tiene_bom = variante is not None and variante.pk in estado.bom_de
         folios = sorted(estado.ops.get(variante.pk, ())) if variante else []
@@ -4810,8 +4815,8 @@ def _estatus_display_pre_orden_sql():
 
 def _origen_pre_orden_param(request):
     """``?origen=pedido`` o ``?origen=pedido,resurtido`` → lista; vacío → ``None``. Un
-    valor fuera de ``PreOrdenProduccion.Origen`` → 400 (#1749), en el listado,
-    ``resumen/`` y ``resumen-estatus/``, como ``?estatus=`` (#1736)."""
+    valor fuera de ``PreOrdenProduccion.Origen`` → 400 (#1749), en el listado y
+    ``resumen-estatus/``, como ``?estatus=`` (#1736)."""
     valor = (request.query_params.get("origen") or "").strip()
     if not valor:
         return None
@@ -4876,7 +4881,7 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
     # EC-1046: el código de la ruta ``/manufacturing/pre-orders`` (crear OP), en
     # todas las lecturas; antes bastaba con estar autenticado.
     codigos_lectura = _lectura(
-        CODIGOS_PRODUCCION_ALTA_OP, "resumen", "historial", "catalogo_resurtido", "resumen_estatus", "disponibilidad",
+        CODIGOS_PRODUCCION_ALTA_OP, "historial", "catalogo_resurtido", "resumen_estatus", "disponibilidad",
     )
     # EC-1063: listado estricto y ``?ordering=`` por las columnas de la tabla.
     filter_backends = [DjangoFilterBackend, BusquedaSoloListadoFilter, OrdenamientoDeVista]
@@ -4925,10 +4930,10 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
         empresa = getattr(self.request.user, "empresa", None)
         if empresa is None:
             return PreOrdenProduccion.objects.none()
-        # ``?origen=`` filtra (y se valida) sólo en el listado y sus resúmenes; el
-        # detalle y las acciones lo ignoran, como antes (#1749).
+        # ``?origen=`` filtra (y se valida) sólo en el listado y ``resumen-estatus/``;
+        # el detalle y las acciones lo ignoran, como antes (#1749).
         origen = (_origen_pre_orden_param(self.request)
-                  if self.action in ("list", "resumen", "resumen_estatus") else None)
+                  if self.action in ("list", "resumen_estatus") else None)
         if self.action == "resumen_estatus":
             # EC-1046: conteos por estatus y urgentes, con los filtros del listado
             # salvo ``estatus``; solo lo que piden la agrupación y el semáforo.
@@ -4939,22 +4944,6 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
             if pedido is not None:
                 qs = qs.filter(pedido_id=pedido)
             return _filtrar_busqueda_pre_ordenes(self.request, qs)
-        if self.action == "resumen":
-            # Los badges sólo leen estatus, faltantes, la fecha estimada del
-            # material y la fecha compromiso (la capturada o la del pedido): 1
-            # consulta, sin las anotaciones, los JOIN y los 4 prefetch del
-            # detalle, que aquí no se usaban (EC-1025).
-            qs = (
-                PreOrdenProduccion.objects.filter(empresa=empresa)
-                .select_related("pedido")
-                .only("id", "estatus", "materiales_faltantes", "fecha_compromiso", "pedido",
-                      "pedido__clasificacion", "pedido__fecha_clasificacion",
-                      "pedido__fecha_confirmacion", "pedido__created_at")
-                .annotate(fem=_fecha_estimada_material(OuterRef("pk")))
-            )
-            if origen:
-                qs = qs.filter(origen__in=origen)
-            return qs.order_by("-id")
         piezas = (
             PreOrdenProduccionDetalle.objects.filter(pre_orden_id=OuterRef("pk")).order_by()
             .values("pre_orden_id").annotate(t=Sum("cantidad")).values("t")[:1]
@@ -5066,7 +5055,8 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
             "ellas son urgentes (la pestaña \"Urgentes\": `?urgente=true` del listado), más el total, "
             "con los filtros del listado salvo `estatus`: `{total: {pre_ordenes, urgentes}, "
             "por_estatus: [{estatus, estatus_display, pre_ordenes, urgentes}]}`. Una consulta. "
-            "Parámetro no soportado (incluido `estatus`) → 400. `resumen/` (badges) no cambia."
+            "Parámetro no soportado (incluido `estatus`) → 400. Los badges salen de aquí: `resumen/` "
+            "se retiró (#1784)."
         ),
     )
     @action(detail=False, methods=["get"], url_path="resumen-estatus")
@@ -5079,41 +5069,6 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
             queryset, "estatus", PreOrdenProduccion.Estatus.choices, clave="pre_ordenes",
             condiciones={"urgentes": _q_pre_orden_urgente()},
         ))
-
-    @extend_schema(
-        deprecated=True,
-        responses={200: inline_serializer("PreOrdenesResumenBadges", {
-            "urgentes": serializers.IntegerField(),
-            "por_validar": serializers.IntegerField(),
-            "en_compra": serializers.IntegerField(),
-            "listas": serializers.IntegerField(),
-        })},
-        description=(
-            "**Deprecado (#1784): usa `resumen-estatus/`.** Conteos de los badges de las pre-órdenes "
-            "abiertas de la empresa: `{urgentes, por_validar, en_compra, listas}`. `urgentes` cuenta solo "
-            "el semáforo rojo, no la regla de `?urgente=true` ni de `resumen-estatus/`. Solo lee `origen`: "
-            "cualquier otro parámetro se ignora. El frontend ya no lo llama (EC-1047). Se conserva sin "
-            "cambios mientras se confirma que ningún otro cliente lo usa."
-        ),
-    )
-    @action(detail=False, methods=["get"], url_path="resumen")
-    def resumen(self, request):
-        """Conteos para los badges: ``{urgentes, por_validar, en_compra, listas}``.
-        ``urgentes`` = semáforo rojo. 1 consulta. Deprecado (#1784): el frontend usa
-        ``resumen-estatus/`` desde EC-1047; no se retira hasta confirmar que nadie más
-        lo llama."""
-        from produccion.services.pre_orden_service import compromiso, semaforo
-        E = PreOrdenProduccion.Estatus
-        out = {"urgentes": 0, "por_validar": 0, "en_compra": 0, "listas": 0}
-        abiertas = self.get_queryset().filter(
-            estatus__in=[E.PENDIENTE_VALIDAR, E.FALTAN_MATERIALES, E.EN_COMPRA, E.LISTA]
-        )
-        for p in abiertas:
-            out["por_validar"] += p.estatus == E.PENDIENTE_VALIDAR
-            out["en_compra"] += p.estatus == E.EN_COMPRA
-            out["listas"] += p.estatus == E.LISTA
-            out["urgentes"] += semaforo(p.estatus, p.materiales_faltantes, p.fem, compromiso(p)) == "rojo"
-        return Response(out)
 
     @action(detail=True, methods=["get"], url_path="historial")
     def historial(self, request, pk=None):
@@ -5368,7 +5323,8 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
         for pr in pagina:
             u = pr.unidad_medida
             resultados.append({
-                "producto": pr.pk, "nombre": pr.nombre, "codigo": pr.cod_proscai or pr.codigo or "",
+                # ``codigo``: ``cod_proscai`` y, sin él, ``codigo`` (``Producto.clave_material``, #1689).
+                "producto": pr.pk, "nombre": pr.nombre, "codigo": pr.clave_material,
                 "tipo": pr.tipo.codigo if pr.tipo_id else None,
                 "unidad": u.clave if u else None, "unidad_id": pr.unidad_medida_id,
                 # Pedir el producto sin variante: solo si es de compra.
@@ -5529,7 +5485,9 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
             for vid in ids if vid in validas
         ]
         if pids:
-            prods = {pk: (cod or cod2 or "") for pk, cod, cod2 in Producto.objects.filter(pk__in=pids, empresa=empresa)
+            # ``sku`` del producto: ``cod_proscai`` y, sin él, ``codigo`` (#1689).
+            prods = {pk: Producto.clave_material_de(codigo, cod_proscai)
+                     for pk, cod_proscai, codigo in Producto.objects.filter(pk__in=pids, empresa=empresa)
                      .values_list("pk", "cod_proscai", "codigo")}
             dp = disponibilidad_productos(empresa.pk, int(suc), list(prods))
             filas += [

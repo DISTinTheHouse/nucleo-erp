@@ -20,7 +20,7 @@ from django.db.models.functions import Coalesce
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
-from catalogo.models import VarianteProductoProduccion
+from catalogo.models import Producto, VarianteProductoProduccion
 from inventarios.models import Existencia
 from produccion.models import BomDetalle, OrdenProduccion, PreOrdenEvento, PreOrdenProduccion, PreOrdenProduccionDetalle
 from ventas.models import Pedido, PedidoDetalleTalla
@@ -291,7 +291,8 @@ def requeridos(pre_ids, empresa_id):
                 cant = (n * Decimal(str(f["cantidad"] or 0)) * factor).quantize(Q4, ROUND_HALF_UP)
                 m = req.setdefault(f["componente_id"], {
                     "producto_id": f["componente_id"],
-                    "codigo": f["componente__cod_proscai"] or f["componente__codigo"] or "",
+                    # ``cod_proscai`` y, sin él, ``codigo`` (``Producto.clave_material_de``, #1689).
+                    "codigo": Producto.clave_material_de(f["componente__codigo"], f["componente__cod_proscai"]),
                     "nombre": f["componente__nombre"],
                     "unidad": (f["unidad__clave"] or "").upper(),
                     "unidad_id": f["unidad_id"],

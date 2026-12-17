@@ -1,3 +1,4 @@
+import logging
 from decimal import Decimal
 
 from wms.utils.decimales import MENSAJE_PIEZAS_ENTERAS, es_pieza_entera, normalizar_decimal
@@ -7,6 +8,7 @@ from rest_framework import serializers
 
 from catalogo.api.views import CODIGO_PRODUCTO_TERMINADO
 from catalogo.models import Producto, ProductoVariante
+from catalogo.tallas import ListaEnOrdenDeTalla, ordenar_tallas
 from inventarios.models import Almacen
 from logistica.models import Envio
 from hr.models import Empleado
@@ -26,8 +28,11 @@ from wms.models import (
     TransferenciaDetalle,
 )
 from ventas.services.pedido_vinculado import armar_pedido_vinculado
+from wms.services.despacho_service import MENSAJE_RENGLONES_REPETIDOS
 from wms.services.packing_service import PackingService
 from wms.services.rfid_label_service import MAX_CANTIDAD_ETIQUETAS, zpl_rfid_vigente
+
+logger = logging.getLogger(__name__)
 
 
 class _CanceladoPorNombreMixin(serializers.Serializer):
@@ -160,6 +165,27 @@ class TransferenciaSerializer(serializers.ModelSerializer):
         return attrs
 
 
+def _variante_de_linea_wms(linea):
+    """La variante surtida en ``linea``: su ``producto_variante`` o, sin ella, su
+    ``variante_produccion``; ``None`` sin ninguna (``_VarianteDeLineaWmsMixin``)."""
+    if linea.producto_variante_id:
+        return linea.producto_variante
+    if linea.variante_produccion_id:
+        return linea.variante_produccion
+    return None
+
+
+def talla_de_linea_wms(linea):
+    """La ``Talla`` de ``linea`` con la regla de ``_VarianteDeLineaWmsMixin``: la de la
+    variante surtida o, sin variante, la del pedido; ``None`` sin talla. Es la de
+    ``talla_*`` y con la que se ordena por talla (#1828)."""
+    variante = _variante_de_linea_wms(linea)
+    if variante is not None:
+        return variante.talla if variante.talla_id else None
+    talla_pedido = getattr(linea, "pedido_detalle_talla", None)
+    return talla_pedido.talla if talla_pedido is not None else None
+
+
 class _VarianteDeLineaWmsMixin(serializers.Serializer):
     """Producto, ``sku``, color y talla de un renglón de WMS (EC-882), con una sola fuente.
 
@@ -193,23 +219,14 @@ class _VarianteDeLineaWmsMixin(serializers.Serializer):
         return obj
 
     def _variante_wms(self, obj):
-        linea = self._linea_wms(obj)
-        if linea.producto_variante_id:
-            return linea.producto_variante
-        if linea.variante_produccion_id:
-            return linea.variante_produccion
-        return None
+        return _variante_de_linea_wms(self._linea_wms(obj))
 
     def _color_wms(self, obj):
         variante = self._variante_wms(obj)
         return variante.color if variante is not None and variante.color_id else None
 
     def _talla_wms(self, obj):
-        variante = self._variante_wms(obj)
-        if variante is not None:
-            return variante.talla if variante.talla_id else None
-        talla_pedido = getattr(self._linea_wms(obj), "pedido_detalle_talla", None)
-        return talla_pedido.talla if talla_pedido is not None else None
+        return talla_de_linea_wms(self._linea_wms(obj))
 
     def get_producto_nombre(self, obj):
         linea = self._linea_wms(obj)
@@ -785,6 +802,26 @@ class PackingCajaContenidoSerializer(_VarianteDeLineaWmsMixin, serializers.Seria
         return obj.picking_detalle
 
 
+# Orden de los renglones de packing (#1828): por línea del pedido, en el orden en que
+# llegan, y tallas de chica a grande dentro de cada una (EC-1080). Leen las FK que el
+# renglón ya muestra: sin consultas con las precargas de ``PackingViewSet``.
+def _talla_de_renglon_packing(det):
+    return talla_de_linea_wms(det.picking_detalle)
+
+
+def _linea_de_renglon_packing(det):
+    return det.picking_detalle.pedido_detalle_id
+
+
+def _caja_y_linea_de_renglon_packing(det):
+    return det.caja_id, _linea_de_renglon_packing(det)
+
+
+def ordenar_renglones_packing(renglones):
+    """``renglones`` (``PackingDetalle``) por línea del pedido y talla, como lista nueva."""
+    return ordenar_tallas(renglones, talla=_talla_de_renglon_packing, grupo=_linea_de_renglon_packing)
+
+
 def _cajas_de_packing(packing):
     """``cajas`` del packing armadas en memoria desde ``packing_cajas`` y
     ``packing_detalle`` precargados: sin consultas por caja ni por renglón."""
@@ -794,7 +831,7 @@ def _cajas_de_packing(packing):
             por_caja.setdefault(det.caja_id, []).append(det)
     salida = []
     for caja in sorted(packing.packing_cajas.all(), key=lambda c: c.numero):
-        renglones = por_caja.get(caja.pk, [])
+        renglones = ordenar_renglones_packing(por_caja.get(caja.pk, []))
         salida.append({
             "id": caja.pk,
             "numero": caja.numero,
@@ -819,7 +856,11 @@ class PackingSerializer(_CanceladoPorNombreMixin, serializers.ModelSerializer):
     que en picking y en los detalles de Producción (``armar_pedido_vinculado``).
     """
 
-    packing_detalle = PackingDetalleReadSerializer(many=True, read_only=True)
+    # Por caja y línea del pedido y, dentro, tallas de chica a grande (#1828).
+    packing_detalle = ListaEnOrdenDeTalla(
+        child=PackingDetalleReadSerializer(), read_only=True,
+        talla=_talla_de_renglon_packing, grupo=_caja_y_linea_de_renglon_packing,
+    )
     cajas = serializers.SerializerMethodField()
     pedido_folio = serializers.CharField(source="pedido.folio", read_only=True)
     pedido_vinculado = serializers.SerializerMethodField()
@@ -828,6 +869,13 @@ class PackingSerializer(_CanceladoPorNombreMixin, serializers.ModelSerializer):
     picking_almacen = serializers.IntegerField(source="picking.almacen_id", read_only=True)
     picking_almacen_nombre = serializers.CharField(
         source="picking.almacen.nombre", read_only=True, default=None
+    )
+    # Dónde se empacó (#1852): lo fija el alta y no sigue al picking si se traslada
+    # después; ``picking_almacen*`` es el ``almacen`` del picking (su origen o el último
+    # traslado). ``null`` sólo en packings anteriores a 0045 que ya estaban cancelados
+    # o son anteriores al 14-nov-2026.
+    almacen_empaque_nombre = serializers.CharField(
+        source="almacen_empaque.nombre", read_only=True, default=None, allow_null=True
     )
     operador_nombre = serializers.SerializerMethodField()
     usuario_nombre = serializers.SerializerMethodField()
@@ -845,6 +893,7 @@ class PackingSerializer(_CanceladoPorNombreMixin, serializers.ModelSerializer):
             "created_at", 
             "updated_at",
             "motivo_cancelacion", "fecha_cancelacion", "cancelado_por",
+            "almacen_empaque",
         ]
 
         
@@ -1168,11 +1217,16 @@ class DespachoCreateSerializer(serializers.ModelSerializer):
 
     def validate_despacho_detalle(self, value):
         """Hotfix go-live (2A): cada ``packing_detalle`` una sola vez (el servicio lo
-        revisa también)."""
+        revisa también). #1825: el mensaje, en lenguaje de negocio; los ids, al log."""
         ids = [fila["packing_detalle"] for fila in value]
         repetidos = sorted({i for i in ids if ids.count(i) > 1})
         if repetidos:
-            raise serializers.ValidationError(f"Los siguientes packing_detalle vienen repetidos: {repetidos}")
+            user = getattr(self.context.get("request"), "user", None)
+            logger.warning(
+                "Despacho rechazado: packing_detalle repetidos %s (packing %s, usuario %s).",
+                repetidos, self.initial_data.get("packing"), getattr(user, "pk", None),
+            )
+            raise serializers.ValidationError(MENSAJE_RENGLONES_REPETIDOS)
         return value
 
     def validate(self, attrs):

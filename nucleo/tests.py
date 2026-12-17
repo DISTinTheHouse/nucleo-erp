@@ -712,6 +712,133 @@ class CoincidenciaYFormaTests(BusquedaGlobalBaseTestCase):
         self.assertEqual(fila["id"], self.a["cotizacion"].pk)
 
 
+class CotizacionPorIdTests(BusquedaGlobalBaseTestCase):
+    """#1863: la cotización no tiene folio y el front la pinta "#01850" (su id con ceros
+    a la izquierda). ``q`` con ese id, con o sin "#", la encuentra: primero, dentro de su
+    alcance y desde 2 caracteres. Lo demás del grupo (nombre, límites, forma) no cambia."""
+
+    @classmethod
+    def setUpTestData(cls):
+        # Antes de cualquier alta se adelanta la secuencia: en una BD de pruebas nueva
+        # empieza en 1 y un alta automática podría tomar el 42 o el 1850 de abajo.
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT setval(pg_get_serial_sequence(%s, 'id'), "
+                "GREATEST(nextval(pg_get_serial_sequence(%s, 'id')), 1851))",
+                [Cotizacion._meta.db_table] * 2,
+            )
+        super().setUpTestData()
+        # Ids fijos como los que ve el usuario: los de la secuencia de la BD de pruebas
+        # tienen 7 dígitos y no dejarían probar "#01850" ni un ``q`` de 2 caracteres.
+        cls.c1850 = cls._cotizacion(pk=1850)
+        cls.c42 = cls._cotizacion(pk=42)
+
+    @classmethod
+    def _cotizacion(cls, **extra):
+        datos = {
+            "empresa": cls.a["empresa"], "sucursal": cls.a["sucursal"], "cliente": cls.a["cliente"],
+            "vendedor": cls.a["admin"], **extra,
+        }
+        return Cotizacion.objects.create(**datos)
+
+    def _grupo(self, user, q, **params):
+        # Por ``data`` y no en la URL: un "#" en la URL sería el fragmento.
+        client = APIClient()
+        client.force_authenticate(user=user)
+        resp = client.get(SEARCH_URL, {"q": q, **params})
+        self.assertEqual(resp.status_code, 200)
+        return next((g for g in resp.json()["grupos"] if g["tipo"] == "cotizacion"), None)
+
+    def _ids_cot(self, user, q, **params):
+        return [fila["id"] for fila in self._grupo(user, q, **params)["resultados"]]
+
+    def test_id_con_o_sin_gato_y_con_ceros(self):
+        for q in ("1850", "#1850", "# 1850", "01850", "#01850"):
+            with self.subTest(q=q):
+                grupo = self._grupo(self.a["admin"], q)
+                self.assertEqual([f["id"] for f in grupo["resultados"]], [self.c1850.pk])
+                self.assertFalse(grupo["hay_mas"])
+        fila = self._grupo(self.a["admin"], "#01850")["resultados"][0]
+        self.assertEqual(fila, {
+            "tipo": "cotizacion", "id": 1850, "codigo": None, "titulo": self.a["cliente"].razon_social,
+            "subtitulo": None, "estatus": "BORRADOR",
+        })
+        # 2 caracteres: el nombre pide 3, pero el id sí se consulta.
+        self.assertEqual(self._ids_cot(self.a["admin"], "42"), [self.c42.pk])
+        self.assertEqual(self._ids_cot(self.a["admin"], "#42"), [self.c42.pk])
+
+    def test_id_dentro_del_alcance(self):
+        ajena = self.b["cotizacion"].pk
+        self.assertEqual(self._ids_cot(self.a["admin"], f"#{ajena}"), [])
+        self.assertEqual(self._ids_cot(self.b["admin"], f"#{ajena}"), [ajena])
+        # El superusuario, sólo en su empresa activa; sin ella, nada.
+        self.assertEqual(self._ids_cot(self.superuser_a, f"#{ajena}"), [])
+        self.assertEqual(self._ids_cot(self.superuser_a, "#1850"), [1850])
+        self.assertEqual(self._ids_cot(self.superuser, "#1850"), [])
+        # El vendedor que no es admin, sólo las suyas.
+        self.assertEqual(self._ids_cot(self.vendedor_a, "#1850"), [])
+        Cotizacion.objects.filter(pk=1850).update(vendedor=self.vendedor_a)
+        self.assertEqual(self._ids_cot(self.vendedor_a, "#1850"), [1850])
+
+    def test_sin_permiso_de_cotizaciones_no_hay_grupo(self):
+        solo_pedidos = Usuario.objects.create(
+            username="solo-pedidos-search", email="solo-pedidos@acme-search.test",
+            empresa=self.a["empresa"], sucursal_default=self.a["sucursal"],
+        )
+        rol = self._rol_con(self.a["empresa"], "solo-pedidos", ["R-CRM-PEDIDOS"])
+        UsuarioRol.objects.create(usuario=solo_pedidos, rol=rol, empresa=self.a["empresa"])
+        self.assertIsNone(self._grupo(solo_pedidos, "#1850"))
+
+    def test_lo_que_no_es_id_no_busca_por_id(self):
+        for q in ("²", "١٢", "12a", "9" * 5000, "#" + "9" * 5000, "##1850", "1850#"):
+            with self.subTest(q=q[:10]):
+                self.assertEqual(self._ids_cot(self.a["admin"], q), [])
+
+    def test_sin_cliente_el_titulo_no_queda_vacio(self):
+        sin_cliente = self._cotizacion(cliente=None, oc="OC-77")
+        fila = self._grupo(self.a["admin"], f"#{sin_cliente.pk}")["resultados"][0]
+        self.assertEqual(
+            (fila["id"], fila["titulo"], fila["subtitulo"], fila["codigo"]), (sin_cliente.pk, "Sin cliente", "OC-77", None)
+        )
+
+    def test_el_id_va_primero_y_cuenta_para_el_limite(self):
+        cliente = Cliente.objects.create(empresa=self.a["empresa"], nombre="Comercial 1850", razon_social="COMERCIAL 1850 SA")
+        viejo = self._cotizacion(cliente=cliente)
+        nuevo = self._cotizacion(cliente=cliente)
+        self.assertEqual(self._ids_cot(self.a["admin"], "1850"), [1850, nuevo.pk, viejo.pk])
+        grupo = self._grupo(self.a["admin"], "1850", limit=1)
+        self.assertEqual(([f["id"] for f in grupo["resultados"]], grupo["hay_mas"]), ([1850], True))
+        # Si el id también coincide por nombre, no se repite.
+        Cotizacion.objects.filter(pk=1850).update(cliente=cliente)
+        self.assertEqual(self._ids_cot(self.a["admin"], "1850"), [1850, nuevo.pk, viejo.pk])
+        for limite, hay_mas in ((2, True), (3, False)):
+            with self.subTest(limit=limite):
+                grupo = self._grupo(self.a["admin"], "1850", limit=limite)
+                self.assertEqual((len(grupo["resultados"]), grupo["hay_mas"]), (limite, hay_mas))
+
+    def test_una_consulta_mas_solo_con_id_y_grupo_de_cotizaciones(self):
+        client = APIClient()
+        client.force_authenticate(user=self.a["admin"])
+        client.get(SEARCH_URL, {"q": "zzzz"})  # calienta lo que se consulta una sola vez
+        with CaptureQueriesContext(connection) as texto:
+            client.get(SEARCH_URL, {"q": "zzzz"})
+        with self.assertNumQueries(len(texto) + 1):
+            client.get(SEARCH_URL, {"q": "1850"})
+        # Sin el grupo de cotizaciones no hay consulta por id.
+        solo_pedidos = Usuario.objects.create(
+            username="solo-pedidos-c-search", email="solo-pedidos-c@acme-search.test",
+            empresa=self.a["empresa"], sucursal_default=self.a["sucursal"],
+        )
+        rol = self._rol_con(self.a["empresa"], "solo-pedidos-c", ["R-CRM-PEDIDOS"])
+        UsuarioRol.objects.create(usuario=solo_pedidos, rol=rol, empresa=self.a["empresa"])
+        client.force_authenticate(user=solo_pedidos)
+        client.get(SEARCH_URL, {"q": "zzzz"})
+        with CaptureQueriesContext(connection) as texto:
+            client.get(SEARCH_URL, {"q": "zzzz"})
+        with self.assertNumQueries(len(texto)):
+            client.get(SEARCH_URL, {"q": "1850"})
+
+
 class LimitTests(BusquedaGlobalBaseTestCase):
     @classmethod
     def setUpTestData(cls):
@@ -2957,6 +3084,36 @@ class TextoDeBusquedaConByteNuloTests(TestCase):
                 self.assertEqual(resp.json(), {nombre: ["No se permiten caracteres nulos."]})
 
 
+class IdDeBusquedaTests(SimpleTestCase):
+    """#1864/#1863: ``id_de_busqueda`` lee el id que el front pinta como "#<id>" (un
+    pedido sin folio, una cotización) dentro de un ``?q=``: ``#`` opcional, dígitos
+    ASCII con ceros a la izquierda, dentro de bigint. Lo demás es ``None``, nunca una
+    excepción: el ``q`` sigue buscando como texto."""
+
+    def _id(self, q):
+        from nucleo.selectores import id_de_busqueda
+
+        return id_de_busqueda(q)
+
+    def test_digitos_con_o_sin_gato_y_ceros(self):
+        casos = {
+            "123": 123, "#123": 123, "# 123": 123, "#  \t123": 123, "#00123": 123, "01850": 1850,
+            "0" * 5000 + "5": 5, "#" + "0" * 5000 + "5": 5, str(2**63 - 1): 2**63 - 1,
+        }
+        for q, esperado in casos.items():
+            with self.subTest(q=q[:30]):
+                self.assertEqual(self._id(q), esperado)
+
+    def test_lo_demas_es_none_sin_excepcion(self):
+        for q in (
+            None, "", "#", "# ", "##12", "# #12", "0", "#0", "000", "12a", "a12", "1 2", "12#", "²", "١٢",
+            "\uff15", "-5", "+5", "1_0", "1.0", "1e3", "#\xa012", "9" * 19, str(2**63), "1" * 5000,
+            "#" + "1" * 5000, "#" * 5000,
+        ):
+            with self.subTest(q=(q or "")[:30]):
+                self.assertIsNone(self._id(q))
+
+
 class CatalogosSatPaginacionTests(TestCase):
     """#1661: ``sat/prod-serv/`` y ``sat/unidades/`` con paginación opcional. Sin
     ``?limit=`` el arreglo completo de siempre (mismos campos y valores); con él,
@@ -3011,6 +3168,70 @@ class CatalogosSatPaginacionTests(TestCase):
         pagina = self._get(self.PROD_SERV, q="5310", limit=1)
         self.assertEqual((pagina["count"], [f["codigo"] for f in pagina["results"]]), (2, ["53101500"]))
 
+    def test_q_no_distingue_acentos(self):
+        """#1833: ``?q=`` no distingue acentos en la descripción (á é í ó ú ü y ñ, en
+        mayúsculas o minúsculas) en prod-serv y unidades: ``camion`` encuentra «Camión» y
+        ``camión`` encuentra «CAMION»; la ñ cuenta como n."""
+        from nucleo.models import SatClaveProdServ, SatClaveUnidad
+
+        for codigo, descripcion in (
+            ("25101500", "Camión de carga"), ("25101501", "CAMION GRUA"), ("10111300", "Pingüinos"),
+            ("60141000", "Juguetes para niño"), ("46181500", "Cañones de agua"), ("10151500", "ÁRBOLES FRUTALES"),
+        ):
+            SatClaveProdServ.objects.create(codigo=codigo, descripcion=descripcion)
+        for codigo, descripcion in (("MTQ", "Metro cúbico"), ("DAY", "Día")):
+            SatClaveUnidad.objects.create(codigo=codigo, descripcion=descripcion)
+        for q in ("camion", "camión", "CAMIÓN", "CAMION", "Camión"):
+            with self.subTest(q=q):
+                self.assertEqual([f["codigo"] for f in self._get(self.PROD_SERV, q=q)], ["25101500", "25101501"])
+                pagina = self._get(self.PROD_SERV, q=q, limit=1)
+                self.assertEqual((pagina["count"], [f["codigo"] for f in pagina["results"]]), (2, ["25101500"]))
+                self.assertEqual(set(pagina["results"][0]), {"id_sat_prodserv", "codigo", "descripcion", "activo"})
+        for url, q, codigos in (
+            (self.PROD_SERV, "pinguino", ["10111300"]), (self.PROD_SERV, "PINGÜINO", ["10111300"]),
+            (self.PROD_SERV, "nino", ["60141000"]), (self.PROD_SERV, "NIÑO", ["60141000"]),
+            (self.PROD_SERV, "canon", ["46181500"]), (self.PROD_SERV, "cañon", ["46181500"]),
+            (self.PROD_SERV, "arbol", ["10151500"]), (self.PROD_SERV, "Árbol", ["10151500"]),
+            (self.UNIDADES, "cubico", ["MTQ"]), (self.UNIDADES, "CÚBICO", ["MTQ"]),
+            (self.UNIDADES, "dia", ["DAY"]), (self.UNIDADES, "día", ["DAY"]),
+        ):
+            with self.subTest(url=url, q=q):
+                self.assertEqual([f["codigo"] for f in self._get(url, q=q)], codigos)
+
+    def test_q_por_codigo_y_comodines_literales(self):
+        """#1833: la búsqueda por código no cambia, y ``%``, ``_`` y ``\\`` del término se
+        buscan tal cual, no como comodines de ``LIKE``."""
+        from nucleo.models import SatClaveProdServ
+
+        SatClaveProdServ.objects.create(codigo="11161800", descripcion="Tela 50% algodón")
+        self.assertEqual([f["codigo"] for f in self._get(self.PROD_SERV, q="5310")], ["53101500", "53101600"])
+        self.assertEqual([f["codigo"] for f in self._get(self.UNIDADES, q="h87")], ["H87"])
+        for q, codigos in (
+            ("50%", ["11161800"]), ("50% ALGODON", ["11161800"]), ("%", ["11161800"]),
+            ("_", []), ("\\", []), ("cami_as", []),
+        ):
+            with self.subTest(q=q):
+                self.assertEqual([f["codigo"] for f in self._get(self.PROD_SERV, q=q)], codigos)
+
+    def test_q_usa_los_indices_gin_de_prod_serv(self):
+        """#1833: el filtro de la descripción usa la misma expresión que el índice
+        ``sat_prodserv_desc_sa_trgm``: con 3 o más caracteres el ``OR`` va por un
+        ``BitmapOr`` de los dos GIN. Si filtro e índice divergen, el índice deja de usarse
+        sin avisar y vuelve el Seq Scan de las 52 mil filas (#1661). Sin ORDER BY (que
+        podría elegir el btree de ``codigo``) y sin Seq Scan, sólo queda ese plan."""
+        from rest_framework.request import Request
+        from rest_framework.test import APIRequestFactory
+
+        from nucleo.api.api_views import SatClaveProdServViewSet
+
+        request = Request(APIRequestFactory().get("/", {"q": "camión"}))
+        qs = SatClaveProdServViewSet(request=request, format_kwarg=None).get_queryset().order_by()
+        with connection.cursor() as cursor:
+            cursor.execute("SET LOCAL enable_seqscan = off")
+        plan = qs.explain()
+        for nodo in ("BitmapOr", "sat_prodserv_codigo_up_trgm", "sat_prodserv_desc_sa_trgm"):
+            self.assertIn(nodo, plan)
+
     def test_unidades_tambien_pagina(self):
         self.assertEqual([f["codigo"] for f in self._get(self.UNIDADES)], ["E48", "H87", "KGM"])
         pagina = self._get(self.UNIDADES, limit=1, q="pieza")
@@ -3026,7 +3247,11 @@ class CatalogosSatPaginacionTests(TestCase):
                 self.assertIn(campo, resp.json())
 
     def test_el_listado_es_una_sola_consulta_sin_limit_y_dos_con_el(self):
-        for params, consultas in (({}, 1), ({"limit": 2}, 2), ({"q": "cam", "limit": 2}, 2)):
+        for params, consultas in (
+            # «pantalón» encuentra «Pantalones» sin distinguir acentos (#1833).
+            ({}, 1), ({"limit": 2}, 2), ({"q": "cam", "limit": 2}, 2), ({"q": "pantalón"}, 1),
+            ({"q": "pantalón", "limit": 2}, 2),
+        ):
             with self.subTest(params=params), CaptureQueriesContext(connection) as ctx:
                 self.client_api.get(self.PROD_SERV, params)
             self.assertEqual(len([q for q in ctx.captured_queries if "sat_clave_prodserv" in q["sql"]]), consultas)
@@ -3034,6 +3259,97 @@ class CatalogosSatPaginacionTests(TestCase):
     def test_ordering_sigue_valiendo(self):
         data = self._get(self.PROD_SERV, ordering="-descripcion", limit=2)
         self.assertEqual([f["descripcion"] for f in data["results"]], ["Pantalones", "Computadoras"])
+
+    def test_ordering_desempata_por_codigo(self):
+        """#1834: ``?ordering=descripcion`` reemplazaba el orden por código sin desempate:
+        con descripciones repetidas y ``limit``/``offset`` las filas se repetían o se
+        perdían entre páginas. Desempata por ``codigo`` (único) en la dirección del primer
+        campo; lo que ya manda el front (``-descripcion,codigo``) no cambia."""
+        from nucleo.models import SatClaveProdServ, SatClaveUnidad
+
+        # Fuera del orden de código: sin desempate salían en el orden físico.
+        for codigo in ("99999999", "11111111", "55555555"):
+            SatClaveProdServ.objects.create(codigo=codigo, descripcion="Servicio repetido")
+        for codigo in ("ZZ1", "AA1"):
+            SatClaveUnidad.objects.create(codigo=codigo, descripcion="Unidad repetida")
+        for url, codigos in ((self.PROD_SERV, ["11111111", "55555555", "99999999"]), (self.UNIDADES, ["AA1", "ZZ1"])):
+            for ordering, esperado in (
+                ("descripcion", codigos), ("-descripcion", codigos[::-1]), ("-descripcion,codigo", codigos),
+            ):
+                with self.subTest(url=url, ordering=ordering):
+                    paginas = [
+                        self._get(url, q="repetid", ordering=ordering, limit=1, offset=i)
+                        for i in range(len(codigos))
+                    ]
+                    self.assertEqual([p["count"] for p in paginas], [len(codigos)] * len(codigos))
+                    self.assertEqual([f["codigo"] for p in paginas for f in p["results"]], esperado)
+                    self.assertEqual([f["codigo"] for f in self._get(url, q="repetid", ordering=ordering)], esperado)
+
+    def test_ordering_del_front_activo_e_invalido(self):
+        """#1834: ``codigo``/``-codigo`` y ``descripcion,codigo`` (lo que manda el front)
+        ordenan como antes; ``activo`` (constante: sólo hay activas) sale por código en
+        su dirección, y un campo inválido se sigue ignorando, sin 400."""
+        por_descripcion = ["10101500", "53101600", "43211500", "53101500"]
+        por_codigo = sorted(por_descripcion)
+        for ordering, esperado in (
+            ("descripcion,codigo", por_descripcion), ("-descripcion,codigo", por_descripcion[::-1]),
+            ("codigo", por_codigo), ("-codigo", por_codigo[::-1]),
+            ("activo", por_codigo), ("-activo", por_codigo[::-1]), ("noexiste", por_codigo),
+        ):
+            with self.subTest(ordering=ordering):
+                self.assertEqual([f["codigo"] for f in self._get(self.PROD_SERV, ordering=ordering)], esperado)
+
+    def test_backends_y_order_by_con_desempate_por_codigo(self):
+        """#1834: los filtros globales, en el mismo orden, con ``OrderingFilter`` cambiado
+        por ``OrdenamientoPorCodigoFilter`` (sin ``ordering_fields``: la lista blanca sigue
+        siendo la del serializer). ``codigo`` se agrega sólo si no viene."""
+        from django_filters.rest_framework import DjangoFilterBackend
+        from rest_framework.request import Request
+        from rest_framework.test import APIRequestFactory
+
+        from nucleo.api.api_views import SatClaveProdServViewSet, SatClaveUnidadViewSet
+        from nucleo.listados import BusquedaSoloListadoFilter, OrdenamientoPorCodigoFilter
+        from nucleo.models import SatClaveProdServ
+
+        for viewset in (SatClaveProdServViewSet, SatClaveUnidadViewSet):
+            with self.subTest(viewset=viewset.__name__):
+                self.assertEqual(
+                    tuple(viewset.filter_backends),
+                    (DjangoFilterBackend, BusquedaSoloListadoFilter, OrdenamientoPorCodigoFilter),
+                )
+        base = SatClaveProdServ.objects.order_by("codigo")
+        for ordering, terminos in (
+            ("descripcion", ("descripcion", "codigo")), ("-descripcion", ("-descripcion", "-codigo")),
+            ("descripcion,codigo", ("descripcion", "codigo")), ("-descripcion,codigo", ("-descripcion", "codigo")),
+            ("-codigo", ("-codigo",)), ("activo", ("activo", "codigo")), ("noexiste", ("codigo",)),
+        ):
+            with self.subTest(ordering=ordering):
+                request = Request(APIRequestFactory().get("/", {"ordering": ordering}))
+                qs = OrdenamientoPorCodigoFilter().filter_queryset(request, base, SatClaveProdServViewSet())
+                self.assertEqual(str(qs.query), str(base.order_by(*terminos).query))
+
+    def test_desempate_por_omision_sigue_siendo_id(self):
+        """#1834: ``campo_desempate`` vale ``id`` por omisión: los listados que ya usaban
+        ``OrdenamientoEstableFilter`` (o una subclase) dan el mismo SQL que antes. Aquí el
+        de notificaciones contra la regla de siempre: ``id`` en la dirección del primer
+        campo, salvo que ya venga ``id``/``pk``."""
+        from rest_framework.request import Request
+        from rest_framework.test import APIRequestFactory
+
+        from notificaciones.api.views import NotificacionViewSet
+        from notificaciones.models import Notificacion
+        from nucleo.listados import OrdenamientoEstableFilter
+
+        self.assertEqual(OrdenamientoEstableFilter.campo_desempate, "id")
+        base = Notificacion.objects.order_by("-created_at")
+        for ordering, terminos in (
+            ("leido", ("leido", "id")), ("-modulo,titulo", ("-modulo", "titulo", "-id")),
+            ("titulo,-id", ("titulo", "-id")), ("-id", ("-id",)), ("noexiste", ("-created_at",)),
+        ):
+            with self.subTest(ordering=ordering):
+                request = Request(APIRequestFactory().get("/", {"ordering": ordering}))
+                qs = OrdenamientoEstableFilter().filter_queryset(request, base, NotificacionViewSet())
+                self.assertEqual(str(qs.query), str(base.order_by(*terminos).query))
 
     def test_el_detalle_no_cambia(self):
         from nucleo.models import SatClaveProdServ

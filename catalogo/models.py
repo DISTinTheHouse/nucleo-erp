@@ -178,6 +178,36 @@ class Producto(models.Model):
             self._completar_claves_sat()
         super().save(*args, **kwargs)
 
+    @staticmethod
+    def identificador_de(codigo, cod_proscai):
+        """Código del producto en documentos y etiquetas (``IdentificationNumber`` del
+        CFDI, etiquetas RFID y su buscador): ``codigo`` y, si está vacío, ``cod_proscai``.
+
+        Va al revés que ``clave_material_de`` a propósito (#1689, EC-1056): en el
+        catálogo de desarrollo ``codigo`` es el correlativo único de las altas y
+        ``cod_proscai`` una referencia que se repite, así que el documento y la etiqueta
+        llevan ``codigo``; en el oficial ``codigo`` va vacío y queda ``cod_proscai``
+        (EC-1057). Recorta espacios y da ``""`` sin ninguno: cada llamador pone su
+        respaldo. Para filas de ``values()``; con la instancia, ``identificador``."""
+        return (codigo or "").strip() or (cod_proscai or "").strip()
+
+    @staticmethod
+    def clave_material_de(codigo, cod_proscai):
+        """Clave del material en compras y producción (necesidades, pre-órdenes,
+        resurtido, disponibilidad, hoja de la OP): ``cod_proscai`` y, si está vacío,
+        ``codigo``. Es la clave de Proscai, la que reconoce el operario (EC-1056); por
+        eso va al revés que ``identificador_de``. Recorta espacios y da ``""`` sin
+        ninguno. Para filas de ``values()``; con la instancia, ``clave_material``."""
+        return (cod_proscai or "").strip() or (codigo or "").strip()
+
+    @property
+    def identificador(self):
+        return self.identificador_de(self.codigo, self.cod_proscai)
+
+    @property
+    def clave_material(self):
+        return self.clave_material_de(self.codigo, self.cod_proscai)
+
     class Meta:
         db_table = "productos"
         verbose_name = "Producto"

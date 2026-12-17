@@ -3302,6 +3302,31 @@ class PedidoProgramarTests(TestCase):
         self.assertEqual(fila["parcialidades"], esperado)
         self.assertEqual(fila["total_parcialidades"], 2)
 
+    def test_listado_manda_la_programacion_una_sola_vez(self):
+        """#1741: cada fila del listado trae la programación sólo en ``parcialidades``
+        (y su ``total_parcialidades``), sin repetirla en ``programacion_conf``. El
+        detalle y ``GET``/``PATCH programar/`` siguen trayendo ``programacion_conf``."""
+        self._con_existencia()
+        guardado = self._patch(self.admin_mesa, {"programaciones": [{"destino": "BORDADO", "cantidad": 50}]})
+        self.assertEqual(guardado.status_code, 200, guardado.json())
+        conf = self._programacion_db()
+        self.assertEqual(guardado.json()["programacion_conf"], conf)
+
+        client = APIClient()
+        client.force_authenticate(user=self.admin_mesa)
+        listado = client.get(PEDIDOS_URL)
+        self.assertEqual(listado.status_code, 200, listado.content)
+        for fila in listado.json():
+            self.assertNotIn("programacion_conf", fila)
+            self.assertIn("total_parcialidades", fila)
+        fila = next(p for p in listado.json() if p["id"] == self.pedido.pk)
+        self.assertEqual((fila["parcialidades"], fila["total_parcialidades"]), (conf["programaciones"], 1))
+
+        detalle = client.get(f"{PEDIDOS_URL}{self.pedido.pk}/")
+        self.assertEqual(detalle.status_code, 200, detalle.content)
+        self.assertEqual(detalle.json()["programacion_conf"], conf)
+        self.assertEqual(self._get(self.admin_mesa).json()["programacion_conf"], conf)
+
     def test_parcialidades_vacio_si_no_tiene_programacion(self):
         client = APIClient()
         client.force_authenticate(user=self.admin_mesa)
@@ -4532,6 +4557,25 @@ class RechazarCambiosCotizacionTests(TestCase):
             },
             aprobado,
         )
+
+    def test_snapshot_con_importes_sigue_restaurando(self):
+        """#1837: el snapshot sale de ``CotizacionSerializer``, que ahora trae también
+        ``importe_sin_iva``; ``rechazar-cambios`` sólo restaura campos del modelo."""
+        self._autorizar()
+        self.cotizacion.refresh_from_db()
+        snap = self.cotizacion.aprobado_snapshot["cotizacion"]
+        self.assertEqual((snap["gran_total"], snap["importe_sin_iva"], snap["importe_iva"]), ("58.00", "50.00", "8.00"))
+        self._forzar_cambios_solicitados(gran_total="99.00", flete="10.00")
+
+        resp = self.client.post(f"/api/v1/ventas/cotizaciones/{self.cotizacion.pk}/rechazar-cambios/")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        cotizacion = resp.json()["cotizacion"]
+        self.assertEqual(
+            (cotizacion["gran_total"], cotizacion["flete"], cotizacion["importe_sin_iva"], cotizacion["importe_iva"]),
+            ("58.00", "0.00", 50.0, "8.00"),
+        )
+        self.cotizacion.refresh_from_db()
+        self.assertEqual((self.cotizacion.estatus, str(self.cotizacion.gran_total)), (3, "58.00"))
 
     def test_rechazar_cambios_conserva_producto_nombre_externo_en_muestras(self):
         self._autorizar()
@@ -11295,6 +11339,48 @@ class ImporteIvaTests(TestCase):
         self.assertEqual(str(resp.data["cotizacion"]["gran_total"]), "1160.00")
         self.assertEqual(str(resp.data["cotizacion"]["importe_iva"]), "160.00")
 
+    def test_alta_edicion_y_acciones_traen_importe_sin_iva(self):
+        """#1837: el alta y la edición (onboarding, POST y PATCH) y las acciones de flujo
+        responden con ``CotizacionSerializer``: traen ``importe_sin_iva`` (número, como el
+        listado y el detalle) junto a ``importe_iva`` (texto), y suman ``gran_total``,
+        también con IVA 0."""
+        api = self._api(self.admin_mesa)
+
+        def importes(cotizacion):
+            self.assertEqual(
+                Decimal(str(cotizacion["importe_sin_iva"])) + Decimal(cotizacion["importe_iva"]),
+                Decimal(cotizacion["gran_total"]),
+            )
+            return cotizacion["importe_sin_iva"], cotizacion["importe_iva"]
+
+        base = {"sucursal": self.sucursal.pk, "cliente": self.cliente.pk, "moneda": self.moneda.pk}
+        resp = api.post(COTIZACION_ONBOARDING_URL, {"cotizacion": {**base, "flete": "1000.00"}, "detalle": []}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        alta = resp.json()["cotizacion"]
+        self.assertEqual(importes(alta), (1000.0, "160.00"))
+        resp = api.post(
+            COTIZACION_ONBOARDING_URL,
+            {"cotizacion_id": alta["id"], "cotizacion": {**base, "flete": "500.00"}, "detalle": []},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(importes(resp.json()["cotizacion"]), (500.0, "80.00"))
+
+        resp = api.post(COTIZACIONES_URL, {**base, "flete": "200.00"}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(importes(resp.json()), (200.0, "32.00"))
+        pk = resp.json()["id"]
+        resp = api.patch(f"{COTIZACIONES_URL}{pk}/", {"flete": "300.00", "iva": 0}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(importes(resp.json()), (300.0, "0.00"))
+
+        resp = api.post(f"{COTIZACIONES_URL}{pk}/enviar-revision/", format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(importes(resp.json()["cotizacion"]), (300.0, "0.00"))
+        resp = api.post(f"{COTIZACIONES_URL}{pk}/rechazar/", {"comentario": "Revisa el flete"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(importes(resp.json()["cotizacion"]), (300.0, "0.00"))
+
     def test_oculto_a_quien_no_ve_contabilidad(self):
         from ventas.services.pedido_field_filter_service import CAMPOS_CONTABILIDAD_PEDIDO
 
@@ -11373,6 +11459,58 @@ class PedidoListadoFiltrosTests(TestCase):
         for params, esperado in casos:
             with self.subTest(params=params):
                 self.assertEqual(self._ids(params), sorted(esperado))
+
+    def test_q_encuentra_por_id_al_pedido_sin_folio(self):
+        """#1864: un borrador sin folio se pinta "#<id>"; ``q`` con ese id (con o sin "#",
+        con ceros a la izquierda) lo encuentra en el listado, ``kpis-mesa/`` y
+        ``exportar/``. Lo demás de ``q`` (folio, OC, cliente) sigue igual."""
+        pk = self.pedido_sin_cotizacion.pk
+        Pedido.objects.filter(pk=pk).update(folio=None)
+        api = APIClient()
+        api.force_authenticate(self.admin_mesa)
+        for q in (str(pk), f"#{pk}", f"# {pk}", f"#0{pk}", f"000{pk}"):
+            with self.subTest(q=q):
+                self.assertEqual(self._ids({"q": q}), [pk])
+                self.assertEqual(api.get(f"{PEDIDOS_URL}kpis-mesa/", {"q": q}).json()["total"], 1)
+                self.assertEqual([f["id"] for f in api.get(f"{PEDIDOS_URL}exportar/", {"q": q}).json()], [pk])
+        self.assertEqual(self._ids({"q": "P-000001"}), [self.pedido.pk])
+        self.assertEqual(self._ids({"q": "acme"}), [self.pedido.pk])
+
+    def test_q_por_id_no_sale_del_alcance(self):
+        """#1864: el id se compara encima del alcance: otra empresa, o ``mis_pedidos`` de
+        otro vendedor, no traen el pedido aunque ``q`` sea su id."""
+        ajeno = Pedido.objects.create(
+            empresa=self.empresa_b, sucursal=self.sucursal_b, moneda=self.moneda, estatus=3,
+            cliente=Cliente.objects.create(empresa=self.empresa_b, nombre="Cliente Globex"),
+            persona_pagos="Pagos", correo_facturas="pagos@globex.test", telefono_pagos="8100000000",
+            forma_pago="03", metodo_pago="PUE", uso_cfdi="G03",
+        )
+        self.assertEqual(self._ids({"q": f"#{ajeno.pk}"}), [])
+        otra = APIClient()
+        otra.force_authenticate(self.admin_otra_empresa)
+        self.assertEqual([f["id"] for f in otra.get(PEDIDOS_URL, {"q": f"#{ajeno.pk}"}).json()], [ajeno.pk])
+        # El vendedor no es dueño de la cotización de ``self.pedido`` (es de ``admin_mesa``).
+        _lectura_pedidos(self.usuario_sin_permiso)
+        vendedor = APIClient()
+        vendedor.force_authenticate(self.usuario_sin_permiso)
+        q = {"q": f"#{self.pedido.pk}"}
+        self.assertEqual([f["id"] for f in vendedor.get(PEDIDOS_URL, q).json()], [self.pedido.pk])
+        self.assertEqual(vendedor.get(PEDIDOS_URL, {**q, "mis_pedidos": "true"}).json(), [])
+
+    def test_q_no_ascii_o_enorme_no_es_500_y_mismas_consultas(self):
+        api = APIClient()
+        api.force_authenticate(self.admin_mesa)
+        for url in (PEDIDOS_URL, f"{PEDIDOS_URL}kpis-mesa/", f"{PEDIDOS_URL}exportar/"):
+            for q in ("²", "١٢", "9" * 5000, "#" + "9" * 5000, "#"):
+                with self.subTest(url=url, q=q[:10]):
+                    self.assertEqual(api.get(url, {"q": q}).status_code, 200)
+        self.assertEqual(self._ids({"q": "9" * 5000}), [])
+        # Mismas consultas con un ``q`` de texto que con uno que también compara el id.
+        api.get(PEDIDOS_URL, {"q": "acme"})
+        with CaptureQueriesContext(connection) as texto:
+            api.get(PEDIDOS_URL, {"q": "acme"})
+        with self.assertNumQueries(len(texto)):
+            api.get(PEDIDOS_URL, {"q": f"#{self.pedido.pk}"})
 
     def test_invalidos_responden_400(self):
         for params in ({"cliente": "abc"}, {"vendedor": "x"}, {"sucursal": "1.5"}, {"fecha_desde": "no-es-fecha"},
@@ -11719,6 +11857,36 @@ class PedidoListadoPiezasVendedorTests(TestCase):
         sql_listado = " ".join(q["sql"] for q in varios.captured_queries if '"pedidos"' in q["sql"])
         self.assertNotIn("aprobado_snapshot", sql_listado)
         self.assertNotIn("password", sql_listado)
+
+    def test_codigos_postales_de_envio_y_fiscal(self):
+        """#1808: cada fila trae ``codigo_postal`` (el de envío capturado en el pedido, el
+        de la columna C.P. de Mesa de Control) y ``cliente_codigo_postal`` (el fiscal
+        congelado en el pedido, el del CFDI), tal como están guardados, en la misma
+        consulta. No son importes: también los ve quien no ve importes."""
+        ambos = self._pedido("P-1", tallas=[(3, False)])
+        solo_fiscal = self._pedido("P-2")
+        sin_cp = self._pedido("P-3")
+        Pedido.objects.filter(pk=ambos.pk).update(codigo_postal="64000", cliente_codigo_postal="44100")
+        Pedido.objects.filter(pk=solo_fiscal.pk).update(codigo_postal="", cliente_codigo_postal="01234")
+        # El catálogo del cliente no cuenta: el listado lee lo congelado en el pedido.
+        Cliente.objects.filter(pk=self.cliente.pk).update(codigo_postal="99999")
+        esperado = {ambos.pk: ("64000", "44100"), solo_fiscal.pk: ("", "01234"), sin_cp.pk: (None, None)}
+
+        def codigos(filas):
+            return {pk: (f["codigo_postal"], f["cliente_codigo_postal"]) for pk, f in filas.items()}
+
+        with self.assertNumQueries(1):
+            filas = self._listado()
+        self.assertEqual(codigos(filas), esperado)
+        # Sin permiso de importes (EC-784) el listado le quita el subtotal, no los C.P.
+        _lectura_pedidos(self.ana, clave="R-WMS-PEDIDOS")
+        api = APIClient()
+        api.force_authenticate(self.ana)
+        respuesta = api.get(PEDIDOS_URL)
+        self.assertEqual(respuesta.status_code, 200, respuesta.content)
+        filas = {f["id"]: f for f in respuesta.json()}
+        self.assertNotIn("subtotal", filas[ambos.pk])
+        self.assertEqual(codigos(filas), esperado)
 
     def test_piezas_programables_sin_repetir_el_subquery(self):
         """EC-776: ``piezas_programables`` sale de la misma anotación que ``piezas``;
@@ -13246,6 +13414,44 @@ class PedidoOpcionesFiltrosTests(_PedidosModoServidorBase, TestCase):
         self.assertEqual([c["value"] for c in data["clasificacion"]], ["A", "B"])
         self.assertEqual(data["clasificacion"][0]["label"], "A - 2 a 5 días")
 
+    def test_opciones_cliente_con_la_foto_de_su_pedido_mas_reciente(self):
+        """#1763: la etiqueta del cliente, la de ``parcialidades/opciones/``: la foto de su
+        pedido más reciente del conjunto (razón social y, sin ella, nombre) aunque el
+        catálogo cambie después y, vacía, el catálogo (``test_opciones``: el fixture no
+        tiene foto). Una opción por cliente; ``test_una_consulta`` sigue en 1."""
+        Cliente.objects.filter(pk=self.cliente_a.pk).update(razon_social="Alfa Renombrada SA")
+        Pedido.objects.filter(pk=self.p1.pk).update(cliente_razon_social="Alfa Foto Vieja SA")
+        Pedido.objects.filter(pk=self.p3.pk).update(cliente_razon_social="Alfa Foto SA")
+        Pedido.objects.filter(pk=self.p2.pk).update(cliente_razon_social="Beta Foto Vieja SA")
+        # p4 (cancelado, también en el conjunto) es el más reciente de Beta.
+        Pedido.objects.filter(pk=self.p4.pk).update(cliente_razon_social=" ", cliente_nombre="Beta Foto")
+        self.assertEqual(self._get(self.URL).json()["cliente"], [
+            {"value": self.cliente_a.pk, "label": "Alfa Foto SA"},
+            {"value": self.cliente_b.pk, "label": "Beta Foto"},
+        ])
+        # Con ``mis_pedidos`` el conjunto de Beto es sólo p2.
+        self.assertEqual(self._get(self.URL, {"mis_pedidos": "true"}, self.beto).json()["cliente"], [
+            {"value": self.cliente_b.pk, "label": "Beta Foto Vieja SA"},
+        ])
+
+    def test_opciones_moneda(self):
+        """#1762: ``moneda`` con la regla de ``parcialidades/opciones/``: ``value`` = id (el
+        de ``?moneda=``), ``label`` = código y, si dos comparten código, con su nombre.
+        Sólo las de los pedidos visibles; ``test_una_consulta`` sigue en 1."""
+        self.assertEqual(self._get(self.URL).json()["moneda"], [
+            {"value": self.mxn.pk, "label": "MXN"}, {"value": self.usd.pk, "label": "USD"},
+        ])
+        privada = Moneda.objects.create(codigo_iso="MXN", nombre="Peso ACME", empresa=self.empresa)
+        priv = self._pedido("P-782-PRIV", self.cliente_a, privada)
+        self.assertEqual(self._get(self.URL).json()["moneda"], [
+            {"value": privada.pk, "label": "MXN (Peso ACME)"},
+            {"value": self.mxn.pk, "label": "MXN (Peso)"},
+            {"value": self.usd.pk, "label": "USD"},
+        ])
+        self.assertEqual(self._ids({"moneda": privada.pk}), [priv.pk])
+        # La otra empresa sólo ve la suya, sin repetidos ni nombre.
+        self.assertEqual(self._get(self.URL, user=self.admin_b).json()["moneda"], [{"value": self.mxn.pk, "label": "MXN"}])
+
     def test_opciones_incluyen_meses_y_clasificaciones_de_cancelados(self):
         # #1195: un cancelado queda ``activo=False``, pero el filtro «Cancelado» debe poder elegir su mes.
         cancelado = self._pedido(
@@ -14073,20 +14279,24 @@ class MesaControlKpisTests(_MesaControlModoServidorBase, TestCase):
 
 
 class CotizacionOrdenImporteTests(_CotizacionesModoServidorBase, TestCase):
-    """EC-811: ``?ordering=importe_sin_iva`` reproduce la columna "Importe sin IVA"
-    del front (``compareQuoteAmounts`` en ``quoteAmountSorting.ts`` + TanStack Table):
-    moneda (código, sin moneda al final) y dentro de ella el importe; en descendente se
-    invierte todo. Desempate por ``id`` en la dirección del primer campo."""
+    """EC-811 / #1817: ``?ordering=importe_sin_iva`` agrupa por el código de moneda
+    recortado (``MONEDA_CODIGO``, como ``?moneda=``, ``opciones/`` y ``moneda_codigo``;
+    collation ``C``) y dentro de cada moneda ordena por el importe; en descendente se
+    invierten los códigos y el importe. Sin moneda (nula, vacía o en blanco) va AL
+    FINAL en los dos sentidos. Desempate por ``id`` en la dirección del primer campo."""
 
     @classmethod
     def setUpTestData(cls):
         super().setUpTestData()
         eur = Moneda.objects.create(codigo_iso="EUR", nombre="Euro")
-        # Minúsculas: el front compara con ``<`` de JS ("USD" < "aaa"); una collation
-        # lingüística las pondría antes.
+        # Minúsculas: collation ``C`` ("USD" < "aaa"); una lingüística las pondría antes.
         minusculas = Moneda.objects.create(codigo_iso="aaa", nombre="Prueba")
-        # Código vacío: el front lo trata como sin moneda (``moneda_codigo || null``).
+        # Código vacío o en blanco: sin moneda, como ``?moneda=sin_moneda``.
         vacia = Moneda.objects.create(codigo_iso="", nombre="Vacía")
+        en_blanco = Moneda.objects.create(codigo_iso="   ", nombre="En blanco")
+        # "US" y "US " son el mismo código recortado: un solo grupo, entre "MXN" y "USD".
+        us = Moneda.objects.create(codigo_iso="US", nombre="US")
+        us_con_espacio = Moneda.objects.create(codigo_iso="US ", nombre="US con espacio")
         for moneda, total, iva in (
             (cls.mxn, "116.00", 16),  # 100.00 sin IVA
             (cls.mxn, "100.00", 0),   # 100.00: empata con la anterior, decide el id
@@ -14095,60 +14305,78 @@ class CotizacionOrdenImporteTests(_CotizacionesModoServidorBase, TestCase):
             (eur, "999.00", 8),
             (minusculas, "1.00", 16),
             (vacia, "3.00", 16),
+            (en_blanco, "4.00", 0),
             (None, "5.00", 16),
+            (us, "5.00", 0),
+            (us_con_espacio, "10.00", 0),
+            (us, "20.00", 0),
         ):
             cot = cls._cotizacion(cls.empresa, cls.ana, cls.acme, moneda, 1, total, cls.base)
             Cotizacion.objects.filter(pk=cot.pk).update(iva=iva)
 
     @staticmethod
-    def _orden_del_front(filas, descendente):
-        import functools
+    def _moneda(fila):
+        """El código como lo agrupa el servidor: recortado; vacío o en blanco = ``None``."""
+        return (fila["moneda_codigo"] or "").strip(" ") or None
 
-        def comparar(a, b):
-            moneda_a, moneda_b = a["moneda_codigo"] or None, b["moneda_codigo"] or None
-            if moneda_a != moneda_b:
-                if moneda_a is None:
-                    r = 1
-                elif moneda_b is None:
-                    r = -1
-                else:
-                    r = -1 if moneda_a < moneda_b else 1
-            else:
-                importe_a, importe_b = Decimal(str(a["importe_sin_iva"])), Decimal(str(b["importe_sin_iva"]))
-                r = 0 if importe_a == importe_b else (-1 if importe_a < importe_b else 1)
-            if r == 0:
-                r = -1 if a["id"] < b["id"] else 1  # desempate por id (no por posición)
-            return -r if descendente else r
+    @classmethod
+    def _esperado(cls, filas, descendente):
+        """Orden esperado: con moneda por (código, importe, ``id``) en el sentido pedido;
+        sin moneda AL FINAL en los dos sentidos, por (importe, ``id``) en el mismo sentido.
+        ``str`` de Python compara por punto de código, como la collation ``C``."""
+        def importe(f):
+            return Decimal(str(f["importe_sin_iva"]))
 
-        return [f["id"] for f in sorted(filas, key=functools.cmp_to_key(comparar))]
+        con = sorted(
+            (f for f in filas if cls._moneda(f) is not None),
+            key=lambda f: (cls._moneda(f), importe(f), f["id"]), reverse=descendente,
+        )
+        sin = sorted(
+            (f for f in filas if cls._moneda(f) is None), key=lambda f: (importe(f), f["id"]), reverse=descendente,
+        )
+        return [f["id"] for f in con + sin]
 
     def _filas(self, params=None, user=None):
         resp = self._get(params=params, user=user)
         self.assertEqual(resp.status_code, 200, resp.content)
         return resp.json()
 
-    def test_ascendente_y_descendente_como_el_front(self):
+    def test_ascendente_y_descendente(self):
         filas = self._filas()
-        self.assertEqual(len(filas), 14)
+        self.assertEqual(len(filas), 18)
         for termino, descendente in (("importe_sin_iva", False), ("-importe_sin_iva", True)):
             with self.subTest(ordering=termino):
                 ids = [f["id"] for f in self._filas({"ordering": termino})]
-                self.assertEqual(ids, self._orden_del_front(filas, descendente))
+                self.assertEqual(ids, self._esperado(filas, descendente))
 
     def test_grupos_de_moneda_y_desempate(self):
+        for termino, grupos in (
+            ("importe_sin_iva", ["EUR", "MXN", "US", "USD", "aaa", None]),
+            ("-importe_sin_iva", ["aaa", "USD", "US", "MXN", "EUR", None]),
+        ):
+            with self.subTest(ordering=termino):
+                filas = self._filas({"ordering": termino})
+                codigos = []
+                for f in filas:
+                    if not codigos or codigos[-1] != self._moneda(f):
+                        codigos.append(self._moneda(f))
+                self.assertEqual(codigos, grupos)
         filas = self._filas({"ordering": "importe_sin_iva"})
-        codigos = []
-        for f in filas:
-            codigo = f["moneda_codigo"] or None
-            if not codigos or codigos[-1] != codigo:
-                codigos.append(codigo)
-        self.assertEqual(codigos, ["EUR", "MXN", "USD", "aaa", None])
+        # "US " no forma su propio grupo: dentro de "US" decide el importe.
+        self.assertEqual(
+            [(f["moneda_codigo"], f["importe_sin_iva"]) for f in filas if self._moneda(f) == "US"],
+            [("US", 5.0), ("US ", 10.0), ("US", 20.0)],
+        )
+        # Sin moneda (nula, "" y "   ") al final también en descendente, de mayor a menor.
+        desc = self._filas({"ordering": "-importe_sin_iva"})
+        self.assertEqual(
+            [(f["moneda_codigo"], f["importe_sin_iva"]) for f in desc[-4:]],
+            [(None, 6.03), (None, 4.31), ("   ", 4.0), ("", 2.59)],
+        )
         # Los dos de 100.00 MXN: ascendente por id; descendente al revés.
         cien = [f["id"] for f in filas if f["moneda_codigo"] == "MXN" and Decimal(str(f["importe_sin_iva"])) == 100]
         self.assertEqual(cien, sorted(cien))
-        desc = [f["id"] for f in self._filas({"ordering": "-importe_sin_iva"})]
-        self.assertEqual([i for i in desc if i in cien], sorted(cien, reverse=True))
-        self.assertIsNone(self._filas({"ordering": "-importe_sin_iva"})[0]["moneda_codigo"] or None)
+        self.assertEqual([f["id"] for f in desc if f["id"] in cien], sorted(cien, reverse=True))
 
     def test_estable_entre_paginas(self):
         completo = [f["id"] for f in self._filas({"ordering": "-importe_sin_iva"})]
@@ -14161,12 +14389,12 @@ class CotizacionOrdenImporteTests(_CotizacionesModoServidorBase, TestCase):
     def test_combinado_con_otro_campo_y_filtros(self):
         filas = self._filas({"estatus": "1"})
         ids = [f["id"] for f in self._filas({"estatus": "1", "ordering": "importe_sin_iva,created_at"})]
-        self.assertEqual(ids, self._orden_del_front(filas, False))
+        self.assertEqual(ids, self._esperado(filas, False))
 
     def test_vendedor_tambien_ordena_y_sin_consultas_extra(self):
         filas = self._filas(user=self.ana)
         ids = [f["id"] for f in self._filas({"ordering": "importe_sin_iva"}, self.ana)]
-        self.assertEqual(ids, self._orden_del_front(filas, False))
+        self.assertEqual(ids, self._esperado(filas, False))
         self._filas()
         with CaptureQueriesContext(connection) as base:
             self._filas()
@@ -14176,8 +14404,16 @@ class CotizacionOrdenImporteTests(_CotizacionesModoServidorBase, TestCase):
     def test_mesa_control_tambien(self):
         Cotizacion.objects.filter(empresa=self.empresa).update(estatus=2)
         filas = self._filas()
-        ids = [f["id"] for f in self._ids_mesa({"ordering": "-importe_sin_iva"})]
-        self.assertEqual(ids, self._orden_del_front(filas, True))
+        for termino, descendente in (("importe_sin_iva", False), ("-importe_sin_iva", True)):
+            with self.subTest(ordering=termino):
+                mesa = self._ids_mesa({"ordering": termino})
+                self.assertEqual([f["id"] for f in mesa], self._esperado(filas, descendente))
+                # Sin moneda (nula, "" y "   ") al final; "US " (10.00) dentro del grupo "US".
+                self.assertEqual([self._moneda(f) for f in mesa[-4:]], [None] * 4)
+                self.assertEqual(
+                    [f["importe_sin_iva"] for f in mesa if self._moneda(f) == "US"],
+                    [20.0, 10.0, 5.0] if descendente else [5.0, 10.0, 20.0],
+                )
 
     def _ids_mesa(self, params):
         resp = self._get(MESA_CONTROL_URL, params)
@@ -14411,6 +14647,23 @@ class CotizacionFiltrosBordesTests(_CotizacionesModoServidorBase, TestCase):
         self.assertEqual(self._ids({"q": "١٢"}), [])
         pk = self.c["ana_acme_mxn_1"].pk
         self.assertEqual(self._ids({"q": str(pk)}), [pk])
+
+    def test_q_con_gato_ceros_o_miles_de_digitos(self):
+        """#1864: ``q`` acepta el "#<id>" que pinta el front, con ceros a la izquierda, y
+        miles de dígitos ya no son 500 (``int()`` rechaza más de 4300). El id se compara
+        encima del alcance: la de otro vendedor o de otra empresa no aparece."""
+        pk = self.c["ana_acme_mxn_1"].pk
+        for q in (f"#{pk}", f"# {pk}", f"#0{pk}", f"000{pk}"):
+            with self.subTest(q=q):
+                self.assertEqual(self._ids({"q": q}), [pk])
+                self.assertEqual(self._ids({"q": q}, self.ana), [pk])
+        for url in self.URLS:
+            for q in ("9" * 5000, "#" + "9" * 5000, "0" * 5000 + str(pk)):
+                with self.subTest(url=url, q=q[:10]):
+                    self.assertEqual(self._get(url, {"q": q}).status_code, 200)
+        self.assertEqual(self._ids({"q": "0" * 5000 + str(pk)}), [pk])
+        self.assertEqual(self._ids({"q": f"#{self.c['beto_acme_none_3'].pk}"}, self.ana), [])
+        self.assertEqual(self._ids({"q": f"#{self.c['b_secreto_mxn_3'].pk}"}), [])
 
 
 class CotizacionEstatusFueraDeCatalogoTests(_CotizacionesModoServidorBase, TestCase):
@@ -16108,11 +16361,12 @@ PARCIALIDADES_URL = "/api/v1/ventas/pedidos/parcialidades/"
 
 
 def _aplanar_como_el_front(pedidos):
-    """``flattenScheduledParcialidades`` del front: una fila por elemento-objeto de
-    ``programacion_conf.programaciones``, ``indice`` entre los válidos."""
+    """``flattenScheduledParcialidades`` del front: una fila por elemento-objeto de las
+    ``parcialidades`` de cada pedido del listado (``programacion_conf.programaciones``,
+    la única copia que trae desde #1741), ``indice`` entre los válidos."""
     filas = []
     for pedido in pedidos:
-        programaciones = (pedido.get("programacion_conf") or {}).get("programaciones")
+        programaciones = pedido.get("parcialidades")
         validas = [p for p in programaciones if isinstance(p, dict)] if isinstance(programaciones, list) else []
         for indice, p in enumerate(validas):
             filas.append({
@@ -16249,6 +16503,21 @@ class PedidoParcialidadesTests(TestCase):
         # La última programación es del pedido: se repite en todas sus filas.
         self.assertEqual({f["ultima_programacion_usuario"] for f in p3}, {"Ana"})
 
+    def test_fila_con_la_foto_del_cliente(self):
+        """#1763: la fila trae la razón social y el nombre congelados en el pedido, los del
+        listado, aunque el catálogo cambie después."""
+        Cliente.objects.filter(pk=self.alfa.pk).update(nombre="Alfa Nueva", razon_social="Alfa Renombrada SA")
+        listado = {p["id"]: p for p in self._get(url=PEDIDOS_URL, estatus="3,4", programado="true")}
+        filas = self._get(cliente=self.alfa.pk)["results"]
+        self.assertEqual(len(filas), 5)
+        for fila in filas:
+            pedido = listado[fila["pedido_id"]]
+            self.assertEqual(
+                (fila["cliente_razon_social"], fila["cliente_nombre"]),
+                (pedido["cliente_razon_social"], pedido["cliente_nombre"]),
+            )
+        self.assertEqual({(f["cliente_razon_social"], f["cliente_nombre"]) for f in filas}, {("Alfa Textil SA", "Alfa")})
+
     def test_ultima_programacion_es_la_fecha_mas_reciente_del_pedido(self):
         pedido = self._pedido("PED-ULT", [
             self._p("BORDADO", 1, fecha="2026-11-01T10:00:00+00:00", usuario="Viejo"),
@@ -16335,6 +16604,29 @@ class PedidoParcialidadesTests(TestCase):
         # ``mes_entrega`` del pedido p1 sale de ``fecha_entrega_min``, la misma del listado.
         self.assertEqual(self._get(mes_entrega="2026-10")["results"][0]["fecha_entrega_min"][:7], "2026-10")
 
+    def test_filtro_por_moneda(self):
+        """#1762: ``?moneda=<id>`` (como el listado de pedidos) acota a los pedidos de esa
+        moneda antes de expandir, así el rango de importe compara cifras de una sola
+        moneda. No revela importes: aplica también a quien no los ve."""
+        xpq = Moneda.objects.create(codigo_iso="XPQ", nombre="Otra moneda EC-1048")
+        p4 = self._pedido("PED-XPQ", [self._p("BORDADO", 3)], subtotal="30000.00")
+        Pedido.objects.filter(pk=p4.pk).update(moneda=xpq)
+        p1, p2, p3 = self.p1.pk, self.p2.pk, self.p3.pk
+        casos = [
+            ({"moneda": xpq.pk}, {p4.pk}),
+            ({"moneda": self.moneda.pk}, {p1, p2, p3}),
+            ({"moneda": xpq.pk, "subtotal_min": "20000"}, {p4.pk}),
+            ({"moneda": self.moneda.pk, "subtotal_min": "20000"}, {p2, p3}),
+            ({"moneda": 999999999}, set()),
+        ]
+        for params, esperado in casos:
+            with self.subTest(**params):
+                self.assertEqual({f["pedido_id"] for f in self._get(limit=500, **params)["results"]}, esperado)
+        self.assertEqual(self._ids(self.sin_importes, moneda=xpq.pk), [f"{p4.pk}-0"])
+        # Sobre el alcance: la otra empresa sólo ve lo suyo en esa moneda.
+        self.assertEqual(self._ids(self.mesa_otra, moneda=self.moneda.pk), [f"{self.p_otra.pk}-0"])
+        self.assertEqual(self._get(estado=400, moneda="abc"), {"moneda": ["Debe ser un entero válido."]})
+
     def test_mes_programacion_sin_fecha(self):
         pedido = self._pedido("PED-SF", [{"destino": "EMBARQUE", "cantidad": 3}])
         self.assertEqual(self._ids(mes_programacion="sin_fecha"), [f"{pedido.pk}-0"])
@@ -16373,6 +16665,23 @@ class PedidoParcialidadesTests(TestCase):
                 self.assertEqual(self._ids(**params), esperado)
         self._get(estado=400, q="a\x00b")
 
+    def test_busqueda_por_rfc_de_la_foto_del_pedido(self):
+        """#1871: ``q`` y ``search`` también buscan el RFC congelado en el pedido, como el
+        ``?q=`` del listado de pedidos (``PedidoViewSet.CAMPOS_BUSQUEDA``)."""
+        Pedido.objects.filter(pk=self.p1.pk).update(cliente_rfc="ATE010101AB1")
+        p1 = [f"{self.p1.pk}-0", f"{self.p1.pk}-1"]
+        casos = [
+            ({"search": "ate0101"}, p1),
+            ({"q": "ATE010101AB1"}, p1),
+            ({"search": "ate010101ab1 urgente"}, [f"{self.p1.pk}-0"]),  # todas las palabras
+            ({"q": "XAXX010101000"}, []),
+        ]
+        for params, esperado in casos:
+            with self.subTest(**params):
+                self.assertEqual(self._ids(**params), esperado)
+        # El listado de pedidos encuentra el mismo pedido con el mismo texto.
+        self.assertEqual([p["id"] for p in self._get(url=PEDIDOS_URL, q="ATE010101AB1")], [self.p1.pk])
+
     # --- Orden -------------------------------------------------------------------
 
     def test_orden_y_desempate(self):
@@ -16396,6 +16705,27 @@ class PedidoParcialidadesTests(TestCase):
         self._get(estado=400, ordering="cantidad,nope")
         # #1782: más de un ``-`` es 400 (antes ``--cantidad`` ordenaba como ``-cantidad``).
         self._get(estado=400, ordering="--cantidad")
+
+    def test_orden_por_cliente_con_la_etiqueta_del_filtro(self):
+        """#1763: ``ordering=cliente`` usa la etiqueta de ``opciones/``: razón social de la
+        foto del pedido, su nombre congelado y, con la foto vacía, el catálogo. Sin
+        ninguno, al final en ambos sentidos."""
+        p1, p2, p3 = self.p1.pk, self.p2.pk, self.p3.pk
+        # p1 conserva su foto aunque el catálogo cambie; p3 no tiene razón social en la
+        # foto (su nombre congelado); p2 no tiene foto (el catálogo).
+        Cliente.objects.filter(pk=self.alfa.pk).update(razon_social="ZZZ Alfa Renombrada SA")
+        Pedido.objects.filter(pk=p3).update(cliente_razon_social="  ", cliente_nombre="Zeta Foto")
+        Pedido.objects.filter(pk=p2).update(cliente_razon_social=None, cliente_nombre="")
+        sin_nombre = Cliente.objects.create(empresa=self.empresa, nombre="", razon_social="")
+        vacio = self._pedido("PED-VACIO", [self._p("BORDADO", 1)], cliente=sin_nombre).pk
+        self.assertEqual(
+            self._ids(ordering="cliente"),
+            [f"{p1}-0", f"{p1}-1", f"{p2}-0", f"{p3}-0", f"{p3}-1", f"{p3}-2", f"{vacio}-0"],
+        )
+        self.assertEqual(
+            self._ids(ordering="-cliente"),
+            [f"{p3}-0", f"{p3}-1", f"{p3}-2", f"{p2}-0", f"{p1}-0", f"{p1}-1", f"{vacio}-0"],
+        )
 
     # --- Importes ----------------------------------------------------------------
 
@@ -16489,6 +16819,68 @@ class PedidoParcialidadesTests(TestCase):
         self._get(url=PARCIALIDADES_URL + "opciones/", estado=400, cliente=1)
         vacio = self._get(self.super_sin_empresa, url=PARCIALIDADES_URL + "opciones/")
         self.assertEqual((vacio["cliente"], vacio["destino"], vacio["mes"]), ([], [], []))
+
+    def test_opciones_cliente_con_la_foto_de_su_pedido_mas_reciente(self):
+        """#1763: una opción por cliente, con la etiqueta de su pedido más reciente entre
+        los que tienen parcialidades visibles (la de ``ordering=cliente``): la foto del
+        pedido aunque el catálogo cambie después y, vacía, el catálogo. En la misma consulta."""
+        url = PARCIALIDADES_URL + "opciones/"
+        Cliente.objects.filter(pk=self.alfa.pk).update(nombre="Alfa Nueva", razon_social="Alfa Renombrada SA")
+        self.assertEqual(self._get(url=url)["cliente"], [
+            {"value": self.alfa.pk, "label": "Alfa Textil SA"}, {"value": self.beta.pk, "label": "Beta Uniformes SA"},
+        ])
+        # El pedido más reciente de Alfa trae otra foto: manda la suya, sin repetir el cliente.
+        nuevo = self._pedido("PED-ALFA-2", [self._p("BORDADO", 1)])
+        Pedido.objects.filter(pk=nuevo.pk).update(cliente_razon_social="Alfa Textil Nueva SA")
+        # Más recientes, pero sin parcialidades visibles (borrador; sin programar): no cuentan.
+        for folio, programaciones, estatus in (
+            ("PED-ALFA-BOR", [self._p("BORDADO", 1)], Pedido.ESTATUS_BORRADOR),
+            ("PED-ALFA-SIN", None, Pedido.ESTATUS_AUTORIZADA),
+        ):
+            fuera = self._pedido(folio, programaciones, estatus=estatus)
+            Pedido.objects.filter(pk=fuera.pk).update(cliente_razon_social=f"{folio} SA")
+        # Beta sin razón social en la foto: su nombre congelado.
+        Pedido.objects.filter(pk=self.p2.pk).update(cliente_razon_social=" ", cliente_nombre="Beta Foto")
+        with CaptureQueriesContext(connection) as ctx:
+            datos = self._get(url=url)
+        self.assertEqual(datos["cliente"], [
+            {"value": self.alfa.pk, "label": "Alfa Textil Nueva SA"}, {"value": self.beta.pk, "label": "Beta Foto"},
+        ])
+        self.assertEqual(len([q for q in ctx.captured_queries if "pedido_parcialidades" in q["sql"]]), 1)
+        # Foto vacía: el catálogo, razón social y, sin ella, nombre.
+        Pedido.objects.filter(pk=self.p2.pk).update(cliente_razon_social=None, cliente_nombre="")
+        self.assertEqual(self._get(url=url)["cliente"][1], {"value": self.beta.pk, "label": "Beta Uniformes SA"})
+        Cliente.objects.filter(pk=self.beta.pk).update(razon_social="")
+        self.assertEqual(self._get(url=url)["cliente"][1], {"value": self.beta.pk, "label": "Beta"})
+        self.assertEqual(self._get(self.mesa_otra, url=url)["cliente"], [{"value": self.ajeno.pk, "label": "Ajeno SA"}])
+
+    def test_opciones_moneda(self):
+        """#1762: ``moneda`` en ``opciones/``: las monedas de las parcialidades visibles,
+        ``value`` = id (el de ``?moneda=``) y ``label`` = código; si dos comparten código
+        (la global y una de la empresa), la etiqueta lleva el nombre. En la misma consulta."""
+        url = PARCIALIDADES_URL + "opciones/"
+        self.assertEqual(self._get(url=url)["moneda"], [{"value": self.moneda.pk, "label": "XPP"}])
+        privada = Moneda.objects.create(codigo_iso="XPP", nombre="Peso de la empresa", empresa=self.empresa)
+        xpu = Moneda.objects.create(codigo_iso="XPU", nombre="Dólar EC-1048")
+        for folio, moneda in (("PED-PRIV", privada), ("PED-XPU", xpu)):
+            pedido = self._pedido(folio, [self._p("BORDADO", 1)])
+            Pedido.objects.filter(pk=pedido.pk).update(moneda=moneda)
+        # Fuera del conjunto (borrador): su moneda no se ofrece.
+        borrador = self._pedido("PED-BOR-XPZ", [self._p("BORDADO", 1)], estatus=Pedido.ESTATUS_BORRADOR)
+        Pedido.objects.filter(pk=borrador.pk).update(moneda=Moneda.objects.create(codigo_iso="XPZ", nombre="Z"))
+        with CaptureQueriesContext(connection) as ctx:
+            datos = self._get(url=url)
+        self.assertEqual(datos["moneda"], [
+            {"value": self.moneda.pk, "label": "XPP (Moneda EC-1048)"},
+            {"value": privada.pk, "label": "XPP (Peso de la empresa)"},
+            {"value": xpu.pk, "label": "XPU"},
+        ])
+        vista = [q["sql"] for q in ctx.captured_queries if "pedido_parcialidades" in q["sql"]]
+        self.assertEqual(len(vista), 1)
+        self.assertIn('"monedas"', vista[0])
+        # Cada empresa, las suyas: la otra sólo tiene la global, sin nombre.
+        self.assertEqual(self._get(self.mesa_otra, url=url)["moneda"], [{"value": self.moneda.pk, "label": "XPP"}])
+        self.assertEqual(self._get(self.super_sin_empresa, url=url)["moneda"], [])
 
 
 class RangoFechaEntregaSqlTests(TestCase):

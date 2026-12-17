@@ -443,7 +443,8 @@ class OrdenProduccionService:
                         continue
 
                     comp = bom_det.componente
-                    code = comp.cod_proscai if comp.cod_proscai else (comp.codigo if comp.codigo else "")
+                    # ``cod_proscai`` y, sin él, ``codigo`` (``Producto.clave_material``, #1689).
+                    code = comp.clave_material
                     name = comp.nombre
                     # Una sola unidad por material en todo el detalle (#1140):
                     # la del producto y, si no tiene, la del renglón del BOM.

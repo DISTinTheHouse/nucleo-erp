@@ -1,7 +1,7 @@
 from django.contrib.postgres.indexes import OpClass
 from django.db import models, transaction
 from django.db.models.functions import Upper
-from nucleo.indices import GinIndexSoloPostgres
+from nucleo.indices import GinIndexSoloPostgres, sin_acentos
 from nucleo.choices import StatusChoices
 
 class StatusLifecycleModel(models.Model):
@@ -489,8 +489,14 @@ class SatClaveProdServ(models.Model):
             # recorría las 52 mil filas (~120 ms por consulta, dos con ``?limit=``).
             # GIN trigram sobre ``UPPER`` de cada columna, como los del catálogo (ver
             # ``nucleo.indices``): el ``OR`` de las dos usa un ``BitmapOr``.
+            # La descripción se busca sin acentos (#1833) con ``sin_acentos``, la misma
+            # expresión del filtro: su GIN es ``sat_prodserv_desc_sa_trgm``. El de
+            # ``UPPER(descripcion)`` se conserva para la búsqueda del admin.
             GinIndexSoloPostgres(OpClass(Upper("codigo"), name="gin_trgm_ops"), name="sat_prodserv_codigo_up_trgm"),
             GinIndexSoloPostgres(OpClass(Upper("descripcion"), name="gin_trgm_ops"), name="sat_prodserv_desc_up_trgm"),
+            GinIndexSoloPostgres(
+                OpClass(sin_acentos("descripcion"), name="gin_trgm_ops"), name="sat_prodserv_desc_sa_trgm",
+            ),
         ]
 
     def __str__(self):

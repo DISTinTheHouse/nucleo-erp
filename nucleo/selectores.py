@@ -5,7 +5,9 @@ paginado con ``{count, next, previous, results}``. Lo comparten los de catálogo
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter
 
-from nucleo.kpis import MENSAJE_ENTERO, entero_estricto, error_de_parametro, vacio
+from nucleo.kpis import (
+    DIGITOS_MAXIMOS, ENTERO_MAXIMO, ESPACIOS_ASCII, MENSAJE_ENTERO, entero_estricto, error_de_parametro, vacio,
+)
 from nucleo.listados import PaginacionOpcionalLimitOffset
 
 PARAM_Q = OpenApiParameter(
@@ -32,9 +34,10 @@ def palabras_q(q):
 
 
 def activo_param(request):
-    """``?activo=`` de los selectores, con los valores y el 400 de ``_filtro_activo`` de RH
-    (EC-1036): sin él, ``true`` o ``1`` → ``True`` (sólo activos, como EC-886);
-    ``false``/``0`` → ``False``; ``todos`` → ``None`` (sin filtro)."""
+    """``?activo=`` de los selectores de clientes y usuarios y, a través de ``filtro_activo``,
+    de los de RH y del listado de tallas (#1831), con los valores y el 400 de EC-1036: sin
+    él, ``true`` o ``1`` → ``True`` (sólo activos, como EC-886); ``false``/``0`` → ``False``;
+    ``todos`` → ``None`` (sin filtro)."""
     valor = (request.query_params.get("activo") or "").strip().lower()
     if valor == "todos":
         return None
@@ -78,6 +81,27 @@ def q_param(request, nombre="q"):
     return q
 
 
+def id_de_busqueda(q):
+    """El id que ``q`` también busca (#1864, #1863): el "#<id>" que el front pinta para un
+    pedido sin folio o una cotización. Un ``#`` inicial opcional (con espacios ASCII
+    después) y luego sólo dígitos ASCII, con o sin ceros a la izquierda, dentro de un
+    bigint positivo; otra cosa → ``None``, nunca una excepción: ``q`` sigue buscando como
+    texto y el id sólo se suma con OR, sobre el queryset ya acotado.
+
+    ``str.isdigit`` acepta "²" o "١٢", que ``int()`` rechaza: por eso ASCII. Los ceros se
+    quitan antes del ``int()``, que con más de 4300 dígitos lanza ``ValueError`` (500)."""
+    texto = q or ""
+    if texto.startswith("#"):
+        texto = texto[1:].lstrip(ESPACIOS_ASCII)
+    if not (texto.isascii() and texto.isdigit()):
+        return None
+    texto = texto.lstrip("0")
+    if not texto or len(texto) > DIGITOS_MAXIMOS:
+        return None
+    numero = int(texto)
+    return numero if numero <= ENTERO_MAXIMO else None
+
+
 def ids_param(request):
     """``?ids=1,2,3`` de ``selector/`` (EC-886); ausente o vacío → ``None``.
 
@@ -108,7 +132,65 @@ def ids_de_tokens(tokens, nombre):
     return ids
 
 
+def ids_filtro(request, nombre):
+    """Filtro por FK (EC-896): ``?{nombre}=3``, ``?{nombre}=1,3`` o repetido
+    (``?{nombre}=1&{nombre}=3``). Ausente o vacío → ``None`` (sin filtro, como
+    ``entero_param``); un token inválido o vacío (``1,``) → 400; tope
+    ``TOPE_IDS_SELECTOR``. No comprueba que los ids existan: el queryset ya está
+    acotado a la empresa, así que un id ajeno responde igual que uno inexistente.
+    Lo usan los filtros del catálogo y ``sucursal`` de ``hr/empleados/selector/`` (#1671)."""
+    crudos = [crudo for crudo in request.query_params.getlist(nombre) if not vacio(crudo)]
+    if not crudos:
+        return None
+    return ids_de_tokens([token for crudo in crudos for token in crudo.split(",")], nombre)
+
+
 def respuesta_selector(view, qs, serializer_class):
     # ``view.paginator`` es ``PaginacionSelector`` (``pagination_class`` de la acción).
     pagina = view.paginate_queryset(qs)
     return view.get_paginated_response(serializer_class(pagina, many=True).data)
+
+
+class PaginacionSelectorPadron(PaginacionSelector):
+    """``PaginacionSelector`` de ``hr/empleados/selector/`` y ``hr/puestos/selector/``
+    (#1670): ``?limit=all`` (sin distinguir mayúsculas) regresa todas las filas que
+    cumplen los filtros (la empresa activa, ``q``, ``ids``, ``activo``...) en una sola
+    página y UNA consulta, sin el ``COUNT``: ``{count, next: null, previous: null,
+    results}`` con ``count`` = filas. Con ``offset`` mayor a 0 es 400: no hay más
+    páginas. Un ``limit`` numérico, como ``PaginacionSelector`` (50 por defecto, máx.
+    500; ``0`` o ``todo`` son 400). Los demás selectores no lo aceptan."""
+
+    TODOS = "all"
+
+    def paginate_queryset(self, queryset, request, view=None):
+        if (request.query_params.get(self.limit_query_param) or "").strip().lower() != self.TODOS:
+            return super().paginate_queryset(queryset, request, view)
+        if self.get_offset(request):
+            raise error_de_parametro(self.offset_query_param, "No aplica con limit=all.")
+        self.request = request
+        filas = list(queryset)
+        # Una sola página: ``get_paginated_response`` deja ``next`` y ``previous`` en ``null``.
+        self.count = self.limit = len(filas)
+        self.offset = 0
+        return filas
+
+    def get_schema_operation_parameters(self, view):
+        parametros = super().get_schema_operation_parameters(view)
+        for parametro in parametros:
+            if parametro["name"] == self.limit_query_param:
+                parametro["schema"] = {"oneOf": [
+                    {"type": "integer", "minimum": 1}, {"type": "string", "enum": [self.TODOS]},
+                ]}
+                parametro["description"] = (
+                    "Filas por página (50 por defecto, máx. 500) o `all`: todas las que cumplen "
+                    "los filtros en una sola página, sin tope (con `all`, `offset` no aplica)."
+                )
+        return parametros
+
+
+def filtro_activo(request):
+    """El ``dict`` del ``filter`` con la regla de ``activo_param`` (#1831): sin él, ``true``
+    o ``1``, sólo activos; ``false``/``0``, sólo inactivos; ``todos``, sin filtro (``{}``);
+    otro valor → 400. Lo usan los selectores de RH y el listado de tallas."""
+    activo = activo_param(request)
+    return {} if activo is None else {"activo": activo}

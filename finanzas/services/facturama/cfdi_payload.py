@@ -307,7 +307,8 @@ def _conceptos(factura, errores):
             }],
             "Total": _numero(r.total),
         }
-        identificador = producto and (_texto(producto.codigo) or _texto(producto.cod_proscai))
+        # ``codigo`` y, sin él, ``cod_proscai`` (``Producto.identificador``, #1689).
+        identificador = producto and producto.identificador
         if identificador:
             concepto["IdentificationNumber"] = identificador
         conceptos.append(concepto)

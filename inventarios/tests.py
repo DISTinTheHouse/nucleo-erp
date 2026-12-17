@@ -152,6 +152,16 @@ class MovimientoOperacionViewSetScopeTenantTests(TestCase):
         self.assertEqual(resp.status_code, 200)
         return [row["id"] for row in resp.json()]
 
+    def _rechaza_el_param(self, user, url, nombre):
+        """#1708: ``empresa_id``/``empresa`` no son parámetros del listado (EC-1038): 400
+        ``{"parametros": [...]}`` sin ninguna fila, ni propia ni ajena."""
+        client = APIClient()
+        client.force_authenticate(user=user)
+        resp = client.get(url)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(list(resp.json()), ["parametros"])
+        self.assertTrue(resp.json()["parametros"][0].startswith(f"Parámetros no soportados: {nombre}."))
+
     # --- el branch roto -------------------------------------------------------
 
     def test_usuario_de_empresa_a_no_ve_eventos_de_empresa_b(self):
@@ -159,13 +169,14 @@ class MovimientoOperacionViewSetScopeTenantTests(TestCase):
         self.assertEqual(self._ids(self.a["usuario"]), [self.a["evento"].pk])
 
     def test_empresa_id_de_otra_empresa_no_abre_el_scope(self):
-        """El param no es la fuente del tenant (EC-1038: ya ni siquiera es filtro)."""
+        """El param no es la fuente del tenant (EC-1038: ya ni siquiera es filtro; #1708: el
+        listado lo rechaza)."""
         url = f"{MOVIMIENTOS_URL}?empresa_id={self.b['empresa'].pk}"
-        self.assertEqual(self._ids(self.a["usuario"], url), [self.a["evento"].pk])
+        self._rechaza_el_param(self.a["usuario"], url, "empresa_id")
 
     def test_empresa_alias_del_param_tampoco_abre_el_scope(self):
         url = f"{MOVIMIENTOS_URL}?empresa={self.b['empresa'].pk}"
-        self.assertEqual(self._ids(self.a["usuario"], url), [self.a["evento"].pk])
+        self._rechaza_el_param(self.a["usuario"], url, "empresa")
 
     def test_usuario_sin_empresa_no_ve_ningun_evento(self):
         self.assertEqual(self._ids(self.sin_empresa), [])
@@ -211,14 +222,15 @@ class MovimientoOperacionViewSetScopeTenantTests(TestCase):
     # --- dentro del scope -----------------------------------------------------
 
     def test_empresa_id_propia_sigue_filtrando(self):
-        """Con la propia, el mismo resultado: el param se ignora (EC-1038)."""
+        """Con la propia, igual que con otra: el param no existe (EC-1038) y, desde #1708,
+        el listado lo rechaza en vez de ignorarlo."""
         url = f"{MOVIMIENTOS_URL}?empresa_id={self.a['empresa'].pk}"
-        self.assertEqual(self._ids(self.a["usuario"], url), [self.a["evento"].pk])
+        self._rechaza_el_param(self.a["usuario"], url, "empresa_id")
 
     def test_multi_empresa_no_acota_a_una_que_no_es_la_activa(self):
-        """El M2M ``empresas`` no da alcance (#538): pedir B con A activa no trae B."""
+        """El M2M ``empresas`` no da alcance (#538): pedir B con A activa no trae B (#1708: 400)."""
         url = f"{MOVIMIENTOS_URL}?empresa_id={self.b['empresa'].pk}"
-        self.assertEqual(self._ids(self.multi_empresa, url), [self.a["evento"].pk])
+        self._rechaza_el_param(self.multi_empresa, url, "empresa_id")
 
     def test_filtro_accion_sigue_vivo(self):
         """EC-1038: el filtro de tipo es ``?tipo=`` (``?accion=`` ya no filtra)."""
@@ -242,7 +254,7 @@ class MovimientoOperacionViewSetScopeTenantTests(TestCase):
 
     def test_superuser_no_abre_otra_empresa_con_el_param(self):
         url = f"{MOVIMIENTOS_URL}?empresa_id={self.b['empresa'].pk}"
-        self.assertEqual(self._ids(self.superuser_con_empresa, url), [self.a["evento"].pk])
+        self._rechaza_el_param(self.superuser_con_empresa, url, "empresa_id")
 
     def test_solo_devuelve_eventos_de_inventarios_sobre_existencias(self):
         """EC-1038: sólo movimientos activos del ledger; la bitácora ya no es la fuente."""
@@ -3990,6 +4002,43 @@ class MovimientosListadoServidorTests(TestCase):
             validos.pop("generado_en", None)
             self.assertEqual(validos, base)
 
+    def test_un_nombre_desconocido_es_400_en_listado_resumen_y_filtros(self):
+        """#1708: ``?tipos=`` (por ``tipo``) o ``?page=`` (por ``offset``) se ignoraban con 200
+        y la respuesta parecía filtrada. Ahora 400 ``{"parametros": [...]}`` con el mismo
+        conjunto en las tres rutas; ``format`` pasa; el 403 va antes; el detalle no cambia."""
+        soportados = (
+            "Soportados: almacen, fecha_desde, fecha_hasta, limit, offset, ordering, search, sucursal, "
+            "tipo, usuario, vista."
+        )
+        for accion in ("", "resumen/", "filtros/"):
+            for nombre in ("tipos", "page"):
+                with self.subTest(accion=accion, nombre=nombre):
+                    resp = self._get(accion, **{nombre: "2"})
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(resp.json(), {"parametros": [f"Parámetros no soportados: {nombre}. {soportados}"]})
+                    # Sin el código de lectura, el 403 antes que el 400.
+                    self.assertEqual(self._get(accion, user=self.lector, **{nombre: "2"}).status_code, 403)
+            with self.subTest(accion=accion, nombre="format"):
+                self.assertEqual(self._get(accion, format="json").status_code, 200)
+            with self.subTest(accion=accion, nombre="nombre y valor inválidos"):
+                self.assertEqual(list(self._get(accion, tipos="X", tipo="X").json()), ["parametros"])
+        for ruta in (f"{self.m1.pk}/", f"{self.m1.pk}/detalles/", f"formal/{self.m1.pk}/detalles/"):
+            with self.subTest(ruta):
+                self.assertEqual(self._get(ruta, tipos="AJUSTE", page="2").status_code, 200)
+
+    def test_los_parametros_que_manda_el_front_pasan(self):
+        """#1708: la tabla (filtros, ``search``, ``ordering``, ``vista`` y página), las tarjetas
+        (los mismos criterios sin ``ordering``) y ``filtros/`` (sin parámetros) del front."""
+        criterios = {
+            "tipo": "AJUSTE,ENTRADA", "usuario": self.admin.pk, "almacen": self.a1.pk, "sucursal": self.s1.pk,
+            "fecha_desde": "2026-10-01", "fecha_hasta": "2026-12-07", "search": "ana",
+        }
+        tabla = self._get(**criterios, ordering="-fecha_movimiento,-id", vista="lista", limit=25, offset=0)
+        self.assertEqual(tabla.status_code, 200, tabla.content)
+        self.assertEqual([f["id"] for f in tabla.json()["results"]], [self.m1.pk, self.m4.pk, self.m3.pk, self.m5.pk])
+        self.assertEqual(self._get("resumen/", **criterios).json()["total"], 4)
+        self.assertEqual(self._get("filtros/").status_code, 200)
+
     def test_offset_sin_limit_se_valida_y_se_ignora(self):
         self.assertEqual(self._get(offset="-1").status_code, 400)
         self.assertEqual(self._get(offset="x").status_code, 400)
@@ -4288,6 +4337,42 @@ class UbicacionesListadoServidorTests(TestCase):
             validos = self._get(accion, ordering="pasillo", vista="lista", limit="5", offset="1").json()
             validos.pop("generado_en", None)
             self.assertEqual(validos, base)
+
+    def test_un_nombre_desconocido_es_400_en_listado_y_filtros(self):
+        """#1708: un nombre que el listado no lee (``?estatus_ubicacion=``, ``?page=``) → 400
+        ``{"parametros": [...]}`` en el listado y en ``filtros/``, con el mismo conjunto; antes
+        se ignoraba con 200. ``format`` pasa; el 403 va antes; detalle y escrituras no cambian."""
+        soportados = (
+            "Soportados: almacen, estatus, limit, offset, ordering, search, sucursal, tipo_ubicacion, vista."
+        )
+        for accion in ("", "filtros/"):
+            for nombre in ("estatus_ubicacion", "page"):
+                with self.subTest(accion=accion, nombre=nombre):
+                    resp = self._get(accion, **{nombre: "1"})
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(resp.json(), {"parametros": [f"Parámetros no soportados: {nombre}. {soportados}"]})
+                    self.assertEqual(self._get(accion, user=self.lector, **{nombre: "1"}).status_code, 403)
+            with self.subTest(accion=accion, nombre="format"):
+                self.assertEqual(self._get(accion, format="json").status_code, 200)
+        self.assertEqual(self._get(f"{self.u1.pk}/", page="2").status_code, 200)
+        api = APIClient()
+        api.force_authenticate(self.admin)
+        resp = api.patch(f"{UBICACIONES_URL}{self.u1.pk}/?page=2", {"pasillo": "Z"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+
+    def test_los_parametros_que_manda_el_front_pasan(self):
+        """#1708: la tabla (filtros, ``search``, ``ordering``, ``vista`` y página), los selectores
+        de los formularios (``almacen`` + ``estatus``), el total (``estatus`` + ``limit=1``) y
+        ``filtros/`` sin parámetros."""
+        tabla = self._get(
+            almacen=self.a1.pk, estatus="ACTIVO,INACTIVO", tipo_ubicacion="PICKING,RESERVA", search="A",
+            ordering="-created_at,-id", vista="lista", limit=25, offset=0,
+        )
+        self.assertEqual(tabla.status_code, 200, tabla.content)
+        self.assertEqual([f["id_ubicacion"] for f in tabla.json()["results"]], [self.u2.pk, self.u1.pk])
+        self.assertEqual(self._ids(almacen=self.a1.pk, estatus="ACTIVO"), [self.u1.pk])
+        self.assertEqual(self._get(estatus="ACTIVO", limit=1).json()["count"], 2)
+        self.assertEqual(self._get("filtros/").status_code, 200)
 
     def test_offset_sin_limit_se_valida_y_se_ignora(self):
         self.assertEqual(self._get(offset="-1").status_code, 400)

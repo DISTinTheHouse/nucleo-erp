@@ -153,10 +153,10 @@ class _ImportesIvaMixin:
             ultimo = self._importes_iva_de = (obj, importes_iva(obj))
         return ultimo[1]
 
-    def get_importe_sin_iva(self, obj):
+    def get_importe_sin_iva(self, obj) -> Decimal:
         return self._importes_iva(obj)[0]
 
-    def get_importe_iva(self, obj):
+    def get_importe_iva(self, obj) -> str:
         return self._importes_iva(obj)[1]
 
 
@@ -340,12 +340,12 @@ def _exigir_empresa_del_padre(serializer, attrs, campo_padre, empresa_id, campos
         raise serializers.ValidationError(errores, code="does_not_exist")
 
 
-class CotizacionSerializer(serializers.ModelSerializer):
-    # Solo lectura (EC-571, CO-08): ver ``importes_iva``.
+class CotizacionSerializer(_ImportesIvaMixin, serializers.ModelSerializer):
+    # Solo lectura (EC-571, CO-08): ver ``importes_iva``. ``importe_sin_iva`` (#1837),
+    # número como en el listado y el detalle, para que el alta, el PATCH, el onboarding
+    # y las acciones de flujo lo devuelvan sin derivarlo de ``gran_total``.
+    importe_sin_iva = serializers.SerializerMethodField()
     importe_iva = serializers.SerializerMethodField()
-
-    def get_importe_iva(self, obj):
-        return importes_iva(obj)[1]
 
     def validate_sucursal(self, sucursal):
         return _exigir_empresa_documento(self, "sucursal", sucursal)
@@ -771,10 +771,12 @@ class PedidoListSerializer(serializers.ModelSerializer):
     tiempo de respuesta de ~15s a <1s. Campos explícitos, no ``__all__``.
 
     ``estatus_display``/``clasificacion``/``clasificacion_display``/
-    ``fecha_entrega_min``/``fecha_entrega_max``/``programacion_conf``/
+    ``fecha_entrega_min``/``fecha_entrega_max``/``parcialidades``/
     ``total_parcialidades`` se agregaron para la pestaña de "Programación de
     pedidos" de mesa de control: le basta este mismo listado para armar su
-    tabla, sin pedir el detalle completo de cada pedido uno por uno.
+    tabla, sin pedir el detalle completo de cada pedido uno por uno. La
+    programación viaja una sola vez, en ``parcialidades`` (#1741): el JSON
+    completo ``programacion_conf`` sólo lo traen el detalle y ``programar/``.
     """
 
     estatus_display = serializers.CharField(source="get_estatus_display", read_only=True)
@@ -784,11 +786,11 @@ class PedidoListSerializer(serializers.ModelSerializer):
     fecha_entrega_min = serializers.SerializerMethodField()
     fecha_entrega_max = serializers.SerializerMethodField()
     total_parcialidades = serializers.SerializerMethodField()
-    # Mismos datos que ``programacion_conf.programaciones``, expuestos aparte
-    # en top-level para que el frontend arme "1 línea por parcialidad" en la
-    # pestaña de Programación de pedidos sin tener que leer el JSON interno
-    # de ``programacion_conf``. Cada item: destino/cantidad/comentarios/
-    # fecha/usuario_id/usuario_nombre (mismo shape que arma ``programar``).
+    # ``programacion_conf.programaciones`` en top-level, para que el frontend
+    # arme "1 línea por parcialidad" sin leer el JSON interno. Es la única copia
+    # de la programación en el listado (#1741: antes también iba
+    # ``programacion_conf`` y viajaba dos veces). Cada item: destino/cantidad/
+    # comentarios/fecha/usuario_id/usuario_nombre (mismo shape que arma ``programar``).
     parcialidades = serializers.SerializerMethodField()
     # EC-571, PE-01. ``piezas`` y ``vendedor_nombre`` (de ``cotizacion.vendedor``) los
     # anota ``PedidoViewSet.get_queryset`` en el listado (``pedidos_listado``):
@@ -838,6 +840,11 @@ class PedidoListSerializer(serializers.ModelSerializer):
             "oc",
             "cliente_razon_social",
             "cliente_nombre",
+            # #1808: C.P. de envío y fiscal (ver ``extra_kwargs``), columnas de
+            # ``pedidos``: sin consulta extra. Mesa de Control pinta el de envío, como
+            # el ``codigo_postal`` del listado de cotizaciones.
+            "codigo_postal",
+            "cliente_codigo_postal",
             "gran_total",
             "subtotal",
             "created_at",
@@ -848,7 +855,6 @@ class PedidoListSerializer(serializers.ModelSerializer):
             "clasificacion_display",
             "fecha_entrega_min",
             "fecha_entrega_max",
-            "programacion_conf",
             "total_parcialidades",
             "parcialidades",
             "activo",
@@ -865,6 +871,14 @@ class PedidoListSerializer(serializers.ModelSerializer):
             "retenido",
             "motivo_retencion",
         ]
+        extra_kwargs = {
+            "codigo_postal": {"read_only": True, "help_text": (
+                "C.P. de envío capturado en el pedido (#1808): el de la columna C.P. de Mesa de Control."
+            )},
+            "cliente_codigo_postal": {"read_only": True, "help_text": (
+                "C.P. fiscal del cliente congelado en el pedido, el del CFDI (#1808)."
+            )},
+        }
 
 class PedidoSerializer(serializers.ModelSerializer):
     folio = serializers.CharField(read_only=True)

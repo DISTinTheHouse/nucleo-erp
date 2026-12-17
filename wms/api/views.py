@@ -163,12 +163,15 @@ def _parametro_vista_detalle(param, quita):
     create=extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY]),
 )
 class TransferenciaViewSet(
-    _AltaWmsIdempotenteMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet
+    ListadoEstrictoMixin, _AltaWmsIdempotenteMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin,
+    GenericViewSet,
 ):
     """Traspasos. Listado en modo servidor (EC-1038, ``transferencias_listado``): sin
     ``limit``, el arreglo de siempre; con ``limit``/``offset``, la página
     ``{count, next, previous, results}`` (tope 500). ``?vista=lista``, filtros,
     ``?search=`` y ``?ordering=``; inválidos → 400. ``filtros/`` con los mismos filtros.
+    Un parámetro que el listado y ``filtros/`` no admiten → 400 ``{"parametros": [...]}``
+    (#1708); el detalle, el alta y ``revertir/`` no cambian.
 
     Lectura con código (``LecturaPorCodigo``): listado y filtros, ``R-CONFIGURACION``;
     el detalle, además, los del surtido, el pedido y la bitácora de documentos. El alta
@@ -190,6 +193,8 @@ class TransferenciaViewSet(
     ]
     search_fields = list(transferencias_listado.CAMPOS_BUSQUEDA)
     ordering_fields = list(transferencias_listado.CAMPOS_ORDEN)
+    # #1708: el ``list`` (``ListadoEstrictoMixin``) y ``filtros/`` (``validar_parametros_ignorados``).
+    parametros_listado = transferencias_listado.PARAMETROS_LISTADO
 
     @property
     def pagination_class(self):
@@ -674,8 +679,8 @@ class PackingViewSet(
             super()
             .get_queryset()
             .select_related(
-                "pedido", "pedido__cliente", "picking", "picking__almacen", "operador", "usuario",
-                "cancelado_por",
+                "pedido", "pedido__cliente", "picking", "picking__almacen", "almacen_empaque", "operador",
+                "usuario", "cancelado_por",
             )
             .prefetch_related(
                 Prefetch("packing_cajas", queryset=PackingCaja.objects.order_by("numero")),
@@ -1211,7 +1216,7 @@ class EtiquetaRFIDViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, Gene
         for p in productos_qs[:30]:
             if p.pk in producto_ids_con_variantes:
                 continue
-            codigo_impresion = p.codigo or p.cod_proscai or f"PROD-{p.pk}"
+            codigo_impresion = p.identificador or f"PROD-{p.pk}"
             resultados.append({
                 "tipo": "producto",
                 "id": p.pk,

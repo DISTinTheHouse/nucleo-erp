@@ -14,9 +14,11 @@ from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 
 from nucleo.borrado import ERRORES_DE_BORRADO, BorradoConDependencias, mensaje_borrado_protegido
-from nucleo.kpis import entero_param, error_de_parametro
 from nucleo.listados import BusquedaSoloListadoFilter
-from nucleo.selectores import PARAM_Q, PaginacionSelector, ids_param, q_param, respuesta_selector
+from nucleo.selectores import (
+    PARAM_ACTIVO, PARAM_Q, PaginacionSelectorPadron, filtro_activo, ids_filtro, ids_param, q_param,
+    respuesta_selector,
+)
 from nucleo.permisos import permisos_efectivos
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -67,6 +69,12 @@ from hr.api.serializers import (
 
 
 FILTER_BACKENDS = [DjangoFilterBackend, BusquedaSoloListadoFilter, filters.OrderingFilter]
+# Con qué se busca a un empleado (#1802): el ``q`` de ``empleados/selector/`` y el
+# ``?search=`` de los documentos de un empleado (contratos, asistencias, nóminas...).
+# Nunca CURP, RFC ni NSS. El ``select_related("empleado")`` de cada listado ya hace el
+# JOIN: buscar por él no agrega JOIN, DISTINCT ni consultas.
+CAMPOS_BUSQUEDA_EMPLEADO = ('numero_empleado', 'nombre', 'apellido_paterno', 'apellido_materno')
+BUSQUEDA_POR_EMPLEADO = tuple(f'empleado__{campo}' for campo in CAMPOS_BUSQUEDA_EMPLEADO)
 
 
 class ChecadaYaRegistradaError(APIException):
@@ -133,15 +141,12 @@ PARAM_IDS_SELECTOR = OpenApiParameter("ids", OpenApiTypes.STR, description=(
     "Regresa cada id de la empresa activa, activo o no, sin aplicar `q` ni los demás "
     "filtros; sin `limit` todos caben en una página."
 ))
-PARAM_ACTIVO_SELECTOR = OpenApiParameter("activo", OpenApiTypes.STR, enum=["true", "false", "todos"], description=(
-    "Sin él o `true`, sólo activos (como los selectores de EC-886); `false`, sólo "
-    "inactivos; `todos`, ambos. `1`/`0` equivalen a `true`/`false`."
-))
 
 
 def _selector_de_la_empresa(view, qs, buscar, serializer_class, filtros=()):
     """``selector/`` de RH (EC-1036) con el contrato de EC-886 (``nucleo.selectores``):
-    ``q``, ``limit``, ``offset`` e ``ids``, siempre paginado.
+    ``q``, ``limit``, ``offset`` e ``ids``, siempre paginado; ``limit=all`` es una sola
+    página con todo (``PaginacionSelectorPadron``, #1670).
 
     Sólo la empresa activa del usuario, también la del superusuario, y vacío sin
     ella, como el resto de RH. Con ``?ids=`` regresa esos, activos o no, sin aplicar
@@ -170,33 +175,23 @@ def _selector_de_la_empresa(view, qs, buscar, serializer_class, filtros=()):
     return respuesta_selector(view, qs, serializer_class)
 
 
-def _filtro_activo(request):
-    """``?activo=`` de los selectores: sólo activos por defecto, como los de EC-886;
-    ``todos`` quita el filtro (los filtros de cabecera marcan a los inactivos)."""
-    valor = (request.query_params.get("activo") or "").strip().lower()
-    if valor == "todos":
-        return {}
-    if valor in ("", "true", "1"):
-        return {"activo": True}
-    if valor in ("false", "0"):
-        return {"activo": False}
-    raise error_de_parametro("activo", "Debe ser true, false o todos.")
-
-
 def _filtro_sucursal(request):
-    sucursal = entero_param(request, "sucursal", positivo=True)
-    return {} if sucursal is None else {"sucursal_id": sucursal}
+    """``?sucursal=3``, ``?sucursal=1,3`` o repetido (#1671): las de un usuario con
+    varias. Mismas reglas que ``?ids=`` (400 con un id inválido o más de 500)."""
+    ids = ids_filtro(request, "sucursal")
+    return {} if ids is None else {"sucursal_id__in": ids}
 
 
 def _buscar_empleado(q):
-    """Cada palabra de ``q`` en nombre, apellidos o número de empleado (``Juan Pérez``
-    encuentra a Juan Pérez López); nunca en CURP, RFC ni NSS."""
+    """Cada palabra de ``q`` en nombre, apellidos o número de empleado
+    (``CAMPOS_BUSQUEDA_EMPLEADO``; ``Juan Pérez`` encuentra a Juan Pérez López); nunca
+    en CURP, RFC ni NSS."""
     filtro = Q()
     for palabra in q.split():
-        filtro &= (
-            Q(nombre__icontains=palabra) | Q(apellido_paterno__icontains=palabra)
-            | Q(apellido_materno__icontains=palabra) | Q(numero_empleado__icontains=palabra)
-        )
+        coincide = Q()
+        for campo in CAMPOS_BUSQUEDA_EMPLEADO:
+            coincide |= Q(**{f"{campo}__icontains": palabra})
+        filtro &= coincide
     return filtro
 
 
@@ -230,12 +225,13 @@ class PuestoViewSet(
         description=(
             "EC-1036. Publica `id, nombre, area, area_nombre, activo`, sin `descripcion` "
             "ni `salario_base` (el salario se lee de `puestos/{id}/`). `q` busca en `nombre`. "
-            "Siempre paginado: `limit` (50 por defecto, máx. 500) y `offset`."
+            "Siempre paginado: `limit` (50 por defecto, máx. 500) y `offset`; `limit=all` "
+            "regresa todos los que cumplen los filtros en una sola página (#1670)."
         ),
-        parameters=[PARAM_Q, PARAM_IDS_SELECTOR, PARAM_ACTIVO_SELECTOR],
+        parameters=[PARAM_Q, PARAM_IDS_SELECTOR, PARAM_ACTIVO],
         responses=PuestoSelectorSerializer(many=True),
     )
-    @action(detail=False, methods=['get'], pagination_class=PaginacionSelector)
+    @action(detail=False, methods=['get'], pagination_class=PaginacionSelectorPadron)
     def selector(self, request):
         qs = (
             Puesto.objects.select_related("area")
@@ -243,7 +239,7 @@ class PuestoViewSet(
             .order_by("nombre", "id")
         )
         return _selector_de_la_empresa(
-            self, qs, lambda q: Q(nombre__icontains=q), PuestoSelectorSerializer, filtros=(_filtro_activo,),
+            self, qs, lambda q: Q(nombre__icontains=q), PuestoSelectorSerializer, filtros=(filtro_activo,),
         )
 
 
@@ -280,19 +276,23 @@ class EmpleadoViewSet(
             "EC-1036. Publica `id, numero_empleado, nombre, apellido_paterno, apellido_materno, "
             "nombre_completo, activo, sucursal, departamento, puesto, turno`, sin datos "
             "sensibles. `q` busca en nombre, apellidos y número de empleado. Siempre "
-            "paginado: `limit` (50 por defecto, máx. 500) y `offset`."
+            "paginado: `limit` (50 por defecto, máx. 500) y `offset`; `limit=all` regresa "
+            "todos los que cumplen los filtros en una sola página (#1670)."
         ),
         parameters=[
-            PARAM_Q, PARAM_IDS_SELECTOR, PARAM_ACTIVO_SELECTOR,
-            OpenApiParameter("sucursal", OpenApiTypes.INT, description="Id de la sucursal."),
+            PARAM_Q, PARAM_IDS_SELECTOR, PARAM_ACTIVO,
+            OpenApiParameter("sucursal", OpenApiTypes.STR, description=(
+                "Uno o varios ids de sucursal: `sucursal=3`, `sucursal=1,3` o el parámetro "
+                "repetido (máx. 500)."
+            )),
         ],
         responses=EmpleadoSelectorSerializer(many=True),
     )
-    @action(detail=False, methods=['get'], pagination_class=PaginacionSelector)
+    @action(detail=False, methods=['get'], pagination_class=PaginacionSelectorPadron)
     def selector(self, request):
         qs = Empleado.objects.only(*CAMPOS_EMPLEADO_SELECTOR).order_by("apellido_paterno", "nombre", "id")
         return _selector_de_la_empresa(
-            self, qs, _buscar_empleado, EmpleadoSelectorSerializer, filtros=(_filtro_activo, _filtro_sucursal),
+            self, qs, _buscar_empleado, EmpleadoSelectorSerializer, filtros=(filtro_activo, _filtro_sucursal),
         )
 
 
@@ -344,7 +344,7 @@ class ContratoViewSet(
         'fecha_inicio': ['gte', 'lte'],
         'fecha_fin': ['gte', 'lte'],
     }
-    search_fields = ['archivo_url', 'observaciones', 'prestaciones']
+    search_fields = [*BUSQUEDA_POR_EMPLEADO, 'observaciones', 'prestaciones']
     ordering_fields = ['fecha_inicio', 'fecha_fin', 'salario']
     ordering = ['-fecha_inicio']
 
@@ -442,7 +442,7 @@ class AsistenciaViewSet(
         'estado': ['exact'],
         'fecha': ['exact', 'gte', 'lte'],
     }
-    search_fields = ['observaciones', 'empleado__nombre', 'empleado__numero_empleado']
+    search_fields = [*BUSQUEDA_POR_EMPLEADO, 'observaciones']
     ordering_fields = ['fecha', 'hora_entrada', 'hora_salida', 'minutos_retardo']
     ordering = ['-fecha']
 
@@ -619,7 +619,7 @@ class ControlHorasViewSet(
         'op': ['exact'],
         'fecha': ['exact', 'gte', 'lte'],
     }
-    search_fields = ['descripcion', 'empleado__numero_empleado']
+    search_fields = [*BUSQUEDA_POR_EMPLEADO, 'descripcion']
     ordering_fields = ['fecha', 'hora_inicio', 'hora_fin', 'horas_trabajadas']
     ordering = ['-fecha', '-hora_inicio']
 
@@ -725,7 +725,7 @@ class VacacionesViewSet(
         'fecha_fin': ['lte'],
         'fecha_solicitud': ['gte', 'lte'],
     }
-    search_fields = ['motivo', 'motivo_rechazo']
+    search_fields = [*BUSQUEDA_POR_EMPLEADO, 'motivo', 'motivo_rechazo']
     ordering_fields = ['fecha_solicitud', 'fecha_inicio', 'fecha_fin', 'dias_solicitados']
     ordering = ['-fecha_solicitud']
 
@@ -819,7 +819,7 @@ class PermisoAusenciaViewSet(
         'fecha_fin': ['lte'],
         'fecha_solicitud': ['gte', 'lte'],
     }
-    search_fields = ['motivo', 'motivo_rechazo']
+    search_fields = [*BUSQUEDA_POR_EMPLEADO, 'motivo', 'motivo_rechazo']
     ordering_fields = ['fecha_solicitud', 'fecha_inicio', 'fecha_fin']
     ordering = ['-fecha_solicitud']
 
@@ -909,7 +909,7 @@ class IncidenciaViewSet(
         'activo': ['exact'],
         'fecha': ['exact', 'gte', 'lte'],
     }
-    search_fields = ['descripcion', 'acciones_tomadas']
+    search_fields = [*BUSQUEDA_POR_EMPLEADO, 'descripcion', 'acciones_tomadas']
     ordering_fields = ['fecha', 'fecha_reporte', 'gravedad', 'estado']
     ordering = ['-fecha', '-fecha_reporte']
 
@@ -948,7 +948,7 @@ class EvaluacionViewSet(
         'fecha': ['gte', 'lte'],
         'puntaje': ['gte', 'lte'],
     }
-    search_fields = ['comentarios', 'empleado__nombre', 'evaluador__nombre']
+    search_fields = [*BUSQUEDA_POR_EMPLEADO, 'comentarios', 'evaluador__nombre']
     ordering_fields = ['fecha', 'puntaje', 'periodo']
     ordering = ['-fecha']
 
@@ -983,7 +983,7 @@ class CapacitacionViewSet(
         'fecha_fin': ['gte', 'lte'],
         'calificacion': ['gte', 'lte'],
     }
-    search_fields = ['nombre', 'institucion', 'constancia_url']
+    search_fields = [*BUSQUEDA_POR_EMPLEADO, 'nombre', 'institucion']
     ordering_fields = ['fecha_inicio', 'fecha_fin', 'horas', 'calificacion']
     ordering = ['-fecha_inicio']
 
@@ -1049,7 +1049,7 @@ class NominaViewSet(
         'periodo_fin': ['gte', 'lte'],
         'fecha_pago': ['gte', 'lte'],
     }
-    search_fields = ['observaciones', 'empleado__numero_empleado', 'empleado__nombre']
+    search_fields = [*BUSQUEDA_POR_EMPLEADO, 'observaciones']
     ordering_fields = ['periodo_inicio', 'fecha_pago', 'neto', 'total_percepciones', 'total_deducciones']
     ordering = ['-periodo_inicio', '-fecha_generacion']
 
@@ -1235,7 +1235,7 @@ class ProductividadViewSet(
         'fecha': ['exact', 'gte', 'lte'],
         'meta_unidad': ['exact'],
     }
-    search_fields = ['descripcion', 'empleado__nombre']
+    search_fields = [*BUSQUEDA_POR_EMPLEADO, 'descripcion']
     ordering_fields = ['fecha', 'meta', 'resultado']
     ordering = ['-fecha']
 

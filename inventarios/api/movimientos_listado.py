@@ -38,7 +38,7 @@ from nucleo.scope import empresa_ids_lectura
 
 from . import origen as origen_mod
 from .listados_estrictos import (
-    OrdenamientoPorColumnasEstricto, filtrar_rango_fechas, inicio_del_dia, valores_param,
+    OrdenamientoPorColumnasEstricto, filtrar_rango_fechas, inicio_del_dia, parametros_listado, valores_param,
 )
 from .reportes_periodo import almacen_por_lado, deltas_ajuste_auditoria, quantize_qty
 
@@ -142,6 +142,8 @@ PARAMETROS_FILTRO_OPENAPI = (
     OpenApiParameter("fecha_desde", OpenApiTypes.DATE, description="Desde (AAAA-MM-DD, hora de México)."),
     OpenApiParameter("fecha_hasta", OpenApiTypes.DATE, description="Hasta (AAAA-MM-DD, hora de México), inclusive."),
 )
+# Lo único que admiten el listado, ``resumen/`` y ``filtros/`` (#1708): otro nombre → 400.
+PARAMETROS_LISTADO = parametros_listado(PARAMETROS_FILTRO_OPENAPI)
 
 
 def filtrar(request, qs):

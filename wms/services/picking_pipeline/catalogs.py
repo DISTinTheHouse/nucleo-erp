@@ -5,6 +5,7 @@ from rest_framework.exceptions import ValidationError
 from inventarios.models import Almacen
 from nucleo.listados import nombre_para_mostrar_usuario, recortar
 from nucleo.models import SerieFolio
+from ventas.api.selector_pedidos import nombre_cliente_pedido
 from ventas.models import Pedido
 from wms.services.picking_pipeline.pendientes import pedidos_por_surtir_q
 
@@ -335,7 +336,7 @@ def cargar_catalogos(user, empresa, es_staff, sucursal_ids, pedido_qs, almacenes
             "id": pedido.id,
             "folio": pedido.folio,
             "cliente": pedido.cliente_id,
-            "cliente_nombre": getattr(pedido.cliente, "nombre", None),
+            "cliente_nombre": nombre_cliente_pedido(pedido),
             "sucursal": pedido.sucursal_id,
             "sucursal_nombre": getattr(pedido.sucursal, "nombre", None),
             "programaciones": programaciones_de(

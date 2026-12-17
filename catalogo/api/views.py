@@ -15,7 +15,7 @@ from catalogo.tallas import expresion_orden_talla, talla_sort_key
 from catalogo.validaciones import mensaje_variante_existente, talla_permitida_para_producto
 from catalogo.models import TipoProducto, CategoriaProducto, Color, Talla, Producto, ProductoVariante, CategoriaProductoProceso, VarianteProductoProduccion
 from catalogo.api.serializers import ANOTACIONES_PRODUCTO, ANOTACIONES_UNIDAD, REGLA_DUPLICADA, CategoriaProductoProcesoSerializer, TipoProductoSerializer, CategoriaProductoSerializer, ColorSerializer, TallaSerializer, ProductoSerializer, ProductoOnboardingSerializer, ProductoSelectorSerializer,ProductoVarianteSerializer, ProductoVarianteOnboardingSerializer, ProductoVarianteSelectorSerializer
-from nucleo.kpis import error_de_parametro, vacio
+from nucleo.kpis import error_de_parametro
 from nucleo.listados import (
     OrdenamientoEstableFilter,
     OrdenamientoNullsAlFinal,
@@ -27,7 +27,8 @@ from nucleo.permisos import permisos_de_la_peticion
 from nucleo.selectores import (
     PARAM_Q,
     PaginacionSelector,
-    ids_de_tokens,
+    filtro_activo,
+    ids_filtro,
     ids_param,
     q_param,
     respuesta_selector,
@@ -94,20 +95,8 @@ class PaginacionOpcionalCatalogo(PaginacionOpcionalDocumentada):
     ``{count, next, previous, results}``, y así lo documenta el OpenAPI."""
 
 
-def _ids_filtro(request, nombre):
-    """Filtro por FK (EC-896): ``?{nombre}=3``, ``?{nombre}=1,3`` o repetido
-    (``?{nombre}=1&{nombre}=3``). Ausente o vacío → ``None`` (sin filtro, como
-    ``entero_param``); un token inválido o vacío (``1,``) → 400; tope
-    ``TOPE_IDS_SELECTOR``. No comprueba que los ids existan: el queryset ya está
-    acotado a la empresa, así que un id ajeno responde igual que uno inexistente."""
-    crudos = [crudo for crudo in request.query_params.getlist(nombre) if not vacio(crudo)]
-    if not crudos:
-        return None
-    return ids_de_tokens([token for crudo in crudos for token in crudo.split(",")], nombre)
-
-
 def _filtrar_por_ids(qs, request, nombre, campo=None):
-    ids = _ids_filtro(request, nombre)
+    ids = ids_filtro(request, nombre)
     if ids is None:
         return qs
     return qs.filter(**{f"{campo or nombre}_id__in": ids})
@@ -307,6 +296,16 @@ class ColorViewSet(viewsets.ModelViewSet):
         instance.activo = False
         instance.save(update_fields=["activo"])
 
+@extend_schema_view(list=extend_schema(parameters=[
+    OpenApiParameter("activo", OpenApiTypes.STR, enum=["true", "false", "todos"], description=(
+        "Sin él o `true`, sólo las activas; `false`, sólo las inactivas; `todos`, el catálogo "
+        "completo en orden canónico. `1`/`0` equivalen a `true`/`false`; otro valor → 400 (#1831)."
+    )),
+    OpenApiParameter("categoria_producto", OpenApiTypes.INT, description=(
+        "Sólo las tallas permitidas para esa categoría (de la empresa activa; una ajena o "
+        "inexistente responde `[]`)."
+    )),
+]))
 class TallaViewSet(viewsets.ModelViewSet):
     serializer_class = TallaSerializer
     permission_classes = [IsAuthenticated, SoloSuperusuarioEscribe]
@@ -317,7 +316,11 @@ class TallaViewSet(viewsets.ModelViewSet):
         instance.save(update_fields=["activo"])
 
     def get_queryset(self):
-        qs = Talla.objects.filter(activo=True)
+        # ``?activo=`` sólo en el listado (#1831): ``todos`` es el catálogo completo en
+        # orden canónico, con las inactivas en su lugar. Detalle y escrituras siguen
+        # sólo con las activas (una inactiva es 404).
+        filtro = filtro_activo(self.request) if self.action == "list" else {"activo": True}
+        qs = Talla.objects.filter(**filtro)
         categoria_id = self.request.query_params.get('categoria_producto')
         if categoria_id:
             try:
@@ -568,7 +571,8 @@ class ProductoVarianteViewSet(viewsets.ModelViewSet):
     pagination_class = PaginacionOpcionalCatalogo
     filter_backends = [*FILTROS_CON_ORDEN_ESTABLE[:-1], OrdenamientoTallaCanonica]
     # Sin ``?ordering=`` válido manda ``-id`` (``get_queryset``). ``producto__cod_proscai``
-    # es el ``cod_proscai`` que publica el serializer; ``cod_proscai`` es el de la variante.
+    # es el ``cod_proscai``/``producto_cod_proscai`` que publica el serializer (el del
+    # producto); ``cod_proscai`` es el de la variante, ``variante_cod_proscai`` (#1683).
     ordering_fields = [
         "id", "sku", "nombre", "cod_proscai", "precio_base", "activo", "sku_produccion",
         "producto", "producto__nombre", "producto__cod_proscai", "color__nombre", "talla__nombre",
@@ -682,7 +686,9 @@ class ProductoVarianteViewSet(viewsets.ModelViewSet):
         50 por defecto, tope 500). Mismo alcance, filtros (``con_bom``, ``producto``,
         ``color``, ``talla``, ``q``; no ``activo`` ni los de precio) y
         ``?ordering=`` que el listado, con ``id, sku, nombre, cod_proscai,
-        sku_produccion, tiene_bom, activo``.
+        producto_cod_proscai, variante_cod_proscai, sku_produccion, tiene_bom, activo``
+        (``cod_proscai`` y ``producto_cod_proscai``, el del producto;
+        ``variante_cod_proscai``, el de la variante, #1683).
 
         Sólo variantes activas de productos activos, salvo con ``?ids=1,2``: entonces
         regresa esas, activas o no y sin aplicar ``q`` ni los demás filtros,
@@ -694,9 +700,10 @@ class ProductoVarianteViewSet(viewsets.ModelViewSet):
             qs = qs.filter(pk__in=ids)
         else:
             qs = self._filtrar(qs).filter(activo=True, producto__activo=True)
-        # Sólo las columnas que se publican: del producto basta su ``cod_proscai``,
+        # Sólo las columnas que se publican (``cod_proscai``, el de la variante, #1683;
+        # sin él, una consulta por fila): del producto basta su ``cod_proscai``,
         # anotado; sin JOIN que traiga la fila completa de producto, color y talla.
-        qs = qs.select_related(None).only('id', 'sku', 'nombre', 'activo').annotate(
+        qs = qs.select_related(None).only('id', 'sku', 'nombre', 'activo', 'cod_proscai').annotate(
             tiene_bom=Exists(self._bom_activo()),
             producto_cod_proscai=F('producto__cod_proscai'),
         )

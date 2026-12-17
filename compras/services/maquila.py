@@ -30,6 +30,7 @@ from django.db.models import DecimalField, Exists, F, OuterRef, Q, Subquery, Sum
 from django.db.models.functions import Coalesce
 from rest_framework.exceptions import ValidationError
 
+from catalogo.tallas import ordenar_tallas
 from compras.models import CalidadInspeccion, CalidadInspeccionDetalle, Recepcion, RecepcionDetalle
 from finanzas.models import FacturaProveedor, FacturaProveedorDetalle
 from finanzas.services.factura_proveedor_montos import totales_desde_lineas
@@ -254,7 +255,9 @@ def renglones_sm_servicio(sm_ids):
     """``{sm_id: [renglón]}`` de SM de OB/OR con SKU, talla, color y lo pendiente
     (enviado − recibido con la SM), a centavos para mostrar; para validar, el
     exacto de ``pendiente_por_renglon_sm``. Una consulta, sin importar SM ni
-    renglones."""
+    renglones. En cada SM, por línea (pedido, producto y color, en el orden en que
+    llegan) y, dentro, tallas de chica a grande; sin talla, al final (#1828). Solo
+    cambia la salida: los repartos por renglón de la SM siguen por ``id``."""
     from catalogo.models import ProductoVariante
     from ventas.models import PedidoDetalleTalla
 
@@ -293,7 +296,12 @@ def renglones_sm_servicio(sm_ids):
         )
         .order_by("salida_id", "id")
         .values("id", "salida_id", "ob_detalle_id", "or_detalle_id", "descripcion", "producto_nombre",
-                "sku", "talla", "color", "cantidad", "recibido", "_producto", "producto_codigo", "producto_cod_proscai")
+                "sku", "talla", "color", "cantidad", "recibido", "_producto", "producto_codigo", "producto_cod_proscai",
+                "_pedido_detalle", "_color")
+    )
+    filas = ordenar_tallas(
+        filas, talla=lambda f: f["talla"],
+        grupo=lambda f: (f["salida_id"], f["_pedido_detalle"], f["_producto"], f["_color"]),
     )
     out = {}
     for f in filas:

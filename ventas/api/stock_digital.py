@@ -138,7 +138,14 @@ def _en_orden(qs):
 
     Con la caché del orden fría suma una consulta al catálogo de tallas, una vez por
     proceso y por TTL (``catalogo.tallas.orden_tallas``), no por fila. Ya no usa el índice
-    de ``sku``: en la copia local, 5 → 35 ms la página 1 y 72 → 146 ms la 300."""
+    de ``sku``: en la copia local, 5 → 35 ms la página 1 y 72 → 146 ms la 300.
+
+    #1827 (sin índice, por decisión): ``array_position(ARRAY[ids en orden], talla_id)`` en
+    lugar del ``CASE`` de ``expresion_orden_talla`` no es más rápido. Con 53 mil SKUs
+    sintéticos (2,800 productos, 40 tallas; mediana de EXPLAIN ANALYZE en 3 corridas), la
+    página 1 tarda 19–33 ms con el ``CASE`` y 27–38 con ``array_position``; la 301 (OFFSET
+    15,000), 56–81 y 84–91 ms. Ordenar por ``talla_id`` sin más cuesta lo mismo que el
+    ``CASE``: el tiempo se va en leer y unir las 53 mil filas (~26 ms) y en ordenarlas."""
     return en_orden_de_talla(
         qs, "producto__cod_proscai", "producto_id", "color__cod_proscai", "color_id", desempate=("sku", "pk"),
     )

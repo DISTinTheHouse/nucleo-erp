@@ -17,7 +17,7 @@ from inventarios.models import Almacen, EstatusUbicacion, TipoUbicacion
 from nucleo.kpis import entero_param
 from nucleo.models import Sucursal
 
-from .listados_estrictos import OrdenamientoPorColumnasEstricto, valores_param
+from .listados_estrictos import OrdenamientoPorColumnasEstricto, parametros_listado, valores_param
 
 ACCION_FILTROS = "filtros"
 ACCIONES_FILTRADAS = ("list", ACCION_FILTROS)
@@ -52,6 +52,8 @@ PARAMETROS_FILTRO_OPENAPI = (
     )),
     OpenApiParameter("sucursal", OpenApiTypes.INT, description="Id de la sucursal del almacén."),
 )
+# Lo único que admiten el listado y ``filtros/`` (#1708): otro nombre → 400.
+PARAMETROS_LISTADO = parametros_listado(PARAMETROS_FILTRO_OPENAPI)
 PARAMETROS_LISTADO_OPENAPI = (
     OpenApiParameter("vista", OpenApiTypes.STR, enum=["lista"], description=(
         "`lista`: la misma fila de siempre (alias). Otro valor → 400."

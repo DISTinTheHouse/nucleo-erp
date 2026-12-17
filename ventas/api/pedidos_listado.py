@@ -29,15 +29,19 @@ Todo se resuelve en la consulta del listado (subconsultas por FK indexada) o en
 una sola consulta agregada: nada por fila.
 """
 
+from collections import Counter
 from decimal import Decimal
 
 from django.contrib.postgres.aggregates import ArrayAgg
-from django.db.models import Count, DateField, Exists, F, Func, IntegerField, OuterRef, Q, Subquery, Sum, Value
-from django.db.models.functions import Coalesce, JSONObject, NullIf, Trim, Trunc
+from django.db.models import (
+    Count, DateField, Exists, F, Func, IntegerField, Max, OuterRef, Q, Subquery, Sum, Value, Window,
+)
+from django.db.models.functions import Coalesce, JSONObject, Trunc
 
 from nucleo.kpis import entero_param, error_de_parametro, vacio
 from nucleo.listados import OrdenamientoEstableFilter, booleano_param, filtrar_rango, nombre_para_mostrar_sql
 from nucleo.opciones_filtros import clave_orden, mes_param, opciones_meses
+from ventas.api.selector_pedidos import razon_social_cliente_pedido_sql
 from ventas.models import Pedido, PedidoDetalleTalla
 from ventas.services.pedido_field_filter_service import puede_ver_contabilidad
 from ventas.services.sku_produccion_service import TALLAS_DE_LINEA_NO_MUESTRA_Q
@@ -333,19 +337,68 @@ def kpis_mesa(qs, ver_importes):
 # --- Opciones de filtros -----------------------------------------------------------
 
 
+def monedas_agregadas(prefijo=""):
+    """Monedas distintas del conjunto (id, código y nombre) para ``opciones_moneda``
+    (#1762), dentro del ``aggregate`` de cada ``opciones/``: un JOIN a ``monedas`` en la
+    misma consulta. ``prefijo``: la ruta al pedido (``"pedido__"`` en parcialidades)."""
+    return ArrayAgg(
+        JSONObject(
+            value=F(f"{prefijo}moneda_id"),
+            codigo=F(f"{prefijo}moneda__codigo_iso"),
+            nombre=F(f"{prefijo}moneda__nombre"),
+        ),
+        distinct=True,
+    )
+
+
+def opciones_moneda(monedas):
+    """``[{value, label}]`` de ``monedas_agregadas`` (#1762), por etiqueta: ``value`` es el
+    id de ``?moneda=`` y ``label`` el código. Si dos comparten código (la global y una de
+    la empresa), cada una lleva además su nombre, ``"MXN (Peso)"``, sin otra consulta."""
+    monedas = monedas or []
+    repetidos = Counter((m["codigo"] or "").strip() for m in monedas)
+    filas = []
+    for m in monedas:
+        codigo = (m["codigo"] or "").strip()
+        etiqueta = f"{codigo} ({(m['nombre'] or '').strip()})" if repetidos[codigo] > 1 else codigo
+        filas.append({"value": m["value"], "label": etiqueta})
+    return sorted(filas, key=lambda o: (clave_orden(o["label"]), o["value"]))
+
+
+#: Anotación que pide ``clientes_agregados`` (la pone ``anotar_pedido_mas_reciente``).
+_PEDIDO_MAS_RECIENTE = "pedido_mas_reciente_del_cliente"
+
+
+def anotar_pedido_mas_reciente(qs, prefijo=""):
+    """Anota en cada fila el id del pedido más reciente de su cliente dentro de ``qs``,
+    para ``clientes_agregados``. Función de ventana: la misma pasada por las filas que el
+    ``aggregate``, sin volver a leerlas (en parcialidades, sin expandir otra vez la vista)."""
+    return qs.annotate(**{
+        _PEDIDO_MAS_RECIENTE: Window(Max(f"{prefijo}id"), partition_by=F(f"{prefijo}cliente_id")),
+    })
+
+
+def clientes_agregados(prefijo=""):
+    """Clientes del conjunto para los ``opciones/`` (#1763): una opción ``{value, label}``
+    por cliente, con ``razon_social_cliente_pedido_sql`` de su pedido más reciente (pide
+    ``anotar_pedido_mas_reciente`` sobre el mismo queryset). ``prefijo``: la ruta al
+    pedido (``"pedido__"`` en parcialidades)."""
+    return ArrayAgg(
+        JSONObject(value=F(f"{prefijo}cliente_id"), label=razon_social_cliente_pedido_sql(prefijo)),
+        distinct=True,
+        filter=Q(**{f"{prefijo}id": F(_PEDIDO_MAS_RECIENTE)}),
+    )
+
+
 def opciones(qs):
     """Opciones de los filtros de encabezado sobre el conjunto visible completo (no
     reaccionan a filtros, como ``por-almacen/resumen/`` de EC-774), en UNA consulta.
-    Los nombres de cliente y vendedor salen de su catálogo (una etiqueta por id),
-    no del snapshot de cada pedido."""
-    datos = qs.order_by().aggregate(
-        clientes=ArrayAgg(
-            JSONObject(
-                value=F("cliente_id"),
-                label=Coalesce(NullIf(Trim(F("cliente__razon_social")), Value("")), F("cliente__nombre")),
-            ),
-            distinct=True,
-        ),
+
+    ``cliente``: ``clientes_agregados`` (#1763), la foto de su pedido más reciente del
+    conjunto y, vacía, el catálogo; como ``parcialidades/opciones/``. ``vendedor``: el
+    nombre de su usuario. ``moneda``: ``opciones_moneda`` (#1762)."""
+    datos = anotar_pedido_mas_reciente(qs).order_by().aggregate(
+        clientes=clientes_agregados(),
         vendedores=ArrayAgg(
             JSONObject(
                 value=F("cotizacion__vendedor_id"),
@@ -368,6 +421,7 @@ def opciones(qs):
         ),
         sin_confirmar=Count("id", filter=Q(fecha_confirmacion__isnull=True)),
         clasificaciones=ArrayAgg("clasificacion", distinct=True, filter=Q(clasificacion__isnull=False)),
+        monedas=monedas_agregadas(),
     )
     from ventas.utils.helpers import nombre_para_mostrar
 
@@ -394,4 +448,5 @@ def opciones(qs):
         "clasificacion": [
             {"value": c, "label": etiquetas.get(c, c)} for c in sorted(datos["clasificaciones"] or [])
         ],
+        "moneda": opciones_moneda(datos["monedas"]),
     }

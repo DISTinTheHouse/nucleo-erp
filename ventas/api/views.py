@@ -144,7 +144,7 @@ from nucleo.permisos import (
 from rest_framework.permissions import IsAuthenticated
 from nucleo.importes import quitar_montos
 from nucleo.scope import exigir_empresa_activa
-from nucleo.selectores import ids_de_tokens, q_param
+from nucleo.selectores import id_de_busqueda, ids_de_tokens, q_param
 from wms.models import Estado as EstadoWms, Picking, PickingDetalle
 
 logger = logging.getLogger(__name__)
@@ -1513,7 +1513,7 @@ class CotizacionViewSet(
             # ``producto_ids=1,2``: resolver lo ya elegido (editar una cotización) sin
             # bajar el catálogo. Mismo parser y tope que ``?ids=`` de los ``selector/``.
             # Separados por comas o repetidos (``producto_ids=1&producto_ids=2``), como
-            # ``_ids_filtro`` del catálogo; el tope y el 400 aplican a la lista completa.
+            # ``nucleo.selectores.ids_filtro``; el tope y el 400 aplican a la lista completa.
             crudos_ids = [c for c in qp.getlist("producto_ids") if not vacio(c)]
             if crudos_ids:
                 producto_ids = ids_de_tokens([t for c in crudos_ids for t in c.split(",")], "producto_ids")
@@ -3024,8 +3024,10 @@ def _nombre_corto(nombre, largo=40):
 # publica cada backend.
 PARAMETROS_LISTADO_PEDIDOS = [
     OpenApiParameter("q", OpenApiTypes.STR, description=(
-        "Contiene la frase completa, en folio, OC y nombre, razón social o RFC del cliente. "
-        "`search` busca en los mismos campos, por palabras."
+        "Contiene la frase completa, en folio, OC y nombre, razón social o RFC del cliente; "
+        "si son dígitos ASCII, con o sin `#` delante y con o sin ceros a la izquierda, "
+        "también el id exacto (el `#<id>` de un pedido sin folio). "
+        "`search` busca en los mismos campos de texto, por palabras."
     )),
     OpenApiParameter("folio", OpenApiTypes.STR, description="Contiene, solo en el folio."),
     OpenApiParameter("cliente", OpenApiTypes.INT, description="Id del cliente."),
@@ -3094,7 +3096,7 @@ class PedidoViewSet(viewsets.ModelViewSet):
     search_fields = list(CAMPOS_BUSQUEDA)
 
     def get_serializer_class(self):
-        # Listado: serializer minimalista (9 campos escalares). Resto de acciones
+        # Listado: serializer minimalista (escalares y ``parcialidades``). Resto de acciones
         # (retrieve/create/update/...): ``PedidoSerializer`` completo con
         # ``detalles``/``servicios_extras``/``documentos``.
         if getattr(self, "action", None) == "list":
@@ -3582,10 +3584,15 @@ class PedidoViewSet(viewsets.ModelViewSet):
             qs = qs.filter(cotizacion__vendedor=user)
         # ``?q=`` busca en folio, OC y los datos del cliente congelados en el pedido
         # (EC-757): todo en la tabla ``pedidos``, sin JOIN, con los índices trigram
-        # de nombre y razón social. ``?folio=`` sigue buscando solo el folio.
+        # de nombre y razón social. ``?folio=`` sigue buscando solo el folio. Si ``q``
+        # es un id ("123", "#123", #1864: el "#<id>" que el front pinta en un pedido
+        # sin folio), también trae ese pedido, siempre dentro del alcance de arriba.
         q = q_param(self.request)
         if q:
-            qs = qs.filter(reduce(operator.or_, (Q(**{f"{c}__icontains": q}) for c in self.CAMPOS_BUSQUEDA)))
+            condicion = reduce(operator.or_, (Q(**{f"{c}__icontains": q}) for c in self.CAMPOS_BUSQUEDA))
+            if (pk := id_de_busqueda(q)) is not None:
+                condicion |= Q(pk=pk)
+            qs = qs.filter(condicion)
         folio = (self.request.query_params.get("folio") or "").strip()
         if folio:
             qs = qs.filter(folio__icontains=folio)
@@ -3653,7 +3660,7 @@ class PedidoViewSet(viewsets.ModelViewSet):
                 qs = pedidos_listado.anotar_columnas(qs)
         # El shape de detalle (retrieve/create/update) serializa ``detalles`` +
         # ``tallas`` vía ``PedidoSerializer``: se prefetchean para evitar el N+1.
-        # El listado usa ``PedidoListSerializer`` (9 campos escalares) y NO los
+        # El listado usa ``PedidoListSerializer`` (escalares y ``parcialidades``) y NO los
         # toca, así que ahí se omite el prefetch — es lo que baja el tiempo del
         # listado de ~15s a <1s. ``documentos`` sólo lo añade ``retrieve()``.
         # ``editar-mesa-control-contexto`` tampoco: sólo lee ``pk`` y ``folio``
@@ -5119,9 +5126,10 @@ class PedidoViewSet(viewsets.ModelViewSet):
     )
     @action(detail=False, methods=["get"], url_path="opciones")
     def opciones(self, request):
-        """Clientes, vendedores, meses de creación y de confirmación y
-        clasificaciones presentes en los pedidos que el usuario ve, en una
-        consulta. No reaccionan a los filtros (como ``por-almacen/resumen/``)."""
+        """Clientes, vendedores, meses de creación y de confirmación,
+        clasificaciones y monedas (#1762) presentes en los pedidos que el usuario
+        ve, en una consulta. No reaccionan a los filtros (como
+        ``por-almacen/resumen/``)."""
         validar_parametros(request, {"mis_pedidos"})
         # Incluye cancelados (activo=False, #1118): el filtro estatus=5 debe poder ofrecer sus meses (#1195).
         qs = pedidos_visibles(Pedido.objects.filter(Q(activo=True) | Q(estatus=Pedido.ESTATUS_CANCELADO)), request.user)

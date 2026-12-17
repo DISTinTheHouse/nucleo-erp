@@ -30,6 +30,7 @@ from simple_history.utils import bulk_create_with_history
 from auditoria.models import AuditoriaEvento
 from catalogo.api.views import CODIGO_PRODUCTO_TERMINADO
 from catalogo.models import Producto, ProductoVariante
+from catalogo.tallas import ordenar_tallas
 from compras.models import (
     CalidadInspeccion,
     CalidadInspeccionDetalle,
@@ -128,6 +129,7 @@ from nucleo.middleware import ip_auditoria
 from nucleo.models import Moneda, SerieFolio, Sucursal
 from ventas.models import Pedido
 from produccion.models import OrdenProduccion, OrdenProduccionDetalle, SalidaMaquila
+from produccion.tallas import linea_renglon_op, talla_renglon_op
 from compras.services.maquila import (
     CENTAVO, ESTATUS_OP_RECIBIBLES, apartado_en_maquila, facturar_maquila, marcar_recibida, oc_por_recibir, op_por_recibir,
     origen_sm,
@@ -2552,6 +2554,8 @@ class RecepcionViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelViewS
             idx = item.get("indice", posicion)
             ubicacion = None
             ubicacion_id = item.get("ubicacion")
+            # Defensa en profundidad: el onboarding ya lo rechaza antes de foliar, con la
+            # llave ``almacen`` (#1629).
             if recepcion.almacen.requiere_ubicacion and not ubicacion_id:
                 raise _error_renglon(idx, "ubicacion", "La ubicación es requerida para este almacén.")
             if ubicacion_id:
@@ -2822,12 +2826,19 @@ class RecepcionViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelViewS
             op_detalles_qs = (
                 OrdenProduccionDetalle.objects
                 .filter(op_id__in=op_ids, activo=True)
-                .select_related("producto_variante__producto", "variante_produccion")
+                # La talla, para ordenar sin leer el catálogo (#1828).
+                .select_related("producto_variante__producto", "producto_variante__talla",
+                                "variante_produccion__talla")
                 .order_by("op_id", "op_detalle_id")
             )
             op_detalles_list = list(op_detalles_qs)
 
             op_detalle_ids = [d.pk for d in op_detalles_list]
+            # Salida de cada OP por línea (pedido, producto y color) y, dentro, tallas de chica
+            # a grande, como su detalle (#1828). Lo recibido y lo apartado se leen por ``id``.
+            op_detalles_list = ordenar_tallas(
+                op_detalles_list, talla=talla_renglon_op, grupo=lambda d: (d.op_id, *linea_renglon_op(d)),
+            )
             recibido_op_map = {}
             if op_detalle_ids:
                 recibido_op_qs = (
@@ -3092,6 +3103,10 @@ class RecepcionViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelViewS
                 # Antes de foliar y de escribir: un rechazo no consume folio (EC-1123).
                 if _almacen_no_admite_compra(oc, almacen):
                     raise _error_detalle({"almacen": MENSAJE_ALMACEN_COMPRA_PT})
+                # Regla del almacén, no del renglón (#1629): con su llave, como las de
+                # arriba, y también antes de foliar.
+                if almacen.requiere_ubicacion and any(not item.get("ubicacion") for item in detalle_raw):
+                    raise _error_detalle({"almacen": "El almacén exige ubicación en cada renglón."})
                 transportista_id = header.get("transportista")
                 if transportista_id and not Transportista.objects.filter(
                     pk=transportista_id, empresa_id=empresa_origen.pk

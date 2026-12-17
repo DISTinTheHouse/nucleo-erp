@@ -243,6 +243,80 @@ class GeneracionEPCTests(EtiquetaRFIDBaseTestCase):
         self.assertEqual(zpl_rfid_vigente(nuevo), nuevo)
 
 
+class EtiquetaRFIDCodigoVisibleTests(EtiquetaRFIDBaseTestCase):
+    """#1689: la vista previa, el ZPL y el código de barras de la etiqueta llevan
+    ``Producto.identificador``: ``codigo`` aunque ``cod_proscai`` sea distinto (que sigue
+    en su línea ``PROSCAI:``) y, si ``codigo`` está vacío o sólo trae espacios,
+    ``cod_proscai``. Sin ninguno, cada salida su respaldo de siempre."""
+
+    def _codigos(self, codigo, cod_proscai):
+        Producto.objects.filter(pk=self.producto.pk).update(codigo=codigo, cod_proscai=cod_proscai)
+
+    def _variante(self):
+        from catalogo.models import Color, ProductoVariante
+
+        color = Color.objects.create(nombre="NEGRO", codigo="NEG", codigo_hex="#000000")
+        return ProductoVariante.objects.create(
+            producto=self.producto, empresa=self.empresa, color=color, sku="PB01-NEG", precio_base=Decimal("1"),
+        )
+
+    def _preview(self, **ids):
+        return RFIDLabelService.onboarding_preview(self.usuario, cantidad=1, rfid_mode=False, **ids)
+
+    def test_producto_con_los_dos_codigos_lleva_codigo(self):
+        self._codigos("60001", "1FE00-NEG")
+
+        payload = self._preview(producto_id=self.producto.pk)
+
+        preview = payload["preview_data"]
+        self.assertEqual(preview["header"], "COD 60001 · Playera básica")
+        self.assertEqual(preview["primary_line"], "COD: 60001")
+        self.assertEqual(preview["meta_line"], "PROSCAI: 1FE00-NEG")
+        self.assertEqual(preview["barcode_value"], "60001")
+        self.assertEqual([e["barcode_value"] for e in payload["etiquetas"]], ["60001"])
+        self.assertIn("^FDCODIGO: 60001^FS", payload["zpl_normal"])
+        self.assertIn("^FDPROSCAI: 1FE00-NEG^FS", payload["zpl_normal"])
+        self.assertIn("^BCN,90,Y,N,N^FD60001^FS", payload["zpl_normal"])
+
+    def test_variante_lleva_el_codigo_del_producto(self):
+        self._codigos("60001", "1FE00-NEG")
+
+        payload = self._preview(variante_id=self._variante().pk)
+
+        self.assertEqual(payload["preview_data"]["meta_line"], "COD: 60001")
+        self.assertEqual(payload["preview_data"]["barcode_value"], "PB01-NEG")
+        self.assertIn("^FDCOD: 60001^FS", payload["zpl_normal"])
+
+    def test_codigo_con_solo_espacios_cae_en_cod_proscai(self):
+        self._codigos("   ", "1FE00-NEG")
+        variante = self._variante()
+
+        payload = self._preview(producto_id=self.producto.pk)
+
+        self.assertEqual(payload["preview_data"]["primary_line"], "COD: 1FE00-NEG")
+        self.assertEqual(payload["preview_data"]["barcode_value"], "1FE00-NEG")
+        self.assertIn("^FDCODIGO: 1FE00-NEG^FS", payload["zpl_normal"])
+        # Ya es el código impreso: no se repite en la línea ``PROSCAI:``.
+        self.assertNotIn("^FDPROSCAI:", payload["zpl_normal"])
+        en_variante = self._preview(variante_id=variante.pk)
+        self.assertEqual(en_variante["preview_data"]["meta_line"], "COD: 1FE00-NEG")
+        self.assertIn("^FDCOD: 1FE00-NEG^FS", en_variante["zpl_normal"])
+
+    def test_sin_codigos_cada_salida_usa_su_respaldo(self):
+        self._codigos(None, "  ")
+        variante = self._variante()
+        pk = self.producto.pk
+
+        payload = self._preview(producto_id=pk)
+
+        self.assertEqual(payload["preview_data"]["primary_line"], f"COD: {pk}")
+        self.assertEqual(payload["preview_data"]["barcode_value"], str(pk))
+        self.assertIn(f"^FDCODIGO: PROD-{pk}^FS", payload["zpl_normal"])
+        en_variante = self._preview(variante_id=variante.pk)
+        self.assertEqual(en_variante["preview_data"]["meta_line"], "")
+        self.assertNotIn("^FDCOD:", en_variante["zpl_normal"])
+
+
 class LayerBServiceColisionTests(EtiquetaRFIDBaseTestCase):
     """Capa B: la carrera y la regeneración se traducen a 409, nunca a 500."""
 
@@ -2457,6 +2531,81 @@ class PackingDespachoEC574Tests(_SurtidoPorEmpacarTestCase):
         self.assertIn(self.picking.pk, [fila["id"] for fila in onboarding["pickings"]])
         self._empacar_ok((self.linea_m, 1))
 
+    def test_almacen_empaque_es_donde_estaba_al_empacar(self):
+        """#1852: ``almacen_empaque`` es el almacén actual del picking al empacar y no cambia
+        si el picking se mueve después. ``picking_almacen*`` sigue siendo el ``almacen`` del
+        picking: aquí el origen, porque la TR del alta llevó las prendas a EMBARQUE."""
+        import uuid
+
+        def empaque(fila):
+            return fila["almacen_empaque"], fila["almacen_empaque_nombre"], fila["picking_almacen_nombre"]
+
+        cuerpo = {"picking": self.picking.pk, "packing_detalle": [
+            {"picking_detalle": self.linea_m.pk, "cantidad_empacada": "1"}]}
+        clave = {"Idempotency-Key": str(uuid.uuid4())}
+        alta = self.api.post("/api/v1/wms/packings/", cuerpo, format="json", headers=clave)
+        self.assertEqual(alta.status_code, 201, alta.content)
+        repetida = self.api.post("/api/v1/wms/packings/", cuerpo, format="json", headers=clave)
+        url = f"/api/v1/wms/packings/{alta.json()['id']}/"
+        fila = next(f for f in self.api.get("/api/v1/wms/packings/").json() if f["id"] == alta.json()["id"])
+        esperado = (self.destino.pk, "Embarque", "Terminado")
+        for respuesta in (alta.json(), repetida.json(), self.api.get(url).json(), fila):
+            self.assertEqual(empaque(respuesta), esperado)
+
+        cancelado = self.api.post(f"{url}cancelar/", {"motivo": "Prueba #1852"}, format="json")
+        self.assertEqual(cancelado.status_code, 200, cancelado.content)
+        self.assertEqual(empaque(cancelado.json()), esperado)
+        trasladar = f"/api/v1/wms/pickings/{self.picking.pk}/trasladar/"
+        for almacen in (self.otro, self.destino):
+            resp = self.api.post(trasladar, {"almacen": almacen.pk}, format="json")
+            self.assertEqual(resp.status_code, 200, resp.content)
+            self.assertEqual(empaque(self.api.get(url).json()), (self.destino.pk, "Embarque", almacen.nombre))
+        # Trasladado a EMBARQUE: el ``almacen`` del picking ya es ese.
+        self.assertEqual(empaque(self._empacar_ok((self.linea_m, 1))), (self.destino.pk, "Embarque", "Embarque"))
+
+    def test_migracion_llena_el_almacen_de_los_packings_vivos_recientes(self):
+        """#1852: ``0045`` llena ``almacen_empaque`` con la regla de ``Picking.almacen_actual`` en
+        los packings vivos desde el 14-nov-2026 00:00 de México (06:00 UTC). Los cancelados, los
+        anteriores y los que ya lo tienen no cambian."""
+        import importlib
+        from datetime import datetime
+
+        from django.db import connection
+        from wms.models import Packing, Picking, Transferencia
+
+        backfill = importlib.import_module("wms.migrations.0045_packing_almacen_empaque").BACKFILL_SQL
+        comun = dict(empresa=self.empresa, sucursal=self.sucursal, pedido=self.pedido, operador=self.usuario,
+                     usuario=self.usuario)
+        sin_tr = Picking.objects.create(folio="PK-1852-A", almacen=self.otro, **comun)
+        tr_cancelada = Picking.objects.create(
+            folio="PK-1852-B", almacen=self.origen, almacen_destino=self.destino, **comun,
+            transferencia=Transferencia.objects.create(
+                empresa=self.empresa, sucursal=self.sucursal, almacen_origen=self.origen,
+                almacen_destino=self.destino, folio="TR-1852", usuario=self.usuario,
+                status=Transferencia.TransferenciaStatus.CANCELADA,
+            ),
+        )
+
+        def packing(folio, picking, creado=None, **extra):
+            pk = Packing.objects.create(folio=folio, picking=picking, **comun, **extra).pk
+            if creado:
+                Packing.objects.filter(pk=pk).update(created_at=creado)
+            return pk
+
+        limite = datetime(2026, 11, 14, 6, tzinfo=dt_timezone.utc)
+        esperado = {
+            packing("PA-1852-1", self.picking): self.destino.pk,  # TR del alta COMPLETADA: el destino
+            packing("PA-1852-2", sin_tr): self.otro.pk,
+            packing("PA-1852-3", tr_cancelada): self.origen.pk,
+            packing("PA-1852-4", self.picking, creado=limite): self.destino.pk,
+            packing("PA-1852-5", self.picking, creado=limite - timedelta(seconds=1)): None,
+            packing("PA-1852-6", self.picking, estado=Packing.EstadoPacking.CANCELADO): None,
+            packing("PA-1852-7", self.picking, almacen_empaque=self.otro): self.otro.pk,
+        }
+        with connection.cursor() as cursor:
+            cursor.execute(backfill)
+        self.assertEqual(dict(Packing.objects.filter(pk__in=esperado).values_list("pk", "almacen_empaque_id")), esperado)
+
     def test_traslado_rechazado_tras_empacar(self):
         self._empacar_ok((self.linea_m, 1))
         resp = self.api.post(
@@ -3310,6 +3459,33 @@ class SurtidoPedidosTests(TestCase):
         self.assertEqual(self.api.get(SURTIDO_URL, {"estatus": "a,b"}).status_code, 400)
         r = self.api.get(SURTIDO_URL, {"q": self.d["pedido"].folio, "sucursal": self.d["sucursal"].pk})
         self.assertEqual([x["id"] for x in r.data["results"]], [self.d["pedido"].pk])
+
+    def test_q_por_id_del_pedido(self):
+        """#1864: sin folio el pedido se exporta como "#<id>"; ``q`` con ese id (con o sin
+        "#", con ceros) lo encuentra, sólo dentro del alcance y con las mismas consultas."""
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        from ventas.models import Pedido
+
+        pk = self.d["pedido"].pk
+        self.api.get(SURTIDO_URL, {"q": self.d["pedido"].folio})
+        with CaptureQueriesContext(connection) as por_folio:
+            r = self.api.get(SURTIDO_URL, {"q": self.d["pedido"].folio})
+        consultas = len(por_folio)  # antes de otra petición: cada una limpia el registro
+        self.assertEqual([x["id"] for x in r.data["results"]], [pk])
+        Pedido.objects.filter(pk=pk).update(folio=None)
+        for q in (str(pk), f"#{pk}", f"# {pk}", f"#0{pk}"):
+            with self.subTest(q=q):
+                r = self.api.get(SURTIDO_URL, {"q": q})
+                self.assertEqual([x["id"] for x in r.data["results"]], [pk])
+        with self.assertNumQueries(consultas):
+            self.api.get(SURTIDO_URL, {"q": f"#{pk}"})
+        r = self.api.get(SURTIDO_URL, {"q": f"#{self.otra['pedido'].pk}", "estatus": "todos"})
+        self.assertEqual(r.data["results"], [])
+        for q in ("²", "9" * 5000, "#"):
+            with self.subTest(q=q[:10]):
+                self.assertEqual(self.api.get(SURTIDO_URL, {"q": q}).status_code, 200)
 
     def test_alcance_multi_tenant(self):
         r = self.api.get(SURTIDO_URL, {"estatus": "todos"})
@@ -6741,6 +6917,22 @@ class EtiquetasRFIDListadoDetalleEC989Tests(TestCase):
         self.assertIn("zpl_individual", preview)
         self.assertIn("scans", api.get(f"{self.URL}scans/", {"limit": 1}).json())
 
+    def test_buscar_etiqueta_el_producto_con_su_identificador(self):
+        """#1689: un producto sin variantes se ofrece como ``"<codigo> - <nombre>"`` aunque
+        ``cod_proscai`` sea distinto; con ``codigo`` sólo de espacios, con ``cod_proscai``."""
+        api = self._api(self.admin)
+        overol = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=self.empresa, nombre="Overol", codigo="60001", cod_proscai="1FE00-NEG",
+        )
+        for codigo, esperado in [("60001", "60001 - Overol"), ("   ", "1FE00-NEG - Overol")]:
+            with self.subTest(codigo=codigo):
+                Producto.objects.filter(pk=overol.pk).update(codigo=codigo)
+                resultados = api.get(f"{self.URL}buscar/", {"q": "Overol"}).json()["resultados"]
+                self.assertEqual(
+                    [(r["tipo"], r["producto_id"], r["label"]) for r in resultados],
+                    [("producto", overol.pk, esperado)],
+                )
+
 
 class EtiquetasRFIDAlta201LigeraTests(TestCase):
     """#1488: los POST de impresión responden la fila ligera del listado, sin los EPC
@@ -7500,10 +7692,11 @@ class PackingsListadoEC986Tests(_ListadoWmsEC986Mixin, TestCase):
     # La fila completa y el detalle, en su orden: el contrato sin ``vista``.
     CAMPOS_COMPLETOS = [
         "id", "cancelado_por_nombre", "packing_detalle", "cajas", "pedido_folio", "pedido_vinculado",
-        "picking_folio", "picking_estado", "picking_almacen", "picking_almacen_nombre", "operador_nombre",
-        "usuario_nombre", "motivo_cancelacion", "fecha_cancelacion", "folio", "estado", "numero_cajas",
-        "peso_total", "volumen_total", "observaciones", "fecha_inicio", "fecha_fin", "created_at",
-        "updated_at", "cancelado_por", "empresa", "sucursal", "pedido", "picking", "operador", "usuario",
+        "picking_folio", "picking_estado", "picking_almacen", "picking_almacen_nombre", "almacen_empaque_nombre",
+        "operador_nombre", "usuario_nombre", "motivo_cancelacion", "fecha_cancelacion", "folio", "estado",
+        "numero_cajas", "peso_total", "volumen_total", "observaciones", "fecha_inicio", "fecha_fin", "created_at",
+        "updated_at", "cancelado_por", "empresa", "sucursal", "pedido", "picking", "almacen_empaque", "operador",
+        "usuario",
     ]
 
     @classmethod
@@ -8848,6 +9041,44 @@ class VistaDetalleOnboardingEC987Tests(_OnboardingsEC987Fixture):
                 self.assertEqual(self._consultas(url, vista="detalle", **params), ligera)
 
 
+class NombreClienteOnboardings1870Tests(_OnboardingsEC987Fixture):
+    """#1870: ``cliente_nombre`` en los onboardings de packing y despacho (lista y paso 2)
+    y en sus ``selector/`` es el congelado en el pedido (el de Ventas y Surtido) aunque
+    el catálogo cambie después; vacío o sólo espacios, el del catálogo. Las consultas no
+    cambian (``VistaDetalleOnboardingEC987Tests.test_consultas_que_ahorra``)."""
+
+    def setUp(self):
+        super().setUp()
+        self.packing, _ = self._crear_packing("K-1870", self.picking, (self.linea_m, 1))
+
+    def _nombres(self):
+        """``cliente_nombre`` de ``self.picking`` y ``self.packing`` en cada respuesta."""
+        def de(filas, documento):
+            return next(f["cliente_nombre"] for f in filas if f["id"] == documento.pk)
+
+        empacar = self._get_ok(f"{self.PACKINGS}onboarding/", picking=self.picking.pk)
+        despachar = self._get_ok(f"{self.DESPACHOS}onboarding/", packing=self.packing.pk)
+        return {
+            "packing: lista": de(empacar["pickings"], self.picking),
+            "packing: paso 2": empacar["picking"]["cliente_nombre"],
+            "pickings/selector/": de(self._get_ok(f"{self.PICKINGS}selector/")["results"], self.picking),
+            "despacho: lista": de(despachar["packings"], self.packing),
+            "despacho: paso 2": despachar["packing"]["cliente_nombre"],
+            "packings/selector/": de(self._get_ok(f"{self.PACKINGS}selector/")["results"], self.packing),
+        }
+
+    def test_la_foto_del_pedido_y_el_catalogo_si_esta_vacia(self):
+        from terceros.models import Cliente
+        from ventas.models import Pedido
+
+        Cliente.objects.filter(pk=self.pedido.cliente_id).update(nombre="Cliente Renombrado")
+        for foto, esperado in (("  Cliente Foto  ", "Cliente Foto"), ("   ", "Cliente Renombrado"), (None, "Cliente Renombrado")):
+            Pedido.objects.filter(pk=self.pedido.pk).update(cliente_nombre=foto)
+            with self.subTest(foto=foto):
+                nombres = self._nombres()
+                self.assertEqual(nombres, dict.fromkeys(nombres, esperado))
+
+
 class TopesOnboardingPickingEC987Tests(_OnboardingsEC987Fixture):
     """Las banderas ``*_truncado``; origen y destino se filtran antes del tope y siempre
     están en ``almacenes``. ``self.empresa`` tiene 3 almacenes y 1 usuario."""
@@ -9365,6 +9596,91 @@ class PackingVolumenM3Tests(_SurtidoPorEmpacarTestCase):
 
         self.assertEqual(Packing.objects.get(pk=con_cajas).volumen_total, Decimal("0.036"))
         self.assertEqual(Packing.objects.get(pk=libre.pk).volumen_total, Decimal("0.850"))
+
+
+class TallasEnOrdenCanonicoWms1828Tests(_SurtidoPorEmpacarTestCase):
+    """#1828: el onboarding de picking, el detalle de surtido y el packing (detalle,
+    ``cajas[].contenido`` y PDF) dan las tallas de chica a grande dentro de cada línea
+    (y caja), como el resto del ERP (EC-1080). Solo cambia el orden de la salida.
+
+    La línea del pedido tiene M y G y una CH dada de alta después: por ``id`` salía M, G, CH.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        from catalogo.models import Talla
+        from ventas.models import PedidoDetalleTalla
+
+        super().setUpTestData()
+        cls.linea = cls.talla_m.pedido_detalle_id
+        PedidoDetalleTalla.objects.create(pedido_detalle_id=cls.linea, talla=Talla.objects.create(nombre="CH"), cantidad=1)
+        cls.esperado = [(cls.linea, "CH"), (cls.linea, "M"), (cls.linea, "G"), (cls.detalle_muestra.pk, "CH")]
+
+    def _get(self, url, params=None):
+        resp = self.api.get(url, params)
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        return resp
+
+    def test_onboarding_de_picking(self):
+        filas = self._get("/api/v1/wms/pickings/onboarding/", {"pedido": self.pedido.pk}).json()["picking_detalle"]
+        self.assertEqual([(f["pedido_detalle"], f["talla_nombre"]) for f in filas], self.esperado)
+
+    def test_detalle_de_surtido(self):
+        filas = self._get(f"{SURTIDO_URL}{self.pedido.pk}/").json()["renglones"]
+        self.assertEqual([(f["pedido_detalle_id"], f["talla"]) for f in filas], self.esperado)
+
+    def test_packing_por_cajas(self):
+        """Cada caja captura G antes que M; el alta y el detalle responden M, G por caja."""
+        alta = self.api.post("/api/v1/wms/packings/", {"picking": self.picking.pk, "cajas": [
+            {"numero": n, "peso": "1.000", "contenido": [
+                {"picking_detalle": self.linea_g.pk, "cantidad": "1"},
+                {"picking_detalle": self.linea_m.pk, "cantidad": "2"},
+            ]} for n in (1, 2)
+        ]}, format="json")
+        self.assertEqual(alta.status_code, 201, alta.content)
+        detalle = self._get(f"/api/v1/wms/packings/{alta.json()['id']}/").json()
+        for packing in (alta.json(), detalle):
+            self.assertEqual(
+                [(d["caja_numero"], d["talla_nombre"]) for d in packing["packing_detalle"]],
+                [(1, "M"), (1, "G"), (2, "M"), (2, "G")],
+            )
+            self.assertEqual([[f["talla_nombre"] for f in c["contenido"]] for c in packing["cajas"]], [["M", "G"]] * 2)
+
+    def test_pdf_sin_caja(self):
+        from pypdf import PdfReader
+
+        packing = self._empacar_ok((self.linea_g, 2), (self.linea_m, 4))
+        pdf = self._get(f"/api/v1/wms/packings/{packing['id']}/pdf/").content
+        # pypdf saca una celda por línea: SKU, producto, color, talla, cantidad.
+        celdas = "\n".join(pagina.extract_text() for pagina in PdfReader(io.BytesIO(pdf)).pages).splitlines()
+        self.assertIn("Sin caja", celdas)
+        self.assertEqual([celdas[i + 2] for i, celda in enumerate(celdas) if celda == "Playera"], ["M", "G"])
+
+    def test_ordenar_no_suma_consultas(self):
+        """Una talla o renglones más, las mismas consultas: el orden lee las tallas ya cargadas."""
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        from catalogo.models import Talla
+        from ventas.models import PedidoDetalleTalla
+
+        def consultas(url, params=None):
+            with CaptureQueriesContext(connection) as ctx:
+                self._get(url, params)
+            return len(ctx.captured_queries)
+
+        lecturas = [("/api/v1/wms/pickings/onboarding/", {"pedido": self.pedido.pk}), (f"{SURTIDO_URL}{self.pedido.pk}/",)]
+        antes = [consultas(*lectura) for lectura in lecturas]
+        PedidoDetalleTalla.objects.create(pedido_detalle_id=self.linea, talla=Talla.objects.create(nombre="XCH"), cantidad=1)
+        self.assertEqual([consultas(*lectura) for lectura in lecturas], antes)
+
+        uno = self._empacar_ok((self.linea_m, 1))["id"]
+        tres = self._empacar_ok((self.linea_g, 2), (self.linea_m, 3))["id"]
+        for sufijo in ("", "pdf/"):
+            with self.subTest(sufijo=sufijo):
+                self.assertEqual(
+                    consultas(f"/api/v1/wms/packings/{tres}/{sufijo}"), consultas(f"/api/v1/wms/packings/{uno}/{sufijo}"),
+                )
 
 
 class LecturasRFIDOrdenDeConfirmacionTests(TransactionTestCase):
@@ -9890,6 +10206,38 @@ class TransferenciasListadoServidorTests(TestCase):
             validos.pop("generado_en", None)
             self.assertEqual(validos, base)
 
+    def test_un_nombre_desconocido_es_400_en_listado_y_filtros(self):
+        """#1708: un nombre que el listado no lee (``?estatus=`` por ``status``, ``?page=``) →
+        400 ``{"parametros": [...]}`` en el listado y en ``filtros/``, con el mismo conjunto;
+        antes se ignoraba con 200. ``format`` pasa; el 403 va antes; el detalle no cambia."""
+        soportados = (
+            "Soportados: almacen, almacen_destino, almacen_origen, fecha_desde, fecha_hasta, limit, offset, "
+            "ordering, search, status, usuario, vista."
+        )
+        for accion in ("", "filtros/"):
+            for nombre in ("estatus", "page"):
+                with self.subTest(accion=accion, nombre=nombre):
+                    resp = self._get(accion, **{nombre: "2"})
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(resp.json(), {"parametros": [f"Parámetros no soportados: {nombre}. {soportados}"]})
+                    self.assertEqual(self._get(accion, user=self.lector, **{nombre: "2"}).status_code, 403)
+            with self.subTest(accion=accion, nombre="format"):
+                self.assertEqual(self._get(accion, format="json").status_code, 200)
+        resp = self._get(f"{self.t1.pk}/", estatus="X", page="2")
+        self.assertEqual((resp.status_code, resp.json()["id"]), (200, self.t1.pk))
+
+    def test_los_parametros_que_manda_el_front_pasan(self):
+        """#1708: la tabla (filtros, ``search``, ``ordering``, ``vista`` y página) y ``filtros/``
+        sin parámetros, como los manda el front."""
+        resp = self._get(
+            status="COMPLETADA,CANCELADA", almacen=self.alfa.pk, usuario=self.admin.pk, fecha_desde="2026-12-01",
+            fecha_hasta="2026-12-07", search="TR-00", ordering="-fecha_creacion,-id", vista="lista", limit=25,
+            offset=0,
+        )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual([f["id"] for f in resp.json()["results"]], [self.t1.pk, self.t3.pk, self.t4.pk])
+        self.assertEqual(self._get("filtros/").status_code, 200)
+
     def test_offset_sin_limit_se_valida_y_se_ignora(self):
         self.assertEqual(self._get(offset="-1").status_code, 400)
         self.assertEqual(self._get(offset="x").status_code, 400)
@@ -10322,7 +10670,8 @@ class HotfixGoLivePickingTests(_OnboardingsEC987Fixture):
                 "pedido": pedido, "almacen": self.origen, "almacen_destino": self.destino, "operador": self.usuario,
                 "picking_detalle": [{"pedido_detalle_talla": talla.pk, "cantidad_asignada": Decimal("1.5")}],
             }, self.usuario)
-        self.assertIn("Solo se aceptan piezas enteras.", str(ctx.exception.detail))
+        # #1826: el texto limpio, sin el nombre del campo; la llave ya dice dónde falló.
+        self.assertEqual(ctx.exception.detail, {"picking_detalle": "Solo se aceptan piezas enteras."})
         self.assertEqual(self._escrito(), antes)
 
 
@@ -10373,18 +10722,28 @@ class HotfixGoLiveEmpaqueTests(_SurtidoPorEmpacarTestCase):
                          (primero.json()["id"], primero.json()["folio"]))
         self.assertEqual(Packing.objects.filter(picking=self.picking).count(), 1)
 
+    # #1825: el 400 habla en lenguaje de negocio; los ids repetidos (internos) van al log.
+    MENSAJE_REPETIDOS = "Hay renglones del embarque repetidos. Revisa la captura e inténtalo de nuevo."
+
     def test_despacho_rechaza_packing_detalle_repetido_sin_tocar_inventario(self):
         packing = self._empacar_ok((self.linea_m, 4), (self.linea_g, 2))
         repetido = packing["packing_detalle"][0]["id"]
         antes = self._escrito()
 
-        resp = self.api.post("/api/v1/wms/despachos/", {
-            "packing": packing["id"], "despacho_detalle": [{"packing_detalle": repetido}] * 2,
-            "tipo_envio": "PAQUETERIA", "paqueteria": "ESTAFETA", "guia": "G-HF",
-        }, format="json")
+        with self.assertLogs("wms.api.serializers", "WARNING") as logs:
+            resp = self.api.post("/api/v1/wms/despachos/", {
+                "packing": packing["id"], "despacho_detalle": [{"packing_detalle": repetido}] * 2,
+                "tipo_envio": "PAQUETERIA", "paqueteria": "ESTAFETA", "guia": "G-HF",
+            }, format="json")
 
         self.assertEqual(resp.status_code, 400, resp.content)
-        self.assertIn(f"vienen repetidos: [{repetido}]", json.dumps(resp.json(), ensure_ascii=False))
+        self.assertEqual(resp.json(), {"despacho_detalle": [self.MENSAJE_REPETIDOS]})
+        self.assertNotIn(str(repetido), resp.content.decode())
+        self.assertNotIn("packing_detalle", resp.content.decode())
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(
+            logs.records[0].args, ([repetido], packing["id"], self.usuario.pk),  # ids, packing y usuario
+        )
         self.assertEqual(self._escrito(), antes)
 
     def test_el_servicio_de_despacho_tambien_rechaza_repetidos(self):
@@ -10394,13 +10753,16 @@ class HotfixGoLiveEmpaqueTests(_SurtidoPorEmpacarTestCase):
         packing = self._empacar_ok((self.linea_m, 4), (self.linea_g, 2))
         repetido = packing["packing_detalle"][0]["id"]
         antes = self._escrito()
-        with self.assertRaises(ValidationError) as ctx:
+        with self.assertRaises(ValidationError) as ctx, \
+                self.assertLogs("wms.services.despacho_service", "WARNING") as logs:
             DespachoService.handle_store({
                 "packing": Packing.objects.get(pk=packing["id"]),
                 "despacho_detalle": [{"packing_detalle": repetido}, {"packing_detalle": repetido}],
                 "tipo_envio": "PAQUETERIA", "paqueteria": "ESTAFETA", "guia": "G-HF",
             }, self.usuario)
-        self.assertIn("vienen repetidos", str(ctx.exception.detail))
+        self.assertEqual(ctx.exception.detail, {"despacho_detalle": self.MENSAJE_REPETIDOS})
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(logs.records[0].args, ([repetido], packing["id"]))  # ids y packing
         self.assertEqual(self._escrito(), antes)
 
     def test_la_salida_del_despacho_y_su_reintegro_dejan_stock_igual_a_las_piezas(self):
@@ -10558,7 +10920,8 @@ class PackingPendienteFraccionario1830Tests(_SurtidoPorEmpacarTestCase):
             with self.subTest(cantidad=cantidad, cajas=cajas):
                 with self.assertRaises(ValidationError) as ctx:
                     alta(cantidad, cajas)
-                self.assertEqual(ctx.exception.detail, {campo: f"{self.MSG} (cantidad_empacada)"})
+                # #1826: sin el sufijo del campo (con cajas, además, no era ``cantidad_empacada``).
+                self.assertEqual(ctx.exception.detail, {campo: self.MSG})
         self.assertEqual(self._escrito(), antes)
         packing = alta("2.5", cajas=True)
         self.assertEqual(list(packing.packing_detalle.values_list("cantidad_empacada", flat=True)), [Decimal("2.5")])
@@ -11652,6 +12015,42 @@ class OnboardingPedidosPickingSelectorTests(TestCase):
             with self.subTest(q=q):
                 pagina = self._sel(q=q)
                 self.assertEqual(([p["id"] for p in pagina["results"]], pagina["count"]), (esperados, len(esperados)))
+
+    def test_q_por_id_del_pedido(self):
+        """#1864: sin folio la fila se pinta "Pedido #<id>"; ``q`` con ese id (con o sin
+        "#", con ceros) lo encuentra, sólo entre los elegibles de su alcance."""
+        from ventas.models import Pedido
+
+        sin_folio = self._pedido()
+        Pedido.objects.filter(pk=sin_folio.pk).update(folio=None)
+        de_otra_empresa = self._pedido(self.suc_b)
+        retenido = self._pedido(retenido=True)
+        for q in (str(sin_folio.pk), f"#{sin_folio.pk}", f"# {sin_folio.pk}", f"#0{sin_folio.pk}"):
+            with self.subTest(q=q):
+                self.assertEqual(self._ids(q=q), [sin_folio.pk])
+        self.assertEqual(self._ids(q=f"#{de_otra_empresa.pk}"), [])
+        self.assertEqual(self._ids(q=f"#{retenido.pk}"), [])
+        self.assertEqual(self._ids(self.root_b, q=f"#{de_otra_empresa.pk}"), [de_otra_empresa.pk])
+        for q in ("²", "9" * 5000):
+            with self.subTest(q=q[:10]):
+                self.assertEqual(self._ids(q=q), [])
+
+    def test_nombre_del_cliente_es_la_foto_del_pedido(self):
+        """#1870: ``cliente_nombre`` de la lista ``pedidos`` del onboarding, de su
+        ``?pedido=`` y de ``onboarding/pedidos/`` es el congelado en el pedido (el de
+        Ventas y Surtido) aunque el catálogo cambie después; vacío, el del catálogo."""
+        from terceros.models import Cliente
+
+        foto = self._pedido(cliente_nombre="  Foto 1870  ")
+        Cliente.objects.filter(pk=foto.cliente_id).update(nombre="Renombrado 1870")
+        vacia = self._pedido(cliente_nombre="   ")
+        sin_foto = self._pedido()
+        esperado = {foto.pk: "Foto 1870", vacia.pk: "Cliente MTY", sin_foto.pk: "Cliente MTY"}
+        self.assertEqual({p["id"]: p["cliente_nombre"] for p in self._onb()["pedidos"]}, esperado)
+        self.assertEqual({p["id"]: p["cliente_nombre"] for p in self._sel()["results"]}, esperado)
+        for pk, nombre in esperado.items():
+            with self.subTest(pedido=pk):
+                self.assertEqual(self._onb(pedido=pk, vista="detalle")["pedido"]["cliente_nombre"], nombre)
 
     def test_paginacion_y_count_sin_el_tope_de_50(self):
         pedidos = [self._pedido() for _ in range(3)]
