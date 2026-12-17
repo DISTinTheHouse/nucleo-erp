@@ -67,6 +67,12 @@ from hr.api.serializers import (
 
 
 FILTER_BACKENDS = [DjangoFilterBackend, BusquedaSoloListadoFilter, filters.OrderingFilter]
+# Con qué se busca a un empleado (#1802): el ``q`` de ``empleados/selector/`` y el
+# ``?search=`` de los documentos de un empleado (contratos, asistencias, nóminas...).
+# Nunca CURP, RFC ni NSS. El ``select_related("empleado")`` de cada listado ya hace el
+# JOIN: buscar por él no agrega JOIN, DISTINCT ni consultas.
+CAMPOS_BUSQUEDA_EMPLEADO = ('numero_empleado', 'nombre', 'apellido_paterno', 'apellido_materno')
+BUSQUEDA_POR_EMPLEADO = tuple(f'empleado__{campo}' for campo in CAMPOS_BUSQUEDA_EMPLEADO)
 
 
 class ChecadaYaRegistradaError(APIException):
@@ -189,14 +195,15 @@ def _filtro_sucursal(request):
 
 
 def _buscar_empleado(q):
-    """Cada palabra de ``q`` en nombre, apellidos o número de empleado (``Juan Pérez``
-    encuentra a Juan Pérez López); nunca en CURP, RFC ni NSS."""
+    """Cada palabra de ``q`` en nombre, apellidos o número de empleado
+    (``CAMPOS_BUSQUEDA_EMPLEADO``; ``Juan Pérez`` encuentra a Juan Pérez López); nunca
+    en CURP, RFC ni NSS."""
     filtro = Q()
     for palabra in q.split():
-        filtro &= (
-            Q(nombre__icontains=palabra) | Q(apellido_paterno__icontains=palabra)
-            | Q(apellido_materno__icontains=palabra) | Q(numero_empleado__icontains=palabra)
-        )
+        coincide = Q()
+        for campo in CAMPOS_BUSQUEDA_EMPLEADO:
+            coincide |= Q(**{f"{campo}__icontains": palabra})
+        filtro &= coincide
     return filtro
 
 
@@ -344,7 +351,7 @@ class ContratoViewSet(
         'fecha_inicio': ['gte', 'lte'],
         'fecha_fin': ['gte', 'lte'],
     }
-    search_fields = ['archivo_url', 'observaciones', 'prestaciones']
+    search_fields = [*BUSQUEDA_POR_EMPLEADO, 'observaciones', 'prestaciones']
     ordering_fields = ['fecha_inicio', 'fecha_fin', 'salario']
     ordering = ['-fecha_inicio']
 
@@ -442,7 +449,7 @@ class AsistenciaViewSet(
         'estado': ['exact'],
         'fecha': ['exact', 'gte', 'lte'],
     }
-    search_fields = ['observaciones', 'empleado__nombre', 'empleado__numero_empleado']
+    search_fields = [*BUSQUEDA_POR_EMPLEADO, 'observaciones']
     ordering_fields = ['fecha', 'hora_entrada', 'hora_salida', 'minutos_retardo']
     ordering = ['-fecha']
 
@@ -619,7 +626,7 @@ class ControlHorasViewSet(
         'op': ['exact'],
         'fecha': ['exact', 'gte', 'lte'],
     }
-    search_fields = ['descripcion', 'empleado__numero_empleado']
+    search_fields = [*BUSQUEDA_POR_EMPLEADO, 'descripcion']
     ordering_fields = ['fecha', 'hora_inicio', 'hora_fin', 'horas_trabajadas']
     ordering = ['-fecha', '-hora_inicio']
 
@@ -725,7 +732,7 @@ class VacacionesViewSet(
         'fecha_fin': ['lte'],
         'fecha_solicitud': ['gte', 'lte'],
     }
-    search_fields = ['motivo', 'motivo_rechazo']
+    search_fields = [*BUSQUEDA_POR_EMPLEADO, 'motivo', 'motivo_rechazo']
     ordering_fields = ['fecha_solicitud', 'fecha_inicio', 'fecha_fin', 'dias_solicitados']
     ordering = ['-fecha_solicitud']
 
@@ -819,7 +826,7 @@ class PermisoAusenciaViewSet(
         'fecha_fin': ['lte'],
         'fecha_solicitud': ['gte', 'lte'],
     }
-    search_fields = ['motivo', 'motivo_rechazo']
+    search_fields = [*BUSQUEDA_POR_EMPLEADO, 'motivo', 'motivo_rechazo']
     ordering_fields = ['fecha_solicitud', 'fecha_inicio', 'fecha_fin']
     ordering = ['-fecha_solicitud']
 
@@ -909,7 +916,7 @@ class IncidenciaViewSet(
         'activo': ['exact'],
         'fecha': ['exact', 'gte', 'lte'],
     }
-    search_fields = ['descripcion', 'acciones_tomadas']
+    search_fields = [*BUSQUEDA_POR_EMPLEADO, 'descripcion', 'acciones_tomadas']
     ordering_fields = ['fecha', 'fecha_reporte', 'gravedad', 'estado']
     ordering = ['-fecha', '-fecha_reporte']
 
@@ -948,7 +955,7 @@ class EvaluacionViewSet(
         'fecha': ['gte', 'lte'],
         'puntaje': ['gte', 'lte'],
     }
-    search_fields = ['comentarios', 'empleado__nombre', 'evaluador__nombre']
+    search_fields = [*BUSQUEDA_POR_EMPLEADO, 'comentarios', 'evaluador__nombre']
     ordering_fields = ['fecha', 'puntaje', 'periodo']
     ordering = ['-fecha']
 
@@ -983,7 +990,7 @@ class CapacitacionViewSet(
         'fecha_fin': ['gte', 'lte'],
         'calificacion': ['gte', 'lte'],
     }
-    search_fields = ['nombre', 'institucion', 'constancia_url']
+    search_fields = [*BUSQUEDA_POR_EMPLEADO, 'nombre', 'institucion']
     ordering_fields = ['fecha_inicio', 'fecha_fin', 'horas', 'calificacion']
     ordering = ['-fecha_inicio']
 
@@ -1049,7 +1056,7 @@ class NominaViewSet(
         'periodo_fin': ['gte', 'lte'],
         'fecha_pago': ['gte', 'lte'],
     }
-    search_fields = ['observaciones', 'empleado__numero_empleado', 'empleado__nombre']
+    search_fields = [*BUSQUEDA_POR_EMPLEADO, 'observaciones']
     ordering_fields = ['periodo_inicio', 'fecha_pago', 'neto', 'total_percepciones', 'total_deducciones']
     ordering = ['-periodo_inicio', '-fecha_generacion']
 
@@ -1235,7 +1242,7 @@ class ProductividadViewSet(
         'fecha': ['exact', 'gte', 'lte'],
         'meta_unidad': ['exact'],
     }
-    search_fields = ['descripcion', 'empleado__nombre']
+    search_fields = [*BUSQUEDA_POR_EMPLEADO, 'descripcion']
     ordering_fields = ['fecha', 'meta', 'resultado']
     ordering = ['-fecha']
 

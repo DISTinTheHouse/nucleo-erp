@@ -8900,9 +8900,9 @@ El asistente valida campos críticos (RFC, SAT) y solicitará datos faltantes.
 | Filtro igualdad | `?campo=valor` |
 | Rango fecha ≥ | `?fecha__gte=2025-09-01` |
 | Rango fecha ≤ | `?fecha__lte=2025-09-30` |
-| Búsqueda de texto | `?search=Juan` (campos específicos por endpoint) |
+| Búsqueda de texto | `?search=Juan Pérez` (campos por endpoint; cada palabra debe aparecer en alguno, sin distinguir mayúsculas). En los documentos de un empleado (contratos, asistencias, control de horas, vacaciones, permisos, incidencias, evaluaciones, capacitaciones, nóminas y productividad) incluye al **empleado**: `numero_empleado`, `nombre`, `apellido_paterno` y `apellido_materno`, los mismos campos del `q` de `empleados/selector/` (#1802) |
 | Ordenamiento | `?ordering=fecha` ascendente / `?ordering=-fecha` descendente |
-| Paginado | `?page=1&page_size=50` |
+| Paginado | No hay: los listados de RH regresan el arreglo completo (`?page`/`page_size` no existen). Sólo `puestos/selector/` y `empleados/selector/` paginan, con `limit`/`offset` |
 
 ---
 
@@ -9101,7 +9101,7 @@ Solo se requieren los campos marcados con `*`. El resto es opcional (blank).
 
 - **Listado**: `GET /api/v1/hr/asistencias/`
   - **Query params**: `empleado`, `turno`, `estado`, `fecha`, `fecha__gte`, `fecha__lte`
-  - **Search**: `observaciones`, `empleado__nombre`, `empleado__numero_empleado`
+  - **Search**: empleado (`numero_empleado`, `nombre`, `apellido_paterno`, `apellido_materno`), `observaciones`
   - **Ordering**: `fecha`, `hora_entrada`, `hora_salida`, `minutos_retardo`
 - **Crear manual**: `POST /api/v1/hr/asistencias/` (solo RH)
 - **Detalle**: `GET /api/v1/hr/asistencias/{id}/`
@@ -9199,7 +9199,7 @@ Registro granular de tiempo invertido por tarea. Se puede vincular a una Asisten
 
 - **Listado**: `GET /api/v1/hr/control-horas/`
   - **Query params**: `empleado`, `tipo`, `op`, `fecha`, `fecha__gte`, `fecha__lte`
-  - **Search**: `descripcion`, `empleado__numero_empleado`
+  - **Search**: empleado (`numero_empleado`, `nombre`, `apellido_paterno`, `apellido_materno`), `descripcion`
   - **Ordering**: `fecha`, `hora_inicio`, `hora_fin`, `horas_trabajadas`
 - **CRUD**: estándar
 
@@ -9228,7 +9228,7 @@ Registro granular de tiempo invertido por tarea. Se puede vincular a una Asisten
 
 - **Listado**: `GET /api/v1/hr/contratos/`
   - **Query params**: `empleado`, `tipo`, `estado`, `activo`, `fecha_inicio__gte/__lte`, `fecha_fin__gte/__lte`
-  - **Search**: `archivo_url`, `observaciones`, `prestaciones`
+  - **Search**: empleado (`numero_empleado`, `nombre`, `apellido_paterno`, `apellido_materno`), `observaciones`, `prestaciones` (ya no `archivo_url`, #1802)
   - **Ordering**: `fecha_inicio`, `fecha_fin`, `salario`
 - **CRUD**: estándar
   - `creado_por` lo pone el backend = `request.user`. **No mandar en body.**
@@ -9268,7 +9268,7 @@ Registro granular de tiempo invertido por tarea. Se puede vincular a una Asisten
 
 - **Listado**: `GET /api/v1/hr/vacaciones/`
   - **Query params**: `empleado`, `estado`, `fecha_inicio__gte`, `fecha_fin__lte`, `fecha_solicitud__gte`, `fecha_solicitud__lte`
-  - **Search**: `motivo`, `motivo_rechazo`
+  - **Search**: empleado (`numero_empleado`, `nombre`, `apellido_paterno`, `apellido_materno`), `motivo`, `motivo_rechazo`
   - **Ordering**: `fecha_solicitud`, `fecha_inicio`, `fecha_fin`, `dias_solicitados`
 - **Crear solicitud**: `POST /api/v1/hr/vacaciones/`
 - **Detalle**: `GET /api/v1/hr/vacaciones/{id}/`
@@ -9350,7 +9350,7 @@ Mismo flujo que Vacaciones (pendiente → aprobar / rechazar). Campos adicionale
 
 - **Listado**: `GET /api/v1/hr/permisos-ausencias/`
   - **Query params**: `empleado`, `tipo`, `estado`, `con_goce_sueldo`, `fecha_inicio__gte`, `fecha_fin__lte`, `fecha_solicitud__gte`, `fecha_solicitud__lte`
-  - **Search**: `motivo`, `motivo_rechazo`
+  - **Search**: empleado (`numero_empleado`, `nombre`, `apellido_paterno`, `apellido_materno`), `motivo`, `motivo_rechazo`
   - **Ordering**: `fecha_solicitud`, `fecha_inicio`, `fecha_fin`
 - **Crear solicitud**: `POST /api/v1/hr/permisos-ausencias/`
 - **Aprobar / Rechazar**: `POST /permisos-ausencias/{id}/aprobar/` y `POST /permisos-ausencias/{id}/rechazar/` (mismo body que vacaciones)
@@ -9381,7 +9381,7 @@ Bitácora de eventos: retardos acumulados, faltas, problemas de conducta, recono
 
 - **Listado**: `GET /api/v1/hr/incidencias/`
   - **Query params**: `empleado`, `tipo`, `gravedad`, `estado`, `activo`, `fecha`, `fecha__gte`, `fecha__lte`
-  - **Search**: `descripcion`, `acciones_tomadas`
+  - **Search**: empleado (`numero_empleado`, `nombre`, `apellido_paterno`, `apellido_materno`), `descripcion`, `acciones_tomadas`
   - **Ordering**: `fecha`, `fecha_reporte`, `gravedad`, `estado`
 - **CRUD**: estándar
   - `reportado_por = request.user` y `fecha_reporte = now()` (auto, no mandar)
@@ -9411,7 +9411,7 @@ Bitácora de eventos: retardos acumulados, faltas, problemas de conducta, recono
 
 - **Listado**: `GET /api/v1/hr/nominas/`
   - **Query params**: `empleado`, `sucursal`, `estado`, `periodo_inicio__gte/__lte`, `periodo_fin__gte/__lte`, `fecha_pago__gte/__lte`
-  - **Search**: `observaciones`, `empleado__numero_empleado`, `empleado__nombre`
+  - **Search**: empleado (`numero_empleado`, `nombre`, `apellido_paterno`, `apellido_materno`), `observaciones`
   - **Ordering**: `periodo_inicio`, `fecha_pago`, `neto`, `total_percepciones`, `total_deducciones`
 - **CRUD**: `POST /api/v1/hr/nominas/`, `GET /{id}/`, `PUT/PATCH /{id}/`, `DELETE /{id}/` (soft)
 - `creado_por = request.user` y `fecha_generacion = now()` (auto). No mandar.
@@ -9559,7 +9559,7 @@ Response 200: misma shape que Response 201 (con totales actualizados).
 
 - **Listado**: `GET /api/v1/hr/productividad/`
   - **Query params**: `empleado`, `departamento`, `estado`, `fecha__gte`, `fecha__lte`, `meta_unidad`
-  - **Search**: `descripcion`, `empleado__nombre`
+  - **Search**: empleado (`numero_empleado`, `nombre`, `apellido_paterno`, `apellido_materno`), `descripcion`
   - **Ordering**: `fecha`, `meta`, `resultado`
 - **CRUD**: estándar
   - `creado_por = request.user` (auto)
@@ -9591,7 +9591,7 @@ Response 200: misma shape que Response 201 (con totales actualizados).
 
 - **Listado**: `GET /api/v1/hr/evaluaciones/`
   - **Query params**: `empleado`, `evaluador`, `tipo`, `periodo`, `estado`, `fecha__gte/__lte`, `puntaje__gte/__lte`
-  - **Search**: `comentarios`, `empleado__nombre`, `evaluador__nombre`
+  - **Search**: empleado (`numero_empleado`, `nombre`, `apellido_paterno`, `apellido_materno`), `comentarios`, `evaluador__nombre`
   - **Ordering**: `fecha`, `puntaje`, `periodo`
 - **CRUD**: estándar
 
@@ -9623,7 +9623,7 @@ Response 200: misma shape que Response 201 (con totales actualizados).
 
 - **Listado**: `GET /api/v1/hr/capacitaciones/`
   - **Query params**: `empleado`, `estado`, `institucion`, `fecha_inicio__gte/__lte`, `fecha_fin__gte/__lte`, `calificacion__gte/__lte`
-  - **Search**: `nombre`, `institucion`, `constancia_url`
+  - **Search**: empleado (`numero_empleado`, `nombre`, `apellido_paterno`, `apellido_materno`), `nombre`, `institucion` (ya no `constancia_url`, #1802)
   - **Ordering**: `fecha_inicio`, `fecha_fin`, `horas`, `calificacion`
 - **CRUD**: estándar
 

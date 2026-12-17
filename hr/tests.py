@@ -2713,6 +2713,128 @@ class NombresEnRespuestasHrTests(_ConsultasMixin, HrBase):
         self.assertEqual(resp.json()["puesto_nombre"], "Operador")
 
 
+class BusquedaPorEmpleadoHrTests(HrBase):
+    """#1802: ``?search=`` de los documentos de un empleado también busca por su número,
+    nombre y apellidos (los campos del ``q`` de ``empleados/selector/``), además del texto
+    propio de cada documento. Cada palabra debe aparecer en alguno de los campos."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        unidad = UnidadMedida.objects.create(clave="PZA-1802", nombre="Pieza")
+        cls.juan = cls._persona(cls.a, "RH-0123", "Juan", "Zamora", "Quiroga")
+        cls.rosa = cls._persona(cls.a, "RH-0456", "Rosa", "Lara", "Mena")
+        cls.juan_b = cls._persona(cls.b, "RH-0123", "Juan", "Zamora", "Quiroga")
+        cls.docs, cls.con_texto = {}, {}
+        for tenant, empleado, texto in (
+            (cls.a, cls.juan, ""), (cls.a, cls.rosa, "Mantenimiento preventivo"), (cls.b, cls.juan_b, ""),
+        ):
+            turno = Turno.objects.create(
+                empresa=tenant["empresa"], nombre=f"T-{empleado.pk}", hora_entrada=time(8), hora_salida=time(16),
+            )
+            asistencia = Asistencia.objects.create(empleado=empleado, turno=turno, fecha=date(2026, 1, 5), observaciones=texto)
+            docs = {
+                CONTRATOS_URL: Contrato.objects.create(
+                    empleado=empleado, fecha_inicio=date(2026, 1, 1), salario=Decimal("1000"), observaciones=texto,
+                    archivo_url=f"https://archivos.test/lluvia/contrato-{empleado.pk}.pdf",
+                ),
+                ASISTENCIAS_URL: asistencia,
+                "/api/v1/hr/control-horas/": ControlHoras.objects.create(
+                    empleado=empleado, asistencia=asistencia, fecha=date(2026, 1, 5),
+                    hora_inicio=timezone.make_aware(datetime(2026, 1, 5, 9)), descripcion=texto,
+                ),
+                VACACIONES_URL: Vacaciones.objects.create(
+                    empleado=empleado, fecha_inicio=date(2026, 2, 2), fecha_fin=date(2026, 2, 3), dias_solicitados=2,
+                    motivo=texto,
+                ),
+                PERMISOS_URL: PermisoAusencia.objects.create(
+                    empleado=empleado, fecha_inicio=date(2026, 3, 2), fecha_fin=date(2026, 3, 2), motivo=texto,
+                ),
+                "/api/v1/hr/incidencias/": Incidencia.objects.create(empleado=empleado, fecha=date(2026, 1, 7), descripcion=texto),
+                "/api/v1/hr/evaluaciones/": Evaluacion.objects.create(empleado=empleado, fecha=date(2026, 1, 8), comentarios=texto),
+                "/api/v1/hr/capacitaciones/": Capacitacion.objects.create(
+                    empleado=empleado, nombre="Curso", fecha_inicio=date(2026, 1, 9), institucion=texto,
+                    constancia_url=f"https://archivos.test/lluvia/constancia-{empleado.pk}.pdf",
+                ),
+                NOMINAS_URL: Nomina.objects.create(
+                    empresa=tenant["empresa"], sucursal=tenant["sucursal"], empleado=empleado,
+                    periodo_inicio=date(2026, 1, 1), periodo_fin=date(2026, 1, 15), observaciones=texto,
+                ),
+                "/api/v1/hr/productividad/": Productividad.objects.create(
+                    empresa=tenant["empresa"], departamento=tenant["departamento"], empleado=empleado,
+                    fecha=date(2026, 1, 10), meta_unidad=unidad, descripcion=texto,
+                ),
+            }
+            for url, doc in docs.items():
+                cls.docs.setdefault(url, {})[empleado.pk] = doc.pk
+                if texto:
+                    cls.con_texto[url] = doc.pk
+
+    @classmethod
+    def _persona(cls, tenant, numero, nombre, paterno, materno):
+        empleado = cls._empleado(tenant, numero)
+        Empleado.objects.filter(pk=empleado.pk).update(nombre=nombre, apellido_paterno=paterno, apellido_materno=materno)
+        return empleado
+
+    def _ids(self, url, search, user=None):
+        resp = self._client(user).get(url, {"search": search})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return {fila["id"] for fila in _filas(resp)}
+
+    def test_busca_por_numero_nombre_y_apellidos(self):
+        for url, docs in self.docs.items():
+            de_juan, de_rosa = {docs[self.juan.pk]}, {docs[self.rosa.pk]}
+            for search, esperados in (
+                ("RH-0123", de_juan), ("rh-04", de_rosa),  # número de empleado, parcial y sin mayúsculas
+                ("Juan", de_juan), ("zamora", de_juan), ("QUIROGA", de_juan),  # nombre y apellidos
+                ("Juan Zamora", de_juan), ("Rosa Mena", de_rosa),  # cada palabra en algún campo
+                ("Juan Lara", set()),  # las palabras son de personas distintas
+                ("Mantenimiento", {self.con_texto[url]}),  # el texto propio del documento sigue
+            ):
+                with self.subTest(url=url, search=search):
+                    self.assertEqual(self._ids(url, search), esperados)
+
+    def test_no_encuentra_documentos_de_otra_empresa(self):
+        for url, docs in self.docs.items():
+            with self.subTest(url=url):
+                self.assertEqual(self._ids(url, "RH-0123 Juan"), {docs[self.juan.pk]})
+                self.assertEqual(self._ids(url, "RH-0123 Juan", self.b["usuario"]), {docs[self.juan_b.pk]})
+
+    def test_no_busca_en_urls_de_archivos(self):
+        """``archivo_url`` (contratos) y ``constancia_url`` (capacitaciones) no son un criterio de búsqueda."""
+        for url in (CONTRATOS_URL, "/api/v1/hr/capacitaciones/"):
+            with self.subTest(url=url):
+                self.assertEqual(self._ids(url, "lluvia"), set())
+
+    def test_reusa_el_join_del_empleado_sin_consultas_de_mas(self):
+        """El ``select_related`` ya une al empleado: buscar no agrega JOIN, DISTINCT ni consultas."""
+        tablas = {
+            CONTRATOS_URL: "contratos", ASISTENCIAS_URL: "asistencias", "/api/v1/hr/control-horas/": "control_horas",
+            VACACIONES_URL: "vacaciones", PERMISOS_URL: "permisos_ausencias", "/api/v1/hr/incidencias/": "incidencias",
+            "/api/v1/hr/evaluaciones/": "evaluaciones", "/api/v1/hr/capacitaciones/": "capacitaciones",
+            NOMINAS_URL: "nominas", "/api/v1/hr/productividad/": "productividad",
+        }
+        self.assertEqual(set(tablas), set(self.docs))
+        client = self._client()
+
+        def consultas(url, params):
+            client.get(url, params)
+            with CaptureQueriesContext(connection) as ctx:
+                resp = client.get(url, params)
+            self.assertEqual(resp.status_code, 200, resp.content)
+            sqls = [c["sql"] for c in ctx.captured_queries]
+            return sqls, next(sql for sql in sqls if f'FROM "{tablas[url]}"' in sql)
+
+        for url in tablas:
+            with self.subTest(url=url):
+                sin, principal_sin = consultas(url, {})
+                con, principal_con = consultas(url, {"search": "Juan Zamora"})
+                self.assertEqual(len(con), len(sin))
+                for fragmento in ('JOIN "empleados"', "DISTINCT", "EXISTS"):
+                    self.assertEqual(principal_con.count(fragmento), principal_sin.count(fragmento), fragmento)
+                self.assertIn('"empleados"."apellido_materno"', principal_con.split("WHERE", 1)[1])
+
+
 class ChecadorConsultasTests(AsistenciaBase):
     """Las respuestas del checador no suman consultas por los ``*_nombre`` (EC-1036):
     la asistencia se lee con su empleado y su autorizador. Los números son los de
