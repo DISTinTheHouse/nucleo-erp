@@ -425,6 +425,30 @@ class RecepcionRelacionadaSerializer(serializers.ModelSerializer):
         ]
 
 
+#: Esquema de ``faltantes_autorizar`` (#1882), el mismo en el detalle y en el listado.
+ESQUEMA_FALTANTES_AUTORIZAR = {
+    "type": "array", "nullable": True,
+    "items": {"type": "string", "enum": ["renglones", "proveedor", "precio", "almacen", "tipo_cambio"]},
+}
+
+
+class OrdenCompraListSerializer(OrdenCompraSerializer):
+    """El listado de OC más ``faltantes_autorizar`` (EC-1142), con el mismo contrato que
+    el detalle. Los conteos vienen anotados por ``con_renglones_para_autorizar`` en el
+    queryset del listado: ninguna consulta por fila."""
+
+    faltantes_autorizar = serializers.SerializerMethodField()
+
+    @extend_schema_field(ESQUEMA_FALTANTES_AUTORIZAR)
+    def get_faltantes_autorizar(self, obj):
+        from compras.services.orden_compra_view_service import faltantes_para_autorizar
+
+        return faltantes_para_autorizar(obj, obj.renglones_total, obj.renglones_sin_precio)
+
+    class Meta(OrdenCompraSerializer.Meta):
+        fields = OrdenCompraSerializer.Meta.fields + ["faltantes_autorizar"]
+
+
 class OrdenCompraRetrieveSerializer(OrdenCompraSerializer):
     detalles = OrdenCompraDetalleReadSerializer(many=True, read_only=True, source='ordencompradetalle_set')
     recepciones = RecepcionRelacionadaSerializer(
@@ -438,10 +462,7 @@ class OrdenCompraRetrieveSerializer(OrdenCompraSerializer):
     # aplica por su estatus. De los renglones ya precargados (``detalles``): sin consultas.
     faltantes_autorizar = serializers.SerializerMethodField()
 
-    @extend_schema_field({
-        "type": "array", "nullable": True,
-        "items": {"type": "string", "enum": ["renglones", "proveedor", "precio", "almacen", "tipo_cambio"]},
-    })
+    @extend_schema_field(ESQUEMA_FALTANTES_AUTORIZAR)
     def get_faltantes_autorizar(self, obj):
         from compras.services.orden_compra_view_service import ESTATUS_AUTORIZABLES_OC, faltantes_para_autorizar
 

@@ -82,6 +82,7 @@ from compras.api.serializers import (
     OrdenCompraOnboardingSerializer,
     OrdenCompraRetrieveSerializer,
     OrdenCompraRutaCriticaSerializer,
+    OrdenCompraListSerializer,
     OrdenCompraSerializer,
     con_pre_ordenes,
     OrdenCompraDetalleSerializer,
@@ -522,6 +523,8 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
             con_proveedor = booleano_param(self.request, "con_proveedor", None)
             if con_proveedor is not None:
                 qs = qs.filter(proveedor__isnull=not con_proveedor)
+            # Los conteos de ``faltantes_autorizar`` (EC-1142), en la misma consulta de la página.
+            qs = con_renglones_para_autorizar(qs)
         # Listado más reciente primero; ``-id`` como desempate estable. Es el
         # orden de las órdenes de compra en sí: el ``order_by`` de arriba es del
         # Prefetch de recepciones anidadas y solo aplica en ``retrieve``.
@@ -590,6 +593,8 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
     def get_serializer_class(self):
         if self.action in ('retrieve', 'cancelar'):
             return OrdenCompraRetrieveSerializer
+        if self.action == "list":
+            return OrdenCompraListSerializer
         return OrdenCompraSerializer
 
     def ver_montos(self):
