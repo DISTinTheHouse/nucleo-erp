@@ -5272,8 +5272,10 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
 
     @action(detail=False, methods=["get"], url_path="catalogo-resurtido")
     def catalogo_resurtido(self, request):
-        """Buscador paginado para el alta de resurtido: ``?q=`` (nombre, código,
-        clave Proscai o SKU), ``?tipo=MP,PT,COMPRAS``, ``?limit=`` (50, tope 200)
+        """Buscador paginado para el alta de resurtido: ``?q=`` (del producto: nombre,
+        código, clave Proscai o descripción; de sus variantes activas: SKU o clave
+        Proscai; o el SKU de producción de una muestra dada de alta en catálogo,
+        EC-1130), ``?tipo=MP,PT,COMPRAS``, ``?limit=`` (50, tope 200)
         y ``?offset=``. Un renglón por producto con sus variantes activas y el
         ``tipo_linea`` de cada una (``fabricado``/``compra``/``null``). 4 consultas.
 
@@ -5288,7 +5290,7 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
         sus variantes listadas tiene BOM; ``compra``, el producto es de compra. La
         regla es la de ``tipo_linea``. Las variantes de cada producto no se filtran
         (cada una trae su ``tipo_linea``). Otro valor → 400."""
-        from catalogo.models import Producto, ProductoVariante
+        from catalogo.models import Producto, ProductoVariante, VarianteProductoProduccion
         from produccion.services.pre_orden_service import (
             boms_que_fabrican, clasificar_variantes, es_comprable, q_producto_comprable,
         )
@@ -5302,9 +5304,20 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
             qs = qs.filter(tipo__codigo__in=tipos)
         q = (p.get("q") or "").strip()
         if q:
+            # Variantes y SKU de producción en subconsultas sin correlación (``pk IN``),
+            # que PostgreSQL resuelve una vez con sus índices trigram; el ``Exists``
+            # correlacionado dentro del OR recorría las variantes por producto (~0.3 s
+            # con el catálogo oficial, EC-1130). ``pk IN`` no duplica productos.
             qs = qs.filter(
                 Q(nombre__icontains=q) | Q(codigo__icontains=q) | Q(cod_proscai__icontains=q)
-                | Exists(ProductoVariante.objects.filter(producto_id=OuterRef("pk"), activo=True, sku__icontains=q))
+                | Q(descripcion__icontains=q)
+                | Q(pk__in=ProductoVariante.objects.filter(empresa=empresa, activo=True).filter(
+                    Q(sku__icontains=q) | Q(cod_proscai__icontains=q)).values("producto_id"))
+                # SKU de producción: el de una muestra promovida a catálogo (la misma
+                # regla que ``sku_produccion`` del catálogo de variantes).
+                | Q(pk__in=VarianteProductoProduccion.objects.filter(
+                    empresa=empresa, activo=True, aplica_catalogo=True, producto_base__isnull=False,
+                    sku__icontains=q).values("producto_base_id"))
             )
         skus = list(dict.fromkeys(s for s in re.split(r"[\s,;]+", p.get("skus") or "") if s))
         if len(skus) > 200:

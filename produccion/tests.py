@@ -11264,6 +11264,103 @@ class CatalogoResurtidoTipoLineaTests(TestCase):
             self.assertEqual(len(con_filtro.captured_queries), len(sin_filtro.captured_queries))
 
 
+class CatalogoResurtidoBusquedaTests(TestCase):
+    """``GET pre-ordenes/catalogo-resurtido/?q=`` (EC-1130): además de nombre, código,
+    clave Proscai y SKU, busca la descripción del producto, la clave Proscai de sus
+    variantes activas y el SKU de producción de una muestra dada de alta en catálogo.
+    Un renglón por producto y solo la empresa del usuario."""
+
+    URL = CatalogoResurtidoSkusTests.URL
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="res1130", razon_social="Resurtido 1130 SA")
+        cls.usuario = Usuario.objects.create(
+            username="res1130@example.com", email="res1130@example.com", empresa=cls.empresa,
+            is_admin_empresa=True,
+        )
+        cls.ajena = Empresa.objects.create(codigo="res1130b", razon_social="Otra 1130 SA")
+        color = Color.objects.create(nombre="Marino 1130", codigo="472", codigo_hex="#000080")
+        tallas = [Talla.objects.create(nombre=n) for n in ("CH-1130", "M-1130")]
+
+        def producto(empresa, nombre, skus, codpro_var=("", ""), **extra):
+            p = Producto.objects.create(tipo=_tipo_producto(), empresa=empresa, nombre=nombre, **extra)
+            variantes = [
+                ProductoVariante.objects.create(
+                    producto=p, empresa=empresa, color=color, talla=talla, sku=sku, cod_proscai=cod, precio_base=1)
+                for sku, talla, cod in zip(skus, tallas, codpro_var)
+            ]
+            return p, variantes
+
+        cls.con_descripcion, _ = producto(cls.empresa, "Camisola A", ["A-CH"], descripcion="Manga larga ignífuga")
+        # Las dos variantes casan con ``q``: el producto sale una sola vez.
+        cls.con_codpro, _ = producto(cls.empresa, "Camisola B", ["B-CH", "B-M"], codpro_var=("PRXZ01", "PRXZ02"))
+        cls.muestra, (pv, _) = producto(cls.empresa, "Muestra C", ["C-CH", "C-M"])
+        VarianteProductoProduccion.objects.create(
+            empresa=cls.empresa, producto_base=cls.muestra, color=color, talla=tallas[0],
+            sku="MP777-472-CH", aplica_catalogo=True,
+        )
+        # Sin alta en catálogo o dada de baja: su SKU de producción no se busca.
+        VarianteProductoProduccion.objects.create(empresa=cls.empresa, sku="MP888-472-CH", aplica_catalogo=False)
+        VarianteProductoProduccion.objects.create(
+            empresa=cls.empresa, producto_base=cls.con_descripcion, sku="MP999-472-CH",
+            aplica_catalogo=True, activo=False,
+        )
+        # Variante inactiva: su clave Proscai no cuenta.
+        cls.var_inactiva, (inactiva,) = producto(cls.empresa, "Camisola D", ["D-CH"], codpro_var=("PRXQ09",))
+        ProductoVariante.objects.filter(pk=inactiva.pk).update(activo=False)
+        # Otra empresa con los mismos datos: nunca aparece.
+        cls.ajeno, _ = producto(
+            cls.ajena, "Camisola Ajena", ["Z-CH"], codpro_var=("PRXZ03",), descripcion="Manga larga ignífuga")
+        VarianteProductoProduccion.objects.create(
+            empresa=cls.ajena, producto_base=cls.ajeno, color=color, talla=tallas[0],
+            sku="MP777-472-M", aplica_catalogo=True,
+        )
+
+    def _buscar(self, q, user=None):
+        client = APIClient()
+        client.force_authenticate(user or self.usuario)
+        resp = client.get(self.URL, {"q": q})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        data = resp.json()
+        productos = [r["producto"] for r in data["results"]]
+        self.assertEqual(data["count"], len(productos))
+        self.assertEqual(len(productos), len(set(productos)), "producto duplicado")
+        return productos
+
+    def test_descripcion_del_producto(self):
+        self.assertEqual(self._buscar("ignífuga"), [self.con_descripcion.pk])
+
+    def test_clave_proscai_de_la_variante_sin_duplicados(self):
+        self.assertEqual(self._buscar("prxz0"), [self.con_codpro.pk])
+        self.assertEqual(self._buscar("PRXZ02"), [self.con_codpro.pk])
+        self.assertEqual(self._buscar("PRXQ09"), [])
+
+    def test_sku_de_produccion_de_muestra_con_catalogo(self):
+        self.assertEqual(self._buscar("mp777"), [self.muestra.pk])
+        self.assertEqual(self._buscar("MP888"), [])  # sin alta en catálogo
+        self.assertEqual(self._buscar("MP999"), [])  # dado de baja
+
+    def test_los_campos_de_siempre_siguen(self):
+        self.assertEqual(self._buscar("Camisola B"), [self.con_codpro.pk])
+        self.assertEqual(self._buscar("C-M"), [self.muestra.pk])
+
+    def test_aislamiento_por_empresa(self):
+        self.assertNotIn(self.ajeno.pk, self._buscar("ignífuga") + self._buscar("PRXZ03") + self._buscar("MP777"))
+        ajeno = Usuario.objects.create(
+            username="res1130b@example.com", email="res1130b@example.com", empresa=self.ajena, is_admin_empresa=True)
+        self.assertEqual(self._buscar("MP777", user=ajeno), [self.ajeno.pk])
+
+    def test_buscar_no_agrega_consultas(self):
+        client = APIClient()
+        client.force_authenticate(self.usuario)
+        with CaptureQueriesContext(connection) as sin_q:
+            client.get(self.URL)
+        with CaptureQueriesContext(connection) as con_q:
+            client.get(self.URL, {"q": "Camisola"})
+        self.assertEqual(len(con_q.captured_queries), len(sin_q.captured_queries))
+
+
 class SalidaMaquilaPermisoBordadoTests(SalidaMaquilaOrigenServicioTests):
     """Almacén de bordados (R/C-PRODUCCION-OB, sin O.P. ni departamento Producción):
     ve, genera y cancela SM de OB y OR, nunca de OP. Al crear desde OB, el
