@@ -14215,6 +14215,94 @@ class TallasEnOrdenCanonicoProduccionTests(TestCase):
         self.assertEqual([d["variante_produccion_sku"] for d in datos["orden_produccion_detalle"]],
                          [f"MP-ORD-{n}" for n in self.CANONICO])
 
+    def _sin_leer_el_catalogo(self, url):
+        """Datos del GET; con la caché del orden fría hace las mismas consultas que con
+        ella caliente: la talla ya viene cargada y ordenar no lee el catálogo (#1828)."""
+        from django.core.cache import cache
+
+        def consultas():
+            with CaptureQueriesContext(connection) as ctx:
+                datos = self._get(url)
+            return len(ctx), datos
+
+        consultas()
+        caliente, _ = consultas()
+        cache.delete("catalogo:orden_tallas")
+        fria, datos = consultas()
+        self.assertEqual(fria, caliente, url)
+        return datos
+
+    def test_pre_orden_detalle(self):
+        """#1828: ``detalles`` de la pre-orden por línea (producto y color, en el orden de
+        captura) y, dentro, tallas de chica a grande. El renglón de compra sin variante no
+        tiene talla: queda en su propio grupo, en su lugar. Mismos renglones."""
+        from produccion.models import PreOrdenProduccion, PreOrdenProduccionDetalle
+
+        pre = PreOrdenProduccion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, origen=PreOrdenProduccion.Origen.RESURTIDO,
+        )
+        variantes = {
+            (v.producto.nombre, v.talla.nombre): v
+            for v in ProductoVariante.objects.filter(empresa=self.empresa).select_related("producto", "talla")
+        }
+        hilo = Producto.objects.create(tipo=_tipo_producto(), empresa=self.empresa, nombre="Hilo")
+        cantidades = {}
+        for i, n in enumerate(self.CAPTURA):
+            renglones = [{"producto_variante": variantes[(p, n)]} for p in ("Pantalón", "Camisola")]
+            if i == 1:  # de compra, entre las tallas
+                renglones.append({"producto": hilo, "tipo_linea": "compra"})
+            for campos in renglones:
+                cantidad = len(cantidades) + 1
+                cantidades[PreOrdenProduccionDetalle.objects.create(pre_orden=pre, cantidad=cantidad, **campos).pk] = cantidad
+        datos = self._sin_leer_el_catalogo(f"/api/v1/produccion/pre-ordenes/{pre.pk}/")
+        por_sku = {v.sku: clave for clave, v in variantes.items()}
+        self.assertEqual(
+            [por_sku.get(d["sku"], (d["nombre"], d["talla_nombre"])) for d in datos["detalles"]],
+            self.esperado_op + [("Hilo", None)],
+        )
+        self.assertEqual({d["id"]: d["cantidad"] for d in datos["detalles"]}, cantidades)
+
+    def test_pedido_especial_y_consumo_por_talla(self):
+        """#1828: el detalle del pedido especial (``detalles[].tallas``) y la matriz de
+        ``consumo-por-talla`` (``tallas`` y las llaves de ``cantidad_por_talla``) van de
+        chica a grande, no por ``id``."""
+        pedido = Pedido.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, cliente=self.pedido.cliente, moneda=self.pedido.moneda,
+            persona_pagos="Pagos", correo_facturas="p@acme.test", telefono_pagos="8100000000",
+            forma_pago="03", metodo_pago="PUE", uso_cfdi="G03", clasificacion="B", fecha_confirmacion=timezone.now(),
+        )
+        bata = PedidoDetalle.objects.create(pedido=pedido, producto_nombre_externo="Bata", color=self.linea_a.color)
+        filipina = PedidoDetalle.objects.create(
+            pedido=pedido, producto_nombre_externo="Filipina", color=self.linea_b.color,
+        )
+        for n in self.CAPTURA:  # las tallas de las dos líneas, intercaladas
+            for linea in (filipina, bata):
+                PedidoDetalleTalla.objects.create(pedido_detalle=linea, talla=self.tallas[n], cantidad=1)
+        url = f"/api/v1/produccion/pedidos-especiales/{pedido.pk}/"
+        datos = self._sin_leer_el_catalogo(url)
+        self.assertEqual(
+            {d["producto_nombre_externo"]: [t["talla_nombre"] for t in d["tallas"]] for d in datos["detalles"]},
+            {"Bata": self.CANONICO, "Filipina": self.CANONICO},
+        )
+
+        # Con SKU y BOM, la matriz de consumo de la bata.
+        tela = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=self.empresa, nombre="Tela",
+            unidad_medida=UnidadMedida.objects.get(clave="PZA-ORD"),
+        )
+        client = APIClient()
+        client.force_authenticate(self.usuario)
+        resp = client.post(f"{url}variante-onboarding/", {"pedido_detalle_id": bata.pk, "materia_prima_detalle": [
+            {"componente": tela.pk, "cantidad": "1.20", "desperdicio": "0.00", "obligatorio": True},
+        ]}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        datos = self._sin_leer_el_catalogo(f"{url}consumo-por-talla/?pedido_detalle_id={bata.pk}")
+        self.assertEqual([t["talla_nombre"] for t in datos["tallas"]], self.CANONICO)
+        talla_de = dict(PedidoDetalleTalla.objects.filter(pedido_detalle=bata).values_list("pk", "talla__nombre"))
+        self.assertEqual(
+            [talla_de[int(pk)] for pk in datos["materia_prima_detalle"][0]["cantidad_por_talla"]], self.CANONICO,
+        )
+
 
 class OnboardingPedidosSelectorTests(TestCase):
     """EC-1096: ``onboarding/pedidos/`` de OB, OR y OCM. Los pedidos de la lista ``pedidos``

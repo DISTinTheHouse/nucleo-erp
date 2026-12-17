@@ -30,6 +30,7 @@ from simple_history.utils import bulk_create_with_history
 from auditoria.models import AuditoriaEvento
 from catalogo.api.views import CODIGO_PRODUCTO_TERMINADO
 from catalogo.models import Producto, ProductoVariante
+from catalogo.tallas import ordenar_tallas
 from compras.models import (
     CalidadInspeccion,
     CalidadInspeccionDetalle,
@@ -128,6 +129,7 @@ from nucleo.middleware import ip_auditoria
 from nucleo.models import Moneda, SerieFolio, Sucursal
 from ventas.models import Pedido
 from produccion.models import OrdenProduccion, OrdenProduccionDetalle, SalidaMaquila
+from produccion.tallas import linea_renglon_op, talla_renglon_op
 from compras.services.maquila import (
     CENTAVO, ESTATUS_OP_RECIBIBLES, apartado_en_maquila, facturar_maquila, marcar_recibida, oc_por_recibir, op_por_recibir,
     origen_sm,
@@ -2824,12 +2826,19 @@ class RecepcionViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelViewS
             op_detalles_qs = (
                 OrdenProduccionDetalle.objects
                 .filter(op_id__in=op_ids, activo=True)
-                .select_related("producto_variante__producto", "variante_produccion")
+                # La talla, para ordenar sin leer el catálogo (#1828).
+                .select_related("producto_variante__producto", "producto_variante__talla",
+                                "variante_produccion__talla")
                 .order_by("op_id", "op_detalle_id")
             )
             op_detalles_list = list(op_detalles_qs)
 
             op_detalle_ids = [d.pk for d in op_detalles_list]
+            # Salida de cada OP por línea (pedido, producto y color) y, dentro, tallas de chica
+            # a grande, como su detalle (#1828). Lo recibido y lo apartado se leen por ``id``.
+            op_detalles_list = ordenar_tallas(
+                op_detalles_list, talla=talla_renglon_op, grupo=lambda d: (d.op_id, *linea_renglon_op(d)),
+            )
             recibido_op_map = {}
             if op_detalle_ids:
                 recibido_op_qs = (

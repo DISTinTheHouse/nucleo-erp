@@ -3399,10 +3399,11 @@ def _consumo_de_linea(pedido, detalle):
 
 def _matriz_consumo(estado):
     """Matriz material × talla (``ConsumoPorTallaSerializer``). ``cantidad_por_talla``
-    trae todas las tallas con BOM: ``0`` si el material no va en esa talla."""
+    trae todas las tallas con BOM: ``0`` si el material no va en esa talla. Las tallas,
+    de chica a grande (#1828; la talla ya viene cargada: no consulta)."""
     con_bom = []
     tallas = []
-    for dt in estado.tallas:
+    for dt in ordenar_tallas(estado.tallas):
         variante = estado.variantes.get(dt.talla_id)
         tiene_bom = variante is not None and variante.pk in estado.bom_de
         folios = sorted(estado.ops.get(variante.pk, ())) if variante else []

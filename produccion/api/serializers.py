@@ -35,9 +35,11 @@ from produccion.models import (
 
 from catalogo.api.serializers import ProductoVarianteSerializer
 from catalogo.models import Color, ProductoVariante, VarianteProductoProduccion
-from catalogo.tallas import ListaEnOrdenDeTalla, ordenar_tallas, talla_de_la_fila
+from catalogo.tallas import ListaEnOrdenDeTalla, ordenar_tallas
 from inventarios.models import Ubicacion
 from produccion.services.common import config_como_dict, revisar_empresa
+# Viven en ``produccion/tallas.py``: el onboarding de recepciones contra OP también las usa (#1828).
+from produccion.tallas import linea_renglon_op as _linea_renglon_op, talla_renglon_op as _talla_renglon_op
 from nucleo.listados import nombre_para_mostrar_usuario
 from nucleo.errores import errores_por_renglon
 
@@ -432,31 +434,6 @@ def _linea_ot(d):
     """Renglones de OB/OR/OCM: agrupados por línea del pedido; ``ListaEnOrdenDeTalla``
     ordena las tallas dentro de cada una (EC-1080)."""
     return d.pedido_detalle_id
-
-
-def _variante_renglon_op(d):
-    """La variante del renglón de OP: la de catálogo o, en una muestra, la de producción.
-    El serializer del renglón las lee de todos modos: acceder aquí no suma consultas."""
-    if d.producto_variante_id:
-        return d.producto_variante
-    if d.variante_produccion_id:
-        return d.variante_produccion
-    return None
-
-
-def _talla_renglon_op(d):
-    variante = _variante_renglon_op(d)
-    return talla_de_la_fila(variante) if variante is not None else None
-
-
-def _linea_renglon_op(d):
-    variante = _variante_renglon_op(d)
-    return (
-        d.pedido_detalle_id,
-        # ``producto_base`` en la variante de producción (muestra).
-        getattr(variante, "producto_id", None) or getattr(variante, "producto_base_id", None),
-        getattr(variante, "color_id", None),
-    )
 
 
 class OrdenProduccionDetalleSerializer(serializers.ModelSerializer):
@@ -3419,8 +3396,10 @@ class PedidoDetalleTallaEspecialSerializer(serializers.ModelSerializer):
 class PedidoDetalleEspecialSerializer(serializers.ModelSerializer):
     color_nombre = serializers.SerializerMethodField()
     # Llenado en la vista via Prefetch(..., to_attr="tallas_especiales"): todas
-    # las tallas de la linea especial.
-    tallas = PedidoDetalleTallaEspecialSerializer(source="tallas_especiales", many=True, read_only=True)
+    # las tallas de la linea especial, de chica a grande (#1828).
+    tallas = ListaEnOrdenDeTalla(
+        child=PedidoDetalleTallaEspecialSerializer(), source="tallas_especiales", read_only=True,
+    )
     categoria_producto = serializers.SerializerMethodField()
     # SKU = ``{sku_prefijo}-{color.codigo}-{talla}``: con él el front muestra el
     # siguiente SKU en cuanto se elige el color.
@@ -3844,7 +3823,12 @@ class PreOrdenProduccionDetalleSerializer(serializers.ModelSerializer):
 class PreOrdenProduccionDetailSerializer(PreOrdenProduccionListSerializer):
     """Detalle: tallas, materiales (``context["materiales"]``), necesidades de
     compra y las OC donde están."""
-    detalles = PreOrdenProduccionDetalleSerializer(many=True, read_only=True)
+    # Por línea (pedido, producto y color, en el orden en que llegan) y, dentro, tallas
+    # de chica a grande, como la OP (#1828); lo de compra sin variante, al final de su grupo.
+    detalles = ListaEnOrdenDeTalla(
+        child=PreOrdenProduccionDetalleSerializer(), read_only=True,
+        talla=_talla_renglon_op, grupo=_linea_renglon_op,
+    )
     materiales = serializers.SerializerMethodField()
     necesidades = serializers.SerializerMethodField()
     ordenes_compra = serializers.SerializerMethodField()

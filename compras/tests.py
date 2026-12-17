@@ -6733,6 +6733,153 @@ class RecepcionSalidaMaquilaServicioTests(TestCase):
         self.assertIn(r.status_code, (400, 403))
 
 
+class TallasEnOrdenCanonicoRecepcionesTests(TestCase):
+    """#1828: en ``GET /recepciones/onboarding/`` los renglones de cada OP y de cada SM de
+    OB/OR van por línea (pedido, producto y color, en el orden de captura) y, dentro, con
+    las tallas de chica a grande (orden canónico de EC-1080), no por ``id``; un renglón sin
+    talla, al final de su línea. Cada OP y cada SM conservan sus renglones y cifras."""
+
+    CAPTURA = ["G", "CES", "CH", "2XCH", "M"]
+    CANONICO = ["2XCH", "CH", "M", "G", "CES"]
+
+    @classmethod
+    def setUpTestData(cls):
+        from catalogo.models import Talla
+        from nucleo.models import UnidadMedida
+        from produccion.models import (
+            ListaMaterialBom, OrdenBordadoDetalle, OrdenesBordado, OrdenProduccion, OrdenProduccionDetalle,
+            SalidaMaquila, SalidaMaquilaDetalle,
+        )
+        from terceros.models import Cliente
+        from ventas.models import Pedido, PedidoDetalle
+
+        moneda = Moneda.objects.create(codigo_iso="MXN", nombre="Peso")
+        cls.empresa = Empresa.objects.create(codigo="tallas-rc", razon_social="Tallas RC SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="TRC", nombre="Matriz")
+        cls.usuario = Usuario.objects.create(
+            username="u@tallas-rc.test", email="u@tallas-rc.test", empresa=cls.empresa, is_admin_empresa=True,
+        )
+        maquilero = Proveedor.objects.create(
+            empresa=cls.empresa, nombre="Maquilero", moneda=moneda, es_maquilero=True,
+            sat_regimen_fiscal=SatRegimenFiscal.objects.create(codigo="601", descripcion="General de Ley"),
+            sat_forma_pago=SatFormaPago.objects.create(codigo="03", descripcion="Transferencia"),
+            sat_metodo_pago=SatMetodoPago.objects.create(codigo="PUE", descripcion="Pago en una sola exhibición"),
+        )
+        pedido = Pedido.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, moneda=moneda,
+            cliente=Cliente.objects.create(empresa=cls.empresa, nombre="Cliente RC"),
+            persona_pagos="Pagos", correo_facturas="p@tallas-rc.test", telefono_pagos="8100000000",
+            forma_pago="03", metodo_pago="PUE", uso_cfdi="G03",
+        )
+        tallas = {n: Talla.objects.create(nombre=n) for n in cls.CAPTURA}
+        tipo = _tipo_producto()
+        lineas = {
+            nombre: PedidoDetalle.objects.create(
+                pedido=pedido, producto=Producto.objects.create(tipo=tipo, empresa=cls.empresa, nombre=nombre),
+                color=Color.objects.create(nombre=f"Color {codigo}", codigo=codigo, codigo_hex="#000000"),
+            )
+            for nombre, codigo in (("Camisola", "AZR"), ("Pantalón", "ROR"))
+        }
+
+        # SM de OB: renglones intercalados entre líneas y en desorden de talla; uno sin talla.
+        ob = OrdenesBordado.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, pedido=pedido, folio_bordado="OB-RC",
+        )
+        cls.sm = SalidaMaquila.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, ob=ob, centro_confeccion=maquilero,
+            folio="SM-RC", fecha_envio=timezone.localdate(), total_piezas=66,
+        )
+        captura = [("Pantalón", n) for n in cls.CAPTURA] + [("Camisola", n) for n in cls.CAPTURA]
+        captura = captura[::2] + [("Camisola", None)] + captura[1::2]
+        cls.sm_renglones = {}
+        for i, (nombre, n) in enumerate(captura, start=1):
+            linea = lineas[nombre]
+            ob_detalle = OrdenBordadoDetalle.objects.create(
+                ob=ob, pedido_detalle=linea, producto=linea.producto, color=linea.color,
+                talla=tallas[n] if n else None, cantidad=i,
+            )
+            smd = SalidaMaquilaDetalle.objects.create(
+                salida=cls.sm, ob_detalle=ob_detalle, descripcion="Bordado", cantidad=i, precio_unitario=1, importe=i,
+            )
+            cls.sm_renglones[smd.pk] = (nombre, n, f"{i}.00")
+
+        # Dos OP con las mismas líneas: en la 1 se capturó primero el pantalón, en la 2 la camisola.
+        unidad = UnidadMedida.objects.create(clave="PZA-RC", nombre="Pieza")
+        variantes = {
+            (nombre, n): ProductoVariante.objects.create(
+                producto=linea.producto, empresa=cls.empresa, color=linea.color, talla=tallas[n],
+                sku=f"{nombre[:3]}-RC-{n}", precio_base="1",
+            )
+            for nombre, linea in lineas.items() for n in cls.CAPTURA
+        }
+        cls.op_renglones = {}
+
+        def op(folio, renglones):
+            orden = OrdenProduccion.objects.create(empresa=cls.empresa, sucursal=cls.sucursal, folio_op=folio)
+            for nombre, n in renglones:
+                cantidad = len(cls.op_renglones) + 1
+                d = OrdenProduccionDetalle.objects.create(
+                    op=orden, bom=ListaMaterialBom.objects.create(empresa=cls.empresa), cantidad=cantidad,
+                    unidad=unidad, producto_variante=variantes[(nombre, n)],
+                )
+                cls.op_renglones[d.pk] = (nombre, n, Decimal(cantidad))
+            return orden
+
+        cls.op = op("OP-RC-1", [(nombre, n) for n in cls.CAPTURA for nombre in ("Pantalón", "Camisola")])
+        cls.op2 = op("OP-RC-2", [("Camisola", "M"), ("Camisola", "CH"), ("Pantalón", "G"), ("Pantalón", "2XCH")])
+
+    def _busqueda(self):
+        """``busqueda`` del onboarding; con la caché del orden fría hace las mismas
+        consultas que con ella caliente: la talla ya viene cargada y ordenar no lee el
+        catálogo."""
+        from django.core.cache import cache
+
+        client = APIClient()
+        client.force_authenticate(self.usuario)
+
+        def consultas():
+            with CaptureQueriesContext(connection) as ctx:
+                r = client.get(RECEPCION_ONBOARDING_URL)
+            self.assertEqual(r.status_code, 200, r.data)
+            return len(ctx), r.data["busqueda"]
+
+        consultas()
+        caliente, _ = consultas()
+        cache.delete("catalogo:orden_tallas")
+        fria, busqueda = consultas()
+        self.assertEqual(fria, caliente)
+        return busqueda
+
+    def test_renglones_de_cada_op_por_linea_y_talla(self):
+        ops = {o["id"]: o["detalle"] for o in self._busqueda()["ordenes_produccion"]}
+        self.assertEqual(
+            [self.op_renglones[d["id"]][:2] for d in ops[self.op.pk]],
+            [("Pantalón", n) for n in self.CANONICO] + [("Camisola", n) for n in self.CANONICO],
+        )
+        # Cada OP conserva el orden de sus líneas aunque compartan producto y color.
+        self.assertEqual(
+            [self.op_renglones[d["id"]][:2] for d in ops[self.op2.pk]],
+            [("Camisola", "CH"), ("Camisola", "M"), ("Pantalón", "2XCH"), ("Pantalón", "G")],
+        )
+        # Mismos renglones con sus cifras: solo cambia el orden.
+        for detalle in (ops[self.op.pk], ops[self.op2.pk]):
+            for d in detalle:
+                cantidad = self.op_renglones[d["id"]][2]
+                self.assertEqual((Decimal(d["cantidad_ordenada"]), Decimal(d["cantidad_pendiente"])), (cantidad, cantidad))
+        self.assertEqual(len(ops[self.op.pk]) + len(ops[self.op2.pk]), len(self.op_renglones))
+
+    def test_renglones_de_la_sm_de_ob_por_linea_y_talla(self):
+        (sm,) = [s for s in self._busqueda()["salidas_maquila"] if s["id"] == self.sm.pk]
+        self.assertEqual(
+            [self.sm_renglones[d["id"]][:2] for d in sm["detalle"]],
+            [("Pantalón", n) for n in self.CANONICO] + [("Camisola", n) for n in self.CANONICO + [None]],
+        )
+        self.assertEqual(
+            {d["id"]: d["cantidad_pendiente"] for d in sm["detalle"]},
+            {pk: cantidad for pk, (_, _, cantidad) in self.sm_renglones.items()},
+        )
+
+
 class RecepcionConEncuadreRFIDTests(TestCase):
     """#1441: recibir con un encuadre RFID aceptado lo liga a la recepción. #1598: el
     encuadre debe ser del mismo almacén (400 sin escrituras si no). #1600: el detalle
