@@ -47,6 +47,18 @@ def clientes_con_rfc_duplicado(empresa, rfc):
     return Cliente.objects.filter(empresa=empresa, rfc__iexact=rfc, activo=True)
 
 
+class ClienteSelectorSerializer(serializers.ModelSerializer):
+    """Fila de ``clientes/selector/`` (EC-1141): lo que muestra un selector (nombre,
+    razón social, RFC y clave para distinguirlos), sin contacto, domicilio ni crédito.
+    ``activo`` en ``false`` es un cliente dado de baja (sale con ``?ids=`` o
+    ``?activo=false|todos``)."""
+
+    class Meta:
+        model = Cliente
+        fields = ["id", "nombre", "razon_social", "rfc", "clave", "activo"]
+        read_only_fields = fields
+
+
 class ClienteSerializer(serializers.ModelSerializer):
     razon_social = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     correo = serializers.EmailField(required=False, allow_blank=True, allow_null=True)

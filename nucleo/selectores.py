@@ -13,6 +13,37 @@ PARAM_Q = OpenApiParameter(
     description="Búsqueda por subcadena, sin distinguir mayúsculas.",
 )
 
+PARAM_ACTIVO = OpenApiParameter(
+    "activo", OpenApiTypes.STR, OpenApiParameter.QUERY, enum=["true", "false", "todos"],
+    description=(
+        "Sin él o `true`, sólo activos; `false`, sólo inactivos; `todos`, ambos. "
+        "`1`/`0` equivalen a `true`/`false`. Con `ids` no aplica."
+    ),
+)
+
+# Palabras de ``q`` que se buscan (EC-1141): cada una agrega un ``OR`` de ``icontains``
+# por columna, así que un ``q`` de miles de palabras armaba una consulta enorme.
+TOPE_PALABRAS_Q = 10
+
+
+def palabras_q(q):
+    """Las primeras ``TOPE_PALABRAS_Q`` palabras de ``q`` (``q_param``); el resto se ignora."""
+    return q.split()[:TOPE_PALABRAS_Q]
+
+
+def activo_param(request):
+    """``?activo=`` de los selectores, con los valores y el 400 de ``_filtro_activo`` de RH
+    (EC-1036): sin él, ``true`` o ``1`` → ``True`` (sólo activos, como EC-886);
+    ``false``/``0`` → ``False``; ``todos`` → ``None`` (sin filtro)."""
+    valor = (request.query_params.get("activo") or "").strip().lower()
+    if valor == "todos":
+        return None
+    if valor in ("", "true", "1"):
+        return True
+    if valor in ("false", "0"):
+        return False
+    raise error_de_parametro("activo", "Debe ser true, false o todos.")
+
 
 class PaginacionSelector(PaginacionOpcionalLimitOffset):
     """``selector/`` (EC-886) siempre pagina: sin ``?limit=`` usa ``default_limit``.

@@ -3681,3 +3681,174 @@ class ClienteFacturamaDomicilio1899Tests(TestCase):
             (address["ExteriorNumber"], address["InteriorNumber"], address["Municipality"], address["Locality"]),
             ("100", "2", "ZAPOPAN", "GUADALAJARA"),
         )
+
+
+class ClienteSelectorTests(TestCase):
+    """``GET /terceros/clientes/selector/`` (EC-1141): contrato de los ``selector/``
+    (EC-886), alcance de ``clientes_visibles`` y lectura con ``CODIGOS_CLIENTES`` más
+    ``R-CONTABILIDAD-FACTURACION``."""
+
+    URL = "/api/v1/terceros/clientes/selector/"
+    LISTADO = "/api/v1/terceros/clientes/"
+
+    @classmethod
+    def setUpTestData(cls):
+        from seguridad.models import Permiso, UsuarioPermiso
+
+        cls.empresa = Empresa.objects.create(codigo="acme", razon_social="ACME SA")
+        cls.otra = Empresa.objects.create(codigo="globex", razon_social="GLOBEX SA")
+
+        def usuario(nombre, empresa, *claves, **extra):
+            u = Usuario.objects.create(username=nombre, email=f"{nombre}@x.test", empresa=empresa, **extra)
+            for clave in claves:
+                permiso, _ = Permiso.objects.get_or_create(clave=clave, defaults={"nombre": clave})
+                UsuarioPermiso.objects.create(
+                    usuario=u, permiso=permiso, tipo=UsuarioPermiso.TIPO_GRANT, empresa=empresa,
+                )
+            return u
+
+        cls.admin = usuario("admin", cls.empresa, is_admin_empresa=True)
+        cls.vendedor = usuario("vendedor", cls.empresa, "R-CRM-CLIENTES")
+        cls.facturador = usuario("facturador", cls.empresa, "R-CONTABILIDAD-FACTURACION")
+        cls.sin_codigo = usuario("sin-codigo", cls.empresa)
+        cls.de_otra = usuario("de-otra", cls.otra, is_admin_empresa=True)
+
+        def cliente(nombre, empresa=None, vendedores=(), **extra):
+            c = Cliente.objects.create(empresa=empresa or cls.empresa, nombre=nombre, **extra)
+            c.vendedores.add(*vendedores)
+            return c
+
+        cls.alfa = cliente("Alfa", razon_social="Alfa Textiles SA", vendedores=(cls.vendedor, cls.facturador))
+        cls.beta = cliente("Beta", rfc="BET010101AB1", clave="K-77", vendedores=(cls.vendedor,))
+        cls.gamma = cliente("Gamma", razon_social="Uniformes del Norte")
+        cls.baja = cliente("Baja", vendedores=(cls.vendedor,))
+        Cliente.objects.filter(pk=cls.baja.pk).update(activo=False)
+        cls.ajeno = cliente("Alfa Globex", empresa=cls.otra)
+
+    def _get(self, user, query=""):
+        api = APIClient()
+        api.force_authenticate(user=user)
+        return api.get(f"{self.URL}{query}")
+
+    def _ids(self, resp):
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return [f["id"] for f in resp.json()["results"]]
+
+    def test_contrato_activos_ordenados_y_fila_ligera(self):
+        resp = self._get(self.admin)
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        datos = resp.json()
+        self.assertEqual(set(datos), {"count", "next", "previous", "results"})
+        self.assertEqual(datos["count"], 3)
+        self.assertEqual(self._ids(resp), [self.alfa.pk, self.beta.pk, self.gamma.pk])
+        self.assertEqual(datos["results"][1], {
+            "id": self.beta.pk, "nombre": "Beta", "razon_social": "", "rfc": "BET010101AB1",
+            "clave": "K-77", "activo": True,
+        })
+
+    def test_q_busca_en_nombre_razon_social_rfc_y_clave(self):
+        casos = {
+            "alfa": [self.alfa.pk], "textiles": [self.alfa.pk], "bet0101": [self.beta.pk],
+            "k-77": [self.beta.pk], "uniformes norte": [self.gamma.pk], "zzz": [],
+        }
+        for q, esperado in casos.items():
+            with self.subTest(q=q):
+                self.assertEqual(self._ids(self._get(self.admin, f"?q={q}")), esperado)
+
+    def test_paginacion_limit_offset(self):
+        datos = self._get(self.admin, "?limit=2").json()
+        self.assertEqual(datos["count"], 3)
+        self.assertEqual([f["id"] for f in datos["results"]], [self.alfa.pk, self.beta.pk])
+        self.assertIn("offset=2", datos["next"])
+        self.assertEqual(self._ids(self._get(self.admin, "?limit=2&offset=2")), [self.gamma.pk])
+
+    def test_ids_resuelve_bajas_sin_aplicar_q(self):
+        resp = self._get(self.admin, f"?ids={self.baja.pk},{self.gamma.pk}&q=alfa")
+
+        self.assertEqual(self._ids(resp), [self.baja.pk, self.gamma.pk])
+        self.assertFalse(resp.json()["results"][0]["activo"])
+
+    def test_ids_no_salta_empresa_ni_asignacion(self):
+        # Otra empresa: ni por búsqueda ni por ``ids``.
+        self.assertEqual(self._ids(self._get(self.admin, f"?ids={self.ajeno.pk}")), [])
+        self.assertEqual(self._ids(self._get(self.admin, "?q=globex")), [])
+        self.assertEqual(self._ids(self._get(self.de_otra, f"?ids={self.alfa.pk},{self.beta.pk}")), [])
+        self.assertEqual(self._ids(self._get(self.de_otra)), [self.ajeno.pk])
+        # Sin asignación: el vendedor sólo ve los suyos, también con ``ids`` (su baja sí).
+        self.assertEqual(self._ids(self._get(self.vendedor)), [self.alfa.pk, self.beta.pk])
+        self.assertEqual(
+            self._ids(self._get(self.vendedor, f"?ids={self.gamma.pk},{self.baja.pk}")), [self.baja.pk],
+        )
+
+    def test_activo_todos_o_false_incluye_bajas_dentro_del_alcance(self):
+        self.assertEqual(
+            self._ids(self._get(self.admin, "?activo=todos")),
+            [self.alfa.pk, self.baja.pk, self.beta.pk, self.gamma.pk],
+        )
+        self.assertEqual(self._ids(self._get(self.admin, "?activo=false")), [self.baja.pk])
+        self.assertEqual(self._ids(self._get(self.admin, "?activo=0&q=baja")), [self.baja.pk])
+        # Mismo alcance que sin ``activo``: asignados y empresa activa.
+        self.assertEqual(
+            self._ids(self._get(self.vendedor, "?activo=todos")), [self.alfa.pk, self.baja.pk, self.beta.pk],
+        )
+        self.assertEqual(self._ids(self._get(self.facturador, "?activo=todos")), [self.alfa.pk])
+        self.assertEqual(self._ids(self._get(self.de_otra, "?activo=todos")), [self.ajeno.pk])
+        self.assertEqual(self._ids(self._get(self.admin, "?activo=todos&q=globex")), [])
+        # ``ids`` no cambia: ignora ``activo``.
+        self.assertEqual(
+            self._ids(self._get(self.admin, f"?ids={self.alfa.pk},{self.baja.pk}&activo=false")),
+            [self.alfa.pk, self.baja.pk],
+        )
+
+    def test_q_usa_solo_las_primeras_10_palabras(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        diez = "alfa" + " a" * 9
+        self.assertEqual(self._ids(self._get(self.admin, f"?q={diez}")), [self.alfa.pk])
+        self.assertEqual(self._ids(self._get(self.admin, f"?q={diez} zzz")), [self.alfa.pk])
+        self.assertEqual(self._ids(self._get(self.admin, "?q=a a a a a a a a a zzz")), [])
+
+        def sql(query):
+            self._get(self.admin, query)
+            with CaptureQueriesContext(connection) as ctx:
+                self._get(self.admin, query)
+            return len(ctx), max(len(c["sql"]) for c in ctx.captured_queries)
+
+        consultas_10, largo_10 = sql(f"?q={diez}")
+        consultas_mil, largo_mil = sql(f"?q={diez}" + " zzz" * 1000)
+        self.assertEqual((consultas_mil, largo_mil), (consultas_10, largo_10))
+
+    def test_facturacion_lee_el_selector_pero_no_el_listado(self):
+        self.assertEqual(self._ids(self._get(self.facturador)), [self.alfa.pk])
+        api = APIClient()
+        api.force_authenticate(user=self.facturador)
+        self.assertEqual(api.get(self.LISTADO).status_code, 403)
+
+    def test_sin_codigo_403_y_sin_sesion_401(self):
+        self.assertEqual(self._get(self.sin_codigo).status_code, 403)
+        self.assertEqual(self._get(self.sin_codigo, f"?ids={self.alfa.pk}").status_code, 403)
+        self.assertEqual(APIClient().get(self.URL).status_code, 401)
+
+    def test_parametros_invalidos_400(self):
+        for query in ("?ids=1,,2", "?ids=abc", "?limit=x", "?q=%00", "?activo=si", f"?activo=x&ids={self.alfa.pk}"):
+            with self.subTest(query=query):
+                self.assertEqual(self._get(self.admin, query).status_code, 400)
+
+    def test_consultas_constantes(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        def consultas():
+            self._get(self.vendedor, "?limit=500")  # calienta lo que no es del endpoint
+            with CaptureQueriesContext(connection) as ctx:
+                resp = self._get(self.vendedor, "?limit=500")
+            return len(resp.json()["results"]), len(ctx)
+
+        filas_antes, antes = consultas()
+        for i in range(10):
+            Cliente.objects.create(empresa=self.empresa, nombre=f"Extra {i}").vendedores.add(self.vendedor)
+        filas_despues, despues = consultas()
+        self.assertEqual((filas_antes, filas_despues), (2, 12))
+        self.assertEqual(antes, despues)
