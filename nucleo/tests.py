@@ -712,6 +712,133 @@ class CoincidenciaYFormaTests(BusquedaGlobalBaseTestCase):
         self.assertEqual(fila["id"], self.a["cotizacion"].pk)
 
 
+class CotizacionPorIdTests(BusquedaGlobalBaseTestCase):
+    """#1863: la cotización no tiene folio y el front la pinta "#01850" (su id con ceros
+    a la izquierda). ``q`` con ese id, con o sin "#", la encuentra: primero, dentro de su
+    alcance y desde 2 caracteres. Lo demás del grupo (nombre, límites, forma) no cambia."""
+
+    @classmethod
+    def setUpTestData(cls):
+        # Antes de cualquier alta se adelanta la secuencia: en una BD de pruebas nueva
+        # empieza en 1 y un alta automática podría tomar el 42 o el 1850 de abajo.
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT setval(pg_get_serial_sequence(%s, 'id'), "
+                "GREATEST(nextval(pg_get_serial_sequence(%s, 'id')), 1851))",
+                [Cotizacion._meta.db_table] * 2,
+            )
+        super().setUpTestData()
+        # Ids fijos como los que ve el usuario: los de la secuencia de la BD de pruebas
+        # tienen 7 dígitos y no dejarían probar "#01850" ni un ``q`` de 2 caracteres.
+        cls.c1850 = cls._cotizacion(pk=1850)
+        cls.c42 = cls._cotizacion(pk=42)
+
+    @classmethod
+    def _cotizacion(cls, **extra):
+        datos = {
+            "empresa": cls.a["empresa"], "sucursal": cls.a["sucursal"], "cliente": cls.a["cliente"],
+            "vendedor": cls.a["admin"], **extra,
+        }
+        return Cotizacion.objects.create(**datos)
+
+    def _grupo(self, user, q, **params):
+        # Por ``data`` y no en la URL: un "#" en la URL sería el fragmento.
+        client = APIClient()
+        client.force_authenticate(user=user)
+        resp = client.get(SEARCH_URL, {"q": q, **params})
+        self.assertEqual(resp.status_code, 200)
+        return next((g for g in resp.json()["grupos"] if g["tipo"] == "cotizacion"), None)
+
+    def _ids_cot(self, user, q, **params):
+        return [fila["id"] for fila in self._grupo(user, q, **params)["resultados"]]
+
+    def test_id_con_o_sin_gato_y_con_ceros(self):
+        for q in ("1850", "#1850", "# 1850", "01850", "#01850"):
+            with self.subTest(q=q):
+                grupo = self._grupo(self.a["admin"], q)
+                self.assertEqual([f["id"] for f in grupo["resultados"]], [self.c1850.pk])
+                self.assertFalse(grupo["hay_mas"])
+        fila = self._grupo(self.a["admin"], "#01850")["resultados"][0]
+        self.assertEqual(fila, {
+            "tipo": "cotizacion", "id": 1850, "codigo": None, "titulo": self.a["cliente"].razon_social,
+            "subtitulo": None, "estatus": "BORRADOR",
+        })
+        # 2 caracteres: el nombre pide 3, pero el id sí se consulta.
+        self.assertEqual(self._ids_cot(self.a["admin"], "42"), [self.c42.pk])
+        self.assertEqual(self._ids_cot(self.a["admin"], "#42"), [self.c42.pk])
+
+    def test_id_dentro_del_alcance(self):
+        ajena = self.b["cotizacion"].pk
+        self.assertEqual(self._ids_cot(self.a["admin"], f"#{ajena}"), [])
+        self.assertEqual(self._ids_cot(self.b["admin"], f"#{ajena}"), [ajena])
+        # El superusuario, sólo en su empresa activa; sin ella, nada.
+        self.assertEqual(self._ids_cot(self.superuser_a, f"#{ajena}"), [])
+        self.assertEqual(self._ids_cot(self.superuser_a, "#1850"), [1850])
+        self.assertEqual(self._ids_cot(self.superuser, "#1850"), [])
+        # El vendedor que no es admin, sólo las suyas.
+        self.assertEqual(self._ids_cot(self.vendedor_a, "#1850"), [])
+        Cotizacion.objects.filter(pk=1850).update(vendedor=self.vendedor_a)
+        self.assertEqual(self._ids_cot(self.vendedor_a, "#1850"), [1850])
+
+    def test_sin_permiso_de_cotizaciones_no_hay_grupo(self):
+        solo_pedidos = Usuario.objects.create(
+            username="solo-pedidos-search", email="solo-pedidos@acme-search.test",
+            empresa=self.a["empresa"], sucursal_default=self.a["sucursal"],
+        )
+        rol = self._rol_con(self.a["empresa"], "solo-pedidos", ["R-CRM-PEDIDOS"])
+        UsuarioRol.objects.create(usuario=solo_pedidos, rol=rol, empresa=self.a["empresa"])
+        self.assertIsNone(self._grupo(solo_pedidos, "#1850"))
+
+    def test_lo_que_no_es_id_no_busca_por_id(self):
+        for q in ("²", "١٢", "12a", "9" * 5000, "#" + "9" * 5000, "##1850", "1850#"):
+            with self.subTest(q=q[:10]):
+                self.assertEqual(self._ids_cot(self.a["admin"], q), [])
+
+    def test_sin_cliente_el_titulo_no_queda_vacio(self):
+        sin_cliente = self._cotizacion(cliente=None, oc="OC-77")
+        fila = self._grupo(self.a["admin"], f"#{sin_cliente.pk}")["resultados"][0]
+        self.assertEqual(
+            (fila["id"], fila["titulo"], fila["subtitulo"], fila["codigo"]), (sin_cliente.pk, "Sin cliente", "OC-77", None)
+        )
+
+    def test_el_id_va_primero_y_cuenta_para_el_limite(self):
+        cliente = Cliente.objects.create(empresa=self.a["empresa"], nombre="Comercial 1850", razon_social="COMERCIAL 1850 SA")
+        viejo = self._cotizacion(cliente=cliente)
+        nuevo = self._cotizacion(cliente=cliente)
+        self.assertEqual(self._ids_cot(self.a["admin"], "1850"), [1850, nuevo.pk, viejo.pk])
+        grupo = self._grupo(self.a["admin"], "1850", limit=1)
+        self.assertEqual(([f["id"] for f in grupo["resultados"]], grupo["hay_mas"]), ([1850], True))
+        # Si el id también coincide por nombre, no se repite.
+        Cotizacion.objects.filter(pk=1850).update(cliente=cliente)
+        self.assertEqual(self._ids_cot(self.a["admin"], "1850"), [1850, nuevo.pk, viejo.pk])
+        for limite, hay_mas in ((2, True), (3, False)):
+            with self.subTest(limit=limite):
+                grupo = self._grupo(self.a["admin"], "1850", limit=limite)
+                self.assertEqual((len(grupo["resultados"]), grupo["hay_mas"]), (limite, hay_mas))
+
+    def test_una_consulta_mas_solo_con_id_y_grupo_de_cotizaciones(self):
+        client = APIClient()
+        client.force_authenticate(user=self.a["admin"])
+        client.get(SEARCH_URL, {"q": "zzzz"})  # calienta lo que se consulta una sola vez
+        with CaptureQueriesContext(connection) as texto:
+            client.get(SEARCH_URL, {"q": "zzzz"})
+        with self.assertNumQueries(len(texto) + 1):
+            client.get(SEARCH_URL, {"q": "1850"})
+        # Sin el grupo de cotizaciones no hay consulta por id.
+        solo_pedidos = Usuario.objects.create(
+            username="solo-pedidos-c-search", email="solo-pedidos-c@acme-search.test",
+            empresa=self.a["empresa"], sucursal_default=self.a["sucursal"],
+        )
+        rol = self._rol_con(self.a["empresa"], "solo-pedidos-c", ["R-CRM-PEDIDOS"])
+        UsuarioRol.objects.create(usuario=solo_pedidos, rol=rol, empresa=self.a["empresa"])
+        client.force_authenticate(user=solo_pedidos)
+        client.get(SEARCH_URL, {"q": "zzzz"})
+        with CaptureQueriesContext(connection) as texto:
+            client.get(SEARCH_URL, {"q": "zzzz"})
+        with self.assertNumQueries(len(texto)):
+            client.get(SEARCH_URL, {"q": "1850"})
+
+
 class LimitTests(BusquedaGlobalBaseTestCase):
     @classmethod
     def setUpTestData(cls):

@@ -349,9 +349,9 @@ Endpoint específico para actualizar masivamente los permisos de un rol (Matrix 
 - `limit`: resultados por grupo; por defecto 5, tope 25. `hay_mas` indica que el grupo se recortó.
 - **Umbrales de `q`**:
   - menos de 2 caracteres: no se consulta nada; los grupos visibles llegan vacíos (200, no error);
-  - 2 caracteres: sólo se consultan los campos de CÓDIGO (prefijo). Un grupo sin campos de código llega vacío;
+  - 2 caracteres: sólo se consultan los campos de CÓDIGO (prefijo) y el id de las cotizaciones. Un grupo sin ninguno de los dos llega vacío;
   - 3 o más: además se consultan los campos de NOMBRE (subcadena).
-- **Coincidencia**: CÓDIGO = prefijo sin distinguir mayúsculas (`istartswith`); NOMBRE = subcadena sin distinguir mayúsculas (`icontains`). Los resultados no se rankean: cada grupo sale en el orden natural de su entidad.
+- **Coincidencia**: CÓDIGO = prefijo sin distinguir mayúsculas (`istartswith`); NOMBRE = subcadena sin distinguir mayúsculas (`icontains`); ID (sólo `cotizacion`, #1863) = el `id` exacto cuando `q` son dígitos ASCII, con o sin `#` delante y con o sin ceros a la izquierda (`1850`, `#1850`, `# 1850`, `#01850`; `²`, `12a` o miles de dígitos no son id). Los resultados no se rankean: cada grupo sale en el orden natural de su entidad, salvo la cotización encontrada por id, que va primero y cuenta para `limit` y `hay_mas` (no se repite si también coincide por nombre).
 - **Visibilidad**: cada entidad declara sus claves de permiso; basta tener UNA. La entidad sin permiso **se omite** de `grupos` (no llega vacía). Superusuario e `is_admin_empresa` ven todas. El alcance de filas (empresa, sucursal, vendedor, soft delete) es el mismo que el del ViewSet de cada entidad.
 
 | `tipo` | Etiqueta | CÓDIGO (prefijo, 2+) | NOMBRE (subcadena, 3+) | Permisos (basta uno) | Orden |
@@ -361,7 +361,7 @@ Endpoint específico para actualizar masivamente los permisos de un rol (Matrix 
 | `orden_reflejante` | Órdenes de reflejante | — | `folio_reflejante` | `R-PRODUCCION-OR` | más reciente primero (`fecha_inicio`) |
 | `orden_corte_manga` | Órdenes de corte de manga | — | `folio_ocm` | `R-PRODUCCION-CM` | más reciente primero (`fecha_inicio`) |
 | `cliente` | Clientes | — | `nombre`, `razon_social`, `correo` | `R-CRM-CLIENTES`, `R-MESACONTROL-CLIENTES`, `R-CONTABILIDAD-CLIENTES`, `R-CONTABILIDAD` | alfabético |
-| `cotizacion` | Cotizaciones | — | nombre y razón social del cliente | `R-CRM-COTIZACIONES`, `R-CRM`, `R-MESACONTROL-COTI`, `R-MESACONTROL` | más reciente primero |
+| `cotizacion` | Cotizaciones | — (sí el `id` exacto, 2+, ver *Coincidencia*) | nombre y razón social del cliente | `R-CRM-COTIZACIONES`, `R-CRM`, `R-MESACONTROL-COTI`, `R-MESACONTROL` | más reciente primero |
 | `producto` | Productos | `sku` | nombre de la variante, nombre del producto | `R-CATALOGO-PRODUCTOS` ⚠️ | nombre del producto, sku |
 | `factura` | Facturas | `folio` | nombre y razón social del cliente | `R-CONTABILIDAD-FACTURACION`, `R-CONTABILIDAD` | `fecha_emision` desc |
 | `oportunidad` | Oportunidades | — | `titulo`, `nombre_contacto`, `cliente.nombre` (si lo ve) | `R-CRM-OPORTUNIDADES`, `R-CRM` | más reciente primero |
@@ -376,6 +376,7 @@ Endpoint específico para actualizar masivamente los permisos de un rol (Matrix 
 - **`orden_bordado`**: el folio real tiene el año delante (`2026-OB-00017`), por eso se busca por **subcadena** y no por prefijo: `OB-00017`, `00017` y `2026-OB` la encuentran, pero hace falta un mínimo de **3 caracteres** (con 2 el grupo llega vacío). No se busca por folio del pedido ni por cliente; esos datos sólo aparecen en `subtitulo` (`"<folio pedido> · <cliente>"`).
 - **`orden_reflejante`**: misma plantilla que `orden_bordado`. Folio `2026-OR-00006` por **subcadena** (`OR-00006`, `00006`, `2026-OR`), mínimo **3 caracteres**; folio del pedido y cliente sólo en `subtitulo`.
 - **`orden_corte_manga`**: misma plantilla. Folio `2026-CM-00005` (serie `CM`, no `OCM`) por **subcadena** (`CM-00005`, `00005`, `2026-CM`), mínimo **3 caracteres**. Excepción: la generación automática desactivada en `ventas` tiene un respaldo que crea folios `OCM-<folio pedido>`; si existieran, esas órdenes sí aparecerían al buscar el folio del pedido (hoy no hay ninguna).
+- **`cotizacion`**: no tiene folio; `codigo` es `null` y la identidad es `id` (el front la pinta `#01850`). Se busca por nombre y razón social del cliente (3+) y por id (2+, #1863). `titulo` es la razón social del cliente, su nombre o `Sin cliente` (una cotización sin cliente sólo se encuentra por id); `subtitulo`, la OC.
 - **`factura`**: folio `FAC-<n>` por prefijo (`00024` sólo no la encuentra). Excluye facturas con soft delete.
 - **`producto`**: ⚠️ la clave `R-CATALOGO-PRODUCTOS` **no existe todavía en el catálogo de permisos** (BD) y está pendiente de decisión; mientras tanto sólo superusuario e `is_admin_empresa` ven este grupo. Busca sobre variantes (`ProductoVariante`) activas; `estatus` es siempre `null`.
 
