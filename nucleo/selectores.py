@@ -108,6 +108,19 @@ def ids_de_tokens(tokens, nombre):
     return ids
 
 
+def ids_filtro(request, nombre):
+    """Filtro por FK (EC-896): ``?{nombre}=3``, ``?{nombre}=1,3`` o repetido
+    (``?{nombre}=1&{nombre}=3``). Ausente o vacío → ``None`` (sin filtro, como
+    ``entero_param``); un token inválido o vacío (``1,``) → 400; tope
+    ``TOPE_IDS_SELECTOR``. No comprueba que los ids existan: el queryset ya está
+    acotado a la empresa, así que un id ajeno responde igual que uno inexistente.
+    Lo usan los filtros del catálogo y ``sucursal`` de ``hr/empleados/selector/`` (#1671)."""
+    crudos = [crudo for crudo in request.query_params.getlist(nombre) if not vacio(crudo)]
+    if not crudos:
+        return None
+    return ids_de_tokens([token for crudo in crudos for token in crudo.split(",")], nombre)
+
+
 def respuesta_selector(view, qs, serializer_class):
     # ``view.paginator`` es ``PaginacionSelector`` (``pagination_class`` de la acción).
     pagina = view.paginate_queryset(qs)

@@ -15,7 +15,7 @@ from catalogo.tallas import expresion_orden_talla, talla_sort_key
 from catalogo.validaciones import mensaje_variante_existente, talla_permitida_para_producto
 from catalogo.models import TipoProducto, CategoriaProducto, Color, Talla, Producto, ProductoVariante, CategoriaProductoProceso, VarianteProductoProduccion
 from catalogo.api.serializers import ANOTACIONES_PRODUCTO, ANOTACIONES_UNIDAD, REGLA_DUPLICADA, CategoriaProductoProcesoSerializer, TipoProductoSerializer, CategoriaProductoSerializer, ColorSerializer, TallaSerializer, ProductoSerializer, ProductoOnboardingSerializer, ProductoSelectorSerializer,ProductoVarianteSerializer, ProductoVarianteOnboardingSerializer, ProductoVarianteSelectorSerializer
-from nucleo.kpis import error_de_parametro, vacio
+from nucleo.kpis import error_de_parametro
 from nucleo.listados import (
     OrdenamientoEstableFilter,
     OrdenamientoNullsAlFinal,
@@ -27,7 +27,7 @@ from nucleo.permisos import permisos_de_la_peticion
 from nucleo.selectores import (
     PARAM_Q,
     PaginacionSelector,
-    ids_de_tokens,
+    ids_filtro,
     ids_param,
     q_param,
     respuesta_selector,
@@ -94,20 +94,8 @@ class PaginacionOpcionalCatalogo(PaginacionOpcionalDocumentada):
     ``{count, next, previous, results}``, y así lo documenta el OpenAPI."""
 
 
-def _ids_filtro(request, nombre):
-    """Filtro por FK (EC-896): ``?{nombre}=3``, ``?{nombre}=1,3`` o repetido
-    (``?{nombre}=1&{nombre}=3``). Ausente o vacío → ``None`` (sin filtro, como
-    ``entero_param``); un token inválido o vacío (``1,``) → 400; tope
-    ``TOPE_IDS_SELECTOR``. No comprueba que los ids existan: el queryset ya está
-    acotado a la empresa, así que un id ajeno responde igual que uno inexistente."""
-    crudos = [crudo for crudo in request.query_params.getlist(nombre) if not vacio(crudo)]
-    if not crudos:
-        return None
-    return ids_de_tokens([token for crudo in crudos for token in crudo.split(",")], nombre)
-
-
 def _filtrar_por_ids(qs, request, nombre, campo=None):
-    ids = _ids_filtro(request, nombre)
+    ids = ids_filtro(request, nombre)
     if ids is None:
         return qs
     return qs.filter(**{f"{campo or nombre}_id__in": ids})

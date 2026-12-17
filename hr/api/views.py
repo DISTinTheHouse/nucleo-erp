@@ -14,9 +14,9 @@ from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 
 from nucleo.borrado import ERRORES_DE_BORRADO, BorradoConDependencias, mensaje_borrado_protegido
-from nucleo.kpis import entero_param, error_de_parametro
+from nucleo.kpis import error_de_parametro
 from nucleo.listados import BusquedaSoloListadoFilter
-from nucleo.selectores import PARAM_Q, PaginacionSelector, ids_param, q_param, respuesta_selector
+from nucleo.selectores import PARAM_Q, PaginacionSelector, ids_filtro, ids_param, q_param, respuesta_selector
 from nucleo.permisos import permisos_efectivos
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -190,8 +190,10 @@ def _filtro_activo(request):
 
 
 def _filtro_sucursal(request):
-    sucursal = entero_param(request, "sucursal", positivo=True)
-    return {} if sucursal is None else {"sucursal_id": sucursal}
+    """``?sucursal=3``, ``?sucursal=1,3`` o repetido (#1671): las de un usuario con
+    varias. Mismas reglas que ``?ids=`` (400 con un id inválido o más de 500)."""
+    ids = ids_filtro(request, "sucursal")
+    return {} if ids is None else {"sucursal_id__in": ids}
 
 
 def _buscar_empleado(q):
@@ -291,7 +293,10 @@ class EmpleadoViewSet(
         ),
         parameters=[
             PARAM_Q, PARAM_IDS_SELECTOR, PARAM_ACTIVO_SELECTOR,
-            OpenApiParameter("sucursal", OpenApiTypes.INT, description="Id de la sucursal."),
+            OpenApiParameter("sucursal", OpenApiTypes.STR, description=(
+                "Uno o varios ids de sucursal: `sucursal=3`, `sucursal=1,3` o el parámetro "
+                "repetido (máx. 500)."
+            )),
         ],
         responses=EmpleadoSelectorSerializer(many=True),
     )

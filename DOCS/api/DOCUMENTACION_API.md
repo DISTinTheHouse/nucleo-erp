@@ -8920,6 +8920,7 @@ Usa estos endpoints para poblar los selects/dropdowns de los formularios de RH.
 - **Detalle**: `GET /api/v1/hr/puestos/{id}/`
 - **Editar**: `PUT / PATCH /api/v1/hr/puestos/{id}/`
 - **Eliminar (soft)**: `DELETE /api/v1/hr/puestos/{id}/` → `activo=False`
+- **Selector** (EC-1036): `GET /api/v1/hr/puestos/selector/` para dropdowns y filtros. Filas `{id, nombre, area, area_nombre, activo}` (sin `descripcion` ni `salario_base`; el salario se lee de `puestos/{id}/`), ordenadas por `nombre`. Mismos parámetros que `empleados/selector/` (abajo) salvo `sucursal`; `q` busca en `nombre`.
 
 **Body — Crear / Editar**
 
@@ -9014,6 +9015,13 @@ Valores `tipo`: `laboral`, `descanso`, `feriado`, `especial`.
 - **Detalle**: `GET /api/v1/hr/empleados/{id}/`
 - **Editar**: `PUT / PATCH /api/v1/hr/empleados/{id}/`
 - **Eliminar (soft)**: `DELETE /api/v1/hr/empleados/{id}/` → `activo=False`
+- **Selector** (EC-1036): `GET /api/v1/hr/empleados/selector/` para dropdowns y filtros, sin datos sensibles. Filas `{id, numero_empleado, nombre, apellido_paterno, apellido_materno, nombre_completo, activo, sucursal, departamento, puesto, turno}` (ids en las FK), ordenadas por `apellido_paterno`, `nombre`. Sólo la empresa activa (también la del superusuario); sin ella, vacío.
+  - Siempre paginado `{count, next, previous, results}`: `limit` (50 por defecto, máx. 500) y `offset`.
+  - `q`: cada palabra en `numero_empleado`, `nombre` o apellidos (nunca CURP, RFC ni NSS).
+  - `activo`: sin él o `true`, sólo activos; `false`, sólo inactivos; `todos`, ambos (`1`/`0` = `true`/`false`).
+  - `sucursal` (#1671): uno o varios ids, `?sucursal=3`, `?sucursal=1,3` o repetido (`?sucursal=1&sucursal=3`); máx. 500. Una sucursal de otra empresa no amplía nada.
+  - `ids=1,2,3` (máx. 500): resuelve lo ya elegido, activo o no, sin aplicar `q` ni los filtros; sin `limit`, todos en una página.
+  - Un valor inválido (`limit=0`, `activo=quizas`, `sucursal=1,x`, más de 500 ids...) → `400` con la clave del parámetro, p. ej. `{"sucursal": ["Debe ser un entero válido."]}`; se valida también con `ids`.
 
 **Body — Crear / Editar**
 

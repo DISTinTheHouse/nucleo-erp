@@ -1513,7 +1513,7 @@ class CotizacionViewSet(
             # ``producto_ids=1,2``: resolver lo ya elegido (editar una cotización) sin
             # bajar el catálogo. Mismo parser y tope que ``?ids=`` de los ``selector/``.
             # Separados por comas o repetidos (``producto_ids=1&producto_ids=2``), como
-            # ``_ids_filtro`` del catálogo; el tope y el 400 aplican a la lista completa.
+            # ``nucleo.selectores.ids_filtro``; el tope y el 400 aplican a la lista completa.
             crudos_ids = [c for c in qp.getlist("producto_ids") if not vacio(c)]
             if crudos_ids:
                 producto_ids = ids_de_tokens([t for c in crudos_ids for t in c.split(",")], "producto_ids")

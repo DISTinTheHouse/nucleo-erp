@@ -2240,11 +2240,43 @@ class EmpleadoSelectorTests(_ConsultasMixin, HrBase):
             f"activo=todos&sucursal={self.a['sucursal'].pk}": [self.empleado.pk, self.inactivo.pk],
             f"sucursal={self.otra_sucursal.pk}": [self.en_gdl.pk],
             f"activo=true&sucursal={self.a['sucursal'].pk}": [self.empleado.pk],
+            # #1671: varias sucursales, separadas por comas o con el parámetro repetido.
+            f"activo=todos&sucursal={self.a['sucursal'].pk},{self.otra_sucursal.pk}": [
+                self.empleado.pk, self.inactivo.pk, self.en_gdl.pk,
+            ],
+            f"sucursal={self.a['sucursal'].pk}&sucursal={self.otra_sucursal.pk}": [self.empleado.pk, self.en_gdl.pk],
+            # La sucursal de otra empresa no amplía nada: el queryset ya es de la empresa activa.
+            f"sucursal={self.b['sucursal'].pk},{self.otra_sucursal.pk}": [self.en_gdl.pk],
+            f"sucursal={self.b['sucursal'].pk}": [],
         }
         for params, esperados in casos.items():
             with self.subTest(params=params):
                 resp = self._client().get(f"{EMPLEADOS_SELECTOR_URL}?{params}")
                 self.assertEqual([f["id"] for f in _filas(resp)], esperados)
+
+    def test_sucursal_con_varios_ids_valida_cada_uno(self):
+        """#1671: las reglas de ``?ids=``; inválida es 400 también con ``ids`` y no suma consultas."""
+        for valor, mensaje in (
+            ("1,abc", "Debe ser un entero válido."), ("1,", "Debe ser un entero válido."),
+            ("1,0", "Debe ser un entero mayor a 0."), (",".join(["1"] * 501), "Máximo 500 ids."),
+        ):
+            with self.subTest(sucursal=valor[:20]):
+                resp = self._client().get(EMPLEADOS_SELECTOR_URL, {"sucursal": valor})
+                self.assertEqual((resp.status_code, resp.json()), (400, {"sucursal": [mensaje]}))
+        resp = self._client().get(EMPLEADOS_SELECTOR_URL, {"ids": self.empleado.pk, "sucursal": "1,x"})
+        self.assertEqual(resp.status_code, 400, resp.content)
+        resp = self._client().get(EMPLEADOS_SELECTOR_URL, {"sucursal": ",".join([str(self.otra_sucursal.pk)] * 500)})
+        self.assertEqual([f["id"] for f in _filas(resp)], [self.en_gdl.pk])
+
+        _, una = self._consultas(f"{EMPLEADOS_SELECTOR_URL}?sucursal={self.a['sucursal'].pk}")
+        _, varias = self._consultas(f"{EMPLEADOS_SELECTOR_URL}?sucursal={self.a['sucursal'].pk},{self.otra_sucursal.pk}")
+        self.assertEqual(una, varias)
+
+    def test_esquema_de_sucursal(self):
+        esquema = SchemaGenerator().get_schema(request=None, public=True)
+        parametros = {p["name"]: p for p in esquema["paths"][EMPLEADOS_SELECTOR_URL]["get"]["parameters"]}
+        self.assertEqual(parametros["sucursal"]["schema"], {"type": "string"})
+        self.assertIn("sucursal=1,3", parametros["sucursal"]["description"])
 
     def test_ids_ignora_q_y_filtros_pero_no_la_empresa(self):
         resp = self._client().get(
