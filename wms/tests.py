@@ -9955,6 +9955,38 @@ class TransferenciasListadoServidorTests(TestCase):
             validos.pop("generado_en", None)
             self.assertEqual(validos, base)
 
+    def test_un_nombre_desconocido_es_400_en_listado_y_filtros(self):
+        """#1708: un nombre que el listado no lee (``?estatus=`` por ``status``, ``?page=``) →
+        400 ``{"parametros": [...]}`` en el listado y en ``filtros/``, con el mismo conjunto;
+        antes se ignoraba con 200. ``format`` pasa; el 403 va antes; el detalle no cambia."""
+        soportados = (
+            "Soportados: almacen, almacen_destino, almacen_origen, fecha_desde, fecha_hasta, limit, offset, "
+            "ordering, search, status, usuario, vista."
+        )
+        for accion in ("", "filtros/"):
+            for nombre in ("estatus", "page"):
+                with self.subTest(accion=accion, nombre=nombre):
+                    resp = self._get(accion, **{nombre: "2"})
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(resp.json(), {"parametros": [f"Parámetros no soportados: {nombre}. {soportados}"]})
+                    self.assertEqual(self._get(accion, user=self.lector, **{nombre: "2"}).status_code, 403)
+            with self.subTest(accion=accion, nombre="format"):
+                self.assertEqual(self._get(accion, format="json").status_code, 200)
+        resp = self._get(f"{self.t1.pk}/", estatus="X", page="2")
+        self.assertEqual((resp.status_code, resp.json()["id"]), (200, self.t1.pk))
+
+    def test_los_parametros_que_manda_el_front_pasan(self):
+        """#1708: la tabla (filtros, ``search``, ``ordering``, ``vista`` y página) y ``filtros/``
+        sin parámetros, como los manda el front."""
+        resp = self._get(
+            status="COMPLETADA,CANCELADA", almacen=self.alfa.pk, usuario=self.admin.pk, fecha_desde="2026-12-01",
+            fecha_hasta="2026-12-07", search="TR-00", ordering="-fecha_creacion,-id", vista="lista", limit=25,
+            offset=0,
+        )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual([f["id"] for f in resp.json()["results"]], [self.t1.pk, self.t3.pk, self.t4.pk])
+        self.assertEqual(self._get("filtros/").status_code, 200)
+
     def test_offset_sin_limit_se_valida_y_se_ignora(self):
         self.assertEqual(self._get(offset="-1").status_code, 400)
         self.assertEqual(self._get(offset="x").status_code, 400)

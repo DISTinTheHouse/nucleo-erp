@@ -624,6 +624,7 @@ Gestión de almacenes y ubicaciones para operaciones de inventario.
   - Filtros (inválidos → `400`): `almacen`, `estatus` y `tipo_ubicacion` (varios separados por coma), `sucursal` (la del almacén).
   - `search`: contiene en `pasillo`, `rack`, `nivel`, `posicion` o el nombre del almacén.
   - `ordering`: `almacen_nombre`, `pasillo`, `rack`, `nivel`, `posicion`, `estatus`, `tipo_ubicacion`, `created_at`, `id` (= `id_ubicacion`). Nulos al final, desempate por `id_ubicacion`; por defecto el más reciente primero. Otro campo → `400`.
+  - **Listado estricto (#1708)**: un parámetro que no admite → `400 {"parametros": ["Parámetros no soportados: page. Soportados: almacen, estatus, limit, offset, ordering, search, sucursal, tipo_ubicacion, vista."]}`; antes se ignoraba con `200` y la respuesta parecía filtrada. `filtros/` admite y valida el mismo conjunto. `format` siempre pasa; va después del `403` y antes de validar los valores. El detalle y las escrituras no cambian.
 - **Respuesta**:
   ```json
   [
@@ -900,6 +901,7 @@ Movimientos del ledger (`MovimientoInventario`, EC-1038): una fila por movimient
   - Filtros (inválidos → `400`): `tipo` (`ENTRADA`, `SALIDA`, `AJUSTE`, `TRANSFERENCIA`; varios separados por coma), `usuario`, `almacen` (algún renglón sale de él o entra a él, con la precedencia del reporte por periodo: ubicación → almacén del renglón → documento), `sucursal`, `fecha_desde`/`fecha_hasta` (`AAAA-MM-DD`, días de México, inclusivos).
   - `search`: contiene, sin distinguir mayúsculas, en el folio del documento de origen (también `AJ-<id>`, `DEV-<id>`, `MOV-<id>`), el nombre del usuario, las observaciones o el SKU (catálogo o producción) / nombre del producto de algún renglón. Varias palabras: cada una debe coincidir.
   - `ordering`: `fecha` (= `fecha_movimiento`), `tipo_movimiento`, `usuario_nombre`, `sucursal_nombre`, `almacen_nombre` (el de origen o, sin él, el de destino), `renglones`, `id`; `-` descendente, varios por coma. Nulos al final, desempate por `id`. Por defecto `-fecha`. Otro campo → `400`.
+  - **Listado estricto (#1708)**: un parámetro que no admite → `400 {"parametros": ["Parámetros no soportados: tipos. Soportados: almacen, fecha_desde, fecha_hasta, limit, offset, ordering, search, sucursal, tipo, usuario, vista."]}`, también en `resumen/` y `filtros/`, que admiten el mismo conjunto. Antes se ignoraba con `200` y la respuesta parecía filtrada (`?tipos=` por `tipo`, `?page=` por `offset`). `format` siempre pasa; va después del `403` y antes de validar los valores. El detalle, `auxiliar/` y los reportes no cambian.
 - **Fila ligera** (`vista=lista`):
   ```json
   {
@@ -7424,6 +7426,7 @@ Fila de `vista=lista` (mismos nombres y valores que el detalle, más `piezas`):
 - **Filtros** (inválidos → `400`): `status` (varios por coma), `almacen_origen`, `almacen_destino`, `almacen` (cualquiera de los dos lados), `usuario`, `fecha_desde`/`fecha_hasta` sobre `fecha_creacion` (días de México, inclusivos).
 - **`search`**: contiene en el folio, el nombre del almacén de origen o destino, el nombre del usuario o las observaciones.
 - **`ordering`**: `folio`, `status`, `fecha_creacion`, `usuario_nombre`, `almacen_origen_nombre`, `almacen_destino_nombre`, `id`. Nulos al final, desempate por `id`; por defecto el más reciente primero. Otro campo → `400`.
+- **Listado estricto (#1708)**: un parámetro que no admite → `400 {"parametros": ["Parámetros no soportados: page. Soportados: almacen, almacen_destino, almacen_origen, fecha_desde, fecha_hasta, limit, offset, ordering, search, status, usuario, vista."]}`; antes se ignoraba con `200` y la respuesta parecía filtrada. `filtros/` admite y valida el mismo conjunto. `format` siempre pasa; va después del `403` y antes de validar los valores. El detalle, el alta y `revertir/` no cambian.
 - **Catálogos**: `GET /api/v1/wms/transferencias/filtros/` con los mismos filtros, sin `search`: `{almacenes: [{id, nombre}], usuarios: [{id, nombre}], estatus: [...]}` presentes. Sin `resumen/`.
 
 ### Detalle de Transferencia
