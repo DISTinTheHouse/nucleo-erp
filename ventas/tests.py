@@ -14186,20 +14186,24 @@ class MesaControlKpisTests(_MesaControlModoServidorBase, TestCase):
 
 
 class CotizacionOrdenImporteTests(_CotizacionesModoServidorBase, TestCase):
-    """EC-811: ``?ordering=importe_sin_iva`` reproduce la columna "Importe sin IVA"
-    del front (``compareQuoteAmounts`` en ``quoteAmountSorting.ts`` + TanStack Table):
-    moneda (código, sin moneda al final) y dentro de ella el importe; en descendente se
-    invierte todo. Desempate por ``id`` en la dirección del primer campo."""
+    """EC-811 / #1817: ``?ordering=importe_sin_iva`` agrupa por el código de moneda
+    recortado (``MONEDA_CODIGO``, como ``?moneda=``, ``opciones/`` y ``moneda_codigo``;
+    collation ``C``) y dentro de cada moneda ordena por el importe; en descendente se
+    invierten los códigos y el importe. Sin moneda (nula, vacía o en blanco) va AL
+    FINAL en los dos sentidos. Desempate por ``id`` en la dirección del primer campo."""
 
     @classmethod
     def setUpTestData(cls):
         super().setUpTestData()
         eur = Moneda.objects.create(codigo_iso="EUR", nombre="Euro")
-        # Minúsculas: el front compara con ``<`` de JS ("USD" < "aaa"); una collation
-        # lingüística las pondría antes.
+        # Minúsculas: collation ``C`` ("USD" < "aaa"); una lingüística las pondría antes.
         minusculas = Moneda.objects.create(codigo_iso="aaa", nombre="Prueba")
-        # Código vacío: el front lo trata como sin moneda (``moneda_codigo || null``).
+        # Código vacío o en blanco: sin moneda, como ``?moneda=sin_moneda``.
         vacia = Moneda.objects.create(codigo_iso="", nombre="Vacía")
+        en_blanco = Moneda.objects.create(codigo_iso="   ", nombre="En blanco")
+        # "US" y "US " son el mismo código recortado: un solo grupo, entre "MXN" y "USD".
+        us = Moneda.objects.create(codigo_iso="US", nombre="US")
+        us_con_espacio = Moneda.objects.create(codigo_iso="US ", nombre="US con espacio")
         for moneda, total, iva in (
             (cls.mxn, "116.00", 16),  # 100.00 sin IVA
             (cls.mxn, "100.00", 0),   # 100.00: empata con la anterior, decide el id
@@ -14208,60 +14212,78 @@ class CotizacionOrdenImporteTests(_CotizacionesModoServidorBase, TestCase):
             (eur, "999.00", 8),
             (minusculas, "1.00", 16),
             (vacia, "3.00", 16),
+            (en_blanco, "4.00", 0),
             (None, "5.00", 16),
+            (us, "5.00", 0),
+            (us_con_espacio, "10.00", 0),
+            (us, "20.00", 0),
         ):
             cot = cls._cotizacion(cls.empresa, cls.ana, cls.acme, moneda, 1, total, cls.base)
             Cotizacion.objects.filter(pk=cot.pk).update(iva=iva)
 
     @staticmethod
-    def _orden_del_front(filas, descendente):
-        import functools
+    def _moneda(fila):
+        """El código como lo agrupa el servidor: recortado; vacío o en blanco = ``None``."""
+        return (fila["moneda_codigo"] or "").strip(" ") or None
 
-        def comparar(a, b):
-            moneda_a, moneda_b = a["moneda_codigo"] or None, b["moneda_codigo"] or None
-            if moneda_a != moneda_b:
-                if moneda_a is None:
-                    r = 1
-                elif moneda_b is None:
-                    r = -1
-                else:
-                    r = -1 if moneda_a < moneda_b else 1
-            else:
-                importe_a, importe_b = Decimal(str(a["importe_sin_iva"])), Decimal(str(b["importe_sin_iva"]))
-                r = 0 if importe_a == importe_b else (-1 if importe_a < importe_b else 1)
-            if r == 0:
-                r = -1 if a["id"] < b["id"] else 1  # desempate por id (no por posición)
-            return -r if descendente else r
+    @classmethod
+    def _esperado(cls, filas, descendente):
+        """Orden esperado: con moneda por (código, importe, ``id``) en el sentido pedido;
+        sin moneda AL FINAL en los dos sentidos, por (importe, ``id``) en el mismo sentido.
+        ``str`` de Python compara por punto de código, como la collation ``C``."""
+        def importe(f):
+            return Decimal(str(f["importe_sin_iva"]))
 
-        return [f["id"] for f in sorted(filas, key=functools.cmp_to_key(comparar))]
+        con = sorted(
+            (f for f in filas if cls._moneda(f) is not None),
+            key=lambda f: (cls._moneda(f), importe(f), f["id"]), reverse=descendente,
+        )
+        sin = sorted(
+            (f for f in filas if cls._moneda(f) is None), key=lambda f: (importe(f), f["id"]), reverse=descendente,
+        )
+        return [f["id"] for f in con + sin]
 
     def _filas(self, params=None, user=None):
         resp = self._get(params=params, user=user)
         self.assertEqual(resp.status_code, 200, resp.content)
         return resp.json()
 
-    def test_ascendente_y_descendente_como_el_front(self):
+    def test_ascendente_y_descendente(self):
         filas = self._filas()
-        self.assertEqual(len(filas), 14)
+        self.assertEqual(len(filas), 18)
         for termino, descendente in (("importe_sin_iva", False), ("-importe_sin_iva", True)):
             with self.subTest(ordering=termino):
                 ids = [f["id"] for f in self._filas({"ordering": termino})]
-                self.assertEqual(ids, self._orden_del_front(filas, descendente))
+                self.assertEqual(ids, self._esperado(filas, descendente))
 
     def test_grupos_de_moneda_y_desempate(self):
+        for termino, grupos in (
+            ("importe_sin_iva", ["EUR", "MXN", "US", "USD", "aaa", None]),
+            ("-importe_sin_iva", ["aaa", "USD", "US", "MXN", "EUR", None]),
+        ):
+            with self.subTest(ordering=termino):
+                filas = self._filas({"ordering": termino})
+                codigos = []
+                for f in filas:
+                    if not codigos or codigos[-1] != self._moneda(f):
+                        codigos.append(self._moneda(f))
+                self.assertEqual(codigos, grupos)
         filas = self._filas({"ordering": "importe_sin_iva"})
-        codigos = []
-        for f in filas:
-            codigo = f["moneda_codigo"] or None
-            if not codigos or codigos[-1] != codigo:
-                codigos.append(codigo)
-        self.assertEqual(codigos, ["EUR", "MXN", "USD", "aaa", None])
+        # "US " no forma su propio grupo: dentro de "US" decide el importe.
+        self.assertEqual(
+            [(f["moneda_codigo"], f["importe_sin_iva"]) for f in filas if self._moneda(f) == "US"],
+            [("US", 5.0), ("US ", 10.0), ("US", 20.0)],
+        )
+        # Sin moneda (nula, "" y "   ") al final también en descendente, de mayor a menor.
+        desc = self._filas({"ordering": "-importe_sin_iva"})
+        self.assertEqual(
+            [(f["moneda_codigo"], f["importe_sin_iva"]) for f in desc[-4:]],
+            [(None, 6.03), (None, 4.31), ("   ", 4.0), ("", 2.59)],
+        )
         # Los dos de 100.00 MXN: ascendente por id; descendente al revés.
         cien = [f["id"] for f in filas if f["moneda_codigo"] == "MXN" and Decimal(str(f["importe_sin_iva"])) == 100]
         self.assertEqual(cien, sorted(cien))
-        desc = [f["id"] for f in self._filas({"ordering": "-importe_sin_iva"})]
-        self.assertEqual([i for i in desc if i in cien], sorted(cien, reverse=True))
-        self.assertIsNone(self._filas({"ordering": "-importe_sin_iva"})[0]["moneda_codigo"] or None)
+        self.assertEqual([f["id"] for f in desc if f["id"] in cien], sorted(cien, reverse=True))
 
     def test_estable_entre_paginas(self):
         completo = [f["id"] for f in self._filas({"ordering": "-importe_sin_iva"})]
@@ -14274,12 +14296,12 @@ class CotizacionOrdenImporteTests(_CotizacionesModoServidorBase, TestCase):
     def test_combinado_con_otro_campo_y_filtros(self):
         filas = self._filas({"estatus": "1"})
         ids = [f["id"] for f in self._filas({"estatus": "1", "ordering": "importe_sin_iva,created_at"})]
-        self.assertEqual(ids, self._orden_del_front(filas, False))
+        self.assertEqual(ids, self._esperado(filas, False))
 
     def test_vendedor_tambien_ordena_y_sin_consultas_extra(self):
         filas = self._filas(user=self.ana)
         ids = [f["id"] for f in self._filas({"ordering": "importe_sin_iva"}, self.ana)]
-        self.assertEqual(ids, self._orden_del_front(filas, False))
+        self.assertEqual(ids, self._esperado(filas, False))
         self._filas()
         with CaptureQueriesContext(connection) as base:
             self._filas()
@@ -14289,8 +14311,16 @@ class CotizacionOrdenImporteTests(_CotizacionesModoServidorBase, TestCase):
     def test_mesa_control_tambien(self):
         Cotizacion.objects.filter(empresa=self.empresa).update(estatus=2)
         filas = self._filas()
-        ids = [f["id"] for f in self._ids_mesa({"ordering": "-importe_sin_iva"})]
-        self.assertEqual(ids, self._orden_del_front(filas, True))
+        for termino, descendente in (("importe_sin_iva", False), ("-importe_sin_iva", True)):
+            with self.subTest(ordering=termino):
+                mesa = self._ids_mesa({"ordering": termino})
+                self.assertEqual([f["id"] for f in mesa], self._esperado(filas, descendente))
+                # Sin moneda (nula, "" y "   ") al final; "US " (10.00) dentro del grupo "US".
+                self.assertEqual([self._moneda(f) for f in mesa[-4:]], [None] * 4)
+                self.assertEqual(
+                    [f["importe_sin_iva"] for f in mesa if self._moneda(f) == "US"],
+                    [20.0, 10.0, 5.0] if descendente else [5.0, 10.0, 20.0],
+                )
 
     def _ids_mesa(self, params):
         resp = self._get(MESA_CONTROL_URL, params)
