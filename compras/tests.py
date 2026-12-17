@@ -1991,6 +1991,131 @@ class OrdenCompraCancelacionTests(TestCase):
             oc, self._estado(oc), status_code=404,
         )
 
+    # --- necesidades de pre-orden al eliminar o cancelar (EC-1143) -------------------
+
+    def _necesidades_en_oc(self, n=2, estatus_pre=None):
+        """OC consolidada por ``desde-necesidades/`` (nace en Borrador) con ``n``
+        necesidades ``en_oc`` de una pre-orden en ``estatus_pre`` (abierta por omisión)."""
+        from compras.models import NecesidadCompra
+        from produccion.models import PreOrdenProduccion
+
+        pre = PreOrdenProduccion.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], estatus=PreOrdenProduccion.Estatus.EN_COMPRA,
+        )
+        necesidades = [
+            NecesidadCompra.objects.create(
+                empresa=self.a["empresa"], sucursal=self.a["sucursal"], producto=self.a["producto"],
+                cantidad=Decimal("5"), pre_orden=pre,
+            ).pk
+            for _ in range(n)
+        ]
+        oc_id = self._desde_necesidades(necesidades)
+        if estatus_pre is not None:
+            PreOrdenProduccion.objects.filter(pk=pre.pk).update(estatus=estatus_pre)
+        return OrdenCompra.objects.get(pk=oc_id), necesidades
+
+    def _desde_necesidades(self, necesidades):
+        resp = self._client().post(
+            f"{ORDENES_URL}desde-necesidades/",
+            {"proveedor": self.a["proveedor"].pk, "necesidades": necesidades}, format="json",
+        )
+        self.assertEqual(resp.status_code, 201, resp.content)
+        return resp.json()["orden_compra"]["id"]
+
+    def _necesidades(self, ids):
+        from compras.models import NecesidadCompra
+
+        return list(
+            NecesidadCompra.objects.filter(pk__in=ids).order_by("pk")
+            .values_list("estatus", "orden_compra_id", "orden_compra_detalle_id")
+        )
+
+    def test_delete_libera_necesidades_con_pre_orden_abierta(self):
+        for estatus in (Estatus.BORRADOR, Estatus.POR_AUTORIZAR):
+            with self.subTest(estatus=estatus):
+                oc, necesidades = self._necesidades_en_oc()
+                OrdenCompra.objects.filter(pk=oc.pk).update(estatus=estatus)
+
+                resp = self._eliminar(oc)
+
+                self.assertEqual(resp.status_code, 204, resp.content)
+                self.assertEqual(self._estado(oc), (estatus, None, False))
+                self.assertEqual(self._necesidades(necesidades), [("pendiente", None, None)] * 2)
+                self.assertEqual(self._eventos(oc, "DELETE").get().despues_json, {
+                    "estatus": estatus, "activo": False, "necesidades_pendientes": 2, "necesidades_canceladas": 0,
+                })
+
+    def test_delete_cancela_necesidades_con_pre_orden_cerrada(self):
+        from compras.models import NecesidadCompra
+        from produccion.models import PreOrdenProduccion
+
+        E = PreOrdenProduccion.Estatus
+        # Convertida: la necesidad sigue en_oc. Cancelada: la pre-orden ya la dejó huérfana.
+        for estatus_pre, estatus_necesidad in ((E.CONVERTIDA, "en_oc"), (E.CANCELADA, "huerfana")):
+            with self.subTest(estatus_pre=estatus_pre):
+                oc, necesidades = self._necesidades_en_oc(estatus_pre=estatus_pre)
+                NecesidadCompra.objects.filter(pk__in=necesidades).update(estatus=estatus_necesidad)
+                detalle = OrdenCompraDetalle.objects.get(orden_compra=oc).pk
+
+                self.assertEqual(self._eliminar(oc).status_code, 204)
+
+                # Mismo criterio que ``liberar_necesidades_oc``: la cancelada conserva su OC.
+                self.assertEqual(self._necesidades(necesidades), [("cancelada", oc.pk, detalle)] * 2)
+                despues = self._eventos(oc, "DELETE").get().despues_json
+                self.assertEqual((despues["necesidades_pendientes"], despues["necesidades_canceladas"]), (0, 2))
+
+    def test_necesidades_liberadas_por_delete_se_consolidan_en_otra_oc(self):
+        oc, necesidades = self._necesidades_en_oc()
+        self.assertEqual(self._eliminar(oc).status_code, 204)
+
+        nueva = self._desde_necesidades(necesidades)
+
+        self.assertNotEqual(nueva, oc.pk)
+        self.assertEqual(
+            {(est, oc_id) for est, oc_id, _ in self._necesidades(necesidades)}, {("en_oc", nueva)},
+        )
+
+    def test_cancelar_libera_necesidades(self):
+        from produccion.models import PreOrdenProduccion
+
+        abiertas_oc, abiertas = self._necesidades_en_oc()
+        cerradas_oc, cerradas = self._necesidades_en_oc(estatus_pre=PreOrdenProduccion.Estatus.CONVERTIDA)
+        detalle = OrdenCompraDetalle.objects.get(orden_compra=cerradas_oc).pk
+
+        for oc in (abiertas_oc, cerradas_oc):
+            self.assertEqual(self._cancelar(oc).status_code, 200)
+
+        self.assertEqual(self._necesidades(abiertas), [("pendiente", None, None)] * 2)
+        self.assertEqual(self._necesidades(cerradas), [("cancelada", cerradas_oc.pk, detalle)] * 2)
+
+    def test_delete_rechazado_no_toca_necesidades(self):
+        casos = {
+            "autorizada": lambda oc: OrdenCompra.objects.filter(pk=oc.pk).update(estatus=Estatus.AUTORIZADA),
+            "con_recepcion": lambda oc: self._recepcion(oc, estatus=Recepcion.EstatusRecepcion.CANCELADA),
+        }
+        for nombre, preparar in casos.items():
+            with self.subTest(nombre):
+                oc, necesidades = self._necesidades_en_oc()
+                preparar(oc)
+                antes = self._necesidades(necesidades)
+
+                self.assertEqual(self._eliminar(oc).status_code, 400)
+
+                self.assertEqual(self._necesidades(necesidades), antes)
+                self.assertTrue(OrdenCompra.objects.get(pk=oc.pk).activo)
+
+    def test_delete_que_falla_despues_de_liberar_revierte_todo(self):
+        oc, necesidades = self._necesidades_en_oc()
+        antes = self._necesidades(necesidades)
+
+        with mock.patch.object(
+            OrdenCompraViewSet, "_auditar_orden_compra", side_effect=RuntimeError("falla al auditar"),
+        ), self.assertRaises(RuntimeError):
+            self._eliminar(oc)
+
+        self.assertEqual(self._necesidades(necesidades), antes)
+        self.assertTrue(OrdenCompra.objects.get(pk=oc.pk).activo)
+
 
 
 class CalidadDetalleResultadoSinDefault1881Tests(SimpleTestCase):
