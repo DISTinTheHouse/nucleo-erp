@@ -4533,6 +4533,25 @@ class RechazarCambiosCotizacionTests(TestCase):
             aprobado,
         )
 
+    def test_snapshot_con_importes_sigue_restaurando(self):
+        """#1837: el snapshot sale de ``CotizacionSerializer``, que ahora trae también
+        ``importe_sin_iva``; ``rechazar-cambios`` sólo restaura campos del modelo."""
+        self._autorizar()
+        self.cotizacion.refresh_from_db()
+        snap = self.cotizacion.aprobado_snapshot["cotizacion"]
+        self.assertEqual((snap["gran_total"], snap["importe_sin_iva"], snap["importe_iva"]), ("58.00", "50.00", "8.00"))
+        self._forzar_cambios_solicitados(gran_total="99.00", flete="10.00")
+
+        resp = self.client.post(f"/api/v1/ventas/cotizaciones/{self.cotizacion.pk}/rechazar-cambios/")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        cotizacion = resp.json()["cotizacion"]
+        self.assertEqual(
+            (cotizacion["gran_total"], cotizacion["flete"], cotizacion["importe_sin_iva"], cotizacion["importe_iva"]),
+            ("58.00", "0.00", 50.0, "8.00"),
+        )
+        self.cotizacion.refresh_from_db()
+        self.assertEqual((self.cotizacion.estatus, str(self.cotizacion.gran_total)), (3, "58.00"))
+
     def test_rechazar_cambios_conserva_producto_nombre_externo_en_muestras(self):
         self._autorizar()
         self._forzar_cambios_solicitados()
@@ -11294,6 +11313,48 @@ class ImporteIvaTests(TestCase):
         self.assertEqual(resp.status_code, 201, resp.data)
         self.assertEqual(str(resp.data["cotizacion"]["gran_total"]), "1160.00")
         self.assertEqual(str(resp.data["cotizacion"]["importe_iva"]), "160.00")
+
+    def test_alta_edicion_y_acciones_traen_importe_sin_iva(self):
+        """#1837: el alta y la edición (onboarding, POST y PATCH) y las acciones de flujo
+        responden con ``CotizacionSerializer``: traen ``importe_sin_iva`` (número, como el
+        listado y el detalle) junto a ``importe_iva`` (texto), y suman ``gran_total``,
+        también con IVA 0."""
+        api = self._api(self.admin_mesa)
+
+        def importes(cotizacion):
+            self.assertEqual(
+                Decimal(str(cotizacion["importe_sin_iva"])) + Decimal(cotizacion["importe_iva"]),
+                Decimal(cotizacion["gran_total"]),
+            )
+            return cotizacion["importe_sin_iva"], cotizacion["importe_iva"]
+
+        base = {"sucursal": self.sucursal.pk, "cliente": self.cliente.pk, "moneda": self.moneda.pk}
+        resp = api.post(COTIZACION_ONBOARDING_URL, {"cotizacion": {**base, "flete": "1000.00"}, "detalle": []}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        alta = resp.json()["cotizacion"]
+        self.assertEqual(importes(alta), (1000.0, "160.00"))
+        resp = api.post(
+            COTIZACION_ONBOARDING_URL,
+            {"cotizacion_id": alta["id"], "cotizacion": {**base, "flete": "500.00"}, "detalle": []},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(importes(resp.json()["cotizacion"]), (500.0, "80.00"))
+
+        resp = api.post(COTIZACIONES_URL, {**base, "flete": "200.00"}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(importes(resp.json()), (200.0, "32.00"))
+        pk = resp.json()["id"]
+        resp = api.patch(f"{COTIZACIONES_URL}{pk}/", {"flete": "300.00", "iva": 0}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(importes(resp.json()), (300.0, "0.00"))
+
+        resp = api.post(f"{COTIZACIONES_URL}{pk}/enviar-revision/", format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(importes(resp.json()["cotizacion"]), (300.0, "0.00"))
+        resp = api.post(f"{COTIZACIONES_URL}{pk}/rechazar/", {"comentario": "Revisa el flete"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(importes(resp.json()["cotizacion"]), (300.0, "0.00"))
 
     def test_oculto_a_quien_no_ve_contabilidad(self):
         from ventas.services.pedido_field_filter_service import CAMPOS_CONTABILIDAD_PEDIDO

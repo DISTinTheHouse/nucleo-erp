@@ -153,10 +153,10 @@ class _ImportesIvaMixin:
             ultimo = self._importes_iva_de = (obj, importes_iva(obj))
         return ultimo[1]
 
-    def get_importe_sin_iva(self, obj):
+    def get_importe_sin_iva(self, obj) -> Decimal:
         return self._importes_iva(obj)[0]
 
-    def get_importe_iva(self, obj):
+    def get_importe_iva(self, obj) -> str:
         return self._importes_iva(obj)[1]
 
 
@@ -340,12 +340,12 @@ def _exigir_empresa_del_padre(serializer, attrs, campo_padre, empresa_id, campos
         raise serializers.ValidationError(errores, code="does_not_exist")
 
 
-class CotizacionSerializer(serializers.ModelSerializer):
-    # Solo lectura (EC-571, CO-08): ver ``importes_iva``.
+class CotizacionSerializer(_ImportesIvaMixin, serializers.ModelSerializer):
+    # Solo lectura (EC-571, CO-08): ver ``importes_iva``. ``importe_sin_iva`` (#1837),
+    # número como en el listado y el detalle, para que el alta, el PATCH, el onboarding
+    # y las acciones de flujo lo devuelvan sin derivarlo de ``gran_total``.
+    importe_sin_iva = serializers.SerializerMethodField()
     importe_iva = serializers.SerializerMethodField()
-
-    def get_importe_iva(self, obj):
-        return importes_iva(obj)[1]
 
     def validate_sucursal(self, sucursal):
         return _exigir_empresa_documento(self, "sucursal", sucursal)
