@@ -9,15 +9,16 @@ from ..models import Usuario
 
 class UsuarioSelectorSerializer(serializers.ModelSerializer):
     """Fila de ``usuarios/selector/`` (EC-1141). ``nombre_completo`` como en
-    ``usuarios/catalogo/`` (sin nombre, el correo); ``email`` distingue homónimos y
-    ``activo`` (``is_active``) marca a los dados de baja, que sólo salen con ``?ids=``."""
+    ``usuarios/catalogo/`` (sin nombre, el correo); sin ``email``: el selector lo lee
+    cualquier autenticado. ``activo`` (``is_active``) marca a los dados de baja, que
+    salen con ``?ids=`` o ``?activo=false|todos``."""
 
     nombre_completo = serializers.SerializerMethodField()
     activo = serializers.BooleanField(source="is_active", read_only=True)
 
     class Meta:
         model = Usuario
-        fields = ["id", "nombre_completo", "email", "activo"]
+        fields = ["id", "nombre_completo", "activo"]
         read_only_fields = fields
 
     def get_nombre_completo(self, obj) -> str:

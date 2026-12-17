@@ -6,12 +6,16 @@ from rest_framework.permissions import AllowAny
 from rest_framework.exceptions import PermissionDenied
 from django.contrib.auth import authenticate
 from rest_framework.decorators import action
-from django.db.models import Exists, OuterRef, Q
+from django.db.models import CharField, Exists, OuterRef, Q, Value
+from django.db.models.functions import Coalesce, Concat, NullIf, Trim
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from nucleo.borrado import BorradoProtegidoComo409Mixin
 from nucleo.listados import booleano_param
-from nucleo.selectores import PARAM_Q, PaginacionSelector, ids_param, q_param, respuesta_selector
+from nucleo.selectores import (
+    PARAM_ACTIVO, PARAM_Q, PaginacionSelector, activo_param, ids_param, palabras_q, q_param,
+    respuesta_selector,
+)
 from nucleo.permisos import permisos_de_la_peticion, permisos_efectivos
 from nucleo.scope import empresa_ids_lectura
 from ..models import Usuario
@@ -142,17 +146,19 @@ class UsuarioViewSet(BorradoProtegidoComo409Mixin, viewsets.ModelViewSet):
     @extend_schema(
         summary="Usuarios para selectores (ligero y paginado)",
         description=(
-            "EC-1141. Contrato de los `selector/` (EC-886): `q` busca cada palabra en "
-            "nombre, apellido o correo; `limit` (50 por defecto, máx. 500), `offset` e `ids`. "
-            "Sólo usuarios activos de la empresa activa, en orden `first_name, last_name, id`. "
+            "EC-1141. Contrato de los `selector/` (EC-886): `q` busca cada una de sus primeras "
+            "10 palabras en nombre o apellido; `limit` (50 por defecto, máx. 500), `offset` e "
+            "`ids`. Sólo usuarios activos de la empresa activa salvo `activo`, en orden de "
+            "`nombre_completo` (sin nombre, el correo) e `id`. "
             "Mismo acceso que `catalogo/`: cualquier autenticado."
         ),
         parameters=[
             PARAM_Q,
+            PARAM_ACTIVO,
             OpenApiParameter("ids", OpenApiTypes.STR, description=(
                 "Ids separados por comas (máx. 500), para resolver la etiqueta de lo ya "
                 "elegido: regresa los de la empresa activa, también inactivos, sin aplicar "
-                "`q` ni `es_vendedor`; sin `limit` todos caben en una página."
+                "`q`, `activo` ni `es_vendedor`; sin `limit` todos caben en una página."
             )),
             OpenApiParameter("es_vendedor", OpenApiTypes.BOOL, description=(
                 "`true`: sólo vendedores, es decir, vendedor de alguna cotización o asignado a "
@@ -169,22 +175,29 @@ class UsuarioViewSet(BorradoProtegidoComo409Mixin, viewsets.ModelViewSet):
         # Se validan siempre, también con ``ids``: un parámetro inválido es 400.
         ids = ids_param(request)
         q = q_param(request)
+        activo = activo_param(request)
         es_vendedor = booleano_param(request, "es_vendedor", False)
         empresa_ids = empresa_ids_lectura(request.user)
         qs = (
             Usuario.objects.filter(empresa_id__in=empresa_ids)
             .only("id", "first_name", "last_name", "email", "is_active")
-            .order_by("first_name", "last_name", "id")
+            # La misma etiqueta que ``nombre_completo``: un usuario sin nombre se ordena
+            # por su correo, no al principio.
+            .annotate(etiqueta=Coalesce(
+                NullIf(Trim(Concat("first_name", Value(" "), "last_name")), Value("")), "email",
+                output_field=CharField(),
+            ))
+            .order_by("etiqueta", "id")
         )
         if ids is not None:
             return respuesta_selector(self, qs.filter(pk__in=ids), UsuarioSelectorSerializer)
-        qs = qs.filter(is_active=True)
+        if activo is not None:
+            qs = qs.filter(is_active=activo)
         if es_vendedor:
             qs = qs.filter(_es_vendedor_en(empresa_ids))
-        for palabra in q.split():
-            qs = qs.filter(
-                Q(first_name__icontains=palabra) | Q(last_name__icontains=palabra) | Q(email__icontains=palabra)
-            )
+        # Sin el correo (EC-1141): el selector no lo publica, tampoco se busca por él.
+        for palabra in palabras_q(q):
+            qs = qs.filter(Q(first_name__icontains=palabra) | Q(last_name__icontains=palabra))
         return respuesta_selector(self, qs, UsuarioSelectorSerializer)
 
     def get_queryset(self):

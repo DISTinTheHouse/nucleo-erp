@@ -50,7 +50,8 @@ def clientes_con_rfc_duplicado(empresa, rfc):
 class ClienteSelectorSerializer(serializers.ModelSerializer):
     """Fila de ``clientes/selector/`` (EC-1141): lo que muestra un selector (nombre,
     razón social, RFC y clave para distinguirlos), sin contacto, domicilio ni crédito.
-    ``activo`` en ``false`` es un cliente dado de baja (sólo sale con ``?ids=``)."""
+    ``activo`` en ``false`` es un cliente dado de baja (sale con ``?ids=`` o
+    ``?activo=false|todos``)."""
 
     class Meta:
         model = Cliente

@@ -1397,12 +1397,19 @@ class UsuarioSelectorTests(_DosEmpresasMixin, TestCase):
         datos = resp.json()
         self.assertEqual(set(datos), {"count", "next", "previous", "results"})
         self.assertEqual(self._ids(resp), [self.ana.pk, self.beto.pk, self.carla.pk, self.dani.pk])
-        self.assertEqual(datos["results"][0], {
-            "id": self.ana.pk, "nombre_completo": "Ana Pérez", "email": "ana@acme.test", "activo": True,
-        })
+        self.assertEqual(datos["results"][0], {"id": self.ana.pk, "nombre_completo": "Ana Pérez", "activo": True})
 
-    def test_q_busca_en_nombre_apellido_y_correo(self):
-        casos = {"ana": [self.ana.pk], "ruiz": [self.beto.pk], "carla@acme": [self.carla.pk], "ana soto": []}
+    def test_sin_nombre_se_ordena_por_su_etiqueta(self):
+        zeta = Usuario.objects.create(
+            username="zeta", email="zeta@acme.test", empresa=self.empresa, sucursal_default=self.sucursal,
+        )
+        resp = self._get(self.carla)
+
+        self.assertEqual(self._ids(resp), [self.ana.pk, self.beto.pk, self.carla.pk, self.dani.pk, zeta.pk])
+        self.assertEqual(resp.json()["results"][-1]["nombre_completo"], "zeta@acme.test")
+
+    def test_q_busca_en_nombre_y_apellido_no_en_correo(self):
+        casos = {"ana": [self.ana.pk], "ruiz": [self.beto.pk], "carla@acme": [], "acme.test": [], "ana soto": []}
         for q, esperado in casos.items():
             with self.subTest(q=q):
                 self.assertEqual(self._ids(self._get(self.carla, f"?q={q}")), esperado)
@@ -1420,6 +1427,35 @@ class UsuarioSelectorTests(_DosEmpresasMixin, TestCase):
         # Desde la otra empresa: Dani es vendedor allá, pero es usuario de ACME.
         self.assertEqual(self._ids(self._get(self.ajeno, "?es_vendedor=true")), [])
         self.assertEqual(self._get(self.carla, "?es_vendedor=quiza").status_code, 400)
+
+    def test_activo_todos_o_false_incluye_inactivos_de_la_empresa(self):
+        self.assertEqual(
+            self._ids(self._get(self.carla, "?activo=todos")),
+            [self.ana.pk, self.baja.pk, self.beto.pk, self.carla.pk, self.dani.pk],
+        )
+        self.assertEqual(self._ids(self._get(self.carla, "?activo=false")), [self.baja.pk])
+        self.assertEqual(
+            self._ids(self._get(self.carla, "?activo=todos&es_vendedor=true")),
+            [self.ana.pk, self.baja.pk, self.beto.pk],
+        )
+        self.assertEqual(self._ids(self._get(self.ajeno, "?activo=todos")), [self.ajeno.pk])
+        self.assertEqual(self._ids(self._get(self.ajeno, "?activo=false")), [])
+        for query in ("?activo=si", f"?activo=x&ids={self.ana.pk}"):
+            with self.subTest(query=query):
+                self.assertEqual(self._get(self.carla, query).status_code, 400)
+
+    def test_q_usa_solo_las_primeras_10_palabras(self):
+        diez = "ana" + " a" * 9
+        self.assertEqual(self._ids(self._get(self.carla, f"?q={diez}")), [self.ana.pk])
+        self.assertEqual(self._ids(self._get(self.carla, f"?q={diez} zzz")), [self.ana.pk])
+
+        def sql(query):
+            self._get(self.carla, query)
+            with CaptureQueriesContext(connection) as ctx:
+                self._get(self.carla, query)
+            return len(ctx), max(len(c["sql"]) for c in ctx.captured_queries)
+
+        self.assertEqual(sql(f"?q={diez}" + " zzz" * 1000), sql(f"?q={diez}"))
 
     def test_ids_resuelve_inactivos_sin_q_ni_es_vendedor(self):
         resp = self._get(self.carla, f"?ids={self.baja.pk},{self.carla.pk}&q=zzz&es_vendedor=true")

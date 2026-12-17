@@ -31,7 +31,10 @@ from terceros.api.serializers import (
     verificar_rfc_cliente,
 )
 from nucleo.kpis import entero_param, error_de_parametro, rango_fechas, TOPE_DRILL_DOWN, validar_parametros
-from nucleo.selectores import PARAM_Q, PaginacionSelector, ids_param, q_param, respuesta_selector
+from nucleo.selectores import (
+    PARAM_ACTIVO, PARAM_Q, PaginacionSelector, activo_param, ids_param, palabras_q, q_param,
+    respuesta_selector,
+)
 from nucleo.listados import (
     OrdenamientoEstableFilter,
     OrdenamientoPorColumnas,
@@ -300,18 +303,20 @@ class ClienteViewSet(viewsets.ModelViewSet):
     @extend_schema(
         summary="Clientes para selectores (ligero y paginado)",
         description=(
-            "EC-1141. Contrato de los `selector/` (EC-886): `q` busca cada palabra en "
-            "nombre, razón social, RFC o clave; `limit` (50 por defecto, máx. 500), `offset` "
-            "e `ids`. Sólo clientes activos, en orden `nombre, id`, con el alcance del listado "
+            "EC-1141. Contrato de los `selector/` (EC-886): `q` busca cada una de sus primeras "
+            "10 palabras en nombre, razón social, RFC o clave; `limit` (50 por defecto, máx. "
+            "500), `offset` e `ids`. Sólo clientes activos salvo `activo`, en orden `nombre, id`, "
+            "con el alcance del listado "
             "(`clientes_visibles`). Lo leen los códigos del listado más "
             "`R-CONTABILIDAD-FACTURACION`."
         ),
         parameters=[
             PARAM_Q,
+            PARAM_ACTIVO,
             OpenApiParameter("ids", OpenApiTypes.STR, description=(
                 "Ids separados por comas (máx. 500), para resolver la etiqueta de lo ya "
                 "elegido: regresa los que el usuario puede ver, también los dados de baja, "
-                "sin aplicar `q`; sin `limit` todos caben en una página."
+                "sin aplicar `q` ni `activo`; sin `limit` todos caben en una página."
             )),
         ],
         responses=ClienteSelectorSerializer(many=True),
@@ -324,16 +329,19 @@ class ClienteViewSet(viewsets.ModelViewSet):
         resuelve, y anota ``vendedores``, que la fila no lleva. El alcance es el mismo
         ``clientes_visibles`` (empresa activa y, a quien no ve todos, sus asignados), así
         que ``ids`` nunca trae un cliente que el listado no mostraría por alcance."""
+        # Se validan siempre, también con ``ids``: un parámetro inválido es 400.
         ids = ids_param(request)
         q = q_param(request)
+        activo = activo_param(request)
         qs = clientes_visibles(Cliente.objects.all(), request.user).only(
             "id", "nombre", "razon_social", "rfc", "clave", "activo",
         ).order_by("nombre", "id")
         if ids is not None:
             qs = qs.filter(pk__in=ids)
         else:
-            qs = qs.filter(activo=True)
-            for palabra in q.split():
+            if activo is not None:
+                qs = qs.filter(activo=activo)
+            for palabra in palabras_q(q):
                 qs = qs.filter(
                     Q(nombre__icontains=palabra) | Q(razon_social__icontains=palabra)
                     | Q(rfc__icontains=palabra) | Q(clave__icontains=palabra)

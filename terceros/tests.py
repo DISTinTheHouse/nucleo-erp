@@ -3781,6 +3781,45 @@ class ClienteSelectorTests(TestCase):
             self._ids(self._get(self.vendedor, f"?ids={self.gamma.pk},{self.baja.pk}")), [self.baja.pk],
         )
 
+    def test_activo_todos_o_false_incluye_bajas_dentro_del_alcance(self):
+        self.assertEqual(
+            self._ids(self._get(self.admin, "?activo=todos")),
+            [self.alfa.pk, self.baja.pk, self.beta.pk, self.gamma.pk],
+        )
+        self.assertEqual(self._ids(self._get(self.admin, "?activo=false")), [self.baja.pk])
+        self.assertEqual(self._ids(self._get(self.admin, "?activo=0&q=baja")), [self.baja.pk])
+        # Mismo alcance que sin ``activo``: asignados y empresa activa.
+        self.assertEqual(
+            self._ids(self._get(self.vendedor, "?activo=todos")), [self.alfa.pk, self.baja.pk, self.beta.pk],
+        )
+        self.assertEqual(self._ids(self._get(self.facturador, "?activo=todos")), [self.alfa.pk])
+        self.assertEqual(self._ids(self._get(self.de_otra, "?activo=todos")), [self.ajeno.pk])
+        self.assertEqual(self._ids(self._get(self.admin, "?activo=todos&q=globex")), [])
+        # ``ids`` no cambia: ignora ``activo``.
+        self.assertEqual(
+            self._ids(self._get(self.admin, f"?ids={self.alfa.pk},{self.baja.pk}&activo=false")),
+            [self.alfa.pk, self.baja.pk],
+        )
+
+    def test_q_usa_solo_las_primeras_10_palabras(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        diez = "alfa" + " a" * 9
+        self.assertEqual(self._ids(self._get(self.admin, f"?q={diez}")), [self.alfa.pk])
+        self.assertEqual(self._ids(self._get(self.admin, f"?q={diez} zzz")), [self.alfa.pk])
+        self.assertEqual(self._ids(self._get(self.admin, "?q=a a a a a a a a a zzz")), [])
+
+        def sql(query):
+            self._get(self.admin, query)
+            with CaptureQueriesContext(connection) as ctx:
+                self._get(self.admin, query)
+            return len(ctx), max(len(c["sql"]) for c in ctx.captured_queries)
+
+        consultas_10, largo_10 = sql(f"?q={diez}")
+        consultas_mil, largo_mil = sql(f"?q={diez}" + " zzz" * 1000)
+        self.assertEqual((consultas_mil, largo_mil), (consultas_10, largo_10))
+
     def test_facturacion_lee_el_selector_pero_no_el_listado(self):
         self.assertEqual(self._ids(self._get(self.facturador)), [self.alfa.pk])
         api = APIClient()
@@ -3793,7 +3832,7 @@ class ClienteSelectorTests(TestCase):
         self.assertEqual(APIClient().get(self.URL).status_code, 401)
 
     def test_parametros_invalidos_400(self):
-        for query in ("?ids=1,,2", "?ids=abc", "?limit=x", "?q=%00"):
+        for query in ("?ids=1,,2", "?ids=abc", "?limit=x", "?q=%00", "?activo=si", f"?activo=x&ids={self.alfa.pk}"):
             with self.subTest(query=query):
                 self.assertEqual(self._get(self.admin, query).status_code, 400)
 
