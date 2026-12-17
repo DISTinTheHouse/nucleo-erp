@@ -301,6 +301,13 @@ class Packing(CancelacionMixin):
 
     pedido = models.ForeignKey("ventas.Pedido", on_delete=models.CASCADE, related_name="packings")
     picking = models.ForeignKey(Picking, on_delete=models.CASCADE, related_name="packings")
+    # Dónde se empacó (#1852): el ``almacen_actual`` del picking al dar de alta el packing.
+    # No cambia aunque el picking se traslade después ni al cancelar. Nulo sólo en los
+    # packings anteriores a 0045 que ya estaban cancelados o son anteriores al
+    # 14-nov-2026 (el backfill de 0045 no los infiere).
+    almacen_empaque = models.ForeignKey(
+        "inventarios.Almacen", on_delete=models.PROTECT, related_name="+", null=True, blank=True,
+    )
     operador = models.ForeignKey("usuarios.Usuario", on_delete=models.PROTECT, related_name="packings_operadores")
     estado = models.CharField(max_length=50, choices=EstadoPacking.choices, default=EstadoPacking.PENDIENTE)
 

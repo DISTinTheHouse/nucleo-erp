@@ -7286,6 +7286,8 @@ GET /api/v1/wms/surtido-pedidos/?estatus=todos&completo=1&etapa=DESPACHADO
   "picking_estado": "Pendiente",
   "picking_almacen": 3,
   "picking_almacen_nombre": "Almacén PT Monterrey",
+  "almacen_empaque": 28,
+  "almacen_empaque_nombre": "EMBARQUE",
   "operador": 8,
   "operador_nombre": "Juan Perez",
   "usuario": 3,
@@ -7416,6 +7418,7 @@ Fila de `vista=lista` (mismos nombres y valores que el detalle, más `piezas`):
 - **Cliente (EC-882)**: `pedido_vinculado: {id, folio, cliente: {id, nombre, razon_social, rfc}}`, la misma forma y regla que en los detalles de OP, OB, OR y OCM (EC-880): el cliente sale en bloque de la foto que guarda el pedido o, sin foto, del cliente vivo. `pedido` y `pedido_folio` no cambian.
 - **Renglones (EC-882)**: cada renglón se lee de su `picking_detalle`, con la misma regla que picking: `sku`, `color_id`/`color_nombre` y `talla_id`/`talla_nombre` salen siempre de la misma variante, la surtida en la línea: su `producto_variante` (catálogo) o, si no tiene, su `variante_produccion` (muestra, con su propio SKU, color y talla). Nunca de la variante que hoy tenga la talla del pedido: editar el pedido después del picking no cambia el renglón. Si esa variante no trae talla, `talla_*` va en `null`. Sólo cuando la línea no tiene ninguna de las dos variantes, `talla_*` sale de la talla del pedido (`pedido_detalle_talla.talla`) y `sku`/`color_*` van en `null`. `sku_muestra` es siempre el SKU de la muestra: en una línea de muestra es igual a `sku`; si la línea tiene las dos variantes, `sku` es el de catálogo (lo surtido) y `sku_muestra` el de la muestra, y pueden diferir. `producto_nombre` es el nombre del producto o, sin producto, el de la muestra; en una línea de muestra `producto`, `producto_variante` y `producto_variante_nombre` vienen en `null`. Agrega además `variante_produccion` (id). `talla_id` viaja siempre (antes se omitía si faltaba la talla del pedido).
 - **Orden (#1828)**: `packing_detalle` va por caja y línea del pedido (en el orden en que se capturaron) y, dentro, tallas de chica a grande (orden canónico de EC-1080, con la talla del renglón); `cajas[].contenido` y la sección "Sin caja" del PDF, por línea con la misma regla. Solo cambia el orden: mismos renglones y mismas 3 consultas.
+- **Almacén de empaque (#1852)**: `almacen_empaque` (id) y `almacen_empaque_nombre`: dónde estaban las prendas al empacar, el almacén actual del picking en el alta (hoy siempre EMBARQUE). Lo fija el alta y no cambia aunque el picking se traslade después (con el packing cancelado). Viene en el detalle, el listado sin `vista`, la respuesta del alta (también la repetida con `Idempotency-Key`) y la de `cancelar/`; `?vista=lista` y `kpis/` no cambian. `null` sólo en packings dados de alta antes de este cambio que ya estaban cancelados o son anteriores al 14-nov-2026 (00:00 de México): para esos no se infiere. `picking_almacen`/`picking_almacen_nombre` no cambian: son el `almacen` del picking (su origen o el último al que se trasladó), no dónde se empacó; para mostrar dónde se empacó, usar `almacen_empaque_nombre`.
 
 ---
 

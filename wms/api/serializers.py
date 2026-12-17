@@ -870,6 +870,13 @@ class PackingSerializer(_CanceladoPorNombreMixin, serializers.ModelSerializer):
     picking_almacen_nombre = serializers.CharField(
         source="picking.almacen.nombre", read_only=True, default=None
     )
+    # Dónde se empacó (#1852): lo fija el alta y no sigue al picking si se traslada
+    # después; ``picking_almacen*`` es el ``almacen`` del picking (su origen o el último
+    # traslado). ``null`` sólo en packings anteriores a 0045 que ya estaban cancelados
+    # o son anteriores al 14-nov-2026.
+    almacen_empaque_nombre = serializers.CharField(
+        source="almacen_empaque.nombre", read_only=True, default=None, allow_null=True
+    )
     operador_nombre = serializers.SerializerMethodField()
     usuario_nombre = serializers.SerializerMethodField()
 
@@ -886,6 +893,7 @@ class PackingSerializer(_CanceladoPorNombreMixin, serializers.ModelSerializer):
             "created_at", 
             "updated_at",
             "motivo_cancelacion", "fecha_cancelacion", "cancelado_por",
+            "almacen_empaque",
         ]
 
         

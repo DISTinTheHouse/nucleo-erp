@@ -2457,6 +2457,81 @@ class PackingDespachoEC574Tests(_SurtidoPorEmpacarTestCase):
         self.assertIn(self.picking.pk, [fila["id"] for fila in onboarding["pickings"]])
         self._empacar_ok((self.linea_m, 1))
 
+    def test_almacen_empaque_es_donde_estaba_al_empacar(self):
+        """#1852: ``almacen_empaque`` es el almacén actual del picking al empacar y no cambia
+        si el picking se mueve después. ``picking_almacen*`` sigue siendo el ``almacen`` del
+        picking: aquí el origen, porque la TR del alta llevó las prendas a EMBARQUE."""
+        import uuid
+
+        def empaque(fila):
+            return fila["almacen_empaque"], fila["almacen_empaque_nombre"], fila["picking_almacen_nombre"]
+
+        cuerpo = {"picking": self.picking.pk, "packing_detalle": [
+            {"picking_detalle": self.linea_m.pk, "cantidad_empacada": "1"}]}
+        clave = {"Idempotency-Key": str(uuid.uuid4())}
+        alta = self.api.post("/api/v1/wms/packings/", cuerpo, format="json", headers=clave)
+        self.assertEqual(alta.status_code, 201, alta.content)
+        repetida = self.api.post("/api/v1/wms/packings/", cuerpo, format="json", headers=clave)
+        url = f"/api/v1/wms/packings/{alta.json()['id']}/"
+        fila = next(f for f in self.api.get("/api/v1/wms/packings/").json() if f["id"] == alta.json()["id"])
+        esperado = (self.destino.pk, "Embarque", "Terminado")
+        for respuesta in (alta.json(), repetida.json(), self.api.get(url).json(), fila):
+            self.assertEqual(empaque(respuesta), esperado)
+
+        cancelado = self.api.post(f"{url}cancelar/", {"motivo": "Prueba #1852"}, format="json")
+        self.assertEqual(cancelado.status_code, 200, cancelado.content)
+        self.assertEqual(empaque(cancelado.json()), esperado)
+        trasladar = f"/api/v1/wms/pickings/{self.picking.pk}/trasladar/"
+        for almacen in (self.otro, self.destino):
+            resp = self.api.post(trasladar, {"almacen": almacen.pk}, format="json")
+            self.assertEqual(resp.status_code, 200, resp.content)
+            self.assertEqual(empaque(self.api.get(url).json()), (self.destino.pk, "Embarque", almacen.nombre))
+        # Trasladado a EMBARQUE: el ``almacen`` del picking ya es ese.
+        self.assertEqual(empaque(self._empacar_ok((self.linea_m, 1))), (self.destino.pk, "Embarque", "Embarque"))
+
+    def test_migracion_llena_el_almacen_de_los_packings_vivos_recientes(self):
+        """#1852: ``0045`` llena ``almacen_empaque`` con la regla de ``Picking.almacen_actual`` en
+        los packings vivos desde el 14-nov-2026 00:00 de México (06:00 UTC). Los cancelados, los
+        anteriores y los que ya lo tienen no cambian."""
+        import importlib
+        from datetime import datetime
+
+        from django.db import connection
+        from wms.models import Packing, Picking, Transferencia
+
+        backfill = importlib.import_module("wms.migrations.0045_packing_almacen_empaque").BACKFILL_SQL
+        comun = dict(empresa=self.empresa, sucursal=self.sucursal, pedido=self.pedido, operador=self.usuario,
+                     usuario=self.usuario)
+        sin_tr = Picking.objects.create(folio="PK-1852-A", almacen=self.otro, **comun)
+        tr_cancelada = Picking.objects.create(
+            folio="PK-1852-B", almacen=self.origen, almacen_destino=self.destino, **comun,
+            transferencia=Transferencia.objects.create(
+                empresa=self.empresa, sucursal=self.sucursal, almacen_origen=self.origen,
+                almacen_destino=self.destino, folio="TR-1852", usuario=self.usuario,
+                status=Transferencia.TransferenciaStatus.CANCELADA,
+            ),
+        )
+
+        def packing(folio, picking, creado=None, **extra):
+            pk = Packing.objects.create(folio=folio, picking=picking, **comun, **extra).pk
+            if creado:
+                Packing.objects.filter(pk=pk).update(created_at=creado)
+            return pk
+
+        limite = datetime(2026, 11, 14, 6, tzinfo=dt_timezone.utc)
+        esperado = {
+            packing("PA-1852-1", self.picking): self.destino.pk,  # TR del alta COMPLETADA: el destino
+            packing("PA-1852-2", sin_tr): self.otro.pk,
+            packing("PA-1852-3", tr_cancelada): self.origen.pk,
+            packing("PA-1852-4", self.picking, creado=limite): self.destino.pk,
+            packing("PA-1852-5", self.picking, creado=limite - timedelta(seconds=1)): None,
+            packing("PA-1852-6", self.picking, estado=Packing.EstadoPacking.CANCELADO): None,
+            packing("PA-1852-7", self.picking, almacen_empaque=self.otro): self.otro.pk,
+        }
+        with connection.cursor() as cursor:
+            cursor.execute(backfill)
+        self.assertEqual(dict(Packing.objects.filter(pk__in=esperado).values_list("pk", "almacen_empaque_id")), esperado)
+
     def test_traslado_rechazado_tras_empacar(self):
         self._empacar_ok((self.linea_m, 1))
         resp = self.api.post(
@@ -7527,10 +7602,11 @@ class PackingsListadoEC986Tests(_ListadoWmsEC986Mixin, TestCase):
     # La fila completa y el detalle, en su orden: el contrato sin ``vista``.
     CAMPOS_COMPLETOS = [
         "id", "cancelado_por_nombre", "packing_detalle", "cajas", "pedido_folio", "pedido_vinculado",
-        "picking_folio", "picking_estado", "picking_almacen", "picking_almacen_nombre", "operador_nombre",
-        "usuario_nombre", "motivo_cancelacion", "fecha_cancelacion", "folio", "estado", "numero_cajas",
-        "peso_total", "volumen_total", "observaciones", "fecha_inicio", "fecha_fin", "created_at",
-        "updated_at", "cancelado_por", "empresa", "sucursal", "pedido", "picking", "operador", "usuario",
+        "picking_folio", "picking_estado", "picking_almacen", "picking_almacen_nombre", "almacen_empaque_nombre",
+        "operador_nombre", "usuario_nombre", "motivo_cancelacion", "fecha_cancelacion", "folio", "estado",
+        "numero_cajas", "peso_total", "volumen_total", "observaciones", "fecha_inicio", "fecha_fin", "created_at",
+        "updated_at", "cancelado_por", "empresa", "sucursal", "pedido", "picking", "almacen_empaque", "operador",
+        "usuario",
     ]
 
     @classmethod

@@ -556,6 +556,7 @@ class PackingService:
             sucursal=picking.sucursal,
             pedido=picking.pedido,
             picking=picking,
+            almacen_empaque=actual,  # dónde se empacó; ya no cambia (#1852)
             operador=picking.operador,
             usuario=user,
             **data,

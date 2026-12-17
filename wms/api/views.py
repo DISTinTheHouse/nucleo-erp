@@ -679,8 +679,8 @@ class PackingViewSet(
             super()
             .get_queryset()
             .select_related(
-                "pedido", "pedido__cliente", "picking", "picking__almacen", "operador", "usuario",
-                "cancelado_por",
+                "pedido", "pedido__cliente", "picking", "picking__almacen", "almacen_empaque", "operador",
+                "usuario", "cancelado_por",
             )
             .prefetch_related(
                 Prefetch("packing_cajas", queryset=PackingCaja.objects.order_by("numero")),
