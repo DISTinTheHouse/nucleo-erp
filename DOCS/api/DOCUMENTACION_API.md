@@ -7569,6 +7569,7 @@ Fila de `vista=lista` (mismos nombres y valores que el detalle, más `piezas`):
   - acceso del usuario a la sucursal
   - si `envio` viene informado, que pertenezca al mismo pedido y sucursal del `packing`
   - que cada `packing_detalle` pertenezca al `packing`
+  - que ningún `packing_detalle` venga repetido; si no, `400 {"despacho_detalle": ["Hay renglones del embarque repetidos. Revisa la captura e inténtalo de nuevo."]}` sin escribir nada (#1825: los ids repetidos van al log del servidor, no a la respuesta)
   - que la línea no haya sido despachada antes
 - Si todo es válido, el backend crea `despacho` y sus renglones `despacho_detalle`.
 

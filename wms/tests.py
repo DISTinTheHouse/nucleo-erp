@@ -10439,18 +10439,28 @@ class HotfixGoLiveEmpaqueTests(_SurtidoPorEmpacarTestCase):
                          (primero.json()["id"], primero.json()["folio"]))
         self.assertEqual(Packing.objects.filter(picking=self.picking).count(), 1)
 
+    # #1825: el 400 habla en lenguaje de negocio; los ids repetidos (internos) van al log.
+    MENSAJE_REPETIDOS = "Hay renglones del embarque repetidos. Revisa la captura e inténtalo de nuevo."
+
     def test_despacho_rechaza_packing_detalle_repetido_sin_tocar_inventario(self):
         packing = self._empacar_ok((self.linea_m, 4), (self.linea_g, 2))
         repetido = packing["packing_detalle"][0]["id"]
         antes = self._escrito()
 
-        resp = self.api.post("/api/v1/wms/despachos/", {
-            "packing": packing["id"], "despacho_detalle": [{"packing_detalle": repetido}] * 2,
-            "tipo_envio": "PAQUETERIA", "paqueteria": "ESTAFETA", "guia": "G-HF",
-        }, format="json")
+        with self.assertLogs("wms.api.serializers", "WARNING") as logs:
+            resp = self.api.post("/api/v1/wms/despachos/", {
+                "packing": packing["id"], "despacho_detalle": [{"packing_detalle": repetido}] * 2,
+                "tipo_envio": "PAQUETERIA", "paqueteria": "ESTAFETA", "guia": "G-HF",
+            }, format="json")
 
         self.assertEqual(resp.status_code, 400, resp.content)
-        self.assertIn(f"vienen repetidos: [{repetido}]", json.dumps(resp.json(), ensure_ascii=False))
+        self.assertEqual(resp.json(), {"despacho_detalle": [self.MENSAJE_REPETIDOS]})
+        self.assertNotIn(str(repetido), resp.content.decode())
+        self.assertNotIn("packing_detalle", resp.content.decode())
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(
+            logs.records[0].args, ([repetido], packing["id"], self.usuario.pk),  # ids, packing y usuario
+        )
         self.assertEqual(self._escrito(), antes)
 
     def test_el_servicio_de_despacho_tambien_rechaza_repetidos(self):
@@ -10460,13 +10470,16 @@ class HotfixGoLiveEmpaqueTests(_SurtidoPorEmpacarTestCase):
         packing = self._empacar_ok((self.linea_m, 4), (self.linea_g, 2))
         repetido = packing["packing_detalle"][0]["id"]
         antes = self._escrito()
-        with self.assertRaises(ValidationError) as ctx:
+        with self.assertRaises(ValidationError) as ctx, \
+                self.assertLogs("wms.services.despacho_service", "WARNING") as logs:
             DespachoService.handle_store({
                 "packing": Packing.objects.get(pk=packing["id"]),
                 "despacho_detalle": [{"packing_detalle": repetido}, {"packing_detalle": repetido}],
                 "tipo_envio": "PAQUETERIA", "paqueteria": "ESTAFETA", "guia": "G-HF",
             }, self.usuario)
-        self.assertIn("vienen repetidos", str(ctx.exception.detail))
+        self.assertEqual(ctx.exception.detail, {"despacho_detalle": self.MENSAJE_REPETIDOS})
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(logs.records[0].args, ([repetido], packing["id"]))  # ids y packing
         self.assertEqual(self._escrito(), antes)
 
     def test_la_salida_del_despacho_y_su_reintegro_dejan_stock_igual_a_las_piezas(self):

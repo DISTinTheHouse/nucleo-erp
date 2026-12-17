@@ -1,3 +1,4 @@
+import logging
 from collections import defaultdict
 from decimal import Decimal
 
@@ -21,9 +22,16 @@ from wms.services.packing_service import _almacen_actual
 from wms.services.picking_pipeline.context import parse_pk_estricto
 from wms.utils.decimales import stock_espejo
 
+logger = logging.getLogger(__name__)
+
 # Línea de packing cuya línea de pedido no es muestra (mismo criterio que
 # ``TALLAS_DE_LINEA_NO_MUESTRA_Q``).
 PACKING_DETALLE_NO_MUESTRA_Q = linea_no_muestra_q("picking_detalle__pedido_detalle__")
+
+# 400 de un ``despacho_detalle`` con renglones repetidos (#1825), aquí y en
+# ``DespachoCreateSerializer``: el front lo muestra tal cual, así que va en lenguaje de
+# negocio; los ids (internos) van al log.
+MENSAJE_RENGLONES_REPETIDOS = "Hay renglones del embarque repetidos. Revisa la captura e inténtalo de nuevo."
 
 
 def _piezas(cantidad):
@@ -375,9 +383,10 @@ class DespachoService:
         # SALIDA descontaba dos veces. Se rechaza antes de escribir nada.
         repetidos = sorted({i for i in requested_ids if requested_ids.count(i) > 1})
         if repetidos:
-            raise ValidationError(
-                {"despacho_detalle": f"Los siguientes packing_detalle vienen repetidos: {repetidos}"}
+            logger.warning(
+                "Despacho rechazado: packing_detalle repetidos %s en el packing %s.", repetidos, packing.pk,
             )
+            raise ValidationError({"despacho_detalle": MENSAJE_RENGLONES_REPETIDOS})
 
         invalid_ids = set(requested_ids) - set(packing_rows.keys())
         if invalid_ids:

@@ -1,3 +1,4 @@
+import logging
 from decimal import Decimal
 
 from wms.utils.decimales import MENSAJE_PIEZAS_ENTERAS, es_pieza_entera, normalizar_decimal
@@ -26,8 +27,11 @@ from wms.models import (
     TransferenciaDetalle,
 )
 from ventas.services.pedido_vinculado import armar_pedido_vinculado
+from wms.services.despacho_service import MENSAJE_RENGLONES_REPETIDOS
 from wms.services.packing_service import PackingService
 from wms.services.rfid_label_service import MAX_CANTIDAD_ETIQUETAS, zpl_rfid_vigente
+
+logger = logging.getLogger(__name__)
 
 
 class _CanceladoPorNombreMixin(serializers.Serializer):
@@ -1168,11 +1172,16 @@ class DespachoCreateSerializer(serializers.ModelSerializer):
 
     def validate_despacho_detalle(self, value):
         """Hotfix go-live (2A): cada ``packing_detalle`` una sola vez (el servicio lo
-        revisa también)."""
+        revisa también). #1825: el mensaje, en lenguaje de negocio; los ids, al log."""
         ids = [fila["packing_detalle"] for fila in value]
         repetidos = sorted({i for i in ids if ids.count(i) > 1})
         if repetidos:
-            raise serializers.ValidationError(f"Los siguientes packing_detalle vienen repetidos: {repetidos}")
+            user = getattr(self.context.get("request"), "user", None)
+            logger.warning(
+                "Despacho rechazado: packing_detalle repetidos %s (packing %s, usuario %s).",
+                repetidos, self.initial_data.get("packing"), getattr(user, "pk", None),
+            )
+            raise serializers.ValidationError(MENSAJE_RENGLONES_REPETIDOS)
         return value
 
     def validate(self, attrs):
