@@ -9373,6 +9373,20 @@ class HabilitacionConDesperdicioTests(_OpRealEC880Base):
         tela_d = next(h for h in producto["habilitacion_con_desperdicio"] if h["descripcion"] == "Tela")
         self.assertEqual(tela_d, {"codigo": "TEL-1", "descripcion": "Tela", "unidad": "MTR", "total": "27.7781"})
 
+    def test_codigo_del_material_es_la_clave_de_proscai(self):
+        """#1689: el ``codigo`` de la habilitación es ``Producto.clave_material``:
+        ``cod_proscai`` aunque ``codigo`` sea distinto y, si sólo trae espacios, ``codigo``."""
+        Producto.objects.filter(pk=self.tela.pk).update(codigo="60001", cod_proscai="1FE00-NEG")
+        Producto.objects.filter(pk=self.hilo.pk).update(codigo="60002", cod_proscai="   ")
+
+        producto = self._detalle_op(self.op_real)["productos"][0]
+
+        for campo in ("habilitacion", "habilitacion_con_desperdicio"):
+            with self.subTest(campo=campo):
+                self.assertEqual(
+                    {h["descripcion"]: h["codigo"] for h in producto[campo]}, {"Tela": "1FE00-NEG", "Hilo": "60002"},
+                )
+
 
 class ConsultasDetalleYListadoOpEC880Tests(_OpRealEC880Base):
     """El detalle de la OP (onboarding/?op_id=) no crece en consultas con el
@@ -10130,6 +10144,31 @@ class PreOrdenRecalculoTests(TestCase):
             self.assertEqual(r.status_code, 200)
             self.assertEqual(self._escrituras(ctx), [])
         self.assertEqual(PreOrdenEvento.objects.count(), eventos)
+
+    def test_sku_de_la_linea_de_compra_es_la_clave_de_proscai(self):
+        """#1689: el ``sku`` de una línea de compra sin variante es ``Producto.clave_material``:
+        ``cod_proscai`` aunque ``codigo`` sea distinto, ``codigo`` si ``cod_proscai`` sólo
+        trae espacios, y ``null`` sin ninguno."""
+        from produccion.models import PreOrdenProduccionDetalle
+
+        esperado = {}
+        for nombre, codigo, cod_proscai, sku in [
+            ("Tela 1689", "60001", "1FE00-NEG", "1FE00-NEG"),
+            ("Hilo 1689", "60002", "   ", "60002"),
+            ("Botón 1689", None, "", None),
+        ]:
+            producto = Producto.objects.create(
+                tipo=_tipo_producto(), empresa=self.empresa, nombre=nombre, codigo=codigo, cod_proscai=cod_proscai,
+            )
+            detalle = PreOrdenProduccionDetalle.objects.create(
+                pre_orden=self.solo_compra, producto=producto, tipo_linea="compra", cantidad=Decimal("2"),
+            )
+            esperado[detalle.pk] = sku
+
+        r = self._client().get(f"{self.URL}{self.solo_compra.pk}/")
+
+        self.assertEqual(r.status_code, 200, r.content[:300])
+        self.assertEqual({d["id"]: d["sku"] for d in r.json()["detalles"]}, esperado)
 
     def test_pre_orden_de_otra_empresa_404(self):
         r = self._client().get(f"{self.URL}{self.ajena.pk}/")
@@ -11281,6 +11320,27 @@ class CatalogoResurtidoSkusTests(TestCase):
                 data = self._get(skus=skus, **params)
                 self.assertEqual(data["count"], 2)
                 self.assertEqual(data["no_encontrados"], ["NO-EXISTE"])
+
+    def test_codigo_del_producto_es_la_clave_de_proscai(self):
+        """#1689: el ``codigo`` del catálogo de resurtido y el ``sku`` de un producto en
+        ``disponibilidad/`` son ``Producto.clave_material``: ``cod_proscai`` aunque
+        ``codigo`` sea distinto y, si sólo trae espacios, ``codigo``."""
+        Producto.objects.filter(pk=self.camisola.pk).update(codigo="60001")
+        Producto.objects.filter(pk=self.pantalon.pk).update(codigo="60002", cod_proscai="   ")
+        esperado = {self.camisola.pk: "B00066", self.pantalon.pk: "60002"}
+
+        data = self._get(skus="B00066M/R2XC,A00007M/R2XC")
+        self.assertEqual({r["producto"]: r["codigo"] for r in data["results"]}, esperado)
+
+        sucursal = Sucursal.objects.create(empresa=self.empresa, codigo="R1689", nombre="R1689")
+        client = APIClient()
+        client.force_authenticate(self.usuario)
+        resp = client.post(
+            "/api/v1/produccion/pre-ordenes/disponibilidad/",
+            {"sucursal": sucursal.pk, "variantes": [], "productos": list(esperado)}, format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual({f["producto"]: f["sku"] for f in resp.json()}, esperado)
 
 
 class CatalogoResurtidoTipoLineaTests(TestCase):
@@ -14829,6 +14889,19 @@ class ConsumoPorTallaOnboardingTests(_ConsumoPorTallaBase):
         requerido = {m["nombre"]: m["requerido"] for m in materiales(pre)}
         # Tela: (2 × 1.00 + 3 × 1.20 + 4 × 1.75) × 1.10; refuerzo: solo las 4 de 6XG.
         self.assertEqual(requerido, {"Tela": Decimal("13.86"), "Refuerzo": Decimal("1.20")})
+
+    def test_codigo_de_los_materiales_es_la_clave_de_proscai(self):
+        """#1689: el ``codigo`` de los materiales de la pre-orden es ``Producto.clave_material``:
+        ``cod_proscai`` aunque ``codigo`` sea distinto y, si sólo trae espacios, ``codigo``."""
+        from produccion.models import PreOrdenProduccion
+        from produccion.services.pre_orden_service import materiales
+
+        self._alta_bata()
+        Producto.objects.filter(pk=self.tela.pk).update(codigo="60001", cod_proscai="1FE00-NEG")
+        Producto.objects.filter(pk=self.refuerzo.pk).update(codigo="60002", cod_proscai="   ")
+
+        pre = PreOrdenProduccion.objects.get(pedido=self.pedido)
+        self.assertEqual({m["nombre"]: m["codigo"] for m in materiales(pre)}, {"Tela": "1FE00-NEG", "Refuerzo": "60002"})
 
     def test_op_habilitacion_por_talla_con_el_bom_de_esa_talla(self):
         self._alta_bata()

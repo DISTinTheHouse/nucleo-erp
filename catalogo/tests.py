@@ -2691,6 +2691,37 @@ class OnboardingVarianteCatalogoOficialTests(TestCase):
                 self._post(self.oficial, self.marino, self.dos_xch)
 
 
+class CodigoVisibleProductoTests(SimpleTestCase):
+    """Las dos reglas de código visible del producto (#1689, EC-1056): ``identificador``
+    (documentos y etiquetas) lleva ``codigo`` primero; ``clave_material`` (compras y
+    producción), ``cod_proscai`` primero. Ambas recortan espacios y dan ``""`` sin código."""
+
+    CASOS = [
+        # (codigo, cod_proscai, identificador, clave_material)
+        ("60001", "1FE00-NEG", "60001", "1FE00-NEG"),
+        ("60001", "", "60001", "60001"),
+        (None, "1FE00-NEG", "1FE00-NEG", "1FE00-NEG"),
+        ("   ", "1FE00-NEG", "1FE00-NEG", "1FE00-NEG"),
+        ("60001", "   ", "60001", "60001"),
+        (" 60001 ", " 1FE00-NEG ", "60001", "1FE00-NEG"),
+        (None, "", "", ""),
+        ("  ", "  ", "", ""),
+    ]
+
+    def test_staticmethods_para_filas_de_values(self):
+        for codigo, cod_proscai, identificador, clave in self.CASOS:
+            with self.subTest(codigo=codigo, cod_proscai=cod_proscai):
+                self.assertEqual(Producto.identificador_de(codigo, cod_proscai), identificador)
+                self.assertEqual(Producto.clave_material_de(codigo, cod_proscai), clave)
+
+    def test_propiedades_de_la_instancia(self):
+        for codigo, cod_proscai, identificador, clave in self.CASOS:
+            with self.subTest(codigo=codigo, cod_proscai=cod_proscai):
+                producto = Producto(codigo=codigo, cod_proscai=cod_proscai)
+                self.assertEqual(producto.identificador, identificador)
+                self.assertEqual(producto.clave_material, clave)
+
+
 def _migracion_claves_proscai():
     import importlib
 

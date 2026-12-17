@@ -243,6 +243,80 @@ class GeneracionEPCTests(EtiquetaRFIDBaseTestCase):
         self.assertEqual(zpl_rfid_vigente(nuevo), nuevo)
 
 
+class EtiquetaRFIDCodigoVisibleTests(EtiquetaRFIDBaseTestCase):
+    """#1689: la vista previa, el ZPL y el código de barras de la etiqueta llevan
+    ``Producto.identificador``: ``codigo`` aunque ``cod_proscai`` sea distinto (que sigue
+    en su línea ``PROSCAI:``) y, si ``codigo`` está vacío o sólo trae espacios,
+    ``cod_proscai``. Sin ninguno, cada salida su respaldo de siempre."""
+
+    def _codigos(self, codigo, cod_proscai):
+        Producto.objects.filter(pk=self.producto.pk).update(codigo=codigo, cod_proscai=cod_proscai)
+
+    def _variante(self):
+        from catalogo.models import Color, ProductoVariante
+
+        color = Color.objects.create(nombre="NEGRO", codigo="NEG", codigo_hex="#000000")
+        return ProductoVariante.objects.create(
+            producto=self.producto, empresa=self.empresa, color=color, sku="PB01-NEG", precio_base=Decimal("1"),
+        )
+
+    def _preview(self, **ids):
+        return RFIDLabelService.onboarding_preview(self.usuario, cantidad=1, rfid_mode=False, **ids)
+
+    def test_producto_con_los_dos_codigos_lleva_codigo(self):
+        self._codigos("60001", "1FE00-NEG")
+
+        payload = self._preview(producto_id=self.producto.pk)
+
+        preview = payload["preview_data"]
+        self.assertEqual(preview["header"], "COD 60001 · Playera básica")
+        self.assertEqual(preview["primary_line"], "COD: 60001")
+        self.assertEqual(preview["meta_line"], "PROSCAI: 1FE00-NEG")
+        self.assertEqual(preview["barcode_value"], "60001")
+        self.assertEqual([e["barcode_value"] for e in payload["etiquetas"]], ["60001"])
+        self.assertIn("^FDCODIGO: 60001^FS", payload["zpl_normal"])
+        self.assertIn("^FDPROSCAI: 1FE00-NEG^FS", payload["zpl_normal"])
+        self.assertIn("^BCN,90,Y,N,N^FD60001^FS", payload["zpl_normal"])
+
+    def test_variante_lleva_el_codigo_del_producto(self):
+        self._codigos("60001", "1FE00-NEG")
+
+        payload = self._preview(variante_id=self._variante().pk)
+
+        self.assertEqual(payload["preview_data"]["meta_line"], "COD: 60001")
+        self.assertEqual(payload["preview_data"]["barcode_value"], "PB01-NEG")
+        self.assertIn("^FDCOD: 60001^FS", payload["zpl_normal"])
+
+    def test_codigo_con_solo_espacios_cae_en_cod_proscai(self):
+        self._codigos("   ", "1FE00-NEG")
+        variante = self._variante()
+
+        payload = self._preview(producto_id=self.producto.pk)
+
+        self.assertEqual(payload["preview_data"]["primary_line"], "COD: 1FE00-NEG")
+        self.assertEqual(payload["preview_data"]["barcode_value"], "1FE00-NEG")
+        self.assertIn("^FDCODIGO: 1FE00-NEG^FS", payload["zpl_normal"])
+        # Ya es el código impreso: no se repite en la línea ``PROSCAI:``.
+        self.assertNotIn("^FDPROSCAI:", payload["zpl_normal"])
+        en_variante = self._preview(variante_id=variante.pk)
+        self.assertEqual(en_variante["preview_data"]["meta_line"], "COD: 1FE00-NEG")
+        self.assertIn("^FDCOD: 1FE00-NEG^FS", en_variante["zpl_normal"])
+
+    def test_sin_codigos_cada_salida_usa_su_respaldo(self):
+        self._codigos(None, "  ")
+        variante = self._variante()
+        pk = self.producto.pk
+
+        payload = self._preview(producto_id=pk)
+
+        self.assertEqual(payload["preview_data"]["primary_line"], f"COD: {pk}")
+        self.assertEqual(payload["preview_data"]["barcode_value"], str(pk))
+        self.assertIn(f"^FDCODIGO: PROD-{pk}^FS", payload["zpl_normal"])
+        en_variante = self._preview(variante_id=variante.pk)
+        self.assertEqual(en_variante["preview_data"]["meta_line"], "")
+        self.assertNotIn("^FDCOD:", en_variante["zpl_normal"])
+
+
 class LayerBServiceColisionTests(EtiquetaRFIDBaseTestCase):
     """Capa B: la carrera y la regeneración se traducen a 409, nunca a 500."""
 
@@ -6842,6 +6916,22 @@ class EtiquetasRFIDListadoDetalleEC989Tests(TestCase):
         preview = api.get(f"{self.URL}preview/", {"producto": self.producto.pk, "limit": 1}).json()
         self.assertIn("zpl_individual", preview)
         self.assertIn("scans", api.get(f"{self.URL}scans/", {"limit": 1}).json())
+
+    def test_buscar_etiqueta_el_producto_con_su_identificador(self):
+        """#1689: un producto sin variantes se ofrece como ``"<codigo> - <nombre>"`` aunque
+        ``cod_proscai`` sea distinto; con ``codigo`` sólo de espacios, con ``cod_proscai``."""
+        api = self._api(self.admin)
+        overol = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=self.empresa, nombre="Overol", codigo="60001", cod_proscai="1FE00-NEG",
+        )
+        for codigo, esperado in [("60001", "60001 - Overol"), ("   ", "1FE00-NEG - Overol")]:
+            with self.subTest(codigo=codigo):
+                Producto.objects.filter(pk=overol.pk).update(codigo=codigo)
+                resultados = api.get(f"{self.URL}buscar/", {"q": "Overol"}).json()["resultados"]
+                self.assertEqual(
+                    [(r["tipo"], r["producto_id"], r["label"]) for r in resultados],
+                    [("producto", overol.pk, esperado)],
+                )
 
 
 class EtiquetasRFIDAlta201LigeraTests(TestCase):

@@ -11125,6 +11125,29 @@ class NecesidadesAgrupadasMonedaUltimoCostoTests(TestCase):
         self.assertEqual(len(resp.json()), 4)
         self.assertEqual(len(cuatro.captured_queries), len(uno.captured_queries))
 
+    def test_material_codigo_es_la_clave_de_proscai(self):
+        """#1689: ``material_codigo`` (listado y ``agrupadas/``) es ``Producto.clave_material``:
+        ``cod_proscai`` aunque ``codigo`` sea distinto y, si está vacío o sólo trae
+        espacios, ``codigo``."""
+        esperado = {}
+        for nombre, codigo, cod_proscai, clave in [
+            ("Tela 1689", "60001", "1FE00-NEG", "1FE00-NEG"),
+            ("Hilo 1689", "60002", "   ", "60002"),
+            ("Botón 1689", None, "1FE00-AZU", "1FE00-AZU"),
+            ("Etiqueta 1689", None, "", ""),
+        ]:
+            producto = Producto.objects.create(
+                tipo=self.tipo, empresa=self.empresa, nombre=nombre, codigo=codigo, cod_proscai=cod_proscai,
+            )
+            esperado[self._material(nombre, producto=producto).pk] = clave
+        client = APIClient()
+        client.force_authenticate(user=self.usuario)
+
+        listado = client.get("/api/v1/compras/necesidades/").json()
+
+        self.assertEqual({f["material"]: f["material_codigo"] for f in listado}, esperado)
+        self.assertEqual({m: f["material_codigo"] for m, f in self._filas().items()}, esperado)
+
     def _con_rol(self, nombre, clave_departamento):
         from seguridad.models import Rol, UsuarioRol
 

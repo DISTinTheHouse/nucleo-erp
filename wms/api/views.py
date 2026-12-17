@@ -1216,7 +1216,7 @@ class EtiquetaRFIDViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, Gene
         for p in productos_qs[:30]:
             if p.pk in producto_ids_con_variantes:
                 continue
-            codigo_impresion = p.codigo or p.cod_proscai or f"PROD-{p.pk}"
+            codigo_impresion = p.identificador or f"PROD-{p.pk}"
             resultados.append({
                 "tipo": "producto",
                 "id": p.pk,

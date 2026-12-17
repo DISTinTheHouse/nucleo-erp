@@ -10455,6 +10455,23 @@ class TimbrarFacturaTests(EmitirFacturaTests):
         self.assertEqual(self._timbrar(factura).status_code, 400)
         self.assertEqual(self.facturama.create_cfdi_emision.call_count, 1)
 
+    def test_identification_number_es_el_identificador_del_producto(self):
+        """#1689: ``codigo`` aunque ``cod_proscai`` sea distinto; si ``codigo`` está vacío
+        o sólo trae espacios, ``cod_proscai`` recortado; sin ninguno, no se manda."""
+        from finanzas.services.facturama.cfdi_payload import construir_payload_cfdi
+
+        factura = self._borrador()
+        for codigo, cod_proscai, esperado in [
+            ("60001", "1FE00-NEG", "60001"),
+            ("   ", "1FE00-NEG", "1FE00-NEG"),
+            (None, " 1FE00-NEG ", "1FE00-NEG"),
+            (None, "  ", None),
+        ]:
+            with self.subTest(codigo=codigo, cod_proscai=cod_proscai):
+                Producto.objects.filter(pk=self.a["producto"].pk).update(codigo=codigo, cod_proscai=cod_proscai)
+                conceptos = construir_payload_cfdi(Factura.objects.get(pk=factura.pk))["Items"]
+                self.assertEqual([c.get("IdentificationNumber") for c in conceptos], [esperado])
+
     def test_faltan_datos_400_sin_llamar_a_facturama(self):
         Cliente.objects.filter(pk=self.a["cliente"].pk).update(rfc="")
         factura = self._borrador()

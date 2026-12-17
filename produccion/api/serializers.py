@@ -3792,7 +3792,8 @@ class PreOrdenProduccionDetalleSerializer(serializers.ModelSerializer):
 
     def get_sku(self, obj):
         if obj.producto_id and not obj.producto_variante_id:
-            return obj.producto.cod_proscai or obj.producto.codigo or None
+            # ``cod_proscai`` y, sin él, ``codigo`` (``Producto.clave_material``, #1689).
+            return obj.producto.clave_material or None
         v = self._v(obj)
         return v.sku if v else None
 

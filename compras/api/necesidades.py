@@ -56,7 +56,8 @@ class NecesidadCompraSerializer(serializers.ModelSerializer):
         ]
 
     def get_material_codigo(self, obj):
-        return obj.producto.cod_proscai or obj.producto.codigo or ""
+        # ``cod_proscai`` y, sin él, ``codigo`` (``Producto.clave_material``, #1689).
+        return obj.producto.clave_material
 
     def get_referencia(self, obj):
         return _referencia(obj)
@@ -169,7 +170,7 @@ class NecesidadCompraViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, G
                 "variante": var,
                 "sku": n0.producto_variante.sku if var else None,
                 "material_nombre": n0.producto.nombre,
-                "material_codigo": n0.producto.cod_proscai or n0.producto.codigo or "",
+                "material_codigo": n0.producto.clave_material,
                 "unidad": n0.unidad.clave if n0.unidad_id else None,
                 "sucursal": suc,
                 "total_requerido": _f(sum((n.cantidad for n in lista), CERO)),

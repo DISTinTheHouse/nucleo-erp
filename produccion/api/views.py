@@ -5322,7 +5322,8 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
         for pr in pagina:
             u = pr.unidad_medida
             resultados.append({
-                "producto": pr.pk, "nombre": pr.nombre, "codigo": pr.cod_proscai or pr.codigo or "",
+                # ``codigo``: ``cod_proscai`` y, sin él, ``codigo`` (``Producto.clave_material``, #1689).
+                "producto": pr.pk, "nombre": pr.nombre, "codigo": pr.clave_material,
                 "tipo": pr.tipo.codigo if pr.tipo_id else None,
                 "unidad": u.clave if u else None, "unidad_id": pr.unidad_medida_id,
                 # Pedir el producto sin variante: solo si es de compra.
@@ -5483,7 +5484,9 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
             for vid in ids if vid in validas
         ]
         if pids:
-            prods = {pk: (cod or cod2 or "") for pk, cod, cod2 in Producto.objects.filter(pk__in=pids, empresa=empresa)
+            # ``sku`` del producto: ``cod_proscai`` y, sin él, ``codigo`` (#1689).
+            prods = {pk: Producto.clave_material_de(codigo, cod_proscai)
+                     for pk, cod_proscai, codigo in Producto.objects.filter(pk__in=pids, empresa=empresa)
                      .values_list("pk", "cod_proscai", "codigo")}
             dp = disponibilidad_productos(empresa.pk, int(suc), list(prods))
             filas += [

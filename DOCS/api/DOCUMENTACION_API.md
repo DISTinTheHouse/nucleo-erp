@@ -1237,6 +1237,10 @@ Entidad principal que agrupa las variantes. Contiene la información general (no
   - `q`: coincidencia parcial sin distinguir mayúsculas en `nombre`, `codigo`, `cod_proscai` y `descripcion` (ésta sólo en el selector).
 - **`es_compras`** (bool, default `false`): marca el producto (MP o PT) como parte del catálogo oficial de compras. Se lee y se escribe en `POST`/`PATCH`.
 - **`tipo` es opcional** (`null` = sin tipo); si se manda debe estar activo (`400` si no). El tipo es del producto, no de la variante.
+- **Qué código se muestra** (#1689, EC-1056): `codigo` y `cod_proscai` pueden ser distintos (p. ej. `60001` / `1FE00-NEG`), y hay dos reglas a propósito, cada una en `catalogo.models.Producto`:
+  - **Documentos y etiquetas** (`identificador`): `codigo` y, si está vacío, `cod_proscai`. Es el `IdentificationNumber` del CFDI; en las etiquetas RFID de producto, el código impreso (`COD:`/`CODIGO:`) y el código de barras (`cod_proscai` sigue en su línea `PROSCAI:` cuando es distinto); en las de variante, la línea `COD:`; y el texto de `wms/etiquetas-rfid/buscar/` para un producto sin variantes.
+  - **Compras y producción** (`clave_material`): `cod_proscai` y, si está vacío, `codigo`: la clave de Proscai que reconoce el operario. Es `material_codigo` de `compras/necesidades/` y de `agrupadas/`; en pre-órdenes, el `sku` de una línea de compra sin variante y el `codigo` de los materiales, el `codigo` de `catalogo-resurtido/` y el `sku` de un producto en `disponibilidad/`; y el `codigo` de `habilitacion`/`habilitacion_con_desperdicio` en el detalle de la OP.
+  - En las dos, un código con sólo espacios cuenta como vacío y el que se usa sale sin espacios alrededor; sin ninguno, cada salida conserva su respaldo (`""`, `null`, el id o `PROD-<id>`). Los campos `codigo` y `cod_proscai` del producto se publican tal cual.
 - **Respuesta**:
   ```json
   [
@@ -3161,7 +3165,7 @@ Respuesta (`GET` lista/detalle, y `orden_compra` de onboarding/PUT/aceptar) aña
 
 ### Necesidades de compra agrupadas
 
-`GET /api/v1/compras/necesidades/agrupadas/` → las necesidades pendientes de la empresa activa, una fila por material (y variante) y sucursal: `material`, `variante`, `sku`, `material_nombre`, `material_codigo`, `unidad`, `sucursal`, `total_requerido`, `pedidos`, `fecha_mas_urgente`, `existencia`, `en_transito`, `proveedor_habitual` (`{id, nombre}` o `null`), `ultimo_costo` y `ultimo_costo_moneda` (precio y moneda del renglón de la última OC del material, sin convertir, EC-1093), `puede_ver_importes` y `necesidades[]`. Sin empresa → `[]`.
+`GET /api/v1/compras/necesidades/agrupadas/` → las necesidades pendientes de la empresa activa, una fila por material (y variante) y sucursal: `material`, `variante`, `sku`, `material_nombre`, `material_codigo` (`cod_proscai` del material y, sin él, `codigo`; ver «Qué código se muestra» en Productos, #1689), `unidad`, `sucursal`, `total_requerido`, `pedidos`, `fecha_mas_urgente`, `existencia`, `en_transito`, `proveedor_habitual` (`{id, nombre}` o `null`), `ultimo_costo` y `ultimo_costo_moneda` (precio y moneda del renglón de la última OC del material, sin convertir, EC-1093), `puede_ver_importes` y `necesidades[]`. Sin empresa → `[]`.
 
 - **Importes (#1849):** `ultimo_costo` es el precio de un renglón de OC, así que sigue la regla de la OC (`puede_ver_contabilidad`, la misma de `ordenes/`). Sin ella, `ultimo_costo` y `ultimo_costo_moneda` llegan `null` y cada fila trae `"puede_ver_importes": false`: úsalo para distinguir "sin permiso" de "sin compras previas" (también `null`). Cantidades, existencias y proveedor no cambian. Una consulta más por petición (los roles del usuario), ninguna por fila; superusuario y admin, ninguna.
 
