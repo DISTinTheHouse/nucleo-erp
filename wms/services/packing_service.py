@@ -395,8 +395,9 @@ class PackingService:
                     }
                 )
             if not es_pieza_entera(cantidad_empacada) and int(picking_detalle_id) not in completas:
-                # Hotfix go-live: también aquí, no sólo en el serializer (cajas incluidas).
-                raise ValidationError({"packing_detalle": f"{MENSAJE_PIEZAS_ENTERAS} (cantidad_empacada)"})
+                # Hotfix go-live: también aquí, no sólo en el serializer (cajas incluidas). El
+                # texto limpio: la llave ya dice dónde falló (#1826).
+                raise ValidationError({"packing_detalle": MENSAJE_PIEZAS_ENTERAS})
 
             picking_detalle_id = int(picking_detalle_id)
             requested_by_picking_detalle[picking_detalle_id] += cantidad_empacada

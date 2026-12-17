@@ -40,8 +40,9 @@ def _agrupar_requested_rows(requested_rows):
                 }
             )
         if not es_pieza_entera(cantidad):
-            # Hotfix go-live: también aquí, no sólo en el serializer.
-            raise ValidationError({"picking_detalle": f"{MENSAJE_PIEZAS_ENTERAS} (cantidad_asignada)"})
+            # Hotfix go-live: también aquí, no sólo en el serializer. El texto limpio: la
+            # llave ya dice dónde falló (#1826).
+            raise ValidationError({"picking_detalle": MENSAJE_PIEZAS_ENTERAS})
         key = int(talla_id)
         quantity_by_talla[key] += cantidad
         extras_by_talla.setdefault(

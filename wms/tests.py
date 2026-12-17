@@ -10387,7 +10387,8 @@ class HotfixGoLivePickingTests(_OnboardingsEC987Fixture):
                 "pedido": pedido, "almacen": self.origen, "almacen_destino": self.destino, "operador": self.usuario,
                 "picking_detalle": [{"pedido_detalle_talla": talla.pk, "cantidad_asignada": Decimal("1.5")}],
             }, self.usuario)
-        self.assertIn("Solo se aceptan piezas enteras.", str(ctx.exception.detail))
+        # #1826: el texto limpio, sin el nombre del campo; la llave ya dice dónde falló.
+        self.assertEqual(ctx.exception.detail, {"picking_detalle": "Solo se aceptan piezas enteras."})
         self.assertEqual(self._escrito(), antes)
 
 
@@ -10623,7 +10624,8 @@ class PackingPendienteFraccionario1830Tests(_SurtidoPorEmpacarTestCase):
             with self.subTest(cantidad=cantidad, cajas=cajas):
                 with self.assertRaises(ValidationError) as ctx:
                     alta(cantidad, cajas)
-                self.assertEqual(ctx.exception.detail, {campo: f"{self.MSG} (cantidad_empacada)"})
+                # #1826: sin el sufijo del campo (con cajas, además, no era ``cantidad_empacada``).
+                self.assertEqual(ctx.exception.detail, {campo: self.MSG})
         self.assertEqual(self._escrito(), antes)
         packing = alta("2.5", cajas=True)
         self.assertEqual(list(packing.packing_detalle.values_list("cantidad_empacada", flat=True)), [Decimal("2.5")])
