@@ -908,6 +908,83 @@ class RecepcionOnboardingRenglonesTests(TestCase):
                     {"detalle": {"1": {"cantidad_recibida": [self.MSG_EXCEDE]}}},
                 )
 
+    # --- almacén que exige ubicación (#1629) ----------------------------------------
+
+    MSG_EXIGE_UBICACION = "El almacén exige ubicación en cada renglón."
+
+    def _exigir_ubicacion(self):
+        Almacen.objects.filter(pk=self.almacen.pk).update(requiere_ubicacion=True)
+        return Ubicacion.objects.create(almacen=self.almacen, pasillo="1629")
+
+    def test_1629_renglon_sin_ubicacion_es_regla_del_almacen_sin_escrituras(self):
+        # Antes llegaba en ``detalle.<i>.ubicacion`` (solo el primer renglón), aunque el
+        # formulario no captura ubicación: es regla del almacén, con su llave (#1629).
+        self._exigir_ubicacion()
+        for origen in ("oc", "op"):
+            for renglon in (self._renglon(origen, "1"), {**self._renglon(origen, "1"), "ubicacion": None}):
+                with self.subTest(origen=origen, renglon=renglon):
+                    self._assert_400_sin_escrituras(origen, [renglon], {"almacen": [self.MSG_EXIGE_UBICACION]})
+
+    def test_1629_basta_un_renglon_sin_ubicacion(self):
+        # El mismo renglón de origen en dos partes (#1173): una con ubicación y otra sin ella.
+        ubicacion = self._exigir_ubicacion()
+        for origen in ("oc", "op"):
+            with self.subTest(origen=origen):
+                self._assert_400_sin_escrituras(
+                    origen,
+                    [{**self._renglon(origen, "1"), "ubicacion": ubicacion.pk}, self._renglon(origen, "1")],
+                    {"almacen": [self.MSG_EXIGE_UBICACION]},
+                )
+
+    def test_1629_se_valida_antes_de_foliar(self):
+        # Como las demás reglas del almacén (EC-1123): ni el candado de la serie ni INSERT.
+        self._exigir_ubicacion()
+        with CaptureQueriesContext(connection) as ctx:
+            resp = self._post("oc", [self._renglon("oc", "1")])
+        self.assertEqual(resp.status_code, 400, resp.content)
+        escrituras = [
+            q["sql"][:60] for q in ctx.captured_queries
+            if f'"{SerieFolio._meta.db_table}"' in q["sql"] or q["sql"].startswith(("INSERT", "UPDATE"))
+        ]
+        self.assertEqual(escrituras, [])
+
+    def test_1629_con_ubicacion_en_cada_renglon_se_recibe_y_la_guarda(self):
+        ubicacion = self._exigir_ubicacion()
+        for origen in ("oc", "op"):
+            with self.subTest(origen=origen):
+                resp = self._post(origen, [
+                    {**self._renglon(origen, "1"), "ubicacion": ubicacion.pk},
+                    {**self._renglon(origen, "1", segundo=True), "ubicacion": ubicacion.pk},
+                ])
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertEqual(
+                    list(RecepcionDetalle.objects.filter(recepcion_id=resp.json()["recepcion"]["id"])
+                         .values_list("ubicacion_id", flat=True)),
+                    [ubicacion.pk, ubicacion.pk],
+                )
+
+    def test_1629_ubicacion_de_otro_almacen_sigue_en_su_renglon(self):
+        # Ahí el dato inválido sí es del renglón.
+        self._exigir_ubicacion()
+        otro = Almacen.objects.create(empresa=self.empresa, sucursal=self.sucursal, codigo="A1629", nombre="A1629")
+        ajena = Ubicacion.objects.create(almacen=otro, pasillo="1629")
+        for origen in ("oc", "op"):
+            with self.subTest(origen=origen):
+                self._assert_400_sin_escrituras(
+                    origen, [{**self._renglon(origen, "1"), "ubicacion": ajena.pk}],
+                    {"detalle": {"0": {"ubicacion": ["La ubicación no pertenece al almacén seleccionado."]}}},
+                )
+
+    def test_1629_almacen_sin_requiere_ubicacion_no_la_exige(self):
+        ubicacion = Ubicacion.objects.create(almacen=self.almacen, pasillo="1629")
+        for origen in ("oc", "op"):
+            with self.subTest(origen=origen):
+                resp = self._post(origen, [
+                    self._renglon(origen, "1"),
+                    {**self._renglon(origen, "1", segundo=True), "ubicacion": ubicacion.pk},
+                ])
+                self.assertEqual(resp.status_code, 200, resp.content)
+
     # --- regresión: recepción válida ----------------------------------------------
 
     def test_recepcion_valida_de_oc_pasa_a_calidad(self):
@@ -6291,6 +6368,15 @@ class RecepcionSalidaMaquilaTests(TestCase):
         self.assertEqual(r.status_code, 400)
         self.assertFalse(Recepcion.objects.filter(salida_maquila=self.sm).exists())
 
+    def test_almacen_que_exige_ubicacion_sin_ella_es_400_del_almacen(self):
+        # #1629: la SM de OP va por el mismo camino que la OP; ni recepción ni factura.
+        Almacen.objects.filter(pk=self.almacen.pk).update(requiere_ubicacion=True)
+        r = self._recibir_sm(1)
+        self.assertEqual(r.status_code, 400, r.content)
+        self.assertEqual(r.json(), {"almacen": ["El almacén exige ubicación en cada renglón."]})
+        self.assertFalse(Recepcion.objects.filter(salida_maquila=self.sm).exists())
+        self.assertFalse(FacturaProveedor.objects.filter(salida_maquila=self.sm).exists())
+
     def test_renglon_que_no_va_en_la_sm(self):
         r = self._recibir_sm(1, op_detalle=self.op_detalle_2)
         self.assertEqual(r.status_code, 400)
@@ -6484,6 +6570,13 @@ class RecepcionSalidaMaquilaServicioTests(TestCase):
         linea = factura.factura_proveedor_detalles.get()
         self.assertIsNone(linea.producto_id)
         self.assertEqual(linea.descripcion, "Bata")
+
+    def test_almacen_que_exige_ubicacion_no_aplica_a_la_sm_de_ob(self):
+        # #1629: la SM de OB/OR no mueve inventario ni lleva ubicación.
+        Almacen.objects.filter(pk=self.almacen.pk).update(requiere_ubicacion=True)
+        r = self._post()
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertTrue(Recepcion.objects.filter(salida_maquila=self.sm).exists())
 
     def test_encuadre_rfid_con_sm_de_ob_es_400(self):
         """#1599: un encuadre es de una OC u OP; con una SM de OB/OR se ignoraba en
