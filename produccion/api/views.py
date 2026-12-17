@@ -5312,17 +5312,23 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
             # que PostgreSQL resuelve una vez con sus índices trigram; el ``Exists``
             # correlacionado dentro del OR recorría las variantes por producto (~0.3 s
             # con el catálogo oficial, EC-1130). ``pk IN`` no duplica productos.
-            qs = qs.filter(
+            busqueda = (
                 Q(nombre__icontains=q) | Q(codigo__icontains=q) | Q(cod_proscai__icontains=q)
                 | Q(descripcion__icontains=q)
-                | Q(pk__in=ProductoVariante.objects.filter(empresa=empresa, activo=True).filter(
-                    Q(sku__icontains=q) | Q(cod_proscai__icontains=q)).values("producto_id"))
-                # SKU de producción: el de una muestra promovida a catálogo (la misma
-                # regla que ``sku_produccion`` del catálogo de variantes).
-                | Q(pk__in=VarianteProductoProduccion.objects.filter(
-                    empresa=empresa, activo=True, aplica_catalogo=True, producto_base__isnull=False,
-                    sku__icontains=q).values("producto_base_id"))
             )
+            # Con menos de 3 caracteres pg_trgm no tiene trigramas y las subconsultas
+            # recorrerían todas las variantes: solo los campos del producto.
+            if len(q) >= 3:
+                busqueda |= (
+                    Q(pk__in=ProductoVariante.objects.filter(empresa=empresa, activo=True).filter(
+                        Q(sku__icontains=q) | Q(cod_proscai__icontains=q)).values("producto_id"))
+                    # SKU de producción: el de una muestra promovida a catálogo (la misma
+                    # regla que ``sku_produccion`` del catálogo de variantes).
+                    | Q(pk__in=VarianteProductoProduccion.objects.filter(
+                        empresa=empresa, activo=True, aplica_catalogo=True, producto_base__isnull=False,
+                        sku__icontains=q).values("producto_base_id"))
+                )
+            qs = qs.filter(busqueda)
         skus = list(dict.fromkeys(s for s in re.split(r"[\s,;]+", p.get("skus") or "") if s))
         if len(skus) > 200:
             # Antes se recortaba en silencio y los sobrantes no salían ni en

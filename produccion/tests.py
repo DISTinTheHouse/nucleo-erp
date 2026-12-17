@@ -11365,6 +11365,19 @@ class CatalogoResurtidoBusquedaTests(TestCase):
             username="res1130b@example.com", email="res1130b@example.com", empresa=self.ajena, is_admin_empresa=True)
         self.assertEqual(self._buscar("MP777", user=ajeno), [self.ajeno.pk])
 
+    def test_menos_de_3_caracteres_solo_campos_del_producto(self):
+        """Con 1 o 2 caracteres no se buscan variantes ni SKU de producción (sin
+        trigramas recorrerían todo el catálogo); con 3 o más, sí."""
+        # "XZ" está en la clave Proscai de las variantes de "Camisola B"; "C-" en el SKU de "Muestra C".
+        self.assertEqual(self._buscar("XZ"), [])
+        self.assertEqual(self._buscar("C-"), [])
+        self.assertEqual(self._buscar("MP"), [])
+        self.assertEqual(self._buscar("XZ0"), [self.con_codpro.pk])
+        self.assertEqual(self._buscar("MP7"), [self.muestra.pk])
+        # Los campos del producto sí con 2 caracteres.
+        self.assertEqual(set(self._buscar(" A ")), {self.con_descripcion.pk, self.con_codpro.pk, self.muestra.pk,
+                                                    self.var_inactiva.pk})
+
     def test_buscar_no_agrega_consultas(self):
         client = APIClient()
         client.force_authenticate(self.usuario)
