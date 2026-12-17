@@ -5953,7 +5953,7 @@ class OpenApiFiltrosFinanzasTests(TestCase):
         for ruta in (
             "/api/v1/finanzas/facturas/onboarding/", "/api/v1/finanzas/cobros/resumen/",
             "/api/v1/finanzas/cobros/{id}/", "/api/v1/finanzas/alertas-mora/", "/api/v1/finanzas/bancos/",
-            "/api/v1/produccion/pre-ordenes/resumen/", "/api/v1/produccion/orden-bordado/onboarding/",
+            "/api/v1/produccion/pre-ordenes/resumen-estatus/", "/api/v1/produccion/orden-bordado/onboarding/",
             "/api/v1/produccion/pedidos-especiales/{id}/", "/api/v1/produccion/salidas-maquila/{id}/",
         ):
             with self.subTest(ruta=ruta):

@@ -4810,8 +4810,8 @@ def _estatus_display_pre_orden_sql():
 
 def _origen_pre_orden_param(request):
     """``?origen=pedido`` o ``?origen=pedido,resurtido`` → lista; vacío → ``None``. Un
-    valor fuera de ``PreOrdenProduccion.Origen`` → 400 (#1749), en el listado,
-    ``resumen/`` y ``resumen-estatus/``, como ``?estatus=`` (#1736)."""
+    valor fuera de ``PreOrdenProduccion.Origen`` → 400 (#1749), en el listado y
+    ``resumen-estatus/``, como ``?estatus=`` (#1736)."""
     valor = (request.query_params.get("origen") or "").strip()
     if not valor:
         return None
@@ -4876,7 +4876,7 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
     # EC-1046: el código de la ruta ``/manufacturing/pre-orders`` (crear OP), en
     # todas las lecturas; antes bastaba con estar autenticado.
     codigos_lectura = _lectura(
-        CODIGOS_PRODUCCION_ALTA_OP, "resumen", "historial", "catalogo_resurtido", "resumen_estatus", "disponibilidad",
+        CODIGOS_PRODUCCION_ALTA_OP, "historial", "catalogo_resurtido", "resumen_estatus", "disponibilidad",
     )
     # EC-1063: listado estricto y ``?ordering=`` por las columnas de la tabla.
     filter_backends = [DjangoFilterBackend, BusquedaSoloListadoFilter, OrdenamientoDeVista]
@@ -4925,10 +4925,10 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
         empresa = getattr(self.request.user, "empresa", None)
         if empresa is None:
             return PreOrdenProduccion.objects.none()
-        # ``?origen=`` filtra (y se valida) sólo en el listado y sus resúmenes; el
-        # detalle y las acciones lo ignoran, como antes (#1749).
+        # ``?origen=`` filtra (y se valida) sólo en el listado y ``resumen-estatus/``;
+        # el detalle y las acciones lo ignoran, como antes (#1749).
         origen = (_origen_pre_orden_param(self.request)
-                  if self.action in ("list", "resumen", "resumen_estatus") else None)
+                  if self.action in ("list", "resumen_estatus") else None)
         if self.action == "resumen_estatus":
             # EC-1046: conteos por estatus y urgentes, con los filtros del listado
             # salvo ``estatus``; solo lo que piden la agrupación y el semáforo.
@@ -4939,22 +4939,6 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
             if pedido is not None:
                 qs = qs.filter(pedido_id=pedido)
             return _filtrar_busqueda_pre_ordenes(self.request, qs)
-        if self.action == "resumen":
-            # Los badges sólo leen estatus, faltantes, la fecha estimada del
-            # material y la fecha compromiso (la capturada o la del pedido): 1
-            # consulta, sin las anotaciones, los JOIN y los 4 prefetch del
-            # detalle, que aquí no se usaban (EC-1025).
-            qs = (
-                PreOrdenProduccion.objects.filter(empresa=empresa)
-                .select_related("pedido")
-                .only("id", "estatus", "materiales_faltantes", "fecha_compromiso", "pedido",
-                      "pedido__clasificacion", "pedido__fecha_clasificacion",
-                      "pedido__fecha_confirmacion", "pedido__created_at")
-                .annotate(fem=_fecha_estimada_material(OuterRef("pk")))
-            )
-            if origen:
-                qs = qs.filter(origen__in=origen)
-            return qs.order_by("-id")
         piezas = (
             PreOrdenProduccionDetalle.objects.filter(pre_orden_id=OuterRef("pk")).order_by()
             .values("pre_orden_id").annotate(t=Sum("cantidad")).values("t")[:1]
@@ -5066,7 +5050,8 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
             "ellas son urgentes (la pestaña \"Urgentes\": `?urgente=true` del listado), más el total, "
             "con los filtros del listado salvo `estatus`: `{total: {pre_ordenes, urgentes}, "
             "por_estatus: [{estatus, estatus_display, pre_ordenes, urgentes}]}`. Una consulta. "
-            "Parámetro no soportado (incluido `estatus`) → 400. `resumen/` (badges) no cambia."
+            "Parámetro no soportado (incluido `estatus`) → 400. Los badges salen de aquí: `resumen/` "
+            "se retiró (#1784)."
         ),
     )
     @action(detail=False, methods=["get"], url_path="resumen-estatus")
@@ -5079,41 +5064,6 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
             queryset, "estatus", PreOrdenProduccion.Estatus.choices, clave="pre_ordenes",
             condiciones={"urgentes": _q_pre_orden_urgente()},
         ))
-
-    @extend_schema(
-        deprecated=True,
-        responses={200: inline_serializer("PreOrdenesResumenBadges", {
-            "urgentes": serializers.IntegerField(),
-            "por_validar": serializers.IntegerField(),
-            "en_compra": serializers.IntegerField(),
-            "listas": serializers.IntegerField(),
-        })},
-        description=(
-            "**Deprecado (#1784): usa `resumen-estatus/`.** Conteos de los badges de las pre-órdenes "
-            "abiertas de la empresa: `{urgentes, por_validar, en_compra, listas}`. `urgentes` cuenta solo "
-            "el semáforo rojo, no la regla de `?urgente=true` ni de `resumen-estatus/`. Solo lee `origen`: "
-            "cualquier otro parámetro se ignora. El frontend ya no lo llama (EC-1047). Se conserva sin "
-            "cambios mientras se confirma que ningún otro cliente lo usa."
-        ),
-    )
-    @action(detail=False, methods=["get"], url_path="resumen")
-    def resumen(self, request):
-        """Conteos para los badges: ``{urgentes, por_validar, en_compra, listas}``.
-        ``urgentes`` = semáforo rojo. 1 consulta. Deprecado (#1784): el frontend usa
-        ``resumen-estatus/`` desde EC-1047; no se retira hasta confirmar que nadie más
-        lo llama."""
-        from produccion.services.pre_orden_service import compromiso, semaforo
-        E = PreOrdenProduccion.Estatus
-        out = {"urgentes": 0, "por_validar": 0, "en_compra": 0, "listas": 0}
-        abiertas = self.get_queryset().filter(
-            estatus__in=[E.PENDIENTE_VALIDAR, E.FALTAN_MATERIALES, E.EN_COMPRA, E.LISTA]
-        )
-        for p in abiertas:
-            out["por_validar"] += p.estatus == E.PENDIENTE_VALIDAR
-            out["en_compra"] += p.estatus == E.EN_COMPRA
-            out["listas"] += p.estatus == E.LISTA
-            out["urgentes"] += semaforo(p.estatus, p.materiales_faltantes, p.fem, compromiso(p)) == "rojo"
-        return Response(out)
 
     @action(detail=True, methods=["get"], url_path="historial")
     def historial(self, request, pk=None):

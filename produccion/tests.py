@@ -11774,7 +11774,7 @@ class VelocidadSinPerderInformacionProduccionEC1025Tests(_OpRealEC880Base):
 
         self._especial()
         self._especial()
-        self._pre_orden(PreOrdenProduccion.Estatus.PENDIENTE_VALIDAR)
+        pre = self._pre_orden(PreOrdenProduccion.Estatus.PENDIENTE_VALIDAR)
         self._pre_orden(PreOrdenProduccion.Estatus.LISTA)
         self._salida_maquila("SM-1025-1")
         self._salida_maquila("SM-1025-2")
@@ -11793,13 +11793,15 @@ class VelocidadSinPerderInformacionProduccionEC1025Tests(_OpRealEC880Base):
                 for malo in ("limit=0", "limit=abc", "limit=1&offset=-1"):
                     self.assertEqual(self.client.get(f"{self.BASE}{url}?{malo}").status_code, 400, malo)
         # Las acciones que no son el listado no paginan.
-        for url in ("orden-bordado/onboarding/", "pre-ordenes/resumen/"):
+        for url in ("orden-bordado/onboarding/", f"pre-ordenes/{pre.pk}/historial/"):
             with self.subTest(url=url):
                 self.assertEqual(self.client.get(f"{self.BASE}{url}?limit=1").json(), self.client.get(self.BASE + url).json())
 
     def test_resumen_de_pre_ordenes_en_una_consulta_y_cuadra_con_el_listado(self):
-        # Antes: la consulta del listado con sus anotaciones, JOIN y los 4 prefetch
-        # del detalle (5 consultas). Ahora sólo lo que leen los badges.
+        # Los badges salen de ``resumen-estatus/`` (EC-1047; ``resumen/`` se retiró en
+        # #1784): una consulta agrupada, con los conteos y las urgentes del listado.
+        from collections import Counter
+
         from produccion.models import PreOrdenProduccion
 
         E, hoy = PreOrdenProduccion.Estatus, timezone.localdate()
@@ -11817,25 +11819,27 @@ class VelocidadSinPerderInformacionProduccionEC1025Tests(_OpRealEC880Base):
         self._pre_orden(E.CONVERTIDA)
         self._pre_orden(E.CANCELADA)
 
-        url = self.BASE + "pre-ordenes/resumen/"
+        url = self.BASE + "pre-ordenes/resumen-estatus/"
         self.client.get(url)
         with self.assertNumQueries(1):
             resumen = self.client.get(url).json()
-        self.assertEqual(resumen, {"urgentes": 2, "por_validar": 1, "en_compra": 2, "listas": 1})
+        por_estatus = {e["estatus"]: e for e in resumen["por_estatus"]}
+        # Las dos rojas y la lista son urgentes (``?urgente=true``); la amarilla no.
+        self.assertEqual(resumen["total"], {"pre_ordenes": 7, "urgentes": 3})
+        self.assertEqual((por_estatus[E.EN_COMPRA]["pre_ordenes"], por_estatus[E.EN_COMPRA]["urgentes"]), (2, 1))
+        self.assertEqual(por_estatus[E.PENDIENTE_VALIDAR]["pre_ordenes"], 1)
 
         filas = self.client.get(self.BASE + "pre-ordenes/").json()
-        abiertas = [f for f in filas if f["estatus"] in (E.PENDIENTE_VALIDAR, E.FALTAN_MATERIALES, E.EN_COMPRA, E.LISTA)]
-        self.assertEqual(resumen, {
-            "urgentes": sum(f["semaforo"] == "rojo" for f in abiertas),
-            "por_validar": sum(f["estatus"] == E.PENDIENTE_VALIDAR for f in abiertas),
-            "en_compra": sum(f["estatus"] == E.EN_COMPRA for f in abiertas),
-            "listas": sum(f["estatus"] == E.LISTA for f in abiertas),
-        })
+        urgentes = self.client.get(self.BASE + "pre-ordenes/", {"urgente": "true"}).json()
+        self.assertEqual(resumen["total"], {"pre_ordenes": len(filas), "urgentes": len(urgentes)})
+        self.assertEqual(
+            {estatus: e["pre_ordenes"] for estatus, e in por_estatus.items() if e["pre_ordenes"]},
+            dict(Counter(f["estatus"] for f in filas)),
+        )
         # ``?origen=`` sigue filtrando el resumen.
         self.assertEqual(self.client.get(url, {"origen": "pedido"}).json(), resumen)
         self.assertEqual(
-            self.client.get(url, {"origen": "resurtido"}).json(),
-            {"urgentes": 0, "por_validar": 0, "en_compra": 0, "listas": 0},
+            self.client.get(url, {"origen": "resurtido"}).json()["total"], {"pre_ordenes": 0, "urgentes": 0},
         )
 
     def test_cobertura_del_listado_de_ob_y_or_igual_a_la_del_detalle(self):
@@ -12225,12 +12229,19 @@ class ResumenYModoServidorOrdenesEC1046Tests(_DetallesOrdenesEC880Base):
     # --- pre-órdenes, pedidos especiales y variantes de producción ---
 
     def test_lecturas_de_pre_ordenes_especiales_y_variantes_exigen_crear_op(self):
-        for url in ("pre-ordenes/", "pre-ordenes/resumen/", "pre-ordenes/catalogo-resurtido/",
+        for url in ("pre-ordenes/", "pre-ordenes/resumen-estatus/", "pre-ordenes/catalogo-resurtido/",
                     "pedidos-especiales/", "variantes-produccion/"):
             with self.subTest(url=url):
                 self._get(url, self.sin_codigos, esperado=403)
                 self._get(url, self.lector, esperado=200)
                 self._get(url, esperado=200)  # admin de empresa
+
+    def test_resumen_de_pre_ordenes_retirado(self):
+        """#1784: los badges salen de ``resumen-estatus/`` desde EC-1047. ``resumen/`` cae
+        en el detalle con un id que no existe: 404 con C-PRODUCCION-OP, 403 sin él."""
+        self._get("pre-ordenes/resumen/", self.lector, esperado=404)
+        self._get("pre-ordenes/resumen/", esperado=404)  # admin de empresa
+        self._get("pre-ordenes/resumen/", self.sin_codigos, esperado=403)
 
     def test_pre_ordenes_por_empresa_sin_acotar_por_sucursal(self):
         """Pre-órdenes: toda la empresa activa, también para quien no es admin
@@ -12249,7 +12260,9 @@ class ResumenYModoServidorOrdenesEC1046Tests(_DetallesOrdenesEC880Base):
                 ids = {f["id"] for f in self._get("pre-ordenes/", user)}
                 self.assertLessEqual({propia.pk, norte.pk}, ids)
                 self.assertNotIn(ajena.pk, ids)
-                self.assertEqual(self._get("pre-ordenes/resumen/", user)["por_validar"], 2)
+                por_estatus = {e["estatus"]: e["pre_ordenes"]
+                               for e in self._get("pre-ordenes/resumen-estatus/", user)["por_estatus"]}
+                self.assertEqual(por_estatus["pendiente_validar"], 2)
         self._get(f"pre-ordenes/{norte.pk}/historial/", self.lector)
         self._get(f"pre-ordenes/{ajena.pk}/historial/", self.lector, esperado=404)
         self._get("pre-ordenes/", self.sin_codigos, esperado=403)
@@ -12489,8 +12502,6 @@ class ModoServidorPantallasProduccionEC1046Tests(_OpRealEC880Base):
         self._get("pre-ordenes/resumen-estatus/", self.sin_codigos, esperado=403)
         self.assertEqual(self._get("pre-ordenes/", esperado=400, urgente="quizá"), {"urgente": ["Debe ser true o false."]})
         self.assertEqual(self._una_consulta("pre-ordenes/resumen-estatus/", search="a"), 1)
-        # ``resumen/`` (badges) conserva su forma.
-        self.assertEqual(set(self._get("pre-ordenes/resumen/")), {"urgentes", "por_validar", "en_compra", "listas"})
 
     def test_busqueda_de_pre_ordenes_como_la_tabla(self):
         casos = self._pre_ordenes_variadas()
@@ -13181,7 +13192,8 @@ class PreOrdenesOrdenamientoEC1063Tests(ModoServidorPantallasProduccionEC1046Tes
         resp = self._c().get(f"{self.BASE}{self.URL}{self.casos['lista'].pk}/", {"foo": "1", "ordering": "x"})
         self.assertEqual(resp.status_code, 200, resp.content[:300])
         filas = self._get(self.URL)
-        for url in (self.URL, f"{self.URL}resumen/", f"{self.URL}resumen-estatus/"):
+        # ``resumen/`` se retiró (#1784): ``?origen=`` se valida en el listado y ``resumen-estatus/``.
+        for url in (self.URL, f"{self.URL}resumen-estatus/"):
             for valor in ("resurtidos", "xyz,pedido", ",", "PEDIDO"):
                 with self.subTest(url=url, origen=valor):
                     cuerpo = self._get(url, esperado=400, origen=valor)
@@ -13684,8 +13696,8 @@ class ArreglosRevisionEC1063Tests(PedidosEspecialesOrdenamientoYClientesEC1063Te
                 self.assertEqual(self._total("pre-ordenes/resumen-estatus/", "pre_ordenes", **params),
                                  len(self._get("pre-ordenes/", **params)))
         self.assertIn("parametros", self._get("pre-ordenes/resumen-estatus/", esperado=400, urgente="true"))
-        # ``?origen=`` inválido: 400 en el listado y sus resúmenes, ignorado en detalle y acciones.
-        for url in ("pre-ordenes/", "pre-ordenes/resumen/", "pre-ordenes/resumen-estatus/"):
+        # ``?origen=`` inválido: 400 en el listado y ``resumen-estatus/``, ignorado en detalle y acciones.
+        for url in ("pre-ordenes/", "pre-ordenes/resumen-estatus/"):
             self._get(url, esperado=400, origen="x")
         self.assertEqual(self._get(f"pre-ordenes/{pre.pk}/", origen="x")["id"], pre.pk)
         self._get(f"pre-ordenes/{pre.pk}/historial/", origen="x")
