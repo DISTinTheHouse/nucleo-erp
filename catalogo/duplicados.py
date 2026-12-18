@@ -23,7 +23,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 
 from django.db import DatabaseError, transaction
-from django.db.models import Count
+from django.db.models import Count, Exists, OuterRef, Sum
 from django.db.models.functions import Trim, Upper
 
 from catalogo.models import Producto, ProductoVariante
@@ -80,6 +80,11 @@ class DiagnosticoDuplicados:
         self.grupos_variantes = []
         self.no_contadas = []
         self.totales = {}
+        # Códigos que existen como producto y como SKU de una variante (el artículo dado de
+        # alta dos veces: como producto propio y como variante de su raíz).
+        self.producto_y_variante = []  # (Registro del producto, Registro de la variante)
+        self.cantidades_p = {}  # producto id -> existencia total (inventarios.Existencia.producto)
+        self.cantidades_v = {}  # variante id -> existencia total
 
     # ------------------------------------------------------------ agrupación
 
@@ -186,6 +191,43 @@ class DiagnosticoDuplicados:
                 Grupo(criterio, valor, [Registro(nombres_v[v.pk], dict(uso_v.get(v.pk, {}))) for v in vs], "informativo")
             )
 
+        # Artículo como producto y como variante.
+        from inventarios.models import Existencia
+
+        dobles = list(
+            productos.exclude(cod_proscai="")
+            .filter(Exists(ProductoVariante.objects.filter(empresa=empresa, sku=OuterRef("cod_proscai"))))
+            .select_related("tipo", "categoria_producto").order_by("cod_proscai", "id")
+        )
+        if dobles:
+            vars_dobles = {
+                v.sku: v for v in ProductoVariante.objects.filter(empresa=empresa, sku__in={p.cod_proscai for p in dobles})
+                .select_related("producto", "color")
+            }
+            ids_d = [p.pk for p in dobles]
+            uso_d, no_contadas = _uso(Producto, ids_d, excluir={(ProductoVariante, "producto")})
+            self.no_contadas += no_contadas
+            n_var_d = dict(
+                ProductoVariante.objects.filter(producto_id__in=ids_d).values_list("producto_id").annotate(n=Count("id")).order_by()
+            )
+            uso_vd, no_contadas = _uso(ProductoVariante, [v.pk for v in vars_dobles.values()])
+            self.no_contadas += no_contadas
+            for p in dobles:
+                uso = dict(uso_d.get(p.pk, {}))
+                if n_var_d.get(p.pk):
+                    uso["catalogo.ProductoVariante.producto"] = n_var_d[p.pk]
+                v = vars_dobles[p.cod_proscai]
+                self.producto_y_variante.append((Registro(p, uso), Registro(v, dict(uso_vd.get(v.pk, {})))))
+        ids_todos = [r.obj.pk for g in self.grupos_productos for r in g.registros] + [r.obj.pk for r, _ in self.producto_y_variante]
+        self.cantidades_p = dict(
+            Existencia.objects.filter(producto_id__in=ids_todos).values_list("producto_id").annotate(c=Sum("cantidad")).order_by()
+        )
+        self.cantidades_v = dict(
+            Existencia.objects.filter(producto_variante_id__in=[v.obj.pk for _, v in self.producto_y_variante])
+            .values_list("producto_variante_id").annotate(c=Sum("cantidad")).order_by()
+        )
+        pv = self.producto_y_variante
+
         exactos_p = [g for g in self.grupos_productos if g.criterio == "cod_proscai"]
         self.totales = {
             "productos_de_la_empresa": productos.count(),
@@ -204,6 +246,12 @@ class DiagnosticoDuplicados:
             "skus_de_variante_casi_iguales": sum(1 for g in self.grupos_variantes if g.criterio.startswith("sku salvo")),
             "cod_proscai_de_variante_repetidos": sum(1 for g in self.grupos_variantes if g.criterio == "cod_proscai"),
             "variantes_mismo_producto_color_talla": sum(1 for g in self.grupos_variantes if g.criterio.startswith("producto + color")),
+            "codigos_que_son_producto_y_variante": len({p.obj.cod_proscai for p, _ in pv}),
+            "  productos_activos_con_codigo_de_variante": sum(1 for p, _ in pv if p.obj.activo),
+            "  de_ellos_con_uso": sum(1 for p, _ in pv if p.obj.activo and p.total_uso),
+            "  de_ellos_con_existencia_distinta_de_cero": sum(1 for p, _ in pv if p.obj.activo and self.cantidades_p.get(p.obj.pk)),
+            "  productos_inactivos_con_codigo_de_variante": sum(1 for p, _ in pv if not p.obj.activo),
+            "  variantes_con_uso": sum(1 for _, v in pv if v.total_uso),
         }
         return self
 

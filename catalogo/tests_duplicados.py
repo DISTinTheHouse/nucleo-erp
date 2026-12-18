@@ -44,6 +44,11 @@ class DuplicadosTests(TestCase):
         cls.g = P("G-")
         ProductoVariante.objects.create(empresa=cls.empresa, producto=cls.g, color=cls.neg, sku="G-NEG", precio_base=1)
         ProductoVariante.objects.create(empresa=cls.empresa, producto=cls.g, color=cls.neg, sku="G-NEG2", precio_base=1)
+        # H-BLA: el artículo como producto propio (con existencia) y como variante de H-.
+        cls.h_art = P("H-BLA")
+        Existencia.objects.create(producto=cls.h_art, almacen=almacen, cantidad=Decimal("7.5"))
+        cls.h = P("H-")
+        cls.h_var = ProductoVariante.objects.create(empresa=cls.empresa, producto=cls.h, color=cls.bla, sku="H-BLA", precio_base=1)
         # Otra empresa con el mismo código: no cuenta.
         P("B-", empresa=cls.otra)
 
@@ -67,7 +72,11 @@ class DuplicadosTests(TestCase):
         self.assertEqual(self.grupo(diag, "F-X", "cod_proscai salvo mayúsculas/espacios").estado, "informativo")
         combo = [g for g in diag.grupos_variantes if g.criterio == "producto + color + talla"]
         self.assertEqual([sorted(r.obj.sku for r in g.registros) for g in combo], [["G-NEG", "G-NEG2"]])
+        (rp, rv), = diag.producto_y_variante
+        self.assertEqual((rp.obj, rv.obj, diag.cantidades_p[self.h_art.pk]), (self.h_art, self.h_var, Decimal("7.5")))
+        self.assertEqual(rp.uso, {"inventarios.Existencia.producto": 1})
         t = diag.totales
+        self.assertEqual((t["codigos_que_son_producto_y_variante"], t["  de_ellos_con_existencia_distinta_de_cero"]), (1, 1))
         self.assertEqual((t["codigos_de_producto_repetidos"], t["productos_a_dar_de_baja"]), (5, 2))
         self.assertEqual((t["skus_de_variante_identicos"], t["variantes_mismo_producto_color_talla"]), (0, 1))
 

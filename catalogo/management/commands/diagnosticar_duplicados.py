@@ -148,8 +148,20 @@ class Command(BaseCommand):
                     w(
                         f"    id {p.pk} | {p.cod_proscai!r} | {p.nombre} | activo={p.activo} | "
                         f"tipo={getattr(p.tipo, 'codigo', None)} | categoria={getattr(p.categoria_producto, 'nombre', None)} | "
-                        f"alta={p.created_at:%Y-%m-%d} | uso: {uso}"
+                        f"alta={p.created_at:%Y-%m-%d} | existencia={diag.cantidades_p.get(p.pk, 0)} | uso: {uso}"
                     )
+        w("-" * 100)
+        w(f"CÓDIGOS QUE SON PRODUCTO Y VARIANTE A LA VEZ ({len(diag.producto_y_variante)})")
+        for rp, rv in diag.producto_y_variante:
+            p, v = rp.obj, rv.obj
+            uso_p = ", ".join(f"{k}={n}" for k, n in sorted(rp.uso.items())) or "sin uso"
+            uso_v = ", ".join(f"{k}={n}" for k, n in sorted(rv.uso.items())) or "sin uso"
+            w(
+                f"  {p.cod_proscai!r} | producto id {p.pk} activo={p.activo} tipo={getattr(p.tipo, 'codigo', None)} "
+                f"alta={p.created_at:%Y-%m-%d} existencia={diag.cantidades_p.get(p.pk, 0)} uso: {uso_p} || "
+                f"variante id {v.pk} de {v.producto.cod_proscai!r} (id {v.producto_id}) activo={v.activo} "
+                f"existencia={diag.cantidades_v.get(v.pk, 0)} uso: {uso_v}"
+            )
         w("-" * 100)
         w(f"VARIANTES REPETIDAS ({len(diag.grupos_variantes)})")
         for g in diag.grupos_variantes:
