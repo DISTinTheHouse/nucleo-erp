@@ -107,6 +107,13 @@ class CargaMateriaPrimaTests(TestCase):
         Producto.objects.create(empresa=cls.empresa, nombre="Dup baja", cod_proscai="2DUP-", tipo=cls.mp, activo=False)
         Producto.objects.create(empresa=cls.empresa, nombre="Dos A", cod_proscai="2DOS-", tipo=cls.mp)
         Producto.objects.create(empresa=cls.empresa, nombre="Dos B", cod_proscai="2DOS-", tipo=cls.mp)
+        # 2TRES-: dos activos, sólo uno con la categoría que dice el Excel (AVIOS).
+        cls.tres_avios = Producto.objects.create(
+            empresa=cls.empresa, nombre="Tres avíos", cod_proscai="2TRES-", tipo=cls.mp, categoria_producto=cls.avios,
+        )
+        Producto.objects.create(
+            empresa=cls.empresa, nombre="Tres telas", cod_proscai="2TRES-", tipo=cls.mp, categoria_producto=cls.telas,
+        )
         # Un código que ya es SKU de una variante.
         ProductoVariante.objects.create(
             empresa=cls.empresa, producto=cls.ajeno, color=cls.colores["NEG"], sku="2AJENO-CH", precio_base=1,
@@ -158,6 +165,8 @@ class CargaMateriaPrimaTests(TestCase):
         _fila("2DOS-", "DOS", precio="1"),
         _fila("2DOS-BLA", "DOS BLANCO", precio="2"),
         _fila("2AJENO-CH", "AJENO CH", precio="1"),
+        _fila("2TRES-", "TRES", precio="1"),
+        _fila("2TRES-MAR", "TRES MARINO", precio="2"),
         _fila("2MIX-BLA", "MIX BLANCO", unidad="MTS", precio="1"),
         _fila("2MIX-NEG", "MIX NEGRO", unidad="PZA", precio="1"),
     ]
@@ -216,7 +225,8 @@ class CargaMateriaPrimaTests(TestCase):
         self.assertEqual(Producto.objects.filter(cod_proscai="2DUP-").count(), 2)
         self.assertIn("no se sabe a cuál ligarlo", self.omitido(carga, "2DOS-"))
         self.assertIn("Su maestro '2DOS-' no se carga", self.omitido(carga, "2DOS-BLA"))
-        self.assertEqual(set(carga.duplicados), {"2DUP-", "2DOS-"})
+        self.assertEqual(ProductoVariante.objects.get(sku="2TRES-MAR").producto_id, self.tres_avios.pk)
+        self.assertEqual(set(carga.duplicados), {"2DUP-", "2DOS-", "2TRES-"})
 
         # Un código que ya es SKU de una variante no se duplica como producto.
         self.assertIn("Ya existe como variante '2AJENO-CH'", self.omitido(carga, "2AJENO-CH"))

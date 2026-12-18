@@ -801,6 +801,12 @@ class CargaMateriaPrima:
                 # que opera (el otro está dado de baja o es de otro tipo). Si no, no se elige.
                 usables = [p for p in iguales if p.activo and (p.tipo_id is None or p.tipo.codigo == TIPO_MP)]
                 ids_iguales = [p.pk for p in iguales]
+                criterio = f"el único activo de {TIPO_MP}"
+                categoria = plan.campos.get("categoria_producto")
+                if len(usables) > 1 and categoria is not None:
+                    # Varios activos: el que tiene la categoría que dice el Excel, si es uno solo.
+                    usables = [p for p in usables if p.categoria_producto_id == categoria.pk] or usables
+                    criterio = f"el único activo de {TIPO_MP} con la categoría del Excel ({categoria.nombre})"
                 if not (self.como_vienen and len(usables) == 1):
                     plan.omitido = (
                         f"hay {len(iguales)} productos con ese código en la empresa (ids {ids_iguales}, "
@@ -810,7 +816,7 @@ class CargaMateriaPrima:
                 self._observar(
                     plan.fila.renglon if plan.fila is not None else None, plan.cod,
                     f"hay {len(iguales)} productos con ese código en la empresa (ids {ids_iguales}); "
-                    f"se usa el único activo de {TIPO_MP} (id {usables[0].pk})",
+                    f"se usa {criterio}: id {usables[0].pk}",
                 )
                 iguales = usables
             if not iguales:
