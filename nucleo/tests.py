@@ -3709,3 +3709,126 @@ class CatalogoRegimenesFiscalesSat1895Tests(TestCase):
             .values("codigo", "descripcion", "aplica_fisica", "aplica_moral")
         }
         self.assertEqual(guardados, {r["codigo"]: r for r in REGIMENES_FISCALES})
+
+
+class SincronizarCatalogosSatTests(TestCase):
+    """``sincronizar_catalogos_sat``: agrega las claves que Facturama tiene y la BD no. Sin
+    ``--aplicar`` no escribe, y nunca modifica, desactiva ni borra una clave existente."""
+
+    CLIENTE = "nucleo.management.commands.sincronizar_catalogos_sat.FacturamaClient"
+
+    def setUp(self):
+        from nucleo.models import SatClaveUnidad, SatFormaPago, SatMetodoPago, SatRegimenFiscal, SatUsoCfdi
+
+        self.modelos = (SatRegimenFiscal, SatUsoCfdi, SatFormaPago, SatMetodoPago, SatClaveUnidad)
+        for modelo in self.modelos:
+            modelo.objects.all().delete()
+        SatRegimenFiscal.objects.create(codigo="601", descripcion="NUESTRA 601", aplica_moral=False)
+        SatRegimenFiscal.objects.create(codigo="602", descripcion="SOLO NUESTRA", aplica_moral=True)
+        SatFormaPago.objects.create(codigo="01", descripcion="Efectivo", activo=False)
+        SatClaveUnidad.objects.create(codigo="05", descripcion="Ascensor")
+        self.respuestas = {
+            "Catalogs/FiscalRegimens": [
+                {"Natural": False, "Moral": True, "Name": "General de Ley", "Value": "601"},
+                {"Natural": True, "Moral": True, "Name": "Confianza", "Value": "626"},
+            ],
+            "Catalogs/CfdiUses": [
+                {"Natural": True, "Moral": False, "Name": "Honorarios médicos", "Value": "D01"},
+                {"Natural": True, "Moral": True, "Name": "Por definir", "Value": "P01"},
+            ],
+            "Catalogs/PaymentForms": [
+                {"Name": "Efectivo", "Value": "01"}, {"Name": "Tarjeta de débito", "Value": "28"},
+            ],
+            "Catalogs/PaymentMethods": [{"Name": "Pago en una sola exhibición", "Value": "PUE"}],
+            "Catalogs/Units": [
+                {"ShortName": "Ascensor", "Name": "Ascensor", "Value": "5"},
+                {"ShortName": "Aerosol", "Name": "Pequeño aerosol", "Value": "6"},
+                {"ShortName": "Pieza", "Name": "Pieza", "Value": "H87"},
+            ],
+        }
+
+    def _foto(self):
+        return {m.__name__: list(m.objects.order_by("codigo").values()) for m in self.modelos}
+
+    def _correr(self, *args):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        salida = StringIO()
+        with patch(self.CLIENTE) as cliente:
+            cliente.return_value.get.side_effect = self._get
+            call_command("sincronizar_catalogos_sat", *args, stdout=salida)
+        return salida.getvalue()
+
+    def _get(self, ruta):
+        respuesta = self.respuestas[ruta]
+        if isinstance(respuesta, Exception):
+            raise respuesta
+        return respuesta
+
+    def test_sin_aplicar_reporta_y_no_escribe(self):
+        antes = self._foto()
+        salida = self._correr()
+        self.assertEqual(self._foto(), antes)
+        self.assertIn("Simulación", salida)
+        for codigo in ("626", "D01", "28", "PUE", "06", "H87"):
+            self.assertIn(f"+ {codigo} ", salida)
+
+    def test_aplicar_agrega_solo_lo_que_falta(self):
+        regimenes, usos, formas, metodos, unidades = self.modelos
+        antes = self._foto()
+        self._correr("--aplicar")
+
+        nuevo = regimenes.objects.get(codigo="626")
+        self.assertEqual(
+            (nuevo.descripcion, nuevo.aplica_fisica, nuevo.aplica_moral, nuevo.activo), ("Confianza", True, True, True))
+        uso = usos.objects.get(codigo="D01")
+        self.assertEqual((uso.aplica_fisica, uso.aplica_moral), (True, False))
+        self.assertEqual(list(metodos.objects.values_list("codigo", flat=True)), ["PUE"])
+        self.assertTrue(formas.objects.filter(codigo="28", activo=True).exists())
+        # Las unidades de un dígito llevan el cero del SAT: "5" es nuestra "05", no otra clave.
+        self.assertEqual(sorted(unidades.objects.values_list("codigo", flat=True)), ["05", "06", "H87"])
+        # Lo que ya existía queda idéntico: descripción, banderas, inactivas y las que Facturama no trae.
+        despues = self._foto()
+        for nombre, filas in antes.items():
+            for fila in filas:
+                self.assertIn(fila, despues[nombre])
+
+    def test_aplicar_dos_veces_no_duplica(self):
+        self._correr("--aplicar")
+        antes = self._foto()
+        self.assertIn("No hay claves por agregar", self._correr("--aplicar"))
+        self.assertEqual(self._foto(), antes)
+
+    def test_omite_el_uso_p01_que_no_es_de_cfdi_40(self):
+        salida = self._correr("--aplicar")
+        self.assertFalse(self.modelos[1].objects.filter(codigo="P01").exists())
+        self.assertIn("P01", salida)
+
+    def test_reporta_las_inactivas_y_las_que_solo_tenemos(self):
+        salida = self._correr()
+        self.assertIn("inactivas en la BD, sin reactivar: 01", salida)
+        self.assertIn("solo en la BD, sin cambios: 602", salida)
+
+    def test_una_respuesta_mala_no_escribe_nada(self):
+        from django.core.management.base import CommandError
+        from finanzas.services.facturama.exceptions import FacturamaAPIException
+
+        antes = self._foto()
+        casos = {
+            "error de Facturama": ("Catalogs/Units", FacturamaAPIException("Facturama request timed out.")),
+            "vacía": ("Catalogs/Units", []),
+            "no es lista": ("Catalogs/Units", "<html>"),
+            "fila que no es objeto": ("Catalogs/Units", ["H87"]),
+            "sin clave": ("Catalogs/Units", [{"Name": "Pieza"}]),
+            "sin nombre": ("Catalogs/Units", [{"Value": "H87", "Name": " "}]),
+            "clave larga": ("Catalogs/Units", [{"Value": "X" * 11, "Name": "Pieza"}]),
+            "clave repetida": ("Catalogs/Units", [{"Value": "5", "Name": "A"}, {"Value": "05", "Name": "B"}]),
+            "sin banderas": ("Catalogs/CfdiUses", [{"Value": "D01", "Name": "Honorarios"}]),
+        }
+        for nombre, (ruta, respuesta) in casos.items():
+            with self.subTest(nombre), patch.dict(self.respuestas, {ruta: respuesta}):
+                with self.assertRaises(CommandError):
+                    self._correr("--aplicar")
+                self.assertEqual(self._foto(), antes)

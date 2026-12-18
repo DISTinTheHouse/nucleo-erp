@@ -125,6 +125,8 @@ def anotar_columnas(qs):
         # correo; ``None`` sin cotización o sin vendedor. Solo las columnas del
         # nombre, no las filas completas de cotización y usuario.
         vendedor_nombre=nombre_para_mostrar_sql("cotizacion__vendedor"),
+        # EC-1149: solo el código, no la fila completa de ``monedas``.
+        moneda_codigo=F("moneda__codigo_iso"),
     )
 
 
@@ -250,7 +252,7 @@ def _orden(campo):
 COLUMNAS_EXPORTACION = (
     "id", "folio", "estatus", "oc", "cliente", "cliente_razon_social", "cliente_nombre",
     "created_at", "fecha_confirmacion", "clasificacion", "piezas", "vendedor_nombre",
-    "subtotal", "gran_total", "moneda",
+    "subtotal", "gran_total", "moneda", "moneda_codigo",
 )
 
 
@@ -270,7 +272,7 @@ def filas_exportacion(qs, ver_importes):
     columnas = [c for c in COLUMNAS_EXPORTACION if ver_importes or c not in CAMPOS_IMPORTE]
     etiquetas = dict(Pedido.CHOICES_ESTATUS)
     filas = []
-    valores = qs.values(*columnas, moneda_codigo=F("moneda__codigo_iso"))[: TOPE_EXPORTACION + 1]
+    valores = qs.values(*columnas)[: TOPE_EXPORTACION + 1]
     for fila in valores:
         if len(filas) == TOPE_EXPORTACION:
             raise ExportacionExcedeTope()

@@ -13183,6 +13183,37 @@ class PedidoListadoFiltrosColumnaTests(_PedidosModoServidorBase, TestCase):
         self.assertEqual(resp.data["count"], 5)
         self.assertEqual(len(despues), len(antes))
 
+    def test_moneda_codigo_en_cada_fila(self):
+        """EC-1149: el código ISO junto al id, paginado o no. No es un importe: también
+        lo recibe quien no los ve."""
+        esperado = {self.p1.pk: "MXN", self.p2.pk: "USD", self.p3.pk: "MXN", self.p4.pk: "MXN"}
+        for user in (self.admin, self.sin_importes):
+            for params in ({}, {"limit": 50}):
+                with self.subTest(user=user.email, params=params):
+                    data = self._get(PEDIDOS_URL, params, user).json()
+                    filas = data["results"] if params else data
+                    self.assertEqual({f["id"]: f["moneda_codigo"] for f in filas}, esperado)
+                    self.assertEqual({f["id"]: f["moneda"] for f in filas}[self.p2.pk], self.usd.pk)
+                    for importe in ("subtotal", "gran_total"):
+                        self.assertEqual({importe in f for f in filas}, {user == self.admin})
+
+    def test_moneda_codigo_nulo_y_en_el_schema(self):
+        """``Pedido.moneda`` es obligatoria: el null sólo se prueba en el serializer."""
+        from drf_spectacular.generators import SchemaGenerator
+        from ventas.api.parcialidades import PedidoParcialidadSerializer
+        from ventas.api.serializers import PedidoListSerializer
+
+        componentes = SchemaGenerator().get_schema(request=None, public=True)["components"]["schemas"]
+        for serializer, componente in (
+            (PedidoListSerializer, "PedidoList"), (PedidoParcialidadSerializer, "PedidoParcialidad"),
+        ):
+            with self.subTest(componente=componente):
+                campo = serializer().fields["moneda_codigo"]
+                self.assertTrue(campo.read_only)
+                self.assertIsNone(campo.get_attribute(SimpleNamespace(moneda_codigo=None)))
+                esquema = componentes[componente]["properties"]["moneda_codigo"]
+                self.assertEqual((esquema["type"], esquema["nullable"], esquema["readOnly"]), ("string", True, True))
+
     def test_schema_publica_los_filtros(self):
         from drf_spectacular.generators import SchemaGenerator
 
@@ -16379,7 +16410,8 @@ def _aplanar_como_el_front(pedidos):
                 "clasificacion_display": pedido["clasificacion_display"],
                 "fecha_entrega_min": pedido["fecha_entrega_min"], "fecha_entrega_max": pedido["fecha_entrega_max"],
                 "created_at": pedido["created_at"], "fecha_confirmacion": pedido["fecha_confirmacion"],
-                "moneda": pedido["moneda"], **({"subtotal": pedido["subtotal"]} if "subtotal" in pedido else {}),
+                "moneda": pedido["moneda"], "moneda_codigo": pedido["moneda_codigo"],
+                **({"subtotal": pedido["subtotal"]} if "subtotal" in pedido else {}),
             })
     return filas
 
@@ -16578,6 +16610,21 @@ class PedidoParcialidadesTests(TestCase):
         for i in range(5):
             self._pedido(f"PED-X{i}", [self._p("BORDADO", 2), self._p("EMBARQUE", 3)], clasificacion="B")
         self.assertEqual(consultas(), antes)
+
+    def test_moneda_codigo_en_cada_fila(self):
+        """EC-1149: el código ISO de la moneda del pedido, también para quien no ve importes."""
+        dolar = Moneda.objects.create(codigo_iso="XDD", nombre="Dólar EC-1149")
+        Pedido.objects.filter(pk=self.p1.pk).update(moneda=dolar)
+        for usuario in (self.mesa, self.sin_importes):
+            with self.subTest(usuario=usuario.email):
+                filas = self._get(usuario)["results"]
+                self.assertEqual(len(filas), 6)
+                self.assertEqual(
+                    {(f["pedido_id"], f["moneda"], f["moneda_codigo"]) for f in filas},
+                    {(self.p1.pk, dolar.pk, "XDD"), (self.p2.pk, self.moneda.pk, "XPP"),
+                     (self.p3.pk, self.moneda.pk, "XPP")},
+                )
+                self.assertEqual({"subtotal" in f for f in filas}, {usuario == self.mesa})
 
     # --- Filtros -----------------------------------------------------------------
 
