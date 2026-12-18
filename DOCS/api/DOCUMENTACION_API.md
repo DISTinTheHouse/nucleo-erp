@@ -5039,6 +5039,7 @@ Errores (`400`, cada clave trae una **lista** de mensajes):
 - Archivos: `GET /facturas/{id}/cfdi/?formato=pdf|xml`; REP: `GET /cobros/{id}/rep/?formato=pdf|xml` (EC-539). Responde `{Content (base64), ContentType}`; sin permiso de Facturama, basta ver el cobro (otra empresa → `404`). Sin REP timbrado o formato inválido → `400 {"rep"|"formato"}`; Facturama caído → `502 {"rep"}`.
 - Enviar CFDI: `POST /facturas/{id}/enviar-cfdi/` (`{"email"}` opcional → `{"enviado_a"}`; errores en `cfdi`/`email`). Con el CFDI cancelado ante el SAT → `400 {"cfdi"}` (EC-531). Si el servidor de correo falla → `400 {"email": ["No se pudo enviar el correo: el servidor de correo no respondió. El CFDI no cambió; …"]}`; el detalle técnico (antes «[Errno 111] Connection refused») va al log.
 - Claves SAT: `python manage.py import_sat_prodserv <xlsx>` y `import_sat_unidades <xlsx>`.
+- Claves SAT desde Facturama: `python manage.py sincronizar_catalogos_sat` agrega los regímenes, usos de CFDI, formas y métodos de pago y unidades que falten. Sin `--aplicar` solo reporta. No modifica, desactiva ni borra las claves existentes, y no incluye productos y servicios.
 - Pendiente: facturas (CFDI de ingreso) solo en MXN y notas de crédito (CFDI de egreso); el REP en USD requiere facturas USD ya timbradas.
 
 ### Otras piezas que usan la cuenta de Facturama
