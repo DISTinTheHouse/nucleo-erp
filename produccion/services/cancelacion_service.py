@@ -13,6 +13,7 @@ from nucleo.motivo import exigir_largo_motivo
 from decimal import Decimal
 
 from django.db import transaction
+from django.db.models import Sum
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
 
@@ -141,13 +142,31 @@ def devolver_consumo_op(op, user, motivo, request=None):
     MovimientoInventarioDetalle.objects.bulk_create([d for d, _ in entradas])
     costeo.costear(op.empresa_id, [(d, d.cantidad, c) for d, c in entradas], costeo.Origen.CONSUMO_OP)
 
-    por_producto = defaultdict(lambda: CERO)
+    # La devolución se registra en el renglón de consumo de donde salió, por
+    # material y color (#1936): a cada color le toca lo que regresa a su variante
+    # hasta su consumo neto; el resto, al renglón sin color del material.
+    devuelto = defaultdict(lambda: CERO)  # (producto, variante) -> regresado a esa existencia
     for d, _ in entradas:
-        por_producto[d.producto_id] -= d.cantidad
+        devuelto[(d.producto_id, d.producto_variante_id)] += d.cantidad
+    por_material = defaultdict(lambda: CERO)
+    for d, _ in entradas:
+        por_material[(d.producto_id, None)] -= d.cantidad
+    for prod, var, neto in (
+        ConsumoProduccionDetalle.objects.filter(
+            consumo_produccion__op=op, producto_variante__isnull=False,
+            producto_id__in={p for p, _v in devuelto},
+        ).values("producto_id", "producto_variante_id").annotate(t=Sum("cantidad"))
+        .values_list("producto_id", "producto_variante_id", "t")
+    ):
+        del_color = min(max(Decimal(str(neto or 0)), CERO), devuelto[(prod, var)])
+        if del_color > 0:
+            por_material[(prod, var)] -= del_color
+            por_material[(prod, None)] += del_color
     consumo = ConsumoProduccion.objects.create(op=op)
     ConsumoProduccionDetalle.objects.bulk_create([
-        ConsumoProduccionDetalle(consumo_produccion=consumo, producto_id=p, cantidad=c)
-        for p, c in por_producto.items()
+        ConsumoProduccionDetalle(consumo_produccion=consumo, producto_id=p, producto_variante_id=v, cantidad=c)
+        for (p, v), c in sorted(por_material.items(), key=lambda r: (r[0][0], r[0][1] or 0))
+        if c != 0
     ])
 
     items = [

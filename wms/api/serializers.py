@@ -3,6 +3,7 @@ from decimal import Decimal
 
 from wms.utils.decimales import MENSAJE_PIEZAS_ENTERAS, es_pieza_entera, normalizar_decimal
 
+from django.db.models import Q
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
@@ -126,6 +127,18 @@ class TransferenciaSerializer(serializers.ModelSerializer):
         # ``picking`` lo fija el servidor (EC-916): una TR manual no se liga a un picking.
         read_only_fields = ["empresa", "sucursal", "folio", "usuario", "status", "picking", "reversa_de",
                             "motivo_cancelacion", "fecha_cancelacion", "cancelado_por"]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Un almacén de otra empresa responde igual que uno inexistente (#1929), como
+        # en el alta de picking (#740) y ``trasladar/`` (#510); superusuario incluido,
+        # su empresa activa. Los almacenes sin empresa se siguen aceptando (#112):
+        # quitarlos es una decisión pendiente en #1929.
+        user = getattr(self.context.get("request"), "user", None)
+        if user is not None and "almacen_origen" in self.fields:
+            de_la_empresa = Q(empresa_id=getattr(user, "empresa_id", None)) | Q(empresa__isnull=True)
+            for campo in ("almacen_origen", "almacen_destino"):
+                self.fields[campo].queryset = self.fields[campo].queryset.filter(de_la_empresa)
 
     def validate(self, attrs):
         almacen_origen = attrs.get("almacen_origen")
@@ -534,10 +547,14 @@ class PickingSerializer(_CanceladoPorNombreMixin, serializers.ModelSerializer):
     cliente_nombre = serializers.SerializerMethodField()
 
     def get_cliente_nombre(self, obj):
+        # Primero el nombre guardado en el pedido y, si está vacío, el del catálogo:
+        # la regla de los selectores y onboardings (#1870, #1926).
+        from ventas.api.selector_pedidos import nombre_cliente_pedido
+
         pedido = obj.pedido
         if not pedido:
             return None
-        return getattr(pedido.cliente, "nombre", None) or pedido.cliente_nombre
+        return nombre_cliente_pedido(pedido)
 
     def _ctx_fila(self, obj):
         from wms.api.pickings_listado import contexto_filas

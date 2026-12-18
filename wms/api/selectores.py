@@ -79,14 +79,20 @@ def _contiene(q, *campos):
 
 def _buscar_picking(q):
     # El almacén actual es ``almacen`` (ya incluido) o, si su TR lo movió, el destino.
-    return _contiene(q, "folio", "pedido__folio", "pedido__cliente__nombre", "almacen__nombre") | (
+    # Cliente: el nombre guardado en el pedido (el que muestra la fila, #1926) y el del
+    # catálogo, su respaldo; como ``CAMPOS_BUSQUEDA`` de los selectores de pedidos.
+    return _contiene(
+        q, "folio", "pedido__folio", "pedido__cliente_nombre", "pedido__cliente__nombre", "almacen__nombre",
+    ) | (
         movido_a_destino_q() & _contiene(q, "almacen_destino__nombre")
     )
 
 
 def _buscar_packing(q):
+    # Almacén: el de origen del picking y el donde se empacó (``almacen_empaque``, #1928).
     return _contiene(
-        q, "folio", "pedido__folio", "pedido__cliente__nombre", "picking__almacen__nombre", "picking__folio",
+        q, "folio", "pedido__folio", "pedido__cliente_nombre", "pedido__cliente__nombre",
+        "picking__almacen__nombre", "almacen_empaque__nombre", "picking__folio",
     )
 
 

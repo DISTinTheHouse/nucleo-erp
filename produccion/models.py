@@ -56,8 +56,20 @@ class BomDetalle(models.Model):
     def clean(self):
         super().clean()
         error = error_componente_variante(self.componente, self.componente_variante)
+        if error is None and self.componente_variante_id:
+            error = error_variante_inactiva(self.componente_variante, self.bom_id)
         if error:
             raise ValidationError({'componente_variante': error})
+
+
+def error_variante_inactiva(variante, bom_id=None):
+    """Mensaje si ``variante`` está inactiva y no es ya el color de un renglón del
+    BOM ``bom_id`` (#1938). Un renglón que ya la tenía se puede volver a guardar."""
+    if variante is None or variante.activo:
+        return None
+    if bom_id and BomDetalle.objects.filter(bom_id=bom_id, componente_variante=variante).exists():
+        return None
+    return f'La variante {variante.sku} está inactiva: no se puede usar como color del material.'
 
 
 def error_componente_variante(componente, variante):

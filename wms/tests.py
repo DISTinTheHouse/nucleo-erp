@@ -9359,6 +9359,41 @@ class SelectoresEC987Tests(_OnboardingsEC987Fixture):
         self.assertEqual(self._ids(self.SEL_PICKINGS, q="bordados"), [])
         self.assertIn(sin_mover.pk, self._ids(self.SEL_PICKINGS, q="embarq"))
 
+    def test_buscan_y_muestran_el_nombre_de_cliente_del_pedido(self):
+        """#1926: los selectores buscan el nombre guardado en el pedido (el que muestran)
+        y, de respaldo, el del catálogo; el listado y el detalle de pickings lo
+        resuelven igual: primero el del pedido."""
+        from terceros.models import Cliente
+
+        cliente = Cliente.objects.create(empresa=self.empresa, nombre="Hospital Catálogo")
+        pedido = self._pedido_copia("PED-1926", cliente=cliente, cliente_nombre="Clínica Renombrada")
+        picking, (a,) = self._crear_picking("SURT-1926", 2, pedido=pedido)
+        packing, _ = self._crear_packing("EMB-1926", picking, (a, 1))
+        for url, documento in ((self.SEL_PICKINGS, picking), (self.SEL_PACKINGS, packing)):
+            for q in ("renombrada", "hospital catál"):
+                with self.subTest(url=url, q=q):
+                    self.assertEqual(self._ids(url, q=q), [documento.pk])
+        detalle = self._get_ok(f"{self.PICKINGS}{picking.pk}/")
+        self.assertEqual(detalle["cliente_nombre"], "Clínica Renombrada")
+        for params in ({}, {"resumen": "1"}):
+            with self.subTest(**params):
+                datos = self._get_ok(self.PICKINGS, **params)
+                filas = {f["id"]: f for f in (datos["results"] if isinstance(datos, dict) else datos)}
+                self.assertEqual(filas[picking.pk]["cliente_nombre"], "Clínica Renombrada")
+        # Sin foto en el pedido, el del catálogo.
+        type(pedido).objects.filter(pk=pedido.pk).update(cliente_nombre="  ")
+        self.assertEqual(self._get_ok(f"{self.PICKINGS}{picking.pk}/")["cliente_nombre"], "Hospital Catálogo")
+
+    def test_packings_busca_por_almacen_de_empaque(self):
+        """#1928: el packing se encuentra por el almacén donde se empacó, también si
+        el picking conserva otro almacén de origen."""
+        from inventarios.models import Almacen
+
+        patio = Almacen.objects.create(codigo="PAT", nombre="Patio Empaque", empresa=self.empresa, sucursal=self.sucursal)
+        picking, (a,) = self._crear_picking("SURT-1928", 2)
+        packing, _ = self._crear_packing("EMB-1928", picking, (a, 1), almacen_empaque=patio)
+        self.assertEqual(self._ids(self.SEL_PACKINGS, q="patio emp"), [packing.pk])
+
     def test_ids_no_salta_las_exclusiones_ni_aplica_q(self):
         cerrados = self._no_candidatos()
         for url, vigente in ((self.SEL_PICKINGS, self.picking), (self.SEL_PACKINGS, self.packing)):
@@ -11205,6 +11240,47 @@ class AltaTransferenciaPermiso1821Tests(TestCase):
                 resp = _api_de(user).post(self.URL, self._body(), format="json")
                 self.assertEqual(resp.status_code, 400, resp.content)
         self.assertEqual(self._escrito(), antes)
+
+    def test_almacen_de_otra_empresa_responde_como_uno_inexistente(self):
+        """#1929: origen o destino de otra empresa, para admin y superusuario (que no
+        pasan por la revisión de sucursal) y con origen propio y destino ajeno: el
+        mismo ``400`` por campo que un id que no existe, sin escribir nada."""
+        from inventarios.models import Almacen
+
+        otra = Empresa.objects.create(codigo="tr-1929-b", razon_social="Otra 1929 SA")
+        matriz_b = Sucursal.objects.create(empresa=otra, codigo="MB9", nombre="Matriz B")
+        ajeno = Almacen.objects.create(codigo="AJ", nombre="Ajeno", empresa=otra, sucursal=matriz_b)
+        inexistente = Almacen.objects.order_by("-pk").values_list("pk", flat=True).first() + 1000
+        antes = self._escrito()
+        usuarios = (
+            self._usuario("admin-1929", is_admin_empresa=True),
+            self._usuario("super-1929", is_superuser=True),
+            self._usuario("codigo-1929", self.CODIGO),
+        )
+        for user in usuarios:
+            for campo in ("almacen_origen", "almacen_destino"):
+                respuestas = {}
+                for caso, almacen in (("ajeno", ajeno.pk), ("inexistente", inexistente)):
+                    body = {**self._body(), campo: almacen}
+                    respuestas[caso] = _api_de(user).post(self.URL, body, format="json")
+                with self.subTest(user=user.username, campo=campo):
+                    self.assertEqual(respuestas["ajeno"].status_code, 400, respuestas["ajeno"].content)
+                    self.assertEqual(list(respuestas["ajeno"].json()), [campo])
+                    self.assertEqual(
+                        respuestas["ajeno"].json()[campo][0].replace(str(ajeno.pk), "X"),
+                        respuestas["inexistente"].json()[campo][0].replace(str(inexistente), "X"),
+                    )
+        self.assertEqual(self._escrito(), antes)
+
+    def test_almacen_sin_empresa_se_sigue_aceptando(self):
+        """#1929 deja abierta la pregunta de negocio de los almacenes sin empresa (#112):
+        mientras tanto el alta los acepta como antes."""
+        from inventarios.models import Almacen
+
+        sin_empresa = Almacen.objects.create(codigo="SE", nombre="Sin empresa", permite_entrada=True)
+        body = {**self._body(), "almacen_destino": sin_empresa.pk}
+        resp = _api_de(self._usuario("sin-emp", is_admin_empresa=True)).post(self.URL, body, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
 
     def test_el_codigo_del_alta_no_abre_el_listado_ni_revertir(self):
         """``C-CONFIGURACION`` es sólo el del alta: listar sigue pidiendo ``R-CONFIGURACION``
