@@ -6,7 +6,7 @@ producción en solo lectura o dentro de una transacción con rollback (ver
 ``CLAUDE.md``, sección Pruebas); estos casos documentan el comportamiento esperado.
 """
 
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -2185,7 +2185,7 @@ class EmpleadoSelectorTests(_ConsultasMixin, HrBase):
         self.assertEqual([f["id"] for f in datos["results"]], [self.empleado.pk, self.en_gdl.pk])
 
     def test_sin_empresa_no_ve_nada(self):
-        sin_empresa = Usuario.objects.create(username="nadie@x.test", email="nadie@x.test")
+        sin_empresa = Usuario.objects.create(username="nadie@x.test", email="nadie@x.test", is_superuser=True)
 
         resp = self._client(sin_empresa).get(EMPLEADOS_SELECTOR_URL)
 
@@ -2426,7 +2426,7 @@ class SelectorPadronCompletoTests(_ConsultasMixin, HrBase):
                 paginas = [self._client().get(url, {"limit": 500, "offset": o}).json()["results"] for o in (0, 500)]
                 self.assertEqual([f["id"] for pagina in paginas for f in pagina], activos)
                 resp, consultas = self._consultas(f"{url}?limit=all")
-                self.assertEqual((len(resp.json()["results"]), consultas), (541, 1))
+                self.assertEqual((len(resp.json()["results"]), consultas), (541, 2))  # permiso (EC-1150) y página
 
     def test_limit_all_aplica_los_filtros_y_la_empresa(self):
         orden = ("apellido_paterno", "nombre", "id")
@@ -2446,7 +2446,7 @@ class SelectorPadronCompletoTests(_ConsultasMixin, HrBase):
             self._ids(PUESTOS_SELECTOR_URL, {"limit": "all", "q": "Puesto 00", "activo": "todos"}),
             self._esperados(Puesto, ("nombre", "id"), nombre__startswith="Puesto 00"),
         )
-        sin_empresa = Usuario.objects.create(username="nadie@x.test", email="nadie@x.test")
+        sin_empresa = Usuario.objects.create(username="nadie@x.test", email="nadie@x.test", is_superuser=True)
         self.assertEqual(self._ids(EMPLEADOS_SELECTOR_URL, {"limit": "all"}, sin_empresa), [])
 
     def test_limit_all_con_offset_o_valores_invalidos_es_400(self):
@@ -2471,7 +2471,7 @@ class SelectorPadronCompletoTests(_ConsultasMixin, HrBase):
                 self.assertIsNotNone(datos["next"])
                 self.assertEqual(len(self._client().get(url, {"limit": 1000}).json()["results"]), 500)
                 _, consultas = self._consultas(f"{url}?limit=500")
-                self.assertEqual(consultas, 2)  # COUNT y página
+                self.assertEqual(consultas, 3)  # permiso (EC-1150), COUNT y página
         resp = self._client().get("/api/v1/catalogo/producto/selector/", {"limit": "all"})
         self.assertEqual((resp.status_code, resp.json()), (400, {"limit": ["Debe ser un entero positivo."]}))
 
@@ -2982,8 +2982,8 @@ class BusquedaPorEmpleadoHrTests(HrBase):
 class ChecadorConsultasTests(AsistenciaBase):
     """Las respuestas del checador no suman consultas por los ``*_nombre`` (EC-1036):
     la asistencia se lee con su empleado y su autorizador. Los números son los de
-    antes de EC-1036 (b33a9d7d), con ``autorizado_por`` para que su nombre también
-    se resuelva."""
+    antes de EC-1036 (b33a9d7d) más la del permiso (EC-1150), con ``autorizado_por``
+    para que su nombre también se resuelva."""
 
     def setUp(self):
         super().setUp()
@@ -3002,25 +3002,25 @@ class ChecadorConsultasTests(AsistenciaBase):
         return resp.json()
 
     def test_entrada_nueva(self):
-        fila = self._checar(ENTRADA_URL, "2026-09-28 08:12:00", 8)
+        fila = self._checar(ENTRADA_URL, "2026-09-28 08:12:00", 9)
         self.assertIsNone(fila["autorizado_por_nombre"])
 
     def test_entrada_sobre_registro_existente(self):
         self._asistencia(estado="justificada", autorizado_por=self.usuario)
-        fila = self._checar(ENTRADA_URL, "2026-09-28 08:12:00", 6)
+        fila = self._checar(ENTRADA_URL, "2026-09-28 08:12:00", 7)
         self.assertEqual(fila["autorizado_por_nombre"], "rh@acme.test")
 
     def test_entrada_que_pierde_la_carrera(self):
         self._asistencia(estado="justificada", autorizado_por=self.usuario)
         with patch("hr.api.views.AsistenciaViewSet._asistencia_del_dia", return_value=None):
-            fila = self._checar(ENTRADA_URL, "2026-09-28 08:12:00", 10)
+            fila = self._checar(ENTRADA_URL, "2026-09-28 08:12:00", 11)
         self.assertEqual(fila["autorizado_por_nombre"], "rh@acme.test")
 
     def test_salida(self):
         self._asistencia(
             hora_entrada=timezone.make_aware(datetime(2026, 9, 28, 8, 0)), autorizado_por=self.usuario,
         )
-        fila = self._checar(SALIDA_URL, "2026-09-28 17:30:00", 6)
+        fila = self._checar(SALIDA_URL, "2026-09-28 17:30:00", 7)
         self.assertEqual(fila["autorizado_por_nombre"], "rh@acme.test")
 
 
@@ -3065,3 +3065,443 @@ class NombresNullableTests(TestCase):
         # #1672: el nombre viejo se anuncia como obsoleto y ninguno de los dos se escribe.
         self.assertIn("Obsoleto (#1672)", esquema["Asistencia"]["properties"]["empleado_numero"]["description"])
         self.assertTrue({"numero_empleado", "empleado_numero"}.isdisjoint(esquema["AsistenciaRequest"]["properties"]))
+
+
+class _PermisosRhBase(HrBase):
+    """EC-1150: todo ``/api/v1/hr/`` exige R-RH para leer, E-RH para crear y editar y
+    D-RH para borrar, como nóminas (#401). Hasta entonces bastaba la sesión."""
+
+    RECURSOS = (
+        "puestos", "empleados", "areas", "contratos", "turnos", "calendarios", "asistencias", "control-horas",
+        "vacaciones", "permisos-ausencias", "incidencias", "evaluaciones", "capacitaciones", "nominas",
+        "productividad",
+    )
+    # Acciones con su código: las de escritura son E-RH, salvo aprobar y rechazar (#1319).
+    ACCIONES_E_RH = (
+        "asistencias/registrar_entrada/", "asistencias/registrar_salida/",
+        "nominas/generar_periodo/", "nominas/0/calcular_totales/",
+    )
+    ACCIONES_D_RH = (
+        "vacaciones/0/aprobar/", "vacaciones/0/rechazar/",
+        "permisos-ausencias/0/aprobar/", "permisos-ausencias/0/rechazar/",
+    )
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.nada = cls._usuario_con()
+        cls.lectura = cls._usuario_con("R-RH")
+        cls.edicion = cls._usuario_con("R-RH", "E-RH")
+        cls.borrado = cls._usuario_con("R-RH", "E-RH", "D-RH")
+        cls.turno = Turno.objects.create(
+            empresa=cls.a["empresa"], nombre="Matutino", hora_entrada=time(8), hora_salida=time(16),
+        )
+        cls.unidad = UnidadMedida.objects.create(clave="PZA-1150", nombre="Pieza")
+
+    @classmethod
+    def _usuario_con(cls, *claves):
+        nombre = "-".join(claves) or "nada"
+        usuario = Usuario.objects.create(
+            username=f"{nombre}@ec1150.test", email=f"{nombre}@ec1150.test", empresa=cls.a["empresa"],
+        )
+        if claves:
+            cls._dar_permisos(usuario, cls.a["empresa"], *claves)
+        return usuario
+
+    def _estado(self, user, metodo, ruta, data=None):
+        return getattr(self._client(user), metodo)(f"/api/v1/hr/{ruta}", data, format="json").status_code
+
+    def _lecturas(self):
+        yield from (f"{recurso}/" for recurso in self.RECURSOS)
+        yield from ("empleados/selector/", "puestos/selector/", "dashboard/")
+        yield f"empleados/{self.empleado.pk}/"
+        yield f"puestos/{self.a['puesto'].pk}/"
+
+
+class PermisosModuloRhTests(_PermisosRhBase):
+    """Código por método, cambios que piden D-RH y consumidores fuera de RH."""
+
+    # --- Por método -------------------------------------------------------
+
+    def test_cada_ruta_de_hr_declara_un_permiso_de_rh(self):
+        """Una vista nueva sin permiso propio falla aquí en lugar de quedar abierta."""
+        from hr.api.urls import router
+        from hr.api.views import DashboardRH, PermisoAprobarSolicitud, PermisoRH
+
+        self.assertEqual({prefijo for prefijo, _, _ in router.registry}, set(self.RECURSOS))
+        for vista in [v for _, v, _ in router.registry] + [DashboardRH]:
+            with self.subTest(vista=vista.__name__):
+                self.assertIn(PermisoRH, vista.permission_classes)
+            for accion in getattr(vista, "get_extra_actions", list)():
+                propias = accion.kwargs.get("permission_classes")
+                with self.subTest(vista=vista.__name__, accion=accion.__name__):
+                    self.assertTrue(
+                        propias is None or PermisoRH in propias or PermisoAprobarSolicitud in propias
+                    )
+
+    def test_leer_exige_r_rh(self):
+        for ruta in self._lecturas():
+            with self.subTest(ruta=ruta):
+                self.assertEqual(self._estado(self.nada, "get", ruta), 403)
+                self.assertEqual(self._estado(self.lectura, "get", ruta), 200)
+
+    def test_detalle_sin_r_rh_es_403_en_todos_los_recursos(self):
+        # 403 y no 404: el permiso se revisa antes de buscar el registro.
+        for recurso in self.RECURSOS:
+            with self.subTest(recurso=recurso):
+                self.assertEqual(self._estado(self.nada, "get", f"{recurso}/0/"), 403)
+                self.assertEqual(self._estado(self.lectura, "get", f"{recurso}/0/"), 404)
+
+    def test_escribir_exige_e_rh_y_borrar_d_rh(self):
+        for recurso in self.RECURSOS:
+            with self.subTest(recurso=recurso):
+                self.assertEqual(self._estado(self.lectura, "post", f"{recurso}/", {}), 403)
+                self.assertEqual(self._estado(self.edicion, "post", f"{recurso}/", {}), 400)
+                for metodo in ("put", "patch"):
+                    self.assertEqual(self._estado(self.lectura, metodo, f"{recurso}/0/", {}), 403)
+                    self.assertEqual(self._estado(self.edicion, metodo, f"{recurso}/0/", {}), 404)
+                self.assertEqual(self._estado(self.edicion, "delete", f"{recurso}/0/"), 403)
+                self.assertEqual(self._estado(self.borrado, "delete", f"{recurso}/0/"), 404)
+
+    def test_acciones(self):
+        for ruta in self.ACCIONES_E_RH:
+            with self.subTest(ruta=ruta):
+                self.assertEqual(self._estado(self.lectura, "post", ruta, {}), 403)
+                self.assertIn(self._estado(self.edicion, "post", ruta, {}), (400, 404))
+        for ruta in self.ACCIONES_D_RH:
+            with self.subTest(ruta=ruta):
+                self.assertEqual(self._estado(self.edicion, "post", ruta, {}), 403)
+                self.assertEqual(self._estado(self.borrado, "post", ruta, {}), 404)
+
+    def test_editar_y_borrar_un_empleado(self):
+        ruta = f"empleados/{self.empleado.pk}/"
+
+        self.assertEqual(self._estado(self.lectura, "patch", ruta, {"telefono": "8110000000"}), 403)
+        self.assertEqual(self._estado(self.edicion, "patch", ruta, {"telefono": "8110000000"}), 200)
+        self.assertEqual(self._estado(self.edicion, "delete", ruta), 403)
+        self.empleado.refresh_from_db()
+        self.assertEqual((self.empleado.telefono, self.empleado.activo), ("8110000000", True))
+        self.assertEqual(self._estado(self.borrado, "delete", ruta), 204)
+        self.empleado.refresh_from_db()
+        self.assertFalse(self.empleado.activo)
+
+    def test_superusuario_y_admin_de_empresa_pasan(self):
+        for campo in ("is_superuser", "is_admin_empresa"):
+            usuario = Usuario.objects.create(
+                username=f"{campo}@ec1150.test", email=f"{campo}@ec1150.test",
+                empresa=self.a["empresa"], **{campo: True},
+            )
+            with self.subTest(campo=campo):
+                self.assertEqual(self._estado(usuario, "get", "empleados/"), 200)
+                self.assertEqual(self._estado(usuario, "get", "dashboard/"), 200)
+
+    # --- Cambios que exigen D-RH dentro de una edición --------------------
+
+    def _exige_d_rh(self, obj, ruta, cambio, mensaje, campo, antes, despues):
+        """``cambio`` es 403 con E-RH, aunque traiga otros campos, y no guarda nada; con
+        D-RH pasa."""
+        resp = self._client(self.edicion).patch(f"/api/v1/hr/{ruta}", cambio, format="json")
+        self.assertEqual((resp.status_code, resp.json()), (403, {"detail": mensaje}))
+        obj.refresh_from_db()
+        self.assertEqual(getattr(obj, campo), antes)
+        self.assertEqual(self._estado(self.borrado, "patch", ruta, cambio), 200)
+        obj.refresh_from_db()
+        self.assertEqual(getattr(obj, campo), despues)
+
+    def test_reactivar_un_empleado(self):
+        self.empleado.soft_delete()
+        ruta = f"empleados/{self.empleado.pk}/"
+
+        # Editar a uno inactivo sin reactivarlo sigue siendo E-RH.
+        self.assertEqual(self._estado(self.edicion, "patch", ruta, {"telefono": "1", "activo": False}), 200)
+        self._exige_d_rh(
+            self.empleado, ruta, {"activo": True, "telefono": "2"},
+            "Reactivar un empleado requiere el permiso D-RH.", "activo", False, True,
+        )
+        # Ya activo, mandar ``activo: true`` no es una reactivación.
+        self.assertEqual(self._estado(self.edicion, "patch", ruta, {"activo": True}), 200)
+
+    def test_dar_de_baja_por_edicion(self):
+        """``PATCH {"activo": false}`` es la misma baja que ``DELETE``: también D-RH, en todos
+        los recursos con ``activo`` (el front la ofrece con D-RH en los seis)."""
+        area = Area.objects.create(departamento=self.a["departamento"], nombre="Bordado")
+        contrato = Contrato.objects.create(empleado=self.empleado, fecha_inicio=date(2026, 1, 1), salario="1.00")
+        incidencia = Incidencia.objects.create(empleado=self.empleado, fecha=date(2026, 3, 2))
+        for recurso, obj, nombre in (
+            ("contratos", contrato, "un contrato"), ("incidencias", incidencia, "una incidencia"),
+            ("areas", area, "un área"), ("turnos", self.turno, "un turno"),
+            ("empleados", self.empleado, "un empleado"), ("puestos", self.a["puesto"], "un puesto"),
+        ):
+            with self.subTest(recurso=recurso):
+                ruta = f"{recurso}/{obj.pk}/"
+                # Mandar el valor que ya tiene no es una baja.
+                self.assertEqual(self._estado(self.edicion, "patch", ruta, {"activo": True}), 200)
+                self._exige_d_rh(
+                    obj, ruta, {"activo": False}, f"Dar de baja {nombre} requiere el permiso D-RH.",
+                    "activo", True, False,
+                )
+                # Ni editar a uno que ya está de baja.
+                self.assertEqual(self._estado(self.edicion, "patch", ruta, {"activo": False}), 200)
+
+    def test_reactivar_una_incidencia(self):
+        incidencia = Incidencia.objects.create(empleado=self.empleado, fecha=date(2026, 3, 2), activo=False)
+
+        self._exige_d_rh(
+            incidencia, f"incidencias/{incidencia.pk}/", {"activo": True, "descripcion": "x"},
+            "Reactivar una incidencia requiere el permiso D-RH.", "activo", False, True,
+        )
+
+    def test_reactivar_un_catalogo_o_contrato_sigue_en_e_rh(self):
+        """El front no ofrece reactivarlos: la API conserva la regla general de edición."""
+        self.turno.soft_delete()
+
+        self.assertEqual(self._estado(self.edicion, "patch", f"turnos/{self.turno.pk}/", {"activo": True}), 200)
+
+    def test_justificar_una_asistencia(self):
+        asistencia = Asistencia.objects.create(empleado=self.empleado, turno=self.turno, fecha=date(2026, 3, 2))
+        ruta = f"asistencias/{asistencia.pk}/"
+
+        self.assertEqual(self._estado(self.edicion, "patch", ruta, {"observaciones": "x"}), 200)
+        self._exige_d_rh(
+            asistencia, ruta, {"estado": "justificada", "observaciones": "y"},
+            "Justificar una asistencia requiere el permiso D-RH.", "estado", "falta", "justificada",
+        )
+        # Corregir un registro ya justificado sigue siendo E-RH.
+        self.assertEqual(
+            self._estado(self.edicion, "patch", ruta, {"estado": "justificada", "observaciones": "z"}), 200,
+        )
+        # Quitar la justificación: el front manda ``falta`` y el servidor deriva el estado.
+        self._exige_d_rh(
+            asistencia, ruta, {"estado": "falta", "observaciones": "w"},
+            "Quitar la justificación de una asistencia requiere el permiso D-RH.", "estado", "justificada", "falta",
+        )
+        # Por PUT es la misma regla.
+        Asistencia.objects.filter(pk=asistencia.pk).update(estado="justificada")
+        completa = {
+            "empleado": self.empleado.pk, "turno": self.turno.pk, "fecha": "2026-03-02", "estado": "puntual",
+        }
+        self.assertEqual(self._estado(self.edicion, "put", ruta, completa), 403)
+        self.assertEqual(self._estado(self.edicion, "put", ruta, {**completa, "estado": "justificada"}), 200)
+        self.assertEqual(self._estado(self.borrado, "put", ruta, completa), 200)
+
+    def test_crear_una_asistencia_ya_justificada(self):
+        datos = {"empleado": self.empleado.pk, "turno": self.turno.pk, "fecha": "2026-03-03", "estado": "justificada"}
+
+        resp = self._client(self.edicion).post(ASISTENCIAS_URL, datos, format="json")
+        self.assertEqual(
+            (resp.status_code, resp.json()),
+            (403, {"detail": "Justificar una asistencia requiere el permiso D-RH."}),
+        )
+        self.assertFalse(Asistencia.objects.exists())
+        resp = self._client(self.borrado).post(ASISTENCIAS_URL, datos, format="json")
+        self.assertEqual((resp.status_code, resp.json()["estado"]), (201, "justificada"))
+        # Marcar falta, sin justificar, sigue siendo E-RH.
+        for extra in ({"fecha": "2026-03-04", "estado": "falta"}, {"fecha": "2026-03-05"}):
+            sin_justificar = {k: v for k, v in datos.items() if k != "estado"} | extra
+            self.assertEqual(self._estado(self.edicion, "post", "asistencias/", sin_justificar), 201)
+
+    def test_devolver_productividad_a_borrador(self):
+        registro = Productividad.objects.create(
+            empresa=self.a["empresa"], departamento=self.a["departamento"], empleado=self.empleado,
+            fecha=date(2026, 3, 2), meta_unidad=self.unidad,
+        )
+        ruta = f"productividad/{registro.pk}/"
+
+        # Confirmar es E-RH, y editar sin cambiar el estado también.
+        self.assertEqual(self._estado(self.edicion, "patch", ruta, {"estado": "borrador", "descripcion": "x"}), 200)
+        self.assertEqual(self._estado(self.edicion, "patch", ruta, {"estado": "confirmado"}), 200)
+        self._exige_d_rh(
+            registro, ruta, {"estado": "borrador", "descripcion": "y"},
+            "Devolver a borrador un registro de productividad requiere el permiso D-RH.",
+            "estado", "confirmado", "borrador",
+        )
+
+    # --- Fuera de RH ------------------------------------------------------
+
+    def test_calidad_y_envios_siguen_sin_r_rh(self):
+        """Inspectores y choferes se leen del modelo, no de ``/hr/``."""
+        Empleado.objects.filter(pk=self.empleado.pk).update(es_chofer=True)
+        usuario = self._usuario_con("R-WMS-RECEPCIONES", "C-WMS-ENVIO")
+
+        calidad = self._client(usuario).get("/api/v1/compras/calidad-inspecciones/onboarding/")
+        envios = self._client(usuario).get("/api/v1/wms/despachos/onboarding/")
+
+        self.assertEqual((calidad.status_code, envios.status_code), (200, 200))
+        self.assertEqual([i["id"] for i in calidad.json()["inspectores"]], [self.empleado.pk])
+        self.assertEqual([c["id"] for c in envios.json()["choferes"]], [self.empleado.pk])
+        self.assertEqual(self._estado(usuario, "get", "empleados/selector/"), 403)
+
+
+class EdicionConDRHTests(_PermisosRhBase):
+    """EC-1150, revisión: qué código pide cada edición y que se decida sobre la fila
+    bloqueada. Los cambios que el front ofrece con D-RH no piden además E-RH."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.solo_d = cls._usuario_con("R-RH", "D-RH")
+
+    def _patch(self, user, ruta, cambio):
+        resp = self._client(user).patch(f"/api/v1/hr/{ruta}", cambio, format="json")
+        return resp.status_code, resp.json().get("detail")
+
+    def _asistencia(self, **kwargs):
+        datos = {"empleado": self.empleado, "turno": self.turno, "fecha": date(2026, 3, 2)} | kwargs
+        return Asistencia.objects.create(**datos)
+
+    def _productividad(self, **kwargs):
+        return Productividad.objects.create(
+            empresa=self.a["empresa"], departamento=self.a["departamento"], empleado=self.empleado,
+            fecha=date(2026, 3, 2), meta_unidad=self.unidad, **kwargs,
+        )
+
+    # --- D-RH sin E-RH ----------------------------------------------------
+
+    def test_las_transiciones_bastan_con_d_rh_y_los_demas_campos_piden_e_rh(self):
+        incidencia = Incidencia.objects.create(empleado=self.empleado, fecha=date(2026, 3, 2), activo=False)
+        contrato = Contrato.objects.create(empleado=self.empleado, fecha_inicio=date(2026, 1, 1), salario="1.00")
+        nomina = Nomina.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], empleado=self.empleado,
+            periodo_inicio=date(2026, 1, 1), periodo_fin=date(2026, 1, 15),
+        )
+        NominaDetalle.objects.create(nomina=nomina, concepto="Salario", tipo="percepcion", monto=Decimal("10.00"))
+        nomina._recalcular_totales()
+        de_baja = self._empleado(self.a, "E-BAJA")
+        de_baja.soft_delete()
+        for ruta, transicion, otro in (
+            (f"empleados/{de_baja.pk}/", {"activo": True}, {"telefono": "9"}),
+            (f"incidencias/{incidencia.pk}/", {"activo": True}, {"descripcion": "x"}),
+            (f"contratos/{contrato.pk}/", {"activo": False}, {"salario": "2.00"}),
+            (f"turnos/{self.turno.pk}/", {"activo": False}, {"nombre": "x"}),
+            (f"asistencias/{self._asistencia().pk}/", {"estado": "justificada"}, {"observaciones": "x"}),
+            (f"productividad/{self._productividad(estado='confirmado').pk}/", {"estado": "borrador"}, {"descripcion": "x"}),
+            (f"nominas/{nomina.pk}/", {"estado": "pagada", "fecha_pago": "2026-01-15"}, {"observaciones": "x"}),
+        ):
+            with self.subTest(ruta=ruta):
+                sin_e_rh = (403, "Editar otros datos del registro requiere el permiso E-RH.")
+                self.assertEqual(self._patch(self.solo_d, ruta, {**transicion, **otro}), sin_e_rh)
+                self.assertEqual(self._patch(self.solo_d, ruta, otro), sin_e_rh)
+                self.assertEqual(self._patch(self.lectura, ruta, transicion)[0], 403)
+                self.assertEqual(self._patch(self.solo_d, ruta, transicion), (200, None))
+        nomina.refresh_from_db()
+        self.assertEqual((nomina.estado, nomina.fecha_pago), ("pagada", date(2026, 1, 15)))
+
+    def test_put_completo_con_solo_la_transicion_basta_con_d_rh(self):
+        """Los campos que llegan con el valor guardado no cuentan como edición."""
+        asistencia = self._asistencia(observaciones="igual")
+        datos = {
+            "empleado": self.empleado.pk, "turno": self.turno.pk, "fecha": "2026-03-02",
+            "observaciones": "igual", "estado": "justificada",
+        }
+
+        self.assertEqual(self._estado(self.solo_d, "put", f"asistencias/{asistencia.pk}/", datos), 200)
+
+    def test_d_rh_sin_e_rh_no_edita_ni_crea_en_el_resto(self):
+        self.turno.soft_delete()
+
+        # Reactivar un catálogo es una edición normal.
+        self.assertEqual(self._estado(self.solo_d, "patch", f"turnos/{self.turno.pk}/", {"activo": True}), 403)
+        for recurso in self.RECURSOS:
+            with self.subTest(recurso=recurso):
+                self.assertEqual(self._estado(self.solo_d, "post", f"{recurso}/", {}), 403)
+        for recurso in ("calendarios", "control-horas", "vacaciones", "permisos-ausencias", "evaluaciones", "capacitaciones"):
+            with self.subTest(recurso=recurso):
+                self.assertEqual(self._estado(self.solo_d, "patch", f"{recurso}/0/", {}), 403)
+
+    # --- Fila bloqueada ---------------------------------------------------
+
+    def test_la_edicion_lee_y_compara_la_fila_bloqueada(self):
+        for tabla, ruta, cambio in (
+            ("empleados", f"empleados/{self.empleado.pk}/", {"telefono": "1"}),
+            ("turnos", f"turnos/{self.turno.pk}/", {"nombre": "T"}),
+            ("asistencias", f"asistencias/{self._asistencia().pk}/", {"observaciones": "x"}),
+            ("productividad", f"productividad/{self._productividad().pk}/", {"descripcion": "x"}),
+        ):
+            with self.subTest(tabla=tabla):
+                with CaptureQueriesContext(connection) as ctx:
+                    self.assertEqual(self._estado(self.edicion, "patch", ruta, cambio), 200)
+                lecturas = [q["sql"] for q in ctx.captured_queries if f'FROM "{tabla}"' in q["sql"]]
+                self.assertIn(f'FOR UPDATE OF "{tabla}"', lecturas[0])
+                with CaptureQueriesContext(connection) as ctx:
+                    self.assertEqual(self._estado(self.edicion, "get", ruta), 200)
+                self.assertFalse(any("FOR UPDATE" in q["sql"] for q in ctx.captured_queries))
+
+    # --- Productividad confirmada -----------------------------------------
+
+    def test_editar_productividad_confirmada_exige_d_rh(self):
+        registro = self._productividad(estado="confirmado", resultado="1")
+        ruta = f"productividad/{registro.pk}/"
+        mensaje = "Editar un registro de productividad confirmado requiere el permiso D-RH."
+
+        self.assertEqual(self._patch(self.edicion, ruta, {"resultado": "500"}), (403, mensaje))
+        self.assertEqual(self._patch(self.edicion, ruta, {"resultado": "500", "estado": "confirmado"}), (403, mensaje))
+        registro.refresh_from_db()
+        self.assertEqual(registro.resultado, Decimal("1"))
+        self.assertEqual(self._patch(self.borrado, ruta, {"resultado": "500"}), (200, None))
+        registro.refresh_from_db()
+        self.assertEqual((registro.resultado, registro.estado), (Decimal("500"), "confirmado"))
+
+    # --- Mover una justificación ------------------------------------------
+
+    def test_mover_una_justificacion_exige_d_rh(self):
+        otro = self._empleado(self.a, "E-OTRO")
+        justificada = self._asistencia(estado="justificada")
+        ruta = f"asistencias/{justificada.pk}/"
+        mensaje = "Cambiar el empleado o la fecha de una asistencia justificada requiere el permiso D-RH."
+
+        for cambio in ({"fecha": "2026-03-05"}, {"empleado": otro.pk}):
+            with self.subTest(cambio=cambio):
+                self.assertEqual(self._patch(self.edicion, ruta, cambio), (403, mensaje))
+        # Los mismos valores no la mueven.
+        iguales = {"fecha": "2026-03-02", "empleado": self.empleado.pk, "observaciones": "x"}
+        self.assertEqual(self._patch(self.edicion, ruta, iguales), (200, None))
+        self.assertEqual(self._patch(self.borrado, ruta, {"fecha": "2026-03-05", "empleado": otro.pk}), (200, None))
+        # Sin justificar, corregir la fecha sigue siendo E-RH.
+        falta = self._asistencia(fecha=date(2026, 3, 9))
+        self.assertEqual(self._patch(self.edicion, f"asistencias/{falta.pk}/", {"fecha": "2026-03-10"}), (200, None))
+
+    def test_el_checador_completa_una_falta_justificada_con_e_rh(self):
+        """Excepción documentada: la checada libera la justificación."""
+        justificada = self._asistencia(estado="justificada")
+
+        resp = self._client(self.edicion).post(
+            ENTRADA_URL, {"empleado_id": self.empleado.pk, "fecha": "2026-03-02", "hora": "2026-03-02 08:00:00"},
+            format="json",
+        )
+
+        # El empleado no tiene turno propio: sin él la checada es 400.
+        self.assertEqual(resp.status_code, 400)
+        Empleado.objects.filter(pk=self.empleado.pk).update(turno=self.turno)
+        resp = self._client(self.edicion).post(
+            ENTRADA_URL, {"empleado_id": self.empleado.pk, "fecha": "2026-03-02", "hora": "2026-03-02 08:00:00"},
+            format="json",
+        )
+        self.assertEqual((resp.status_code, resp.json()["id"], resp.json()["estado"]), (200, justificada.pk, "puntual"))
+
+    # --- fecha_baja -------------------------------------------------------
+
+    def test_fecha_baja_de_hoy_o_anterior_en_un_activo_exige_d_rh(self):
+        hoy = timezone.localdate()
+        ruta = f"empleados/{self.empleado.pk}/"
+        mensaje = "Poner una fecha de baja de hoy o anterior a un empleado activo requiere el permiso D-RH."
+
+        for dias in (0, 400):
+            fecha = (hoy - timedelta(days=dias)).isoformat()
+            with self.subTest(dias=dias):
+                self.assertEqual(self._patch(self.edicion, ruta, {"fecha_baja": fecha}), (403, mensaje))
+        # Baja programada: sigue en E-RH, y también quitarla.
+        futura = (hoy + timedelta(days=1)).isoformat()
+        self.assertEqual(self._patch(self.edicion, ruta, {"fecha_baja": futura}), (200, None))
+        # Adelantarla a hoy ya no.
+        self.assertEqual(self._patch(self.edicion, ruta, {"fecha_baja": hoy.isoformat()}), (403, mensaje))
+        self.assertEqual(self._patch(self.edicion, ruta, {"fecha_baja": None}), (200, None))
+        self.assertEqual(self._patch(self.borrado, ruta, {"fecha_baja": hoy.isoformat()}), (200, None))
+        # La fecha que ya tiene no es un cambio.
+        self.assertEqual(self._patch(self.edicion, ruta, {"fecha_baja": hoy.isoformat(), "telefono": "1"}), (200, None))
+
+    def test_corregir_la_fecha_baja_de_un_inactivo_sigue_en_e_rh(self):
+        self.empleado.soft_delete()
+
+        self.assertEqual(
+            self._patch(self.edicion, f"empleados/{self.empleado.pk}/", {"fecha_baja": "2026-01-31"}), (200, None),
+        )
