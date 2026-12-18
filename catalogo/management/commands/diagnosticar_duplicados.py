@@ -20,9 +20,9 @@ from django.utils import timezone
 
 from auditoria.models import AuditoriaEvento
 from catalogo.carga_materia_prima import TABLAS_PROTEGIDAS
-from catalogo.duplicados import DiagnosticoDuplicados
+from catalogo.duplicados import DiagnosticoDuplicados, huella_ids, variantes_duplicadas_de_producto
 from catalogo.management.commands.cargar_materia_prima import resolver_empresa
-from catalogo.models import Producto
+from catalogo.models import Producto, ProductoVariante
 
 
 class _Revertir(Exception):
@@ -35,6 +35,8 @@ def _conteos(empresa):
     conteos = {f"{app}.{modelo}": apps.get_model(app, modelo).objects.count() for app, modelo in TABLAS_PROTEGIDAS}
     conteos["productos de la empresa"] = Producto.objects.filter(empresa=empresa).count()
     conteos["productos activos de la empresa"] = Producto.objects.filter(empresa=empresa, activo=True).count()
+    conteos["variantes de la empresa"] = ProductoVariante.objects.filter(empresa=empresa).count()
+    conteos["variantes activas de la empresa"] = ProductoVariante.objects.filter(empresa=empresa, activo=True).count()
     return conteos
 
 
@@ -46,6 +48,15 @@ class Command(BaseCommand):
         parser.add_argument("--dar-de-baja", action="store_true", help="Da de baja los sobrantes sin uso (simula sin --aplicar).")
         parser.add_argument("--aplicar", action="store_true", help="Con --dar-de-baja, guarda la baja.")
         parser.add_argument(
+            "--baja-variantes-duplicadas", action="store_true",
+            help="Da de baja (activo=False) las variantes sin uso cuyo SKU es el código de un producto activo "
+            "(el artículo registrado como producto y como variante). Simula sin --aplicar.",
+        )
+        parser.add_argument(
+            "--solo-huella",
+            help="Con --baja-variantes-duplicadas: huella (sha256) de la lista aprobada; si no coincide, no se guarda nada.",
+        )
+        parser.add_argument(
             "--solo-ids",
             help="Con --dar-de-baja: ids aprobados, separados por coma. Si la baja calculada no es exactamente "
             "esa lista, no se guarda nada.",
@@ -53,8 +64,11 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         empresa, como = resolver_empresa(options["empresa"])
-        if options["aplicar"] and not options["dar_de_baja"]:
-            raise CommandError("--aplicar sólo va con --dar-de-baja.")
+        if options["aplicar"] and not (options["dar_de_baja"] or options["baja_variantes_duplicadas"]):
+            raise CommandError("--aplicar sólo va con --dar-de-baja o --baja-variantes-duplicadas.")
+        if options["baja_variantes_duplicadas"]:
+            self.empresa = empresa
+            return self._baja_variantes(options)
         self.empresa = empresa
         self.esperados = None
         if options.get("solo_ids") is not None:
@@ -98,6 +112,77 @@ class Command(BaseCommand):
             self.stdout.write(self.style.SUCCESS(f"BAJA APLICADA Y VERIFICADA: {len(resultado['ids'])} productos."))
         else:
             self.stdout.write(self.style.WARNING("SIMULACIÓN: todo se revirtió; no se guardó nada."))
+
+    def _baja_variantes(self, options):
+        empresa, w = self.empresa, self.stdout.write
+        huella_aprobada = options.get("solo_huella")
+        if options["aplicar"] and not huella_aprobada:
+            raise CommandError("Para aplicar hace falta --solo-huella con la huella de la lista aprobada.")
+        resultado = {"fallas": []}
+        propia = not connection.in_atomic_block
+        try:
+            with transaction.atomic():
+                if propia:  # conteos antes/después de una sola foto
+                    with connection.cursor() as cursor:
+                        cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                lista = variantes_duplicadas_de_producto(empresa)
+                ids = [v.pk for v, _ in lista]
+                huella = huella_ids(ids)
+                resultado.update(lista=lista, ids=ids, huella=huella)
+                if huella_aprobada and huella != huella_aprobada:
+                    resultado["fallas"].append(f"la lista calculada ({len(ids)}, huella {huella}) no es la aprobada ({huella_aprobada})")
+                    raise _Revertir
+                antes = _conteos(empresa)
+                cambiadas = ProductoVariante.objects.filter(pk__in=ids, empresa=empresa, activo=True).update(activo=False)
+                AuditoriaEvento.objects.create(
+                    empresa=empresa, modulo="catalogo", accion="UPDATE", tabla="productos_variantes",
+                    antes_json={"activo": True, "variantes": ids},
+                    despues_json={
+                        "proceso": "diagnosticar_duplicados --baja-variantes-duplicadas",
+                        "motivo": "baja temporal: el artículo opera como producto propio; se reactivan al migrar "
+                                  "la materia prima a raíz + variante",
+                        "activo": False, "huella": huella, "variantes": ids,
+                        "skus": [v.sku for v, _ in lista],
+                    },
+                )
+                despues = _conteos(empresa)
+                esperado = dict(antes)
+                esperado["variantes activas de la empresa"] -= len(ids)
+                if cambiadas != len(ids):
+                    resultado["fallas"].append(f"se esperaban {len(ids)} bajas y cambiaron {cambiadas}")
+                if ProductoVariante.objects.filter(pk__in=ids, activo=True).exists():
+                    resultado["fallas"].append("hay variantes de la lista que siguen activas")
+                for k in antes:
+                    if despues[k] != esperado[k]:
+                        resultado["fallas"].append(f"{k}: {antes[k]} -> {despues[k]} (esperado {esperado[k]})")
+                resultado.update(antes=antes, despues=despues, esperado=esperado)
+                if resultado["fallas"] or not options["aplicar"]:
+                    raise _Revertir
+        except _Revertir:
+            pass
+        aplicado = options["aplicar"] and not resultado["fallas"]
+        w("=" * 100)
+        w(f"BAJA TEMPORAL DE VARIANTES DUPLICADAS — {'APLICADA' if aplicado else 'SIMULACIÓN (se revirtió)'}")
+        w(f"Empresa: id {empresa.pk} codigo={empresa.codigo!r} razon_social={empresa.razon_social!r}")
+        w(f"Variantes: {len(resultado.get('ids', []))} | huella: {resultado.get('huella')}")
+        for v, productos in resultado.get("lista", []):
+            w(
+                f"  variante id {v.pk} {v.sku!r} de {v.producto.cod_proscai!r} (id {v.producto_id}) color={v.color.nombre} "
+                f"| producto activo con ese código: {[p.pk for p in productos]}"
+            )
+        for k in resultado.get("antes", {}):
+            w(f"  {k}: {resultado['antes'][k]} -> {resultado['despues'][k]} (esperado {resultado['esperado'][k]})")
+        for f in resultado["fallas"]:
+            w(f"  FALLA: {f}")
+        w("=" * 100)
+        if resultado["fallas"]:
+            raise CommandError(f"No se guardó nada: {len(resultado['fallas'])} falla(s).")
+        if aplicado:
+            if ProductoVariante.objects.filter(pk__in=resultado["ids"], activo=True).exists():
+                raise CommandError("Verificación posterior: hay variantes de la lista que siguen activas.")
+            w(self.style.SUCCESS(f"BAJA APLICADA Y VERIFICADA: {len(resultado['ids'])} variantes."))
+        else:
+            w(self.style.WARNING("SIMULACIÓN: todo se revirtió; no se guardó nada."))
 
     def _dar_de_baja(self, diag):
         empresa = self.empresa

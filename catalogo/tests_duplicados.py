@@ -8,7 +8,7 @@ from django.core.management.base import CommandError
 from django.test import TestCase
 
 from auditoria.models import AuditoriaEvento
-from catalogo.duplicados import DiagnosticoDuplicados
+from catalogo.duplicados import DiagnosticoDuplicados, huella_ids
 from catalogo.models import Color, Producto, ProductoVariante, TipoProducto
 from inventarios.models import Almacen, Existencia
 from nucleo.models import Empresa
@@ -129,6 +129,46 @@ class DuplicadosTests(TestCase):
         )
         self.assertIn("BAJA APLICADA Y VERIFICADA: 2 productos", salida.getvalue())
         self.assertFalse(Producto.objects.filter(pk__in=[self.a2.pk, self.b2.pk], activo=True).exists())
+
+    def test_baja_temporal_de_variantes_duplicadas(self):
+        # I-BLA: su único producto está inactivo -> la variante no entra.
+        i_art = Producto.objects.create(empresa=self.empresa, nombre="I-BLA", cod_proscai="I-BLA", tipo=self.mp, activo=False)
+        i = Producto.objects.create(empresa=self.empresa, nombre="I-", cod_proscai="I-", tipo=self.mp)
+        i_var = ProductoVariante.objects.create(empresa=self.empresa, producto=i, color=self.bla, sku="I-BLA", precio_base=1)
+        # J-BLA: la variante ya tiene existencia -> no entra.
+        Producto.objects.create(empresa=self.empresa, nombre="J-BLA", cod_proscai="J-BLA", tipo=self.mp)
+        j = Producto.objects.create(empresa=self.empresa, nombre="J-", cod_proscai="J-", tipo=self.mp)
+        j_var = ProductoVariante.objects.create(empresa=self.empresa, producto=j, color=self.bla, sku="J-BLA", precio_base=1)
+        Existencia.objects.create(producto=j, producto_variante=j_var, almacen=Almacen.objects.get(codigo="ALM-DUP"), cantidad=0)
+        huella = huella_ids([self.h_var.pk])
+
+        salida = StringIO()
+        call_command("diagnosticar_duplicados", "--empresa", "dup-lazzar", "--baja-variantes-duplicadas", stdout=salida)
+        self.assertIn(f"Variantes: 1 | huella: {huella}", salida.getvalue())
+        self.assertIn("SIMULACIÓN", salida.getvalue())
+        self.assertTrue(ProductoVariante.objects.get(pk=self.h_var.pk).activo)
+
+        with self.assertRaises(CommandError):  # sin huella no se aplica
+            call_command("diagnosticar_duplicados", "--empresa", "dup-lazzar", "--baja-variantes-duplicadas", "--aplicar", stdout=StringIO())
+        with self.assertRaises(CommandError):  # huella distinta: no se guarda nada
+            call_command(
+                "diagnosticar_duplicados", "--empresa", "dup-lazzar", "--baja-variantes-duplicadas", "--aplicar",
+                "--solo-huella", huella_ids([self.h_var.pk, j_var.pk]), stdout=StringIO(),
+            )
+        self.assertTrue(ProductoVariante.objects.get(pk=self.h_var.pk).activo)
+
+        salida = StringIO()
+        call_command(
+            "diagnosticar_duplicados", "--empresa", "dup-lazzar", "--baja-variantes-duplicadas", "--aplicar",
+            "--solo-huella", huella, stdout=salida,
+        )
+        self.assertIn("BAJA APLICADA Y VERIFICADA: 1 variantes", salida.getvalue())
+        activas = dict(ProductoVariante.objects.filter(pk__in=[self.h_var.pk, i_var.pk, j_var.pk]).values_list("pk", "activo"))
+        self.assertEqual(activas, {self.h_var.pk: False, i_var.pk: True, j_var.pk: True})
+        self.assertTrue(Producto.objects.get(pk=self.h_art.pk).activo)  # el producto del artículo sigue operando
+        self.assertFalse(Producto.objects.get(pk=i_art.pk).activo)
+        evento = AuditoriaEvento.objects.get(empresa=self.empresa, tabla="productos_variantes")
+        self.assertEqual((evento.despues_json["variantes"], evento.despues_json["huella"]), ([self.h_var.pk], huella))
 
     def test_aplicar_sin_dar_de_baja_se_rechaza(self):
         with self.assertRaises(CommandError):

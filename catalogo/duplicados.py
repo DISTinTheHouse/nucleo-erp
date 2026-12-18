@@ -19,6 +19,7 @@ el más antiguo (el de menor id); los demás activos **sin ningún uso** se dan 
 mano y no se propone nada. Nunca se borra un renglón.
 """
 
+import hashlib
 from collections import defaultdict
 from dataclasses import dataclass, field
 
@@ -272,3 +273,27 @@ class DiagnosticoDuplicados:
         grupo.conserva = conserva.obj
         grupo.bajas = [r.obj for r in activos if r is not conserva and not r.total_uso]
         grupo.estado = "baja propuesta"
+
+
+def huella_ids(ids):
+    """sha256 de los ids ordenados, separados por coma: identifica una lista aprobada."""
+    return hashlib.sha256(",".join(str(i) for i in sorted(ids)).encode()).hexdigest()
+
+
+def variantes_duplicadas_de_producto(empresa):
+    """Variantes activas cuyo SKU es el código de un producto activo de la empresa (el
+    artículo dado de alta como producto propio y como variante de su raíz) y que no
+    tienen **ningún** uso (ni existencia, ni documentos). Regresa ``[(variante, productos)]``
+    ordenado por SKU; ``productos`` son los activos con ese código."""
+    candidatas = list(
+        ProductoVariante.objects.filter(empresa=empresa, activo=True)
+        .filter(Exists(Producto.objects.filter(empresa=empresa, activo=True, cod_proscai=OuterRef("sku"))))
+        .select_related("producto", "color").order_by("sku")
+    )
+    uso, no_contadas = _uso(ProductoVariante, [v.pk for v in candidatas])
+    if no_contadas:
+        raise DatabaseError("No se pudo contar el uso de las variantes: " + "; ".join(no_contadas))
+    productos = defaultdict(list)
+    for p in Producto.objects.filter(empresa=empresa, activo=True, cod_proscai__in=[v.sku for v in candidatas]).order_by("id"):
+        productos[p.cod_proscai].append(p)
+    return [(v, productos[v.sku]) for v in candidatas if not uso.get(v.pk) and productos[v.sku]]

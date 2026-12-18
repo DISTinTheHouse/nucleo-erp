@@ -29,7 +29,7 @@ on:
         required: false
         default: "LAZZAR"
       ids:
-        description: "IDs aprobados para dar_de_baja_duplicados_aplicar (separados por coma)"
+        description: "Lo aprobado: ids (dar_de_baja_duplicados_aplicar) o huella sha256 (baja_variantes_duplicadas_aplicar)"
         required: false
         default: ""
 
@@ -248,6 +248,13 @@ jobs:
             echo "Baja de duplicados sin uso (activo=False; nunca borra renglones)..."
             python manage.py diagnosticar_duplicados --empresa "$EMPRESA_CARGA" --dar-de-baja --aplicar \
               --solo-ids "$IDS_APROBADOS"
+          elif [ "${{ github.event.inputs.task }}" = "baja_variantes_duplicadas" ]; then
+            echo "Simulación de la baja temporal de variantes duplicadas (se revierte; no guarda nada)..."
+            python manage.py diagnosticar_duplicados --empresa "$EMPRESA_CARGA" --baja-variantes-duplicadas
+          elif [ "${{ github.event.inputs.task }}" = "baja_variantes_duplicadas_aplicar" ]; then
+            echo "Baja temporal de variantes duplicadas (activo=False; sólo la lista aprobada por su huella)..."
+            python manage.py diagnosticar_duplicados --empresa "$EMPRESA_CARGA" --baja-variantes-duplicadas --aplicar \
+              --solo-huella "$IDS_APROBADOS"
           else
             echo "Tarea de mantenimiento no soportada: ${{ github.event.inputs.task }}"
             exit 1
