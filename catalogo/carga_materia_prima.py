@@ -409,9 +409,19 @@ def _texto_valor(valor):
 class CargaMateriaPrima:
     """Planea, escribe y verifica la carga de una plantilla para una empresa."""
 
-    def __init__(self, filas, empresa):
+    def __init__(self, filas, empresa, como_vienen=True):
         self.filas = filas
         self.empresa = empresa
+        # Como vienen en el Excel (decisión del negocio, 2026-12-18): un código que no es
+        # raíz + color del catálogo se da de alta como producto propio con su código
+        # literal; un artículo sin precio entra en 0 (marcado para completar); un artículo
+        # con otra unidad o categoría queda en su maestro (la unidad es del producto).
+        # ``como_vienen=False`` omite esos renglones.
+        self.como_vienen = como_vienen
+        self.con_separador = set()  # SKUs literales con espacio entre raíz y color
+        self.propios = {}  # código -> por qué no es raíz + color (se da de alta como producto propio)
+        self.precio_cero = set()  # artículos sin precio en el Excel: variante en 0
+        self.duplicados = {}  # código -> productos de la empresa con ese mismo código
         self.errores = []  # fatales: no se escribe nada
         self.omitidos = []  # dicts: renglon, codigo, motivo
         self.observaciones = []  # dicts: renglon, codigo, detalle
@@ -566,11 +576,27 @@ class CargaMateriaPrima:
         for fila in validas:
             clase = self.clases[fila.cod]
             if clase.tipo == "OMITIDO":
-                self._omitir(fila, clase.motivo)
                 if len(clase.clave) == LARGO_CLAVE and clase.clave not in self.colores and "no es la clave" in clase.motivo:
                     self.claves_faltantes[clase.clave].append(fila.cod)
-                continue
-            if clase.tipo != "MAESTRO":
+                raiz_limpia = clase.raiz.strip()
+                if (
+                    self.como_vienen and clase.raiz != raiz_limpia and clase.clave in self.colores
+                    and self.clases.get(raiz_limpia, Clase("")).tipo == "MAESTRO"
+                ):
+                    # '2CMO18 BLA': artículo BLA de '2CMO18' con su código tal cual (con el espacio).
+                    self.clases[fila.cod] = Clase("VARIANTE", raiz_limpia, clase.clave)
+                    self.con_separador.add(fila.cod)
+                    self._observar(
+                        fila.renglon, fila.cod,
+                        f"el código trae un espacio entre la raíz '{raiz_limpia}' y el color '{clase.clave}'; "
+                        "se carga como su variante con el código tal cual viene en el Excel",
+                    )
+                    continue
+                if not self.como_vienen:
+                    self._omitir(fila, clase.motivo)
+                    continue
+                self.propios[fila.cod] = clase.motivo
+            elif clase.tipo != "MAESTRO":
                 continue
             valores, bloqueos, avisos = self._resolver(fila)
             if not fila.nombre.strip():
@@ -642,10 +668,14 @@ class CargaMateriaPrima:
                 if propio is None:
                     problemas.append(next((b for b in bloqueos if nombre_campo in b), f"{nombre_campo} inválida"))
                 elif maestro.campos.get(campo) is not None and propio.pk != maestro.campos[campo].pk:
-                    problemas.append(
+                    texto = (
                         f"su {nombre_campo} '{_texto_valor(propio)}' no es la de su maestro "
                         f"'{_texto_valor(maestro.campos[campo])}' (en el ERP la {nombre_campo} es del producto)"
                     )
+                    if self.como_vienen:
+                        self._observar(fila.renglon, fila.cod, texto + ": queda la de su maestro, revisar")
+                    else:
+                        problemas.append(texto)
             if problemas:
                 motivo = "; ".join(problemas)
                 self._omitir(fila, motivo[0].upper() + motivo[1:] + ".")
@@ -663,12 +693,21 @@ class CargaMateriaPrima:
             heredado = False
             if precio is None:
                 if maestro.campos.get("precio_base") is None:
-                    self._omitir(
-                        fila,
-                        "Sin precio_base en el renglón ni en su maestro: la variante lo exige y no se inventa.",
+                    if not self.como_vienen:
+                        self._omitir(
+                            fila,
+                            "Sin precio_base en el renglón ni en su maestro: la variante lo exige y no se inventa.",
+                        )
+                        continue
+                    precio = Decimal("0")
+                    self.precio_cero.add(fila.cod)
+                    self._observar(
+                        fila.renglon, fila.cod,
+                        "el Excel no trae precio ni en el artículo ni en su maestro; la variante lo exige: "
+                        "se carga en 0, completar",
                     )
-                    continue
-                precio, heredado = maestro.campos["precio_base"], True
+                else:
+                    precio, heredado = maestro.campos["precio_base"], True
             color = self.colores[clase.clave]
             largo = len(f"{maestro.campos['nombre']} - {color.nombre}")
             if largo > ProductoVariante._meta.get_field("nombre").max_length:
@@ -697,6 +736,13 @@ class CargaMateriaPrima:
                 campos[campo] = next(iter(distintos.values()))
             elif not distintos:
                 motivos.append(f"ninguno de sus artículos trae una {etiqueta} válida")
+            elif self.como_vienen:
+                campos[campo] = None
+                self._observar(
+                    None, raiz,
+                    f"maestro sin renglón: sus artículos traen {etiqueta}s distintas "
+                    f"({', '.join(sorted(_texto_valor(x) for x in distintos.values()))}); se deja vacía, completar",
+                )
             else:
                 motivos.append(
                     f"sus artículos traen {etiqueta}s distintas ({', '.join(sorted(_texto_valor(x) for x in distintos.values()))})"
@@ -750,8 +796,23 @@ class CargaMateriaPrima:
                 continue
             iguales = exactos.get(plan.cod, [])
             if len(iguales) > 1:
-                plan.omitido = f"hay {len(iguales)} productos con ese código en la empresa (ids {[p.pk for p in iguales]})"
-                continue
+                self.duplicados[plan.cod] = iguales
+                # Como vienen: si sólo uno de los repetidos está activo y es de MP, ése es el
+                # que opera (el otro está dado de baja o es de otro tipo). Si no, no se elige.
+                usables = [p for p in iguales if p.activo and (p.tipo_id is None or p.tipo.codigo == TIPO_MP)]
+                ids_iguales = [p.pk for p in iguales]
+                if not (self.como_vienen and len(usables) == 1):
+                    plan.omitido = (
+                        f"hay {len(iguales)} productos con ese código en la empresa (ids {ids_iguales}, "
+                        f"{len(usables)} activos de {TIPO_MP}): no se sabe a cuál ligarlo"
+                    )
+                    continue
+                self._observar(
+                    plan.fila.renglon if plan.fila is not None else None, plan.cod,
+                    f"hay {len(iguales)} productos con ese código en la empresa (ids {ids_iguales}); "
+                    f"se usa el único activo de {TIPO_MP} (id {usables[0].pk})",
+                )
+                iguales = usables
             if not iguales:
                 continue
             existente = iguales[0]
@@ -783,6 +844,31 @@ class CargaMateriaPrima:
                 plan.diferencias["nombre"] = (existente.nombre, plan.campos["nombre"])
             if existente.activo != plan.campos["activo"]:
                 plan.diferencias["activo"] = (existente.activo, plan.campos["activo"])
+
+        # Un código que se crearía como producto y ya existe como SKU de una variante sería
+        # el mismo artículo dos veces.
+        por_crear = defaultdict(list)
+        for plan in self.productos.values():
+            if not plan.omitido and plan.existente is None:
+                por_crear[plan.cod.strip().upper()].append(plan)
+        if por_crear:
+            for pk, sku, normal, de_cod, de_nombre in (
+                ProductoVariante.objects.filter(empresa=empresa).annotate(_n=Upper(Trim("sku")))
+                .filter(_n__in=set(por_crear)).values_list("id", "sku", "_n", "producto__cod_proscai", "producto__nombre")
+            ):
+                for plan in por_crear[normal]:
+                    if not plan.omitido:
+                        plan.omitido = (
+                            f"ya existe como variante '{sku}' (id {pk}) del producto '{de_cod or de_nombre}'; no se duplica"
+                        )
+        if self.duplicados:
+            ids = [p.pk for prods in self.duplicados.values() for p in prods]
+            con_variantes = dict(
+                ProductoVariante.objects.filter(producto_id__in=ids).values_list("producto_id").annotate(n=Count("id"))
+            )
+            for prods in self.duplicados.values():
+                for prod in prods:
+                    prod.n_variantes = con_variantes.get(prod.pk, 0)
 
         # Variantes.
         vivas = [v for v in self.variantes if not v.omitido]
@@ -927,6 +1013,9 @@ class CargaMateriaPrima:
 
         for plan in productos:
             encontrados = en_bd.get(plan.cod, [])
+            if plan.existente is not None and plan.cod in self.duplicados:
+                # Código repetido en la empresa: cuenta el que se eligió (el único activo de MP).
+                encontrados = [p for p in encontrados if p.pk == plan.existente.pk]
             if len(encontrados) != 1:
                 falla_p(plan.cod, f"hay {len(encontrados)} en la base (se esperaba 1).")
                 continue
@@ -965,7 +1054,10 @@ class CargaMateriaPrima:
                 falla_v(sku, f"no quedó con el color de clave '{v.clave}'.")
             if var.talla_id is not None:
                 falla_v(sku, "quedó con talla.")
-            if sku != v.maestro.cod + v.clave:
+            if sku in self.con_separador:
+                if not (sku.startswith(v.maestro.cod) and sku.endswith(v.clave) and sku == v.fila.cod):
+                    falla_v(sku, f"el SKU no es el código del Excel ('{v.fila.cod}').")
+            elif sku != v.maestro.cod + v.clave:
                 falla_v(sku, f"el SKU no es su maestro '{v.maestro.cod}' + '{v.clave}'.")
             if v.existente is None:
                 if var.cod_proscai != sku:
@@ -1058,6 +1150,14 @@ class CargaMateriaPrima:
             "productos_sin_cambios": sum(1 for p in productos if p.accion == "sin cambios"),
             "variantes_crear": sum(1 for v in self.variantes if v.accion == "crear"),
             "variantes_precio_heredado": sum(1 for v in self.variantes if v.accion == "crear" and v.precio_heredado),
+            "productos_propios_crear": sum(1 for p in productos if p.accion == "crear" and p.cod in self.propios),
+            "productos_propios_ya_existian": sum(
+                1 for p in productos if p.accion in ("actualizar", "sin cambios") and p.cod in self.propios
+            ),
+            "variantes_precio_cero": sum(1 for v in self.variantes if v.accion == "crear" and v.fila.cod in self.precio_cero),
+            "variantes_sku_literal_con_espacio": sum(
+                1 for v in self.variantes if v.accion != "omitir" and v.fila.cod in self.con_separador
+            ),
             "variantes_actualizar": sum(1 for v in self.variantes if v.accion == "actualizar"),
             "variantes_sin_cambios": sum(1 for v in self.variantes if v.accion == "sin cambios"),
             "renglones_omitidos": len(self.omitidos),

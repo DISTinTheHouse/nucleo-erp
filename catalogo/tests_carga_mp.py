@@ -102,6 +102,15 @@ class CargaMateriaPrimaTests(TestCase):
             empresa=cls.empresa, producto=cls.ajeno, color=cls.colores["MAR"], sku="2OTRO-MAR", precio_base=1,
         )
         Producto.objects.create(empresa=cls.empresa, nombre="Casi", cod_proscai="2casi-", tipo=cls.mp)
+        # Códigos repetidos en la empresa: 2DUP- con uno dado de baja; 2DOS- con dos activos.
+        cls.dup_activo = Producto.objects.create(empresa=cls.empresa, nombre="Dup activo", cod_proscai="2DUP-", tipo=cls.mp)
+        Producto.objects.create(empresa=cls.empresa, nombre="Dup baja", cod_proscai="2DUP-", tipo=cls.mp, activo=False)
+        Producto.objects.create(empresa=cls.empresa, nombre="Dos A", cod_proscai="2DOS-", tipo=cls.mp)
+        Producto.objects.create(empresa=cls.empresa, nombre="Dos B", cod_proscai="2DOS-", tipo=cls.mp)
+        # Un código que ya es SKU de una variante.
+        ProductoVariante.objects.create(
+            empresa=cls.empresa, producto=cls.ajeno, color=cls.colores["NEG"], sku="2AJENO-CH", precio_base=1,
+        )
         # La otra empresa ya tiene 1CONFO-: no cuenta para esta carga.
         cls.de_otra = Producto.objects.create(empresa=cls.otra, nombre="Confort otra", cod_proscai="1CONFO-", tipo=cls.mp)
 
@@ -144,10 +153,17 @@ class CargaMateriaPrimaTests(TestCase):
         _fila("2CASI-", "CASI", precio="1"),
         _fila("2PT-", "ES PT", tipo="PT", precio="1"),
         _fila("2SAT-", "CON SAT INEXISTENTE", precio="1", sat_ps="99999999"),
+        _fila("2DUP-", "DUPLICADO", precio="1"),
+        _fila("2DUP-BLA", "DUPLICADO BLANCO", precio="2"),
+        _fila("2DOS-", "DOS", precio="1"),
+        _fila("2DOS-BLA", "DOS BLANCO", precio="2"),
+        _fila("2AJENO-CH", "AJENO CH", precio="1"),
+        _fila("2MIX-BLA", "MIX BLANCO", unidad="MTS", precio="1"),
+        _fila("2MIX-NEG", "MIX NEGRO", unidad="PZA", precio="1"),
     ]
 
-    def cargar(self, aplicar=True, filas=None):
-        carga = CargaMateriaPrima(leer_plantilla(self.plantilla(filas or self.FILAS)), self.empresa)
+    def cargar(self, aplicar=True, filas=None, como_vienen=True):
+        carga = CargaMateriaPrima(leer_plantilla(self.plantilla(filas or self.FILAS)), self.empresa, como_vienen=como_vienen)
         return carga.ejecutar(aplicar=aplicar)
 
     def omitido(self, carga, cod):
@@ -155,8 +171,72 @@ class CargaMateriaPrimaTests(TestCase):
         self.assertEqual(len(motivos), 1, f"{cod}: {motivos}")
         return motivos[0]
 
-    def test_carga_real_productos_variantes_y_omitidos(self):
+    def test_como_vienen_sube_cada_renglon_con_su_codigo_literal(self):
         carga = self.cargar()
+        self.assertEqual(carga.errores, [])
+        self.assertTrue(carga.aplicado)
+        confo = Producto.objects.get(empresa=self.empresa, cod_proscai="1CONFO-")
+
+        # Lo que no es raíz + un color del catálogo: producto propio con su código tal cual.
+        for cod, nombre in (("1CONFO-CH", "TELA CONFORT CH"), ("1CONFO-NEGMAR", "TELA CONFORT NEG/MAR"),
+                            ("1CONFO-XYZ", "TELA CONFORT XYZ")):
+            prod = Producto.objects.get(empresa=self.empresa, cod_proscai=cod)
+            self.assertEqual((prod.nombre, prod.tipo_id, prod.es_compras), (nombre, self.mp.pk, True))
+            self.assertFalse(prod.variantes.exists())
+            self.assertIn(cod, carga.propios)
+        self.assertFalse(ProductoVariante.objects.filter(sku__in=["1CONFO-CH", "1CONFO-NEGMAR", "1CONFO-XYZ"]).exists())
+
+        # Artículo con otra unidad: variante de su maestro; la unidad es del producto y no cambia.
+        neg = ProductoVariante.objects.get(empresa=self.empresa, sku="1CONFO-NEG")
+        self.assertEqual((neg.producto_id, neg.color.cod_proscai), (confo.pk, "NEG"))
+        self.assertEqual(Producto.objects.get(pk=confo.pk).unidad_medida_id, self.mtr.pk)
+        self.assertTrue(any(o["codigo"] == "1CONFO-NEG" and "queda la de su maestro" in o["detalle"] for o in carga.observaciones))
+
+        # '2CMO18 BLA' trae un espacio en el Excel: variante BLA de 2CMO18 con el SKU tal cual.
+        cmo = Producto.objects.get(empresa=self.empresa, cod_proscai="2CMO18")
+        con_espacio = ProductoVariante.objects.get(empresa=self.empresa, sku="2CMO18 BLA")
+        self.assertEqual(
+            (con_espacio.producto_id, con_espacio.color.cod_proscai, con_espacio.cod_proscai, con_espacio.precio_base),
+            (cmo.pk, "BLA", "2CMO18 BLA", Decimal("3.00")),
+        )
+        self.assertFalse(Producto.objects.filter(cod_proscai="2CMO18 BLA").exists())
+
+        # Sin precio en el artículo ni en su maestro: la variante lo exige, entra en 0 marcada.
+        sinp = ProductoVariante.objects.get(empresa=self.empresa, sku="2SINP-BLA")
+        self.assertEqual(sinp.precio_base, Decimal("0.00"))
+        self.assertEqual(carga.precio_cero, {"2SINP-BLA"})
+
+        # Maestro sin renglón cuyos artículos traen unidades distintas: se crea sin unidad.
+        mix = Producto.objects.get(empresa=self.empresa, cod_proscai="2MIX-")
+        self.assertIsNone(mix.unidad_medida_id)
+        self.assertEqual(set(mix.variantes.values_list("sku", flat=True)), {"2MIX-BLA", "2MIX-NEG"})
+
+        # Código repetido en la empresa: si sólo uno está activo, ahí se cuelga; si no, no se elige.
+        self.assertEqual(ProductoVariante.objects.get(sku="2DUP-BLA").producto_id, self.dup_activo.pk)
+        self.assertEqual(Producto.objects.filter(cod_proscai="2DUP-").count(), 2)
+        self.assertIn("no se sabe a cuál ligarlo", self.omitido(carga, "2DOS-"))
+        self.assertIn("Su maestro '2DOS-' no se carga", self.omitido(carga, "2DOS-BLA"))
+        self.assertEqual(set(carga.duplicados), {"2DUP-", "2DOS-"})
+
+        # Un código que ya es SKU de una variante no se duplica como producto.
+        self.assertIn("Ya existe como variante '2AJENO-CH'", self.omitido(carga, "2AJENO-CH"))
+        self.assertFalse(Producto.objects.filter(cod_proscai="2AJENO-CH").exists())
+
+        self.assertEqual(
+            {o["codigo"] for o in carga.omitidos}, {"2OTRO-MAR", "2CASI-", "2PT-", "2DOS-", "2DOS-BLA", "2AJENO-CH"},
+        )
+        v = carga.verificacion
+        self.assertEqual(v["fallas"], [])
+        self.assertEqual(v["variantes_ligadas_a_su_maestro"], v["variantes_esperadas"])
+        self.assertEqual(carga.verificacion_posterior["fallas"], [])
+        resumen = carga.resumen()
+        self.assertEqual(
+            (resumen["productos_propios_crear"], resumen["variantes_precio_cero"], resumen["variantes_sku_literal_con_espacio"]),
+            (3, 1, 1),
+        )
+
+    def test_modo_estricto_omite_lo_que_no_es_raiz_mas_color(self):
+        carga = self.cargar(como_vienen=False)
         self.assertEqual(carga.errores, [])
         self.assertTrue(carga.aplicado)
 
@@ -256,7 +336,8 @@ class CargaMateriaPrimaTests(TestCase):
         call_command("cargar_materia_prima", str(ruta), "--empresa", "mp-lazzar", "--reporte", str(reporte), stdout=salida)
         self.assertIn("SIMULACIÓN", salida.getvalue())
         self.assertFalse(Producto.objects.filter(empresa=self.empresa, cod_proscai="1CONFO-").exists())
-        self.assertIn("Omitidos", load_workbook(reporte).sheetnames)
+        self.assertTrue({"Omitidos", "Productos propios", "Códigos repetidos en el ERP"} <= set(load_workbook(reporte).sheetnames))
+        self.assertIn("como vienen en el Excel", salida.getvalue())
 
         salida = StringIO()
         call_command("cargar_materia_prima", str(ruta), "--empresa", "mp-lazzar", "--aplicar", stdout=salida)
@@ -264,6 +345,16 @@ class CargaMateriaPrimaTests(TestCase):
         self.assertTrue(Producto.objects.filter(empresa=self.empresa, cod_proscai="1CONFO-").exists())
         evento = AuditoriaEvento.objects.get(empresa=self.empresa, modulo="catalogo", tabla="productos")
         self.assertIn("1CONFO-", evento.despues_json["productos_creados"])
+        self.assertEqual(evento.despues_json["modo"], "como vienen")
+        self.assertIn("1CONFO-XYZ", evento.despues_json["productos_propios"])
+
+    def test_comando_estricto_omite(self):
+        ruta = self.plantilla(self.FILAS)
+        salida = StringIO()
+        call_command("cargar_materia_prima", str(ruta), "--empresa", "mp-lazzar", "--aplicar", "--estricto", stdout=salida)
+        self.assertIn("CARGA APLICADA Y VERIFICADA", salida.getvalue())
+        self.assertFalse(Producto.objects.filter(cod_proscai="1CONFO-XYZ").exists())
+        self.assertFalse(ProductoVariante.objects.filter(sku="2CMO18 BLA").exists())
 
     def test_comando_rechaza_empresa_ambigua_o_inexistente(self):
         ruta = self.plantilla(self.FILAS)

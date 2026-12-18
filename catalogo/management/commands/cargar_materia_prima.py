@@ -67,6 +67,11 @@ class Command(BaseCommand):
         parser.add_argument("--empresa", required=True, help="Código, nombre comercial o razón social de la empresa.")
         parser.add_argument("--aplicar", action="store_true", help="Guarda la carga (sin esto, simulación).")
         parser.add_argument("--reporte", help="Ruta .xlsx donde dejar el reporte completo.")
+        parser.add_argument(
+            "--estricto", action="store_true",
+            help="Omite lo que no es raíz + color del catálogo, los artículos sin precio y los de otra unidad "
+            "(por defecto se suben como vienen en el Excel).",
+        )
 
     def handle(self, *args, **options):
         ruta = options["archivo"]
@@ -83,7 +88,7 @@ class Command(BaseCommand):
         if not empresa.activo:
             raise CommandError(f"La empresa {empresa.pk} ({empresa.razon_social}) está inactiva.")
 
-        carga = CargaMateriaPrima(filas, empresa)
+        carga = CargaMateriaPrima(filas, empresa, como_vienen=not options["estricto"])
         carga.al_escribir = lambda: self._auditar(carga, ruta, huella)
         carga.ejecutar(aplicar=options["aplicar"])
         self._imprimir(carga, ruta, huella, como)
@@ -109,6 +114,10 @@ class Command(BaseCommand):
             tabla="productos",
             despues_json={
                 "proceso": "cargar_materia_prima",
+                "modo": "como vienen" if carga.como_vienen else "estricto",
+                "productos_propios": sorted(
+                    p.cod for p in carga.productos.values() if p.accion == "crear" and p.cod in carga.propios
+                ),
                 "archivo": str(ruta),
                 "sha256": huella,
                 "resumen": resumen,
@@ -127,7 +136,7 @@ class Command(BaseCommand):
         w = self.stdout.write
         modo = "APLICADA" if carga.aplicado else "SIMULACIÓN (se revirtió; no se guardó nada)"
         w("=" * 100)
-        w(f"CARGA DE MATERIA PRIMA — {modo}")
+        w(f"CARGA DE MATERIA PRIMA — {modo} — {'como vienen en el Excel' if carga.como_vienen else 'estricta'}")
         w(f"Archivo: {ruta}  sha256={huella}")
         e = carga.empresa
         w(f"Empresa: id {e.pk} codigo={e.codigo!r} razon_social={e.razon_social!r} (por {como})")
@@ -164,8 +173,9 @@ class Command(BaseCommand):
         for p in creados:
             c = p.campos
             w(
-                f"  {p.cod!r} | {c['nombre']} | {c['categoria_producto'].nombre} | {c['unidad_medida'].clave} | "
+                f"  {p.cod!r} | {c['nombre']} | {_nombre(c['categoria_producto'])} | {_clave(c['unidad_medida'])} | "
                 f"precio={c['precio_base']} | {len(p.variantes)} variantes | nombre: {p.origen_nombre}"
+                + (f" | PRODUCTO PROPIO: {carga.propios[p.cod]}" if p.cod in carga.propios else "")
             )
         variantes = sorted(carga.variantes, key=lambda v: v.fila.cod)
         creadas = [v for v in variantes if v.accion == "crear"]
@@ -175,6 +185,7 @@ class Command(BaseCommand):
             w(
                 f"  {v.fila.cod!r} -> maestro {v.maestro.cod!r} | color {v.clave} {v.color.nombre} (id {v.color.pk}) | "
                 f"precio={v.precio}{' (del maestro)' if v.precio_heredado else ''}"
+                f"{' (sin precio en el Excel)' if v.fila.cod in carga.precio_cero else ''}"
             )
         actualizados = [p for p in productos if p.accion == "actualizar"] + [v for v in variantes if v.accion == "actualizar"]
         w("-" * 100)
@@ -204,6 +215,17 @@ class Command(BaseCommand):
             w(f"  [{n}] {motivo}")
         for o in omitidos:
             w(f"  renglón {o['renglon']} {o['codigo']!r} ({o['nombre']}): {o['motivo']}")
+        w("-" * 100)
+        w(f"CÓDIGOS REPETIDOS EN EL ERP ({len(carga.duplicados)})")
+        for cod, prods in sorted(carga.duplicados.items()):
+            w(f"  {cod!r}:")
+            for prod in prods:
+                w(
+                    f"    id {prod.pk} | {prod.nombre} | activo={prod.activo} | tipo={_clave(prod.tipo)} | "
+                    f"categoria_id={prod.categoria_producto_id} | unidad_id={prod.unidad_medida_id} | "
+                    f"precio={prod.precio_base} | variantes={getattr(prod, 'n_variantes', '?')} | "
+                    f"alta={prod.created_at:%Y-%m-%d}"
+                )
         w("-" * 100)
         w("COLORES NUEVOS REGISTRADOS: 0")
         w(
@@ -243,6 +265,14 @@ def _imprimir_verificacion(w, v):
     w(f"  Variantes ligadas a su producto maestro: {v['variantes_ligadas_a_su_maestro']} de {v['variantes_esperadas']}")
     for f in v["fallas"]:
         w(f"  FALLA: {f}")
+
+
+def _nombre(valor):
+    return getattr(valor, "nombre", None) or "(vacía)"
+
+
+def _clave(valor):
+    return getattr(valor, "clave", None) or getattr(valor, "codigo", None) or "(vacía)"
 
 
 def _corto(valor):
@@ -304,7 +334,7 @@ def escribir_reporte_xlsx(carga, destino, ruta, huella):
          "sat_unidad", "precio_base", "variantes"],
         [
             [p.cod, getattr(p.objeto, "pk", None) if carga.aplicado else None, p.campos["nombre"], p.origen_nombre,
-             p.campos["categoria_producto"].nombre, p.campos["unidad_medida"].clave,
+             _nombre(p.campos["categoria_producto"]), _clave(p.campos["unidad_medida"]),
              getattr(p.campos.get("impuesto"), "nombre", ""), getattr(p.campos.get("sat_prodserv"), "codigo", ""),
              getattr(p.campos.get("sat_unidad"), "codigo", ""), p.campos["precio_base"], len(p.variantes)]
             for p in productos if p.accion == "crear"
@@ -312,11 +342,31 @@ def escribir_reporte_xlsx(carga, destino, ruta, huella):
     )
     tabla(
         "Variantes creadas",
-        ["sku (= cod_proscai)", "id", "maestro", "clave color", "color", "precio_base", "precio del maestro", "activo"],
+        ["sku (= cod_proscai)", "id", "maestro", "clave color", "color", "precio_base", "precio del maestro",
+         "sin precio en el Excel", "activo"],
         [
             [v.fila.cod, getattr(v.objeto, "pk", None) if carga.aplicado else None, v.maestro.cod, v.clave,
-             v.color.nombre, v.precio, "sí" if v.precio_heredado else "", "SI" if v.activo else "NO"]
+             v.color.nombre, v.precio, "sí" if v.precio_heredado else "",
+             "sí (0, completar)" if v.fila.cod in carga.precio_cero else "", "SI" if v.activo else "NO"]
             for v in variantes if v.accion == "crear"
+        ],
+    )
+    tabla(
+        "Productos propios",
+        ["cod_proscai (como viene)", "id", "nombre", "acción", "por qué no es raíz + color del catálogo"],
+        [
+            [p.cod, getattr(p.objeto, "pk", None) if carga.aplicado else None, p.campos["nombre"], p.accion,
+             carga.propios[p.cod]]
+            for p in productos if p.cod in carga.propios
+        ],
+    )
+    tabla(
+        "Códigos repetidos en el ERP",
+        ["código", "id", "nombre", "activo", "tipo", "variantes", "alta"],
+        [
+            [cod, prod.pk, prod.nombre, "SI" if prod.activo else "NO", _clave(prod.tipo),
+             getattr(prod, "n_variantes", ""), f"{prod.created_at:%Y-%m-%d}"]
+            for cod, prods in sorted(carga.duplicados.items()) for prod in prods
         ],
     )
     tabla(
