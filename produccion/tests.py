@@ -16009,3 +16009,111 @@ class MateriaPrimaPorColorTests(TestCase):
         componentes, _ = capacidad.necesidades({self.pt.pk: {"materiales": materiales}}, {self.pt.pk: 5})
         self.assertEqual({(c["componente_variante_id"], c["requerido"], c["faltante"]) for c in componentes},
                          {(self.neg.pk, Decimal("10.0000"), Decimal("3.0000")), (None, Decimal("5.0000"), Decimal("0"))})
+
+    # ------------------------------------------------------------------ issues 2026-12-18
+
+    def _resumen_actual(self, op):
+        from produccion.services.consumo_resumen import resumen_consumos
+        return {
+            d["producto_variante_id"]: d["actual"]
+            for d in resumen_consumos(ConsumoProduccionDetalle.objects.filter(consumo_produccion__op=op))
+        }
+
+    def test_cancelar_op_con_color_deja_el_resumen_en_ceros(self):
+        """#1936: la devolución se registra en el renglón de cada color."""
+        from produccion.services.cancelacion_service import devolver_consumo_op
+        self._existencias(neg="100", gri="100")
+        bom = self._bom(self.pt, (self.neg, "2"), (self.gri, "1"))
+        op = self._crear_op(bom, "3")
+        self.assertEqual(self._resumen_actual(op), {self.neg.pk: Decimal("6"), self.gri.pk: Decimal("3")})
+        devolver_consumo_op(op, self.usuario, "Prueba de cancelación por color")
+        self.assertEqual(self._resumen_actual(op), {self.neg.pk: Decimal("0"), self.gri.pk: Decimal("0")})
+        self.assertEqual(self._cantidades(), {
+            self.neg.pk: Decimal("100"), self.gri.pk: Decimal("100"), None: Decimal("0"),
+        })
+
+    def test_cancelar_op_reparte_entre_color_y_sin_color_de_la_misma_variante(self):
+        """#1936: si el renglón sin color también tomó de NEGRO, lo que regresa a
+        NEGRO se reparte: su consumo al color y el resto al renglón sin color."""
+        from produccion.services.cancelacion_service import devolver_consumo_op
+        self._existencias(neg="20")
+        bom = self._bom(self.pt, (None, "1"), (self.neg, "2"))
+        op = self._crear_op(bom, "3")  # NEGRO 6 y sin color 3, ambos de la variante NEGRO
+        self.assertEqual(self._cantidades()[self.neg.pk], Decimal("11"))
+        devolver_consumo_op(op, self.usuario, "Prueba de cancelación por color")
+        self.assertEqual(self._resumen_actual(op), {self.neg.pk: Decimal("0"), None: Decimal("0")})
+        self.assertEqual(self._cantidades()[self.neg.pk], Decimal("20"))
+
+    def test_cancelar_op_sin_color_se_registra_como_antes(self):
+        from produccion.services.cancelacion_service import devolver_consumo_op
+        self._existencias(neg="10", gri="100", producto="50")
+        bom = self._bom(self.pt, (None, "2"))
+        op = self._crear_op(bom, "3")
+        devolver_consumo_op(op, self.usuario, "Prueba de cancelación sin color")
+        devolucion = ConsumoProduccionDetalle.objects.filter(consumo_produccion__op=op, cantidad__lt=0)
+        self.assertEqual(list(devolucion.values_list("producto_variante_id", "cantidad")), [(None, Decimal("-6"))])
+        self.assertEqual(self._resumen_actual(op), {None: Decimal("0")})
+
+    def test_recalculo_descuenta_primero_los_colores(self):
+        """#1937: caso del issue. Antes respondía 400 (el sin color tomaba 3 de NEGRO)."""
+        from produccion.services.recalculo_consumo_service import RecalculoConsumoTelaService
+        self._existencias(neg="28", gri="12")
+        bom = self._bom(self.pt, (self.neg, "2"), (None, "1"))
+        op = self._crear_op(bom, "10")
+        self.assertEqual(self._cantidades(), {self.neg.pk: Decimal("8"), self.gri.pk: Decimal("2"), None: Decimal("0")})
+        resultado = RecalculoConsumoTelaService.recalcular(op.pk, self.empresa, 13, [self.shifon.pk], self.usuario)
+        self.assertEqual(
+            {(c["producto_variante_id"], c["delta"]) for c in resultado["cambios"]},
+            {(self.neg.pk, "6.0000"), (None, "3.0000")},
+        )
+        self.assertEqual(sum(self._cantidades().values()), Decimal("1"))
+
+    def test_recalculo_regresa_el_sobrante_sin_color_a_su_existencia(self):
+        """#1939: caso del issue. Las 2 del renglón sin color regresan a SHIFON sin
+        variante, no a NEGRO."""
+        from produccion.services.recalculo_consumo_service import RecalculoConsumoTelaService
+        self._existencias(neg="20", producto="40")
+        bom = self._bom(self.pt, (self.neg, "1"), (None, "1"))
+        op = self._crear_op(bom, "10")
+        self.assertEqual(self._cantidades(), {self.neg.pk: Decimal("10"), self.gri.pk: Decimal("0"), None: Decimal("30")})
+        RecalculoConsumoTelaService.recalcular(op.pk, self.empresa, 12, [self.shifon.pk], self.usuario)
+        self.assertEqual(self._cantidades(), {self.neg.pk: Decimal("8"), self.gri.pk: Decimal("0"), None: Decimal("28")})
+        RecalculoConsumoTelaService.recalcular(op.pk, self.empresa, 10, [self.shifon.pk], self.usuario)
+        self.assertEqual(self._cantidades(), {self.neg.pk: Decimal("10"), self.gri.pk: Decimal("0"), None: Decimal("30")})
+        self.assertEqual(self._resumen_actual(op), {self.neg.pk: Decimal("10"), None: Decimal("10")})
+
+    def test_bom_rechaza_color_inactivo_nuevo(self):
+        """#1938: una variante inactiva no puede ser el color nuevo de un renglón; un
+        renglón que ya la tenía se sigue pudiendo guardar."""
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        bom = self._bom(self.pt, (self.neg, "1"))
+        detalle = bom.materia_prima_detalle.get()
+        ProductoVariante.objects.filter(pk__in=[self.neg.pk, self.gri.pk]).update(activo=False)
+        self.neg.refresh_from_db()
+        self.gri.refresh_from_db()
+
+        resp = self.client.post("/api/v1/produccion/lista-material/", {
+            "producto_variante": self.pt2.pk,
+            "materia_prima_detalle": [self._renglon_api(componente_variante=self.gri.pk)],
+        }, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("inactiva", str(resp.data["materia_prima_detalle"][0]["componente_variante"]))
+        self.assertFalse(ListaMaterialBom.objects.filter(producto_variante=self.pt2).exists())
+
+        url = f"/api/v1/produccion/bom-detalle/{detalle.pk}/"
+        cambio = self.client.patch(url, {"componente_variante": self.gri.pk}, format="json")
+        self.assertEqual(cambio.status_code, 400, cambio.content)
+        self.assertIn("inactiva", str(cambio.json()["componente_variante"]))
+        mismo = self.client.patch(url, {"componente_variante": self.neg.pk, "cantidad": "3.00"}, format="json")
+        self.assertEqual(mismo.status_code, 200, mismo.content)
+        reescrito = self.client.put(f"/api/v1/produccion/lista-material/{bom.pk}/", {
+            "producto_variante": self.pt.pk,
+            "materia_prima_detalle": [self._renglon_api(componente_variante=self.neg.pk)],
+        }, format="json")
+        self.assertEqual(reescrito.status_code, 200, reescrito.content)
+
+        with self.assertRaises(DjangoValidationError) as ctx:
+            BomDetalle(bom=bom, componente=self.shifon, componente_variante=self.gri, cantidad=1,
+                       unidad=self.mtr).full_clean()
+        self.assertIn("componente_variante", ctx.exception.message_dict)
+        bom.materia_prima_detalle.get().full_clean()

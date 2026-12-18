@@ -15,6 +15,14 @@ from ..services.notificacion_service import (
 from .serializers import NotificacionSerializer
 
 
+def _recordatorios_al_dia(user):
+    """Recordatorios del CRM que ya tocan (EC-1133): se crean al consultar la campana,
+    a lo más una vez por minuto por usuario; sin nada pendiente, una consulta."""
+    from ventas.services.recordatorios_crm import generar_sin_fallar
+
+    generar_sin_fallar(user)
+
+
 class NotificacionViewSet(
     mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet
 ):
@@ -30,6 +38,10 @@ class NotificacionViewSet(
     filter_backends = [DjangoFilterBackend, BusquedaSoloListadoFilter, OrdenamientoEstableFilter]
     search_fields = ["titulo", "mensaje"]
     ordering_fields = ["id", "titulo", "mensaje", "modulo", "tipo", "leido", "leido_at", "data", "created_at"]
+
+    def list(self, request, *args, **kwargs):
+        _recordatorios_al_dia(request.user)
+        return super().list(request, *args, **kwargs)
 
     def get_queryset(self):
         user = self.request.user
@@ -61,6 +73,7 @@ class NotificacionViewSet(
         """Contador de no leídas: la vía para refrescar la campana (consultarlo cada
         cierto tiempo). Ya no hay ``stream/`` (SSE): pedía el JWT en la URL y
         ocupaba la función y la BD ~6 min por conexión (#1315)."""
+        _recordatorios_al_dia(request.user)
         qs = self.get_queryset().filter(leido=False)
         count = qs.count()
         ultima = (

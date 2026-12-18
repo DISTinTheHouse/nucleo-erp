@@ -32,6 +32,7 @@ from produccion.models import (
     OrdenCorteMangaDetalle,
     CorteMangaAvances,
     error_componente_variante,
+    error_variante_inactiva,
 )
 
 from catalogo.api.serializers import ProductoVarianteSerializer
@@ -329,7 +330,16 @@ class BomDetalleSerializer(serializers.ModelSerializer):
         return _fk_de_la_empresa_del_usuario(self, 'componente', componente)
 
     def validate_componente_variante(self, variante):
-        return _fk_de_la_empresa_del_usuario(self, 'componente_variante', variante)
+        variante = _fk_de_la_empresa_del_usuario(self, 'componente_variante', variante)
+        # Inactiva solo si ya era el color de un renglón del mismo BOM (#1938): el
+        # renglón de ``bom-detalle`` o el BOM que se reescribe en ``lista-material``.
+        bom_id = getattr(self.instance, 'bom_id', None)
+        if bom_id is None and isinstance(getattr(self.parent, 'parent', None), ListaMaterialBomSerializer):
+            bom_id = getattr(self.parent.parent.instance, 'pk', None)
+        error = error_variante_inactiva(variante, bom_id)
+        if error:
+            raise serializers.ValidationError(error)
+        return variante
 
     def validate_variante_produccion(self, variante_produccion):
         return _fk_de_la_empresa_del_usuario(self, 'variante_produccion', variante_produccion)

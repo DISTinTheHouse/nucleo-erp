@@ -14,6 +14,7 @@ from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 
 from nucleo.borrado import ERRORES_DE_BORRADO, BorradoConDependencias, mensaje_borrado_protegido
+from nucleo.kpis import error_de_parametro
 from nucleo.listados import BusquedaSoloListadoFilter
 from nucleo.selectores import (
     PARAM_ACTIVO, PARAM_Q, PaginacionSelectorPadron, filtro_activo, ids_filtro, ids_param, q_param,
@@ -272,9 +273,30 @@ def _selector_de_la_empresa(view, qs, buscar, serializer_class, filtros=()):
 
 def _filtro_sucursal(request):
     """``?sucursal=3``, ``?sucursal=1,3`` o repetido (#1671): las de un usuario con
-    varias. Mismas reglas que ``?ids=`` (400 con un id inválido o más de 500)."""
+    varias. Mismas reglas que ``?ids=`` (400 con un id inválido o más de 500).
+
+    Quien no es superusuario ni admin de empresa solo puede pedir sucursales de su
+    empresa activa a las que tiene acceso (``sucursales_permitidas``, #1932): si no,
+    400 en ``sucursal``, como stock digital. Solo valida lo que viene en el
+    parámetro: sin él sigue siendo toda la empresa (pase de lista y formularios de
+    RH), así que es coherencia del filtro, no control de acceso. Una consulta más,
+    solo cuando aplica."""
     ids = ids_filtro(request, "sucursal")
-    return {} if ids is None else {"sucursal_id__in": ids}
+    if ids is None:
+        return {}
+    user = request.user
+    empresa_id = getattr(user, "empresa_id", None)
+    if empresa_id and not (user.is_superuser or getattr(user, "is_admin_empresa", False)):
+        from nucleo.models import Sucursal
+        from nucleo.scope import sucursales_permitidas_q
+
+        pedidas = set(ids)
+        validas = Sucursal.objects.filter(pk__in=pedidas, empresa_id=empresa_id).filter(
+            sucursales_permitidas_q(user, campo="pk")
+        ).count()
+        if validas != len(pedidas):
+            raise error_de_parametro("sucursal", "No es una sucursal de tu empresa a la que tengas acceso.")
+    return {"sucursal_id__in": ids}
 
 
 def _buscar_empleado(q):
@@ -397,7 +419,8 @@ class EmpleadoViewSet(
             PARAM_Q, PARAM_IDS_SELECTOR, PARAM_ACTIVO,
             OpenApiParameter("sucursal", OpenApiTypes.STR, description=(
                 "Uno o varios ids de sucursal: `sucursal=3`, `sucursal=1,3` o el parámetro "
-                "repetido (máx. 500)."
+                "repetido (máx. 500). Si no eres superusuario ni admin de empresa, solo tus "
+                "sucursales de la empresa activa; otra → 400 en `sucursal`."
             )),
         ],
         responses=EmpleadoSelectorSerializer(many=True),

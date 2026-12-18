@@ -1,3 +1,5 @@
+from collections import defaultdict
+
 from nucleo.middleware import ip_auditoria
 from decimal import Decimal, ROUND_HALF_UP
 
@@ -40,6 +42,27 @@ class RecalculoConsumoTelaService:
         return ProductoVariante.nombre_material_de(producto.nombre, variante.color.nombre)
 
     @staticmethod
+    def _variantes_sin_color(op, producto):
+        """Variantes (``None`` = el producto) de las que el renglón SIN color de
+        ``producto`` tiene algo neto tomado en la OP: lo neto que salió de cada
+        variante (salidas menos entradas de la OP) menos lo que consumen los
+        renglones con ese color."""
+        netos = defaultdict(Decimal)
+        for var, tipo, cantidad in MovimientoInventarioDetalle.objects.filter(
+            movimiento_inventario__op=op,
+            movimiento_inventario__recepcion__isnull=True,
+            movimiento_inventario__transferencia__isnull=True,
+            movimiento_inventario__tipo_movimiento__in=[TipoMovimiento.SALIDA, TipoMovimiento.ENTRADA],
+            producto=producto,
+        ).values_list("producto_variante_id", "movimiento_inventario__tipo_movimiento", "cantidad"):
+            netos[var] += Decimal(str(cantidad or 0)) * (1 if tipo == TipoMovimiento.SALIDA else -1)
+        for var, cantidad in ConsumoProduccionDetalle.objects.filter(
+            consumo_produccion__op=op, producto=producto, producto_variante__isnull=False,
+        ).values("producto_variante_id").annotate(t=Sum("cantidad")).values_list("producto_variante_id", "t"):
+            netos[var] -= Decimal(str(cantidad or 0))
+        return {var for var, neto in netos.items() if neto > 0}
+
+    @staticmethod
     def _devolver(op, producto, cantidad, variante=None):
         """Regresa ``cantidad`` a la existencia de la que salió el consumo. Con color
         (``variante``), solo a una existencia de esa variante."""
@@ -53,6 +76,14 @@ class RecalculoConsumoTelaService:
             filtro = models.Q(producto_variante_id=variante.pk)
         else:
             filtro = models.Q(producto_id=producto.pk) | models.Q(producto_variante__producto_id=producto.pk)
+            # Sin color: solo de la existencia de la que salió este renglón (#1939),
+            # no de la de un color que consumió otro renglón del mismo material.
+            propias = RecalculoConsumoTelaService._variantes_sin_color(op, producto)
+            if propias:
+                de_propias = models.Q(producto_variante_id__in=propias - {None})
+                if None in propias:
+                    de_propias |= models.Q(producto_variante__isnull=True)
+                salidas = salidas.filter(de_propias)
         origen = salidas.order_by("id").first()
         qs = Existencia.objects.select_for_update(of=("self",)).filter(
             almacen__empresa_id=op.empresa_id, almacen__sucursal_id=op.sucursal_id
@@ -126,7 +157,9 @@ class RecalculoConsumoTelaService:
         # ``consumos_resumen`` del detalle (EC-880). Material = producto + color.
         materiales = sorted(
             (d for d in resumen_consumos(base) if d["producto_id"] in ids),
-            key=lambda d: (d["producto_id"], d["producto_variante_id"] or 0),
+            # Con color primero, como el alta de la OP: el renglón sin color puede
+            # tomar de cualquier variante y dejaría sin existencia a un color (#1937).
+            key=lambda d: (d["producto_id"], d["producto_variante_id"] is None, d["producto_variante_id"] or 0),
         )
         telas = Producto.objects.in_bulk(ids)
         variantes = ProductoVariante.objects.select_related("color").in_bulk(

@@ -17085,3 +17085,137 @@ class TallasAnidadasEnOrdenCanonicoTests(TestCase):
         self.assertEqual([r["pedido_detalle_talla_id"] for r in renglones], [ch.pk, g.pk])
         self.assertEqual([(r["talla"], r["stock_disponible"], r["faltante"]) for r in renglones],
                          [("CH", 0, 5), ("G", 5, 0)])
+
+
+class RecordatoriosCrmTests(OportunidadesBase):
+    """EC-1133: los recordatorios del CRM llegan a la campana del dueño de la oportunidad."""
+
+    CONTADOR = "/api/v1/notificaciones/sin-leer/count/"
+    LISTA = "/api/v1/notificaciones/"
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+
+    def _hoy(self):
+        from django.utils import timezone
+        return timezone.localdate()
+
+    def _seg(self, oportunidad, dias=0, **extra):
+        from datetime import timedelta
+        datos = {"oportunidad": oportunidad, "vendedor": self.ana, "tipo": "Llamada", "detalle": "Llamar por la muestra",
+                 "fecha_recordatorio": self._hoy() + timedelta(days=dias), **extra}
+        return OportunidadSeguimiento.objects.create(**datos)
+
+    def _campana(self, user):
+        """Lo que pide el front (contador y lista); limpia el límite de 1 por minuto."""
+        from django.core.cache import cache
+        cache.clear()
+        cliente = self._client(user)
+        self.assertEqual(cliente.get(self.CONTADOR).status_code, 200)
+        return cliente.get(self.LISTA, {"modulo": "ventas"}).json()
+
+    def _crm(self, user):
+        from notificaciones.models import Notificacion
+        return list(Notificacion.objects.filter(usuario=user, tipo__startswith="crm_").order_by("id"))
+
+    def test_seguimiento_de_hoy_llega_una_sola_vez_al_dueno(self):
+        op = self._op(nombre_contacto="Laura")
+        seg = self._seg(op)
+        lista = self._campana(self.ana)
+        self.assertEqual(len(lista), 1)
+        n = lista[0]
+        self.assertEqual((n["tipo"], n["modulo"], n["titulo"]), ("crm_recordatorio", "ventas", "Recordatorio: Llamada · Uniformes"))
+        self.assertEqual(n["mensaje"], "Para hoy. Llamar por la muestra")
+        self.assertEqual(n["data"], {
+            "origen": "seguimiento", "oportunidad_id": op.pk, "seguimiento_id": seg.pk, "tipo_seguimiento": "Llamada",
+            "fecha": self._hoy().isoformat(), "vencido": False,
+        })
+        self._campana(self.ana)
+        self.assertEqual(len(self._crm(self.ana)), 1)
+        seg.refresh_from_db()
+        self.assertEqual(seg.recordatorio_notificado, seg.fecha_recordatorio)
+        # Nadie más lo recibe: ni otro vendedor ni el admin de la empresa.
+        self.assertEqual(self._crm(self.beto) + self._crm(self.jefe), [])
+
+    def test_vencido_futuro_completado_perdida_y_otra_empresa(self):
+        self._seg(self._op(), dias=-3, detalle="Vencido")
+        self._seg(self._op(), dias=1, detalle="Mañana")
+        self._seg(self._op(), completado=True, detalle="Hecho")
+        self._seg(self._op(etapa=Oportunidad.Etapa.PERDIDA), detalle="Perdida")
+        self._seg(self._op(activo=False), detalle="Baja")
+        self._seg(self._op(empresa=self.otra), detalle="Otra empresa")
+        self._campana(self.ana)
+        avisos = self._crm(self.ana)
+        self.assertEqual([n.data["vencido"] for n in avisos], [True])
+        self.assertTrue(avisos[0].mensaje.startswith("Vencido desde el "))
+
+    def test_cambiar_la_fecha_vuelve_a_avisar_cuando_llega(self):
+        from datetime import timedelta
+        seg = self._seg(self._op())
+        self._campana(self.ana)
+        # Lo pospone a mañana: hoy ya no avisa.
+        OportunidadSeguimiento.objects.filter(pk=seg.pk).update(fecha_recordatorio=self._hoy() + timedelta(days=1))
+        self._campana(self.ana)
+        self.assertEqual(len(self._crm(self.ana)), 1)
+        # Llega la nueva fecha (aquí: la regresa a hoy con otra fecha distinta a la avisada).
+        OportunidadSeguimiento.objects.filter(pk=seg.pk).update(fecha_recordatorio=self._hoy() - timedelta(days=1))
+        self._campana(self.ana)
+        self.assertEqual(len(self._crm(self.ana)), 2)
+
+    def test_dueno_es_el_vendedor_de_la_oportunidad_y_sin_el_el_autor(self):
+        self._seg(self._op(vendedor=self.beto), vendedor=self.ana, detalle="De Beto")
+        sin_dueno = Oportunidad.objects.create(empresa=self.empresa, titulo="Sin dueño")
+        self._seg(sin_dueno, vendedor=self.ana, detalle="Mío")
+        self._campana(self.ana)
+        self._campana(self.beto)
+        self.assertEqual([n.data["oportunidad_id"] for n in self._crm(self.ana)], [sin_dueno.pk])
+        self.assertEqual(len(self._crm(self.beto)), 1)
+
+    def test_proximo_contacto_de_la_oportunidad(self):
+        op = self._op(proximo_contacto=self._hoy(), nombre_contacto="Laura")
+        self._op(proximo_contacto=None)
+        self._campana(self.ana)
+        avisos = self._crm(self.ana)
+        self.assertEqual([(n.titulo, n.mensaje) for n in avisos],
+                         [("Próximo contacto · Uniformes", "Para hoy. Contacta a Uniformes (Laura).")])
+        self.assertEqual(avisos[0].data["origen"], "oportunidad")
+        op.refresh_from_db()
+        self.assertEqual(op.proximo_contacto_notificado, op.proximo_contacto)
+        self._campana(self.ana)
+        self.assertEqual(len(self._crm(self.ana)), 1)
+
+    def test_muchos_pendientes_van_en_un_resumen(self):
+        from ventas.services.recordatorios_crm import LIMITE_INDIVIDUALES
+        op = self._op()
+        segs = [self._seg(op, dias=-1) for _ in range(LIMITE_INDIVIDUALES + 1)]
+        self._campana(self.ana)
+        avisos = self._crm(self.ana)
+        self.assertEqual([n.tipo for n in avisos], ["crm_recordatorios"])
+        self.assertEqual(avisos[0].titulo, f"Tienes {LIMITE_INDIVIDUALES + 1} recordatorios del CRM")
+        self.assertEqual(sorted(avisos[0].data["seguimiento_ids"]), sorted(s.pk for s in segs))
+        self.assertFalse(OportunidadSeguimiento.objects.filter(recordatorio_notificado__isnull=True).exists())
+
+    def test_sin_empresa_no_falla(self):
+        self.assertEqual(self._client(self.sin_empresa).get(self.CONTADOR).json()["count"], 0)
+
+    def test_consultas_de_la_campana(self):
+        """Sin pendientes: una consulta más la primera vez del minuto y ninguna después."""
+        from django.core.cache import cache
+        from unittest import mock
+        cliente = self._client(self.ana)
+        with mock.patch("ventas.services.recordatorios_crm.generar", return_value=0):
+            with CaptureQueriesContext(connection) as base:
+                cliente.get(self.CONTADOR)
+        cache.clear()
+        with CaptureQueriesContext(connection) as primera:
+            cliente.get(self.CONTADOR)
+        with CaptureQueriesContext(connection) as despues:
+            cliente.get(self.CONTADOR)
+        self.assertEqual((len(primera), len(despues)), (len(base) + 1, len(base)))
+
+    def test_un_error_no_tumba_la_campana(self):
+        from unittest import mock
+        with mock.patch("ventas.services.recordatorios_crm.generar", side_effect=RuntimeError("x")):
+            resp = self._client(self.ana).get(self.CONTADOR)
+        self.assertEqual(resp.status_code, 200)
