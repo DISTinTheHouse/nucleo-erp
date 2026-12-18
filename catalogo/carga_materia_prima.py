@@ -60,6 +60,7 @@ from decimal import Decimal, InvalidOperation
 from django.apps import apps
 from django.core.exceptions import ValidationError
 from django.db import DatabaseError, connection, transaction
+from django.db.models import Count
 from django.db.models.functions import Trim, Upper
 
 from catalogo.codigos import LARGO_COLOR_SKU_PROSCAI
@@ -80,11 +81,14 @@ LARGO_MINIMO_RAIZ = 5
 # XCH, 2XC, 3XG...
 TALLA = re.compile(r"^(\d{1,2}|X{0,2}CH|[CMG]|X{1,2}G|\dX[CG]|XC)$")
 VALORES_ACTIVO = {"SI": True, "NO": False, "": True}
-# La plantilla dice "La unidad va como viene en Proscai: nosotros la homologamos". Sólo
-# se usa si la clave de Proscai no existe tal cual en ``UnidadMedida``: MTS (metros) es
-# la unidad que el ERP guarda como MTR, la misma que trae la plantilla como clave SAT de
-# unidad en esos renglones.
-HOMOLOGACION_UNIDADES = {"MTS": "MTR"}
+# La plantilla dice "La unidad va como viene en Proscai: nosotros la homologamos". Si la
+# clave de Proscai no existe tal cual en ``UnidadMedida``, se busca la unidad del ERP por
+# estas claves, en orden (H87 y MTR son las claves SAT de pieza y metro), y si no por su
+# nombre. Una sola coincidencia; si hay varias por nombre, no se elige ninguna.
+HOMOLOGACION_UNIDADES = {
+    "PZA": (("H87", "PZ", "PZS", "PIEZA", "PIEZAS", "PZAS"), ("PIEZA", "PIEZAS")),
+    "MTS": (("MTR", "M", "MT", "METRO", "METROS"), ("METRO", "METROS")),
+}
 
 # Lo que la carga no debe tocar: se cuenta antes y después dentro de la transacción.
 TABLAS_PROTEGIDAS = (
@@ -439,9 +443,13 @@ class CargaMateriaPrima:
         for cat in CategoriaProducto.objects.filter(empresa=empresa).order_by("id"):
             self.categorias[cat.nombre.strip().upper()].append(cat)
 
-        valores_unidad = {f.unidad for f in self.filas}
-        claves = valores_unidad | {HOMOLOGACION_UNIDADES[v] for v in valores_unidad if v in HOMOLOGACION_UNIDADES}
-        self.unidades = {u.clave: u for u in UnidadMedida.objects.filter(clave__in=claves)}
+        # Catálogo completo de unidades (son pocas) y cuántos productos de la empresa usan
+        # cada una, para el reporte y la homologación.
+        self.unidades_todas = list(UnidadMedida.objects.order_by("clave"))
+        self.uso_unidades = dict(
+            Producto.objects.filter(empresa=empresa).values_list("unidad_medida_id").annotate(n=Count("id"))
+        )
+        self.unidades = {u.clave: u for u in self.unidades_todas}
 
         valores_impuesto = {f.impuesto for f in self.filas if f.impuesto}
         self.impuestos_por_nombre = defaultdict(list)
@@ -475,12 +483,22 @@ class CargaMateriaPrima:
     def _unidad(self, valor):
         if valor in self.unidades:
             return self.unidades[valor], ""
-        destino = HOMOLOGACION_UNIDADES.get(valor)
-        if destino and destino in self.unidades:
-            nota = f"Unidad '{valor}' de Proscai homologada a '{destino}' ({self.unidades[destino].nombre})."
+        claves, nombres = HOMOLOGACION_UNIDADES.get(valor, ((), ()))
+        por_clave = {u.clave.strip().upper(): u for u in self.unidades_todas}
+        destino = next((por_clave[c] for c in claves if c in por_clave), None)
+        if destino is None and nombres:
+            por_nombre = [u for u in self.unidades_todas if u.nombre.strip().upper() in nombres]
+            if len(por_nombre) > 1:
+                return None, (
+                    f"la unidad '{valor}' no existe y hay {len(por_nombre)} unidades que se llaman como ella: "
+                    + ", ".join(f"'{u.clave}' ({u.nombre})" for u in por_nombre)
+                )
+            destino = por_nombre[0] if por_nombre else None
+        if destino is not None:
+            nota = f"Unidad '{valor}' de Proscai homologada a '{destino.clave}' ({destino.nombre}, id {destino.pk})."
             if nota not in self.homologaciones:
                 self.homologaciones.append(nota)
-            return self.unidades[destino], ""
+            return destino, ""
         return None, f"la unidad '{valor}' no existe en el catálogo de unidades"
 
     def _impuesto(self, valor):

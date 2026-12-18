@@ -141,8 +141,11 @@ class Command(BaseCommand):
         for nombre, cats in sorted(carga.categorias.items()):
             for c in cats:
                 w(f"  Categoría {c.nombre!r}: id {c.pk} codigo={c.codigo!r} linea={c.linea!r} activo={c.activo}")
-        for clave, u in sorted(carga.unidades.items()):
-            w(f"  Unidad {clave!r}: id {u.pk} nombre={u.nombre!r} activo={u.activo}")
+        for u in carga.unidades_todas:
+            w(
+                f"  Unidad {u.clave!r}: id {u.pk} nombre={u.nombre!r} activo={u.activo} "
+                f"(productos de la empresa: {carga.uso_unidades.get(u.pk, 0)})"
+            )
         for valor in sorted(carga._valores_impuesto):
             imp, error = carga._impuesto(valor)
             w(f"  Impuesto {valor!r}: " + (f"id {imp.pk} codigo={imp.codigo!r} tasa={imp.tasa}" if imp else error))
@@ -262,6 +265,8 @@ def _tipo_motivo(motivo):
         return "Su maestro no se carga"
     if "no es la de su maestro" in motivo:
         return "Unidad o categoría distinta a la de su maestro"
+    if " + talla '" in motivo or (motivo.startswith("Es el artículo") and "no lleva talla" in motivo):
+        return "Color + talla (la materia prima no lleva talla)"
     if motivo.startswith("Su raíz"):
         return "Raíz con espacios o raíz omitida"
     return motivo.split(":")[0][:90]
