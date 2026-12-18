@@ -8934,9 +8934,33 @@ El asistente valida campos críticos (RFC, SAT) y solicitará datos faltantes.
 
 **Autenticación**: Bearer Token obligatorio en todos los endpoints.
 
+**Permisos** (EC-1150; nóminas desde #401). Sin el código → `403`, también en el detalle de un registro que no existe. Superusuario y admin de empresa pasan siempre.
+
+| Código | Permite |
+|---|---|
+| `R-RH` | Consultar: listados, detalles, `empleados/selector/`, `puestos/selector/` y `dashboard/` |
+| `E-RH` | Crear y editar, el checador (`registrar_entrada/`, `registrar_salida/`), `calcular_totales/` y `generar_periodo/` |
+| `D-RH` | Borrar, y `aprobar/` y `rechazar/` de vacaciones y permisos/ausencias (#1319) |
+
+Estos cambios van en una edición (`PUT`/`PATCH`) o un alta normales pero exigen `D-RH`; sin él → `403` y no se guarda nada de la petición. En una edición basta `D-RH` si sólo cambia eso; si cambia además otro campo, o en un alta, también hace falta `E-RH`:
+
+- Empleado, puesto, área, contrato, turno e incidencia: darlos de baja (`activo` de `true` a `false`), igual que con `DELETE`.
+- Empleado e incidencia: reactivarlos (`activo` de `false` a `true`). En los demás basta `E-RH`.
+- Asistencia: justificarla (`estado` de otro valor a `justificada`, o crearla ya `justificada`) y quitar la justificación (`estado` de `justificada` a otro valor).
+- Productividad: devolverla a borrador (`estado` de `confirmado` a `borrador`).
+- Nómina: pagarla (con su `fecha_pago`) o cancelarla.
+
+Y estas ediciones exigen los dos, `E-RH` y `D-RH`:
+
+- Empleado activo: poner una `fecha_baja` de hoy o anterior, que lo saca de `generar_periodo/`. Una futura (baja programada) sólo pide `E-RH`.
+- Asistencia `justificada`: cambiarle `empleado` o `fecha`.
+- Productividad `confirmado`: editarla sin devolverla a borrador.
+
+Excepción: `registrar_entrada/` sobre una falta `justificada` la completa y le quita la justificación con sólo `E-RH` (2.1).
+
 **Multi-tenant / Aislamiento por empresa**:
 
-- Listados (GET /collection): usuario sin `empresa` asignada recibe `[]` vacío.
+- Listados (GET /collection): sin `empresa` activa, `[]` vacío (superusuario) o `403` (los códigos se resuelven en la empresa activa).
 - Detalle (GET /{id}/): registro de otra empresa responde `404 Not Found`.
 - Creación/edición cross-empresa: `400 Bad Request` con detalle del campo que violenta la regla.
 - Superusuario: igual que cualquier usuario, sólo su empresa activa (EC-798, #1314): lecturas, escrituras, `aprobar`/`rechazar`, `generar_periodo` y el dashboard. Sin empresa activa: listados `[]` y dashboard `403`.
