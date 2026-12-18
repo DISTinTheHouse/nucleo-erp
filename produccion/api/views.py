@@ -683,6 +683,13 @@ def _componentes_bom():
     return Producto._base_manager.only('nombre')
 
 
+def _colores_bom():
+    """``componente_variante`` de los renglones del BOM: sólo lo que publica el
+    serializer (``componente_variante_sku`` y ``componente_variante_color``). Sin
+    renglones con color, Django no lanza la consulta."""
+    return ProductoVariante._base_manager.select_related('color').only('sku', 'color__nombre')
+
+
 def _lectura(codigos, *acciones):
     """``codigos_lectura`` de un ViewSet de producción (#1133): ``list``,
     ``retrieve`` y las acciones GET extra, todas con los mismos códigos."""
@@ -732,6 +739,7 @@ class ListaMaterialBomViewSet(viewsets.ModelViewSet):
             # de las columnas de ``Producto`` (miles de renglones en el listado).
             Prefetch('materia_prima_detalle__componente', queryset=_componentes_bom()),
             'materia_prima_detalle__unidad',
+            Prefetch('materia_prima_detalle__componente_variante', queryset=_colores_bom()),
         )
 
         # Misma forma que el resto de los filtros: ``{"producto_variante_id": ["..."]}`` (#1627).
@@ -785,7 +793,7 @@ class ListaMaterialBomViewSet(viewsets.ModelViewSet):
         all_detalles = BomDetalle.objects.filter(
             bom_id__in=[bom.bom_id for bom in bom_by_variante.values()],
             activo=True,
-        ).select_related('componente', 'unidad')
+        ).select_related('componente', 'unidad', 'componente_variante__color')
 
         detalles_by_bom = {}
         for detalle in all_detalles:
@@ -818,6 +826,7 @@ class BomDetalleViewSet(viewsets.ModelViewSet):
         # prefetch (no join) para no alterar la consulta base ni su orden.
         queryset = BomDetalle.objects.filter(bom__empresa=empresa).prefetch_related(
             Prefetch('componente', queryset=_componentes_bom()), 'unidad',
+            Prefetch('componente_variante', queryset=_colores_bom()),
         )
 
         return queryset
@@ -1171,7 +1180,9 @@ class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
                         ),
                         Prefetch(
                             "bom__materia_prima_detalle",
-                            queryset=BomDetalle.objects.select_related("componente", "unidad"),
+                            queryset=BomDetalle.objects.select_related(
+                                "componente", "unidad", "componente_variante__color",
+                            ),
                         ),
                     ),
                 ),
@@ -3343,8 +3354,8 @@ class _ConsumoDeLinea:
     tallas: list  # ``PedidoDetalleTalla`` de la línea, por id
     variantes: dict  # talla_id -> ``VarianteProductoProduccion`` activa
     bom_de: dict  # variante_id -> bom_id vigente
-    renglones: dict  # (variante_id, componente_id) -> [``BomDetalle``]
-    materiales: dict  # componente_id -> su primer ``BomDetalle`` en la línea
+    renglones: dict  # (variante_id, (componente_id, componente_variante_id)) -> [``BomDetalle``]
+    materiales: dict  # (componente_id, componente_variante_id) -> su primer ``BomDetalle`` en la línea
     ops: dict  # variante_id -> {folio de OP}
 
 
@@ -3379,10 +3390,12 @@ def _consumo_de_linea(pedido, detalle):
     renglones, materiales = defaultdict(list), {}
     for d in (
         BomDetalle.objects.filter(bom_id__in=list(variante_de_bom), activo=True, componente__isnull=False)
-        .select_related('componente', 'unidad').order_by('bom_detalle_id')
+        .select_related('componente', 'unidad', 'componente_variante__color').order_by('bom_detalle_id')
     ):
-        renglones[(variante_de_bom[d.bom_id], d.componente_id)].append(d)
-        materiales.setdefault(d.componente_id, d)
+        # Material = componente + color (``componente_variante``): dos colores, dos filas.
+        material = (d.componente_id, d.componente_variante_id)
+        renglones[(variante_de_bom[d.bom_id], material)].append(d)
+        materiales.setdefault(material, d)
     ops = defaultdict(set)
     for vid, vid_bom, folio in (
         OrdenProduccionDetalle.objects.filter(
@@ -3418,14 +3431,18 @@ def _matriz_consumo(estado):
             'editable': tiene_bom and not folios,
         })
     materiales = []
-    for componente_id, primero in estado.materiales.items():
+    for material, primero in estado.materiales.items():
         por_talla, desperdicios = {}, set()
         for dt, variante in con_bom:
-            renglones = estado.renglones.get((variante.pk, componente_id), [])
+            renglones = estado.renglones.get((variante.pk, material), [])
             por_talla[dt.pk] = sum((r.cantidad for r in renglones), Decimal('0'))
             desperdicios.update(r.desperdicio for r in renglones)
+        color = primero.componente_variante
         materiales.append({
-            'componente': componente_id,
+            'componente': material[0],
+            'componente_variante': material[1],
+            'componente_variante_sku': color.sku if color else None,
+            'componente_variante_color': color.color.nombre if color else None,
             'componente_nombre': primero.componente.nombre,
             'unidad': primero.unidad_id,
             'unidad_clave': primero.unidad.clave,
@@ -3448,8 +3465,9 @@ def _plan_consumo_por_talla(estado, materiales):
     por_id = {dt.pk: dt for dt in estado.tallas}
     errores, borrar, actualizar, crear, tocadas = {}, [], [], [], {}
     for i, material in enumerate(materiales):
-        componente_id = material['componente']
-        primero = estado.materiales.get(componente_id)
+        # El material es el componente con su color (``componente_variante``, opcional).
+        llave = (material['componente'], material.get('componente_variante'))
+        primero = estado.materiales.get(llave)
         if primero is None:
             errores[i] = {'componente': [
                 'El material no está en el BOM de esta línea; agrégalo desde el módulo de BOM.'
@@ -3472,7 +3490,7 @@ def _plan_consumo_por_talla(estado, materiales):
             if bom_id is None:
                 mensajes.append(f"Talla {talla}: su SKU no tiene BOM activo.")
                 continue
-            actuales = estado.renglones.get((variante.pk, componente_id), [])
+            actuales = estado.renglones.get((variante.pk, llave), [])
             if sum((r.cantidad for r in actuales), Decimal('0')) == nueva:
                 continue
             folios = sorted(estado.ops.get(variante.pk, ()))
@@ -3488,7 +3506,8 @@ def _plan_consumo_por_talla(estado, materiales):
             tocadas[variante.pk] = talla
             if not actuales:
                 crear.append(BomDetalle(
-                    bom_id=bom_id, variante_produccion_id=variante.pk, componente_id=componente_id,
+                    bom_id=bom_id, variante_produccion_id=variante.pk, componente_id=llave[0],
+                    componente_variante_id=llave[1],
                     cantidad=nueva, unidad_id=primero.unidad_id, desperdicio=primero.desperdicio,
                     obligatorio=primero.obligatorio,
                 ))
@@ -3503,12 +3522,12 @@ def _plan_consumo_por_talla(estado, materiales):
         raise ValidationError({'materia_prima_detalle': errores_por_renglon(errores)})
     # Mismo criterio que el alta: sin materiales, el SKU saldría de la pre-orden.
     quedan = defaultdict(set)
-    for variante_id, componente_id in estado.renglones:
-        quedan[variante_id].add(componente_id)
+    for variante_id, llave in estado.renglones:
+        quedan[variante_id].add(llave)
     for variante_id, renglon in borrar:
-        quedan[variante_id].discard(renglon.componente_id)
+        quedan[variante_id].discard((renglon.componente_id, renglon.componente_variante_id))
     for renglon in crear:
-        quedan[renglon.variante_produccion_id].add(renglon.componente_id)
+        quedan[renglon.variante_produccion_id].add((renglon.componente_id, renglon.componente_variante_id))
     sin_materiales = [talla for variante_id, talla in tocadas.items() if not quedan[variante_id]]
     if sin_materiales:
         raise ValidationError({'materia_prima_detalle': [
@@ -5010,7 +5029,9 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
                     "producto__unidad_medida").order_by("id")),
                 Prefetch("detalles__necesidades", queryset=NecesidadCompra.objects.select_related("orden_compra").order_by("id")),
                 Prefetch("necesidades", queryset=NecesidadCompra.objects.select_related(
-                    "producto", "unidad", "pedido", "orden_compra").order_by("fecha_requerida", "id")),
+                    # ``producto_variante__color``: el material con su color (``material_nombre``).
+                    "producto", "unidad", "pedido", "orden_compra", "producto_variante__color",
+                ).order_by("fecha_requerida", "id")),
                 "ordenes_compra",
             )
         return qs.order_by("-id")

@@ -21,6 +21,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.viewsets import GenericViewSet
 
+from catalogo.models import ProductoVariante
 from compras.models import NecesidadCompra, OrdenCompra, OrdenCompraDetalle
 from compras.services.orden_compra_view_service import puede_ver_contabilidad
 from nucleo.kpis import entero_param
@@ -35,8 +36,10 @@ def _f(x):
 
 class NecesidadCompraSerializer(serializers.ModelSerializer):
     material = serializers.IntegerField(source="producto_id", read_only=True)
-    material_nombre = serializers.CharField(source="producto.nombre", read_only=True)
+    material_nombre = serializers.SerializerMethodField()
     material_codigo = serializers.SerializerMethodField()
+    # El color de la materia prima (necesidad de BOM) o el SKU de resurtido; ``null`` sin variante.
+    variante = serializers.IntegerField(source="producto_variante_id", read_only=True, allow_null=True)
     unidad = serializers.CharField(source="unidad.clave", read_only=True, allow_null=True, default=None)
     pedido_folio = serializers.CharField(source="pedido.folio", read_only=True, allow_null=True, default=None)
     origen = serializers.CharField(source="pre_orden.origen", read_only=True)
@@ -50,17 +53,36 @@ class NecesidadCompraSerializer(serializers.ModelSerializer):
     class Meta:
         model = NecesidadCompra
         fields = [
-            "id", "material", "material_nombre", "material_codigo", "cantidad", "unidad", "pre_orden",
+            "id", "material", "material_nombre", "material_codigo", "variante", "cantidad", "unidad", "pre_orden",
             "pedido", "pedido_folio", "origen", "referencia", "fecha_requerida", "estatus", "estatus_display", "orden_compra",
             "orden_compra_folio", "cantidad_recibida", "sobrante", "sucursal", "created_at",
         ]
 
+    def get_material_nombre(self, obj):
+        return _material(obj)[1]
+
     def get_material_codigo(self, obj):
-        # ``cod_proscai`` y, sin él, ``codigo`` (``Producto.clave_material``, #1689).
-        return obj.producto.clave_material
+        return _material(obj)[0]
 
     def get_referencia(self, obj):
         return _referencia(obj)
+
+
+def _es_color_de_bom(n):
+    """Necesidad de BOM con color: la variante es el color de la materia prima. La de
+    un SKU de resurtido (``pre_orden_detalle``) se muestra como antes."""
+    return n.producto_variante_id is not None and n.pre_orden_detalle_id is None
+
+
+def _material(n):
+    """``(codigo, nombre)`` del material. ``cod_proscai`` y, sin él, ``codigo``
+    (``Producto.clave_material``, #1689); con color de BOM, el código de artículo de la
+    variante y "Material - Color" (``producto_variante__color`` cargado)."""
+    if _es_color_de_bom(n):
+        v = n.producto_variante
+        return (ProductoVariante.clave_material_de(v.sku, v.cod_proscai),
+                ProductoVariante.nombre_material_de(n.producto.nombre, v.color.nombre))
+    return n.producto.clave_material, n.producto.nombre
 
 
 def _referencia(n):
@@ -112,7 +134,8 @@ class NecesidadCompraViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, G
         if empresa is None:
             return NecesidadCompra.objects.none()
         qs = NecesidadCompra.objects.filter(empresa=empresa).select_related(
-            "producto", "unidad", "pedido", "orden_compra", "pre_orden__pedido", "pre_orden__producto", "producto_variante"
+            "producto", "unidad", "pedido", "orden_compra", "pre_orden__pedido", "pre_orden__producto",
+            "producto_variante__color",
         ).order_by("fecha_requerida", "id")
         p = self.request.query_params
         if p.get("estatus"):
@@ -140,7 +163,7 @@ class NecesidadCompraViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, G
         sin ella ``ultimo_costo`` y ``ultimo_costo_moneda`` salen ``null`` y
         ``puede_ver_importes: false`` en cada fila distingue "sin permiso" de "sin
         compras previas"."""
-        from produccion.services.pre_orden_service import en_transito, existencias
+        from produccion.services.pre_orden_service import en_transito_por_material, existencias_por_material
         empresa = getattr(request.user, "empresa", None)
         if empresa is None:
             return Response([])
@@ -149,35 +172,44 @@ class NecesidadCompraViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, G
         grupos = defaultdict(list)
         for n in necs:
             grupos[(n.sucursal_id, n.producto_id, n.producto_variante_id)].append(n)
-        productos_por_suc = defaultdict(set)
-        for suc, prod, _ in grupos:
-            productos_por_suc[suc].add(prod)
+
+        def material(llave, lista):
+            # Existencia y tránsito del color si es materia prima de BOM con color; del
+            # producto (como siempre) sin color o en la compra directa de un SKU de resurtido.
+            suc, prod, var = llave
+            return (prod, var if _es_color_de_bom(lista[0]) else None)
+
+        materiales_por_suc = defaultdict(set)
+        for llave, lista in grupos.items():
+            materiales_por_suc[llave[0]].add(material(llave, lista))
         ex, tr = {}, {}
-        for suc, prods in productos_por_suc.items():
-            ex[suc] = existencias(empresa.pk, prods, suc)
-            tr[suc] = en_transito(empresa.pk, prods, suc)
+        for suc, mats in materiales_por_suc.items():
+            ex[suc] = existencias_por_material(empresa.pk, mats, suc)
+            tr[suc] = en_transito_por_material(empresa.pk, mats, suc)
         ultimas_var, ultimas_prod = _ultimas_compras(empresa.pk, {p for _, p, _ in grupos})
         filas = []
         for (suc, prod, var), lista in grupos.items():
             n0 = lista[0]
             fechas = [n.fecha_requerida for n in lista if n.fecha_requerida]
-            # Un SKU de resurtido usa la última compra de SU variante; si nunca se
-            # compró, la del producto. Los materiales de BOM (sin variante), la del producto.
+            # Con variante (SKU de resurtido o color de materia prima) se usa la última
+            # compra de ESA variante; si nunca se compró, la del producto. Sin variante, la del producto.
             u = (ultimas_var.get((prod, var)) if var else None) or ultimas_prod.get(prod)
+            codigo, nombre = _material(n0)
+            mat = material((suc, prod, var), lista)
             filas.append({
                 "material": prod,
-                # Compra directa de un SKU de resurtido: su variante (None en materiales de BOM).
+                # Compra directa de un SKU de resurtido o color de la materia prima del BOM.
                 "variante": var,
                 "sku": n0.producto_variante.sku if var else None,
-                "material_nombre": n0.producto.nombre,
-                "material_codigo": n0.producto.clave_material,
+                "material_nombre": nombre,
+                "material_codigo": codigo,
                 "unidad": n0.unidad.clave if n0.unidad_id else None,
                 "sucursal": suc,
                 "total_requerido": _f(sum((n.cantidad for n in lista), CERO)),
                 "pedidos": len({n.pedido_id for n in lista}),
                 "fecha_mas_urgente": min(fechas) if fechas else None,
-                "existencia": _f(ex[suc].get(prod, CERO)),
-                "en_transito": _f(tr[suc].get(prod, CERO)),
+                "existencia": _f(ex[suc].get(mat, CERO)),
+                "en_transito": _f(tr[suc].get(mat, CERO)),
                 "proveedor_habitual": {"id": u[0], "nombre": u[1]} if u and u[0] else None,
                 "ultimo_costo": _f(u[2]) if u and ver_importes else None,
                 # Moneda de la OC de ese costo (EC-1093): el costo no se convierte.
@@ -230,7 +262,10 @@ def crear_oc_desde_necesidades(user, proveedor_id, necesidad_ids):
     if proveedor is None:
         raise ValidationError({"proveedor": "Proveedor no válido."})
     necs = list(
-        NecesidadCompra.objects.select_for_update().filter(pk__in=ids, empresa=empresa).select_related("producto")
+        # Mismos candados que antes (necesidad y producto); la variante y su color van
+        # en LEFT JOIN, que Postgres no deja bloquear.
+        NecesidadCompra.objects.select_for_update(of=("self", "producto")).filter(pk__in=ids, empresa=empresa)
+        .select_related("producto", "producto_variante__color")
     )
     if len(necs) != len(ids):
         raise ValidationError({"necesidades": "Alguna necesidad no existe."})
@@ -258,7 +293,8 @@ def crear_oc_desde_necesidades(user, proveedor_id, necesidad_ids):
     oc.pedidos.set({n.pedido_id for n in necs if n.pedido_id})
     for prod, lista in por_material.items():
         det = OrdenCompraDetalle.objects.create(
-            orden_compra=oc, producto_id=prod[0], producto_variante_id=prod[1], descripcion=(lista[0].producto.nombre or "")[:200],
+            orden_compra=oc, producto_id=prod[0], producto_variante_id=prod[1],
+            descripcion=(_material(lista[0])[1] or "")[:200],
             cantidad=piezas[prod], piezas=piezas[prod], sucursal_id=sucursal_id,
         )
         NecesidadCompra.objects.filter(pk__in=[n.pk for n in lista]).update(

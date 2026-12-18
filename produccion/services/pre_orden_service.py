@@ -20,7 +20,7 @@ from django.db.models.functions import Coalesce
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
-from catalogo.models import Producto, VarianteProductoProduccion
+from catalogo.models import Producto, ProductoVariante, VarianteProductoProduccion
 from inventarios.models import Existencia
 from produccion.models import BomDetalle, OrdenProduccion, PreOrdenEvento, PreOrdenProduccion, PreOrdenProduccionDetalle
 from ventas.models import Pedido, PedidoDetalleTalla
@@ -248,8 +248,10 @@ def pre_orden_abierta(pedido_id, lock=False):
 # --------------------------------------------------------------------------- requeridos
 
 def requeridos(pre_ids, empresa_id):
-    """``{pre_id: {producto_id: {requerido, nombre, codigo, unidad, unidad_id}}}``
-    para varias pre-órdenes en 2 consultas (renglones + BOM vigente)."""
+    """``{pre_id: {(producto_id, variante_id): {requerido, nombre, codigo, unidad,
+    unidad_id}}}`` para varias pre-órdenes en 2 consultas (renglones + BOM vigente).
+    El material es el componente con el color que pide el BOM
+    (``componente_variante``; ``None`` = sin color)."""
     # Llave de variante: ("vp", id) muestra de pedido o ("pv", id) catálogo (resurtido).
     piezas = defaultdict(dict)
     for pid, vid, pvid, cant in PreOrdenProduccionDetalle.objects.filter(pre_orden_id__in=list(pre_ids), tipo_linea="fabricado").values_list(
@@ -269,6 +271,8 @@ def requeridos(pre_ids, empresa_id):
         ).values(
             "bom_id", "bom__variante_produccion_id", "bom__producto_variante_id", "componente_id", "componente__nombre",
             "componente__codigo", "componente__cod_proscai", "unidad_id", "unidad__clave", "cantidad", "desperdicio",
+            "componente_variante_id", "componente_variante__sku", "componente_variante__cod_proscai",
+            "componente_variante__color__nombre",
         )
     )
     por_llave = defaultdict(list)
@@ -289,41 +293,65 @@ def requeridos(pre_ids, empresa_id):
             for f in por_variante.get(vid, []):
                 factor = Decimal("1") + Decimal(str(f["desperdicio"] or 0)) / Decimal("100")
                 cant = (n * Decimal(str(f["cantidad"] or 0)) * factor).quantize(Q4, ROUND_HALF_UP)
-                m = req.setdefault(f["componente_id"], {
-                    "producto_id": f["componente_id"],
-                    # ``cod_proscai`` y, sin él, ``codigo`` (``Producto.clave_material_de``, #1689).
-                    "codigo": Producto.clave_material_de(f["componente__codigo"], f["componente__cod_proscai"]),
-                    "nombre": f["componente__nombre"],
-                    "unidad": (f["unidad__clave"] or "").upper(),
-                    "unidad_id": f["unidad_id"],
-                    "requerido": CERO,
-                })
+                material = (f["componente_id"], f["componente_variante_id"])
+                m = req.get(material)
+                if m is None:
+                    m = req[material] = {
+                        "producto_id": f["componente_id"],
+                        # El color que pide el BOM; ``None`` = cualquier existencia del material.
+                        "producto_variante_id": f["componente_variante_id"],
+                        # ``cod_proscai`` y, sin él, ``codigo`` (``Producto.clave_material_de``, #1689).
+                        "codigo": Producto.clave_material_de(f["componente__codigo"], f["componente__cod_proscai"]),
+                        "nombre": f["componente__nombre"],
+                        "unidad": (f["unidad__clave"] or "").upper(),
+                        "unidad_id": f["unidad_id"],
+                        "requerido": CERO,
+                    }
+                    if f["componente_variante_id"] is not None:
+                        # Con color: el código de artículo de la variante y "Material - Color".
+                        m["codigo"] = ProductoVariante.clave_material_de(
+                            f["componente_variante__sku"], f["componente_variante__cod_proscai"])
+                        m["nombre"] = ProductoVariante.nombre_material_de(
+                            f["componente__nombre"], f["componente_variante__color__nombre"])
                 m["requerido"] += cant
         out[pid] = req
     return out
 
 
-def existencias(empresa_id, productos, sucursal_id=None):
-    """``{producto_id: cantidad}`` (producto o sus variantes). 1 consulta."""
-    if not productos:
+def existencias_por_material(empresa_id, materiales, sucursal_id=None):
+    """``{(producto_id, variante_id): cantidad}`` de los ``materiales`` pedidos. Sin
+    color (``variante_id`` ``None``): el producto o cualquiera de sus variantes, como
+    siempre; con color: solo esa variante, de donde la OP lo descuenta. 1 consulta."""
+    materiales = list(materiales)
+    if not materiales:
         return {}
+    productos = list({p for p, _ in materiales})
     qs = Existencia.objects.filter(almacen__empresa_id=empresa_id)
     if sucursal_id is not None:
         qs = qs.filter(almacen__sucursal_id=sucursal_id)
-    return {
-        pid: Decimal(str(t or 0))
-        for pid, t in qs.filter(Q(producto_id__in=list(productos)) | Q(producto_variante__producto_id__in=list(productos)))
+    por_producto, por_variante = defaultdict(lambda: CERO), defaultdict(lambda: CERO)
+    for pid, vid, t in (
+        qs.filter(Q(producto_id__in=productos) | Q(producto_variante__producto_id__in=productos))
         .annotate(pid=Coalesce("producto_id", "producto_variante__producto_id"))
-        .values("pid").annotate(t=Sum("cantidad")).values_list("pid", "t")
-    }
+        .values("pid", "producto_variante_id").annotate(t=Sum("cantidad"))
+        .values_list("pid", "producto_variante_id", "t")
+    ):
+        t = Decimal(str(t or 0))
+        por_producto[pid] += t
+        if vid is not None:
+            por_variante[vid] += t
+    return {(p, v): por_producto[p] if v is None else por_variante[v] for p, v in materiales}
 
 
-def en_transito(empresa_id, productos, sucursal_id=None):
-    """``{producto_id: cantidad}`` pedida en OC autorizadas/parciales activas y
-    aún no recibida (neto de recepciones no canceladas). 1 consulta."""
+def en_transito_por_material(empresa_id, materiales, sucursal_id=None):
+    """``{(producto_id, variante_id): cantidad}`` pedida en OC autorizadas/parciales
+    activas y aún no recibida (neto de recepciones no canceladas). Sin color: todos
+    los renglones del producto, como siempre; con color: los de esa variante. 1 consulta."""
     from compras.models import OrdenCompra, OrdenCompraDetalle, Recepcion, RecepcionDetalle
-    if not productos:
+    materiales = list(materiales)
+    if not materiales:
         return {}
+    productos = list({p for p, _ in materiales})
     num = models.DecimalField(max_digits=18, decimal_places=4)
     recibido = Coalesce(
         Subquery(
@@ -335,17 +363,22 @@ def en_transito(empresa_id, productos, sucursal_id=None):
         Decimal("0"), output_field=num,
     )
     qs = OrdenCompraDetalle.objects.filter(
-        producto_id__in=list(productos), orden_compra__empresa_id=empresa_id, orden_compra__activo=True,
+        producto_id__in=productos, orden_compra__empresa_id=empresa_id, orden_compra__activo=True,
         orden_compra__estatus__in=[
             OrdenCompra.EstatusOrdenCompra.AUTORIZADA, OrdenCompra.EstatusOrdenCompra.PARCIALMENTE_RECIBIDA,
         ],
     )
     if sucursal_id is not None:
         qs = qs.filter(orden_compra__sucursal_id=sucursal_id)
-    out = defaultdict(lambda: CERO)
-    for pid, cant, rec in qs.annotate(rec=recibido).values_list("producto_id", "cantidad", "rec"):
-        out[pid] += max(Decimal(str(cant or 0)) - Decimal(str(rec or 0)), CERO)
-    return dict(out)
+    por_producto, por_variante = defaultdict(lambda: CERO), defaultdict(lambda: CERO)
+    for pid, vid, cant, rec in qs.annotate(rec=recibido).values_list(
+        "producto_id", "producto_variante_id", "cantidad", "rec"
+    ):
+        pendiente = max(Decimal(str(cant or 0)) - Decimal(str(rec or 0)), CERO)
+        por_producto[pid] += pendiente
+        if vid is not None:
+            por_variante[(pid, vid)] += pendiente
+    return {(p, v): por_producto[p] if v is None else por_variante[(p, v)] for p, v in materiales}
 
 
 def materiales(pre):
@@ -369,21 +402,27 @@ def materiales(pre):
     comprometido = defaultdict(lambda: CERO)
     de_pedidos = defaultdict(lambda: CERO)
     for pid, origen in otras.items():
-        for prod, m in reqs.get(pid, {}).items():
-            if prod in req:
-                comprometido[prod] += m["requerido"]
+        for llave, m in reqs.get(pid, {}).items():
+            if llave in req:
+                comprometido[llave] += m["requerido"]
                 if origen == PreOrdenProduccion.Origen.PEDIDO:
-                    de_pedidos[prod] += m["requerido"]
-    ex = existencias(pre.empresa_id, req, pre.sucursal_id)
-    tr = en_transito(pre.empresa_id, req, pre.sucursal_id)
+                    de_pedidos[llave] += m["requerido"]
+    ex = existencias_por_material(pre.empresa_id, req, pre.sucursal_id)
+    tr = en_transito_por_material(pre.empresa_id, req, pre.sucursal_id)
+    # Como descuenta la OP: los materiales con color toman primero de su variante, y al
+    # mismo material sin color le queda la existencia del producto menos eso.
+    de_colores = defaultdict(lambda: CERO)
+    for (prod, var), m in req.items():
+        if var is not None:
+            de_colores[prod] += min(m["requerido"], max(ex.get((prod, var), CERO), CERO))
     out = []
-    for m in sorted(req.values(), key=lambda x: x["nombre"] or ""):
-        e = max(ex.get(m["producto_id"], CERO), CERO)
+    for llave, m in sorted(req.items(), key=lambda x: x[1]["nombre"] or ""):
+        e = max(ex.get(llave, CERO) - (de_colores[llave[0]] if llave[1] is None else CERO), CERO)
         if resurtido:
-            e = max(e - de_pedidos[m["producto_id"]], CERO)
-        t = tr.get(m["producto_id"], CERO)
+            e = max(e - de_pedidos[llave], CERO)
+        t = tr.get(llave, CERO)
         out.append({
-            **m, "existencia": e, "en_transito": t, "comprometido": comprometido[m["producto_id"]],
+            **m, "existencia": e, "en_transito": t, "comprometido": comprometido[llave],
             "faltante": max(m["requerido"] - e, CERO),
             "faltante_real": max(m["requerido"] - e - t, CERO),
         })
@@ -392,6 +431,15 @@ def materiales(pre):
 
 def _faltan(mats):
     return [m for m in mats if m["faltante"] > EPS]
+
+
+def nombre_necesidad(n):
+    """Material de una ``NecesidadCompra`` de BOM (con ``producto`` y
+    ``producto_variante__color`` cargados): con color, "Material - Color". La compra
+    directa de un SKU de resurtido (``pre_orden_detalle``) sigue con el nombre del producto."""
+    if n.producto_variante_id is None or n.pre_orden_detalle_id is not None:
+        return n.producto.nombre
+    return ProductoVariante.nombre_material_de(n.producto.nombre, n.producto_variante.color.nombre)
 
 
 # --------------------------------------------------------------------------- necesidades
@@ -408,22 +456,26 @@ def _ajustar_necesidades(pre, mats, usuario=None):
     están en una OC, deja el excedente en ``sobrante`` sin tocar la OC.
     Devuelve las necesidades creadas."""
     from compras.models import NecesidadCompra as N
+    # Por material: producto + el color que pide el BOM (``producto_variante``).
     pendiente_por_prod = defaultdict(list)
     activo_por_prod = defaultdict(lambda: CERO)
     for n in _necesidades_activas(pre).order_by("-id"):
         neto = n.cantidad - n.sobrante
-        activo_por_prod[n.producto_id] += neto
-        pendiente_por_prod[n.producto_id].append(n)
+        llave = (n.producto_id, n.producto_variante_id)
+        activo_por_prod[llave] += neto
+        pendiente_por_prod[llave].append(n)
     fecha_req = compromiso(pre)
     creadas = []
-    faltante = {m["producto_id"]: m for m in mats}
-    for prod in set(faltante) | set(activo_por_prod):
+    faltante = {(m["producto_id"], m.get("producto_variante_id")): m for m in mats}
+    # Orden fijo: las necesidades nacen siempre en el mismo orden.
+    for prod in sorted(set(faltante) | set(activo_por_prod), key=lambda k: (k[0], k[1] or 0)):
         m = faltante.get(prod)
         falta = m["faltante"] if m else CERO
         diff = falta - activo_por_prod[prod]
         if diff > EPS:
             creadas.append(N.objects.create(
-                empresa_id=pre.empresa_id, sucursal_id=pre.sucursal_id, producto_id=prod,
+                empresa_id=pre.empresa_id, sucursal_id=pre.sucursal_id, producto_id=prod[0],
+                producto_variante_id=prod[1],
                 unidad_id=m["unidad_id"], cantidad=diff.quantize(Q4), pre_orden=pre, pedido_id=pre.pedido_id,
                 fecha_requerida=fecha_req,
             ))
@@ -444,10 +496,10 @@ def _ajustar_necesidades(pre, mats, usuario=None):
                     n.save(update_fields=["sobrante", "updated_at"])
                 sobra -= quita
     if creadas:
-        evento(pre, EV.NECESIDAD_ENVIADA, usuario, "; ".join(
-            f"{faltante[n.producto_id]['nombre']}: {n.cantidad.normalize():f} {faltante[n.producto_id]['unidad']}".strip()
-            for n in creadas
-        ))
+        def texto(n):
+            m = faltante[(n.producto_id, n.producto_variante_id)]
+            return f"{m['nombre']}: {n.cantidad.normalize():f} {m['unidad']}".strip()
+        evento(pre, EV.NECESIDAD_ENVIADA, usuario, "; ".join(texto(n) for n in creadas))
     return creadas
 
 
@@ -632,7 +684,7 @@ def repartir_recepcion_oc(oc_id):
     from compras.models import NecesidadCompra as N, OrdenCompra, Recepcion, RecepcionDetalle
     necs = list(
         N.objects.filter(orden_compra_id=oc_id, estatus__in=[N.Estatus.EN_OC, N.Estatus.RECIBIDA, N.Estatus.HUERFANA])
-        .select_related("pre_orden", "producto")
+        .select_related("pre_orden", "producto", "producto_variante__color")
         .order_by(models.F("fecha_requerida").asc(nulls_last=True), "id")
     )
     oc = OrdenCompra.objects.filter(pk=oc_id).values("folio", "pre_orden_id").first() or {}
@@ -662,7 +714,7 @@ def repartir_recepcion_oc(oc_id):
                     n.save(update_fields=["cantidad_recibida", "estatus", "updated_at"])
                     if nuevo_recibido > EPS and n.estatus != N.Estatus.HUERFANA:
                         evento(n.pre_orden, EV.MATERIAL_RECIBIDO, None,
-                               f"{n.producto.nombre}: {nuevo_recibido.normalize():f} (OC {oc.get('folio') or oc_id}).")
+                               f"{nombre_necesidad(n)}: {nuevo_recibido.normalize():f} (OC {oc.get('folio') or oc_id}).")
                         afectadas.add(n.pre_orden_id)
     if oc.get("pre_orden_id"):  # OC de la versión anterior (una por pre-orden)
         afectadas.add(oc["pre_orden_id"])

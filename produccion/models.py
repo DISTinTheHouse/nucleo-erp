@@ -1,4 +1,5 @@
 from django.contrib.postgres.indexes import OpClass
+from django.core.exceptions import ValidationError
 from django.db import models
 from django.db.models.functions import Upper
 from nucleo.indices import GinIndexSoloPostgres
@@ -31,13 +32,19 @@ class BomDetalle(models.Model):
     bom = models.ForeignKey(ListaMaterialBom, on_delete=models.CASCADE, related_name='materia_prima_detalle')
     variante_produccion = models.ForeignKey(VarianteProductoProduccion, null=True, blank=True, on_delete=models.PROTECT) # Variante de produccion especial
     componente = models.ForeignKey(Producto, on_delete=models.PROTECT, null=True, blank=True, related_name='bom_componentes')
+    # Color de la materia prima: una variante del ``componente``. Con ella la OP, la
+    # pre-orden y las necesidades de compra toman SOLO de esa variante; sin ella, de
+    # cualquier existencia del componente (el producto o sus variantes), como siempre.
+    componente_variante = models.ForeignKey(
+        ProductoVariante, on_delete=models.PROTECT, null=True, blank=True, related_name='bom_componentes',
+    )
     cantidad = models.DecimalField(max_digits=12, decimal_places=2)
     unidad = models.ForeignKey(UnidadMedida, on_delete=models.PROTECT)
     desperdicio = models.DecimalField(max_digits=5, decimal_places=2, default=0)
     obligatorio = models.BooleanField(default=True)
     observaciones = models.TextField(blank=True, null=True)
     activo = models.BooleanField(default=True)
-    
+
     class Meta:
         db_table = 'bom_detalles'
         verbose_name = 'Bom Detalle'
@@ -45,6 +52,24 @@ class BomDetalle(models.Model):
 
     def __str__(self):
         return str(self.bom_detalle_id)
+
+    def clean(self):
+        super().clean()
+        error = error_componente_variante(self.componente, self.componente_variante)
+        if error:
+            raise ValidationError({'componente_variante': error})
+
+
+def error_componente_variante(componente, variante):
+    """Mensaje si ``variante`` no puede ser el color de ``componente`` en un BOM
+    (``None`` si puede): debe venir con su componente y ser una variante de él."""
+    if variante is None:
+        return None
+    if componente is None:
+        return 'Indica el material (componente) de la variante.'
+    if variante.producto_id != componente.pk:
+        return f'La variante {variante.sku} no es del material {componente.nombre}.'
+    return None
 
 class RutaProduccion(models.Model):
     ruta_produccion_id = models.AutoField(primary_key=True)
@@ -422,6 +447,11 @@ class ConsumoProduccionDetalle(models.Model):
         related_name='detalles',
     )
     producto = models.ForeignKey(Producto, on_delete=models.PROTECT)
+    # Color que pidió el BOM (``BomDetalle.componente_variante``): el consumo se lleva
+    # por material + color. ``null`` = el BOM no pidió color (cualquier existencia).
+    producto_variante = models.ForeignKey(
+        ProductoVariante, on_delete=models.PROTECT, null=True, blank=True, related_name='consumos_produccion',
+    )
     cantidad = models.DecimalField(max_digits=18, decimal_places=4, default=0)
 
     class Meta:
