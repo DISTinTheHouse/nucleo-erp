@@ -810,6 +810,9 @@ class PedidoListSerializer(serializers.ModelSerializer):
     # ordena ``?ordering=piezas_programadas``; 0 sin programación.
     piezas_programadas = serializers.SerializerMethodField()
     vendedor_nombre = serializers.CharField(read_only=True, allow_null=True)
+    # EC-1149: código ISO de ``moneda``, anotado en ``pedidos_listado.anotar_columnas``
+    # (el mismo de ``exportar/``). No es un importe: también va a quien no los ve.
+    moneda_codigo = serializers.CharField(read_only=True, allow_null=True)
 
     def get_piezas_surtidas(self, obj):
         return int(obj.piezas_surtidas or 0)
@@ -860,6 +863,7 @@ class PedidoListSerializer(serializers.ModelSerializer):
             "activo",
             "cliente",
             "moneda",
+            "moneda_codigo",
             # Id de la sucursal del pedido (#1805): columna de la fila, sin consulta extra.
             "sucursal",
             "piezas",

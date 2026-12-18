@@ -125,7 +125,7 @@ def parcialidades_visibles(user, pedidos=None):
 
 
 def anotar_filas(qs):
-    """Columnas del pedido de cada fila, en la misma consulta (un JOIN a ``pedidos``)."""
+    """Columnas del pedido de cada fila, en la misma consulta (JOIN a ``pedidos`` y ``monedas``)."""
     entrega_min, entrega_max = rango_fecha_entrega_sql("pedido__")
     return qs.annotate(
         folio=F("pedido__folio"),
@@ -139,6 +139,7 @@ def anotar_filas(qs):
         fecha_confirmacion=F("pedido__fecha_confirmacion"),
         subtotal=F("pedido__subtotal"),
         moneda=F("pedido__moneda_id"),
+        moneda_codigo=F("pedido__moneda__codigo_iso"),
         fecha_entrega_min=entrega_min,
         fecha_entrega_max=entrega_max,
     )
@@ -324,6 +325,9 @@ class PedidoParcialidadSerializer(serializers.Serializer):
         max_digits=10, decimal_places=2, help_text="Sólo para quien ve importes (EC-784).",
     )
     moneda = serializers.IntegerField()
+    moneda_codigo = serializers.CharField(
+        read_only=True, allow_null=True, help_text="Código ISO de ``moneda`` (EC-1149); no depende del permiso de importes.",
+    )
 
     def get_estatus_display(self, obj) -> str:
         return self._ESTATUS.get(obj.estatus, str(obj.estatus))
