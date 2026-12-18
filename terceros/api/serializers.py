@@ -12,6 +12,7 @@ from nucleo.utils import (
     validate_telefono,
 )
 from finanzas.services.facturama.acceso import empresa_usa_facturama
+from nucleo.permisos import permisos_de_la_peticion
 
 # Definir o cambiar el crédito del cliente es una capacidad aparte de editarlo (#462).
 PERMISO_CREDITO_CLIENTE = "E-CRM-CLIENTES-CREDITO"
@@ -33,6 +34,29 @@ def verificar_rfc_cliente(rfc, empresa):
         return aplica, None
     rfc_valido, error_rfc = validate_rfc(rfc)
     return aplica, None if rfc_valido else error_rfc
+
+
+def clientes_con_rfc_duplicado(empresa, rfc):
+    """Clientes activos de ``empresa`` con ese RFC (``rfc`` ya normalizado), o ``None`` si
+    la regla de duplicado no aplica (sin empresa, sin RFC o RFC genérico: público en general
+    / extranjero lo comparten muchos, EC-570, CL-03). Toda la empresa, sin el alcance del
+    vendedor. Única definición para ``ClienteSerializer.validate()`` e ``importar-csf``.
+    """
+    if not (empresa and rfc and rfc not in RFCS_GENERICOS):
+        return None
+    return Cliente.objects.filter(empresa=empresa, rfc__iexact=rfc, activo=True)
+
+
+class ClienteSelectorSerializer(serializers.ModelSerializer):
+    """Fila de ``clientes/selector/`` (EC-1141): lo que muestra un selector (nombre,
+    razón social, RFC y clave para distinguirlos), sin contacto, domicilio ni crédito.
+    ``activo`` en ``false`` es un cliente dado de baja (sale con ``?ids=`` o
+    ``?activo=false|todos``)."""
+
+    class Meta:
+        model = Cliente
+        fields = ["id", "nombre", "razon_social", "rfc", "clave", "activo"]
+        read_only_fields = fields
 
 
 class ClienteSerializer(serializers.ModelSerializer):
@@ -84,9 +108,11 @@ class ClienteSerializer(serializers.ModelSerializer):
         read_only_fields = ["activo", "empresa", "vendedores", "facturama_id"]
         extra_kwargs = {"telefono_2": {"validators": [validate_telefono]}}
 
-    def _validar_permiso_credito(self, attrs, user):
-        """Sin el permiso de crédito solo se puede mandar el valor que ya tiene (o el de alta: 0)."""
-        if user is None or user.tiene_permiso(PERMISO_CREDITO_CLIENTE):
+    def _validar_permiso_credito(self, attrs, request):
+        """Sin el permiso de crédito solo se puede mandar el valor que ya tiene (o el de alta: 0).
+        Con los permisos de la petición: la misma consulta con que la acción ya exigió su
+        código (#1896), no otra (``tiene_permiso`` usa la misma regla)."""
+        if getattr(request, "user", None) is None or PERMISO_CREDITO_CLIENTE in permisos_de_la_peticion(request):
             return
         errores = {}
         for campo in CAMPOS_CREDITO_CLIENTE:
@@ -98,12 +124,36 @@ class ClienteSerializer(serializers.ModelSerializer):
         if errores:
             raise serializers.ValidationError(errores)
 
+    def _validar_regimen_del_rfc(self, attrs, rfc_cliente, campo):
+        """#1897: el régimen fiscal tiene que aplicar al tipo de persona del RFC (13
+        caracteres: física; 12: moral), con ``SatRegimenFiscal.aplica_a_rfc``. Solo en el
+        alta o cuando cambia el RFC o el régimen: un cliente que ya tenía la combinación
+        (dato viejo) se sigue editando en lo demás. Sin consultas cuando nada de eso cambia."""
+        actual = self.instance
+        cambia_regimen = "sat_regimen_fiscal" in attrs and (
+            actual is None or getattr(attrs["sat_regimen_fiscal"], "pk", None) != actual.sat_regimen_fiscal_id
+        )
+        cambia_rfc = "rfc" in attrs and (
+            actual is None or (attrs["rfc"] or "").strip().upper() != (actual.rfc or "").strip().upper()
+        )
+        if actual is not None and not (cambia_regimen or cambia_rfc):
+            return
+        regimen = attrs["sat_regimen_fiscal"] if "sat_regimen_fiscal" in attrs else getattr(actual, "sat_regimen_fiscal", None)
+        if regimen is None or regimen.aplica_a_rfc(rfc_cliente):
+            return
+        # No aplica: el RFC es del tipo que el régimen no tiene marcado.
+        solo, rfc_de = ("personas morales", "física") if regimen.aplica_moral else ("personas físicas", "moral")
+        raise serializers.ValidationError({campo: (
+            f"El régimen fiscal {regimen.codigo} solo aplica a {solo}; "
+            f"el RFC es de persona {rfc_de} ({len(rfc_cliente.strip())} caracteres)."
+        )})
+
     def validate(self, attrs):
         rfc = (attrs.get("rfc") or "").strip().upper()
         if rfc:
             attrs["rfc"] = rfc
         request = self.context.get("request")
-        self._validar_permiso_credito(attrs, getattr(request, "user", None))
+        self._validar_permiso_credito(attrs, request)
         empresa = getattr(getattr(request, "user", None), "empresa", None)
         if self.instance is None and empresa is None:  # sin empresa sería un cliente huérfano (#686)
             raise serializers.ValidationError({"empresa": "No tienes empresa activa para crear clientes."})
@@ -118,23 +168,35 @@ class ClienteSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({"rfc": error_rfc})
         # Los RFC genéricos (público en general / extranjero) los comparten
         # muchos clientes: no cuentan como duplicado (EC-570, CL-03).
-        if empresa and rfc and rfc not in RFCS_GENERICOS:
-            qs = Cliente.objects.filter(empresa=empresa, rfc__iexact=rfc, activo=True)
+        qs = clientes_con_rfc_duplicado(empresa, rfc)
+        if qs is not None:
             if self.instance:
                 qs = qs.exclude(pk=self.instance.pk)
             if qs.exists():
                 raise serializers.ValidationError({"rfc": "Este cliente ya existe en tu empresa (RFC duplicado)."})
         # El RFC que se guarda: el que viene o, si no viene, el que ya tiene.
         rfc_cliente = attrs["rfc"] if "rfc" in attrs else getattr(self.instance, "rfc", None)
-        errores_cp = errores_codigo_postal(attrs, ("codigo_postal",), rfc_cliente)
+        datos_cp = attrs
+        # #1906: una edición que cambia el RFC sin mandar el CP revisa el CP guardado contra
+        # el RFC nuevo (p. ej. de extranjero a nacional con "SW1A 1AA"). Mismo "cambia" que
+        # ``_validar_regimen_del_rfc``; sin cambio de RFC, un CP heredado no bloquea la edición.
+        if (
+            self.instance is not None and "codigo_postal" not in attrs and "rfc" in attrs
+            and (attrs["rfc"] or "").strip().upper() != (self.instance.rfc or "").strip().upper()
+        ):
+            datos_cp = {"codigo_postal": self.instance.codigo_postal}
+        errores_cp = errores_codigo_postal(datos_cp, ("codigo_postal",), rfc_cliente)
         if errores_cp:
             raise serializers.ValidationError(errores_cp)
         codigo_regimen = attrs.pop("sat_regimen_fiscal_codigo", None)
+        campo_regimen = "sat_regimen_fiscal"
         if codigo_regimen and not attrs.get("sat_regimen_fiscal"):
             try:
                 attrs["sat_regimen_fiscal"] = SatRegimenFiscal.objects.get(codigo=str(codigo_regimen).strip())
             except SatRegimenFiscal.DoesNotExist:
                 raise serializers.ValidationError({"sat_regimen_fiscal_codigo": "Régimen fiscal no encontrado"})
+            campo_regimen = "sat_regimen_fiscal_codigo"
+        self._validar_regimen_del_rfc(attrs, rfc_cliente, campo_regimen)
         codigo_uso = attrs.pop("sat_uso_cfdi_codigo", None)
         if codigo_uso and not attrs.get("sat_uso_cfdi"):
             try:

@@ -116,7 +116,7 @@ class PolizaMotorService:
             "renglones": renglones,
             "total_cargos": str(total_cargos),
             "total_abonos": str(total_abonos),
-            "cuadre_correcto": abs(total_cargos - total_abonos) <= CENTAVO,
+            "cuadre_correcto": total_cargos == total_abonos,  # al centavo (auditoría 14 dic 2026)
         }
 
     @staticmethod
@@ -154,7 +154,11 @@ class PolizaMotorService:
             )
             for orden, (linea, cuenta, centro, cargo, abono) in enumerate(resueltas, start=1)
         ]
-        PolizaService.validar_suma_cero(poliza, detalles)
+        # Factura, nota de crédito y cobro cuadran al centavo (el ingreso, las devoluciones o la
+        # diferencia cambiaria absorben el redondeo); la tolerancia queda por los documentos de
+        # proveedor y bancos, que aceptan un centavo entre sus importes. El diagnóstico
+        # ``diagnosticar_finanzas`` lista toda póliza contabilizada que no cuadre al centavo.
+        PolizaService.validar_suma_cero(poliza, detalles, tolerancia=CENTAVO)
         PolizaDetalle.objects.bulk_create(detalles)
         return poliza
 

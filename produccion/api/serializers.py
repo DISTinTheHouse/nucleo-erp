@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 
 from django.db import transaction
-from django.db.models import Exists, OuterRef, Sum
+from django.db.models import Exists, OuterRef, Sum, prefetch_related_objects
 from django.utils import timezone
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
@@ -31,13 +31,17 @@ from produccion.models import (
     OrdenesCorteManga,
     OrdenCorteMangaDetalle,
     CorteMangaAvances,
+    error_componente_variante,
+    error_variante_inactiva,
 )
 
 from catalogo.api.serializers import ProductoVarianteSerializer
 from catalogo.models import Color, ProductoVariante, VarianteProductoProduccion
-from catalogo.tallas import ListaEnOrdenDeTalla, ordenar_tallas, talla_de_la_fila
+from catalogo.tallas import ListaEnOrdenDeTalla, ordenar_tallas
 from inventarios.models import Ubicacion
 from produccion.services.common import config_como_dict, revisar_empresa
+# Viven en ``produccion/tallas.py``: el onboarding de recepciones contra OP también las usa (#1828).
+from produccion.tallas import linea_renglon_op as _linea_renglon_op, talla_renglon_op as _talla_renglon_op
 from nucleo.listados import nombre_para_mostrar_usuario
 from nucleo.errores import errores_por_renglon
 
@@ -268,6 +272,10 @@ UNIDADES_NO_CONSUMO = {"%"}
 class BomDetalleSerializer(serializers.ModelSerializer):
     componente_nombre = serializers.SerializerMethodField()
     unidad_clave = serializers.SerializerMethodField()
+    # Color de la materia prima (``componente_variante``): su código de artículo y su
+    # color; ``null`` sin variante. Los listados los traen con ``prefetch_related``.
+    componente_variante_sku = serializers.SerializerMethodField()
+    componente_variante_color = serializers.SerializerMethodField()
 
     def get_componente_nombre(self, obj):
         return obj.componente.nombre if obj.componente else None
@@ -275,12 +283,26 @@ class BomDetalleSerializer(serializers.ModelSerializer):
     def get_unidad_clave(self, obj):
         return obj.unidad.clave if obj.unidad else None
 
+    def get_componente_variante_sku(self, obj):
+        variante = obj.componente_variante if obj.componente_variante_id else None
+        return variante.sku if variante else None
+
+    def get_componente_variante_color(self, obj):
+        variante = obj.componente_variante if obj.componente_variante_id else None
+        return variante.color.nombre if variante else None
+
     def validate(self, attrs):
         """La unidad sale del material (``Producto.unidad_medida``): si llega otra,
         error por campo. Si el material aún no tiene unidad, se exige en el
         payload y se le queda al material (las siguientes veces ya no se pide)."""
         attrs = super().validate(attrs)
         componente = attrs.get("componente", getattr(self.instance, "componente", None))
+        # El color debe ser una variante del material (también si solo cambia el material).
+        error = error_componente_variante(
+            componente, attrs.get("componente_variante", getattr(self.instance, "componente_variante", None))
+        )
+        if error:
+            raise serializers.ValidationError({"componente_variante": error})
         unidad = attrs.get("unidad")
         # #1140: ``%`` (desperdicio/rendimiento) no es unidad de consumo; el
         # desperdicio va en ``desperdicio``.
@@ -307,6 +329,18 @@ class BomDetalleSerializer(serializers.ModelSerializer):
     def validate_componente(self, componente):
         return _fk_de_la_empresa_del_usuario(self, 'componente', componente)
 
+    def validate_componente_variante(self, variante):
+        variante = _fk_de_la_empresa_del_usuario(self, 'componente_variante', variante)
+        # Inactiva solo si ya era el color de un renglón del mismo BOM (#1938): el
+        # renglón de ``bom-detalle`` o el BOM que se reescribe en ``lista-material``.
+        bom_id = getattr(self.instance, 'bom_id', None)
+        if bom_id is None and isinstance(getattr(self.parent, 'parent', None), ListaMaterialBomSerializer):
+            bom_id = getattr(self.parent.parent.instance, 'pk', None)
+        error = error_variante_inactiva(variante, bom_id)
+        if error:
+            raise serializers.ValidationError(error)
+        return variante
+
     def validate_variante_produccion(self, variante_produccion):
         return _fk_de_la_empresa_del_usuario(self, 'variante_produccion', variante_produccion)
 
@@ -314,16 +348,22 @@ class BomDetalleSerializer(serializers.ModelSerializer):
         model = BomDetalle
         fields = '__all__'
         read_only_fields = ['bom', 'activo']
-        extra_kwargs = {'unidad': {'required': False}}
+        # Un consumo negativo restaría en la pre-orden y en la habilitación de la OP.
+        extra_kwargs = {'unidad': {'required': False}, 'cantidad': {'min_value': 0}}
+
+
+def _pk(valor):
+    return getattr(valor, "pk", valor)
 
 
 def validar_sin_duplicados(detalles):
-    """Un material una sola vez por BOM (y variante): error por renglón, con la forma de
-    DRF 3.18 (``{"<i>": {"componente": [...]}}``, #1589)."""
+    """Un material (con su color, ``componente_variante``) una sola vez por BOM (y
+    variante): error por renglón, con la forma de DRF 3.18
+    (``{"<i>": {"componente": [...]}}``, #1589). Dos colores del mismo material son
+    materiales distintos."""
     vistos, errores = {}, [{} for _ in detalles]
     for i, d in enumerate(detalles):
-        comp = d.get("componente")
-        clave = (getattr(comp, "pk", comp), getattr(d.get("variante_produccion"), "pk", None))
+        clave = (_pk(d.get("componente")), _pk(d.get("componente_variante")), _pk(d.get("variante_produccion")))
         if clave[0] is None:
             continue
         if clave in vistos:
@@ -342,11 +382,26 @@ class BomBulkItemSerializer(serializers.Serializer):
     def validate_detalles(self, value):
         return validar_sin_duplicados(value)
 
+#: Lo que leen los renglones de ``BomDetalleSerializer`` (``componente_nombre``,
+#: ``unidad_clave`` y el color): para la respuesta de alta/edición de un BOM.
+RENGLONES_BOM = (
+    'materia_prima_detalle__componente', 'materia_prima_detalle__unidad',
+    'materia_prima_detalle__componente_variante__color',
+)
+
+
 class ListaMaterialBomSerializer(serializers.ModelSerializer):
     materia_prima_detalle = BomDetalleSerializer(many=True)
 
     def validate_materia_prima_detalle(self, value):
         return validar_sin_duplicados(value)
+
+    def to_representation(self, instance):
+        # Un solo BOM (respuesta de alta/edición): sus renglones en consultas fijas.
+        # En el listado y el detalle ya vienen del ``prefetch_related`` de la vista.
+        if self.parent is None:
+            prefetch_related_objects([instance], *RENGLONES_BOM)
+        return super().to_representation(instance)
 
     class Meta:
         model = ListaMaterialBom
@@ -386,13 +441,14 @@ class ListaMaterialBomSerializer(serializers.ModelSerializer):
                     ]
                     BomDetalle.objects.bulk_create(detalles)
                 else:
-                    # Ya existe BOM -> fusionar detalles por (bom, componente).
+                    # Ya existe BOM -> fusionar detalles por (bom, componente, color).
                     for detalle in detalles_data:
                         existente = bom.materia_prima_detalle.filter(
-                            componente=detalle.get('componente')
+                            componente=detalle.get('componente'),
+                            componente_variante=detalle.get('componente_variante'),
                         ).first()
                         if existente is not None:
-                            # Mismo (bom, componente): acumular la cantidad y
+                            # Mismo (bom, componente, color): acumular la cantidad y
                             # refrescar unidad, desperdicio y obligatorio con
                             # los valores del detalle entrante.
                             existente.cantidad = existente.cantidad + detalle['cantidad']
@@ -431,31 +487,6 @@ def _linea_ot(d):
     """Renglones de OB/OR/OCM: agrupados por línea del pedido; ``ListaEnOrdenDeTalla``
     ordena las tallas dentro de cada una (EC-1080)."""
     return d.pedido_detalle_id
-
-
-def _variante_renglon_op(d):
-    """La variante del renglón de OP: la de catálogo o, en una muestra, la de producción.
-    El serializer del renglón las lee de todos modos: acceder aquí no suma consultas."""
-    if d.producto_variante_id:
-        return d.producto_variante
-    if d.variante_produccion_id:
-        return d.variante_produccion
-    return None
-
-
-def _talla_renglon_op(d):
-    variante = _variante_renglon_op(d)
-    return talla_de_la_fila(variante) if variante is not None else None
-
-
-def _linea_renglon_op(d):
-    variante = _variante_renglon_op(d)
-    return (
-        d.pedido_detalle_id,
-        # ``producto_base`` en la variante de producción (muestra).
-        getattr(variante, "producto_id", None) or getattr(variante, "producto_base_id", None),
-        getattr(variante, "color_id", None),
-    )
 
 
 class OrdenProduccionDetalleSerializer(serializers.ModelSerializer):
@@ -537,9 +568,9 @@ def estado_ruta_critica(ruta):
     """Semáforo de solo lectura de la ruta crítica de una OP.
 
     Cada etapa: ``pendiente`` | ``en_proceso`` | ``completo``. Sin captura
-    (``ruta`` ``None``) todo está pendiente.
-    - desarrollo: completo con ``fecha_liberacion_paquete_tecnico`` (el estatus
-      del paquete no tiene valor "liberado"); en proceso si ya tiene estatus.
+    (``ruta`` ``None``) todo está pendiente. Desarrollo de producto
+    (``fecha_liberacion_paquete_tecnico``/``estatus_paquete_tecnico``) ya no es
+    etapa (EC-1130): sus columnas se siguen capturando, pero no cuentan.
     - telas_avios: completo con ``kit_completo``; en proceso con existencia o
       surtido de tela o avíos.
     - trazo: completo con ``fecha_trazo``.
@@ -550,13 +581,12 @@ def estado_ruta_critica(ruta):
     """
     P, E, C = "pendiente", "en_proceso", "completo"
     if ruta is None:
-        return dict.fromkeys(("desarrollo", "telas_avios", "trazo", "corte", "produccion"), P)
+        return dict.fromkeys(("telas_avios", "trazo", "corte", "produccion"), P)
 
     def etapa(completo, en_proceso=False):
         return C if completo else (E if en_proceso else P)
 
     return {
-        "desarrollo": etapa(ruta.fecha_liberacion_paquete_tecnico, ruta.estatus_paquete_tecnico),
         "telas_avios": etapa(
             ruta.kit_completo,
             ruta.existencia_tela or ruta.existencia_avios
@@ -575,7 +605,7 @@ def estado_ruta_critica(ruta):
 
 
 def etapas_completas_ruta_critica_sql(prefijo="ruta_critica__"):
-    """Cuántas etapas de ``estado_ruta_critica`` están en ``completo`` (0–5), como
+    """Cuántas etapas de ``estado_ruta_critica`` están en ``completo`` (0–4), como
     expresión (EC-1063): la columna "Ruta crítica" de la lista de OP ordena por ese
     conteo. Mismas condiciones de ``completo`` que la función (sin captura, todas
     pendientes: 0). ``prefijo``: el camino a ``OrdenProduccionRutaCritica``."""
@@ -585,7 +615,6 @@ def etapas_completas_ruta_critica_sql(prefijo="ruta_critica__"):
         return f"{prefijo}{nombre}"
 
     completas = [
-        Q(**{f"{campo('fecha_liberacion_paquete_tecnico')}__isnull": False}),
         Q(**{campo("kit_completo"): True}),
         Q(**{f"{campo('fecha_trazo')}__isnull": False}),
         # ``fecha_real_corte and cantidad_real_corte``: una cantidad 0 no cuenta.
@@ -1056,6 +1085,8 @@ class ConsumoProduccionSerializer(serializers.ModelSerializer):
                 'id': detalle.consumo_detalle_id,
                 'producto': detalle.producto_id,
                 'producto_nombre': getattr(detalle.producto, 'nombre', None),
+                # Color de la materia prima que pidió el BOM; ``None`` sin color.
+                'producto_variante': detalle.producto_variante_id,
                 'cantidad': str(detalle.cantidad),
             }
             # ``.all()`` usa el prefetch ``detalles__producto`` de la vista; un
@@ -3420,8 +3451,10 @@ class PedidoDetalleTallaEspecialSerializer(serializers.ModelSerializer):
 class PedidoDetalleEspecialSerializer(serializers.ModelSerializer):
     color_nombre = serializers.SerializerMethodField()
     # Llenado en la vista via Prefetch(..., to_attr="tallas_especiales"): todas
-    # las tallas de la linea especial.
-    tallas = PedidoDetalleTallaEspecialSerializer(source="tallas_especiales", many=True, read_only=True)
+    # las tallas de la linea especial, de chica a grande (#1828).
+    tallas = ListaEnOrdenDeTalla(
+        child=PedidoDetalleTallaEspecialSerializer(), source="tallas_especiales", read_only=True,
+    )
     categoria_producto = serializers.SerializerMethodField()
     # SKU = ``{sku_prefijo}-{color.codigo}-{talla}``: con él el front muestra el
     # siguiente SKU en cuanto se elige el color.
@@ -3460,10 +3493,70 @@ class PedidoEspecialDetailSerializer(serializers.ModelSerializer):
         return ordenes_servicio_pedido(obj)
 
 
+@extend_schema_field({
+    "type": "object",
+    "description": "Consumo por talla: llave = `tallas[].id` de la línea, valor = cantidad (2 decimales).",
+    "additionalProperties": {"type": "string", "format": "decimal", "pattern": r"^\d{0,10}(?:\.\d{0,2})?$"},
+})
+class _CantidadPorTallaField(serializers.DictField):
+    """``{"<tallas[].id>": "1.60"}``; lo valida ``_validar_cantidad_por_talla``."""
+
+
+def _nombre_de_talla(serializer, talla_id):
+    """Nombre de la talla para los mensajes de error, de las tallas del pedido que la
+    vista pone en ``context["pedido"]``; un id que no es de ese pedido se queda como id.
+    Una consulta por petición y solo cuando hay errores."""
+    contexto = serializer.context
+    nombres = contexto.get("_nombres_talla")
+    if nombres is None:
+        pedido = contexto.get("pedido")
+        nombres = dict(
+            PedidoDetalleTalla.objects.filter(pedido_detalle__pedido=pedido).values_list("pk", "talla__nombre")
+        ) if pedido is not None else {}
+        contexto["_nombres_talla"] = nombres
+    return nombres.get(talla_id) or talla_id
+
+
+def _validar_cantidad_por_talla(serializer, value):
+    """``{talla_id: Decimal}``. Mismas reglas que ``cantidad`` (12 dígitos, 2
+    decimales) y sin negativos; todos los errores juntos, cada uno con su talla.
+    Que cada id sea talla de la línea lo revisa la vista, con el pedido bloqueado."""
+    cantidad = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=0)
+    limpio, errores = {}, []
+    for llave, valor in value.items():
+        try:
+            talla_id = int(llave)
+        except (TypeError, ValueError):
+            talla_id = 0
+        if talla_id <= 0:
+            errores.append(f"«{llave}» no es un id de talla.")
+            continue
+        try:
+            limpio[talla_id] = cantidad.run_validation(valor)
+        except serializers.ValidationError as exc:
+            errores.extend(f"Talla {_nombre_de_talla(serializer, talla_id)}: {msg}" for msg in exc.detail)
+    if errores:
+        raise serializers.ValidationError(errores)
+    return limpio
+
+
+class BomDetalleOnboardingSerializer(BomDetalleSerializer):
+    """Renglón de ``variante-onboarding``: el de ``BomDetalleSerializer`` más
+    ``cantidad_por_talla`` opcional, el consumo de cada talla de la línea por el
+    id de su ``PedidoDetalleTalla`` (``tallas[].id`` del detalle del pedido). La
+    talla que no venga usa ``cantidad``; ``0`` quita el material de esa talla.
+    Que cada id sea talla de la línea lo revisa la vista, con la línea bloqueada."""
+
+    cantidad_por_talla = _CantidadPorTallaField(required=False, write_only=True)
+
+    def validate_cantidad_por_talla(self, value):
+        return _validar_cantidad_por_talla(self, value)
+
+
 class VarianteProduccionOnboardingSerializer(serializers.Serializer):
     """Input de ``PedidoEspecialViewSet.variante_onboarding``: una línea
     especial + el detalle de materiales que se replica en el BOM de cada
-    talla que se de alta."""
+    talla que se de alta (con ``cantidad_por_talla``, la cantidad de cada talla)."""
     pedido_detalle_id = serializers.IntegerField()
     # Opcional en el contrato; la vista lo exige si la línea no tiene color.
     # ``Color`` es catálogo global (sin empresa). Aquí sólo se resuelve el id:
@@ -3472,7 +3565,7 @@ class VarianteProduccionOnboardingSerializer(serializers.Serializer):
     color = serializers.PrimaryKeyRelatedField(
         queryset=Color.objects.all(), required=False, allow_null=True
     )
-    materia_prima_detalle = BomDetalleSerializer(many=True)
+    materia_prima_detalle = BomDetalleOnboardingSerializer(many=True)
     # También da de alta el producto y sus variantes en el catálogo (con la categoría
     # de la línea), para que tenga existencias y se venda como producto normal.
     alta_catalogo = serializers.BooleanField(required=False, default=False)
@@ -3481,6 +3574,68 @@ class VarianteProduccionOnboardingSerializer(serializers.Serializer):
         if not value:
             raise serializers.ValidationError("Se requiere al menos un insumo.")
         return validar_sin_duplicados(value)
+
+
+class ConsumoPorTallaRenglonSerializer(serializers.Serializer):
+    """Renglón del ``PATCH`` de ``consumo-por-talla``: un material que ya está en el
+    BOM de la línea y la cantidad de las tallas que cambian."""
+    componente = serializers.IntegerField(min_value=1)
+    # El color del material (``componente_variante`` del BOM); sin él, el renglón sin color.
+    componente_variante = serializers.IntegerField(min_value=1, required=False, allow_null=True)
+    cantidad_por_talla = _CantidadPorTallaField()
+
+    def validate_cantidad_por_talla(self, value):
+        if not value:
+            raise serializers.ValidationError("Indica al menos una talla.")
+        return _validar_cantidad_por_talla(self, value)
+
+
+class ConsumoPorTallaInputSerializer(serializers.Serializer):
+    """Body del ``PATCH`` de ``PedidoEspecialViewSet.consumo_por_talla``."""
+    pedido_detalle_id = serializers.IntegerField()
+    materia_prima_detalle = ConsumoPorTallaRenglonSerializer(many=True)
+
+    def validate_materia_prima_detalle(self, value):
+        if not value:
+            raise serializers.ValidationError("Se requiere al menos un material.")
+        return validar_sin_duplicados(value)
+
+
+class ConsumoPorTallaTallaSerializer(serializers.Serializer):
+    id = serializers.IntegerField(help_text="`PedidoDetalleTalla.id` (`tallas[].id` del detalle).")
+    talla_nombre = serializers.CharField()
+    cantidad = serializers.IntegerField(help_text="Piezas de la talla en el pedido.")
+    sku_produccion = serializers.CharField(allow_null=True)
+    op_folios = serializers.ListField(
+        child=serializers.CharField(), help_text="OP (no canceladas) en las que ya está la talla."
+    )
+    editable = serializers.BooleanField(help_text="Con SKU, con BOM activo y sin OP.")
+
+
+class ConsumoPorTallaMaterialSerializer(serializers.Serializer):
+    componente = serializers.IntegerField()
+    componente_variante = serializers.IntegerField(
+        allow_null=True, help_text="Color del material (`ProductoVariante`); `null` = sin color.",
+    )
+    componente_variante_sku = serializers.CharField(allow_null=True)
+    componente_variante_color = serializers.CharField(allow_null=True)
+    componente_nombre = serializers.CharField()
+    unidad = serializers.IntegerField()
+    unidad_clave = serializers.CharField(allow_null=True)
+    desperdicio = serializers.DecimalField(
+        max_digits=5, decimal_places=2, allow_null=True, help_text="`null` si cambia entre tallas.",
+    )
+    cantidad_por_talla = serializers.DictField(
+        child=serializers.DecimalField(max_digits=12, decimal_places=2),
+        help_text="Todas las tallas con BOM; `0.00` = el material no va en esa talla.",
+    )
+
+
+class ConsumoPorTallaSerializer(serializers.Serializer):
+    """Matriz material × talla de una línea especial (``GET`` y respuesta del ``PATCH``)."""
+    pedido_detalle_id = serializers.IntegerField()
+    tallas = ConsumoPorTallaTallaSerializer(many=True)
+    materia_prima_detalle = ConsumoPorTallaMaterialSerializer(many=True)
 
 
 class AltaCatalogoInputSerializer(serializers.Serializer):
@@ -3678,7 +3833,8 @@ class PreOrdenProduccionDetalleSerializer(serializers.ModelSerializer):
 
     def get_sku(self, obj):
         if obj.producto_id and not obj.producto_variante_id:
-            return obj.producto.cod_proscai or obj.producto.codigo or None
+            # ``cod_proscai`` y, sin él, ``codigo`` (``Producto.clave_material``, #1689).
+            return obj.producto.clave_material or None
         v = self._v(obj)
         return v.sku if v else None
 
@@ -3729,7 +3885,12 @@ class PreOrdenProduccionDetalleSerializer(serializers.ModelSerializer):
 class PreOrdenProduccionDetailSerializer(PreOrdenProduccionListSerializer):
     """Detalle: tallas, materiales (``context["materiales"]``), necesidades de
     compra y las OC donde están."""
-    detalles = PreOrdenProduccionDetalleSerializer(many=True, read_only=True)
+    # Por línea (pedido, producto y color, en el orden en que llegan) y, dentro, tallas
+    # de chica a grande, como la OP (#1828); lo de compra sin variante, al final de su grupo.
+    detalles = ListaEnOrdenDeTalla(
+        child=PreOrdenProduccionDetalleSerializer(), read_only=True,
+        talla=_talla_renglon_op, grupo=_linea_renglon_op,
+    )
     materiales = serializers.SerializerMethodField()
     necesidades = serializers.SerializerMethodField()
     ordenes_compra = serializers.SerializerMethodField()

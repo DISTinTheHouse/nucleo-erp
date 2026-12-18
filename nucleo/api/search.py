@@ -52,6 +52,10 @@ Estrategia de coincidencia
   debe encontrar "Comercial Acme SA"), porque es la forma que ya usa el filtro
   ``?q=`` de cotizaciones, y porque ordenar por ``similarity()`` obliga a recorrer
   toda la tabla para rankear —el índice GIN acelera el filtro, no el ORDER BY—.
+- Id (``busca_por_id``, sólo cotización, que no tiene folio y el front pinta
+  "#01850"; #1863): si ``q`` es un id (``nucleo.selectores.id_de_busqueda``: dígitos
+  ASCII, con o sin "#" y ceros a la izquierda), esa fila del alcance va primero, por
+  llave primaria, también con 2 caracteres.
 
 Índices: cómo se ejecutan de verdad estos lookups
 -------------------------------------------------
@@ -79,8 +83,9 @@ PostgreSQL: SQLite no conoce los opclasses (ver
 ``nucleo.indices``).
 
 Los resultados NO vienen rankeados por relevancia: cada grupo sale en el orden
-natural de su entidad (el más reciente primero, o alfabético en clientes). Rankear
-es el siguiente paso, no éste.
+natural de su entidad (el más reciente primero, o alfabético en clientes), salvo el
+id exacto de una cotización, que va primero (``busca_por_id``). Rankear es el
+siguiente paso, no éste.
 """
 
 from dataclasses import dataclass
@@ -100,7 +105,7 @@ from finanzas.api.views import _aplicar_scope_empresa as _aplicar_scope_empresa_
 from finanzas.scope import por_sucursal as por_sucursal_finanzas
 from finanzas.models import Factura
 from nucleo.permisos import PermisosEfectivos, permisos_efectivos
-from nucleo.selectores import q_param
+from nucleo.selectores import id_de_busqueda, q_param
 from nucleo.utils import entero_acotado
 from produccion.scope import (
     ordenes_bordado_base,
@@ -111,6 +116,7 @@ from produccion.scope import (
     ordenes_reflejante_visibles,
 )
 from terceros.scope import clientes_base, clientes_visibles, ve_clientes_sin_asignacion
+from ventas.api.cotizaciones_listado import ETIQUETA_SIN_CLIENTE
 from ventas.api.oportunidades import con_estado as oportunidades_con_estado
 from ventas.scope import (
     cotizaciones_base,
@@ -170,6 +176,9 @@ class EntidadBuscable:
     ``alguno()`` sobre una tupla vacía es ``False`` antes de mirar el cortocircuito—
     y eso parecería un queryset roto en vez de un olvido. Se comprueba al importar,
     debajo del ``REGISTRO``.
+
+    ``busca_por_id``: la entidad sin folio que el front identifica por "#<id>" (#1863).
+    Si ``q`` es un id, ``buscar()`` pone primero esa fila del ``alcance``.
     """
 
     tipo: str
@@ -183,6 +192,7 @@ class EntidadBuscable:
     campos_only: tuple[str, ...] = ()
     permisos_visibilidad: tuple[str, ...] = ()
     orden: tuple[Any, ...] = ()
+    busca_por_id: bool = False
 
     def visible_para(self, permisos: PermisosEfectivos) -> bool:
         """``True`` si ``permisos`` incluye AL MENOS UNA de ``permisos_visibilidad``.
@@ -225,20 +235,36 @@ class EntidadBuscable:
 
         Se piden ``limite + 1`` filas para saber si hay más sin pagar un ``COUNT``
         aparte: en un dropdown basta con señalar que la lista está recortada.
+
+        Con ``busca_por_id`` y un ``q`` que es id, antes va una consulta por llave
+        primaria sobre el mismo ``alcance``: esa fila encabeza el grupo y la de nombre
+        (si ``q`` alcanza para ella) la excluye y pide las que faltan, así ``hay_mas``
+        sigue siendo exacto. Un ``q`` que no es id no cambia nada (#1863).
         """
+        pk = id_de_busqueda(q) if self.busca_por_id else None
         condicion = self.predicado(q)
-        if condicion is None:
+        if condicion is None and pk is None:
             return [], False
-        qs = self.alcance(user).filter(condicion)
-        if self.campos_only:
-            qs = qs.only(*self.campos_only)
-        if self.orden:
-            qs = qs.order_by(*self.orden)
-        objetos = list(qs[: limite + 1])
+        objetos = []
+        if pk is not None:
+            objetos = list(self._preparar(self.alcance(user).filter(pk=pk)))
+        if condicion is not None:
+            qs = self.alcance(user).filter(condicion)
+            if objetos:
+                qs = qs.exclude(pk=pk)
+            objetos += list(self._preparar(qs)[: limite + 1 - len(objetos)])
         hay_mas = len(objetos) > limite
         if self.filas is not None:
             return self.filas(user, objetos[:limite]), hay_mas
         return [self.fila(obj) for obj in objetos[:limite]], hay_mas
+
+    def _preparar(self, qs):
+        """Las columnas (``campos_only``) y el orden de la entidad."""
+        if self.campos_only:
+            qs = qs.only(*self.campos_only)
+        if self.orden:
+            qs = qs.order_by(*self.orden)
+        return qs
 
 
 def _solo_empresa_activa(qs, user):
@@ -315,7 +341,9 @@ def _fila_factura(factura) -> dict:
 def _fila_cotizacion(cotizacion) -> dict:
     # ``Cotizacion`` no tiene folio (se confirmó contra el modelo): ``codigo`` va en
     # ``None`` a propósito y la identidad viaja en ``id``, que es como la referencia
-    # hoy el resto de la API (el filtro ``?q=`` numérico busca por ``id``).
+    # hoy el resto de la API (el filtro ``?q=`` numérico busca por ``id``, y este
+    # buscador también desde #1863). Por id sale también la cotización sin cliente:
+    # ``titulo`` cae a "Sin cliente", la etiqueta del listado, y nunca va vacío.
     cliente = cotizacion.cliente
     return {
         "tipo": "cotizacion",
@@ -324,6 +352,7 @@ def _fila_cotizacion(cotizacion) -> dict:
         "titulo": (
             _texto(getattr(cliente, "razon_social", None))
             or _texto(getattr(cliente, "nombre", None))
+            or ETIQUETA_SIN_CLIENTE
         ),
         "subtitulo": _texto(cotizacion.oc),
         "estatus": cotizacion.get_estatus_display(),
@@ -596,10 +625,13 @@ REGISTRO: tuple[EntidadBuscable, ...] = (
             cotizaciones_base().select_related("cliente"), user
         ),
         fila=_fila_cotizacion,
-        # No tiene folio: sólo se busca a través del cliente relacionado. Estos dos
-        # campos los sirven los mismos índices GIN ``UPPER(col)`` de ``clientes``.
+        # No tiene folio: se busca a través del cliente relacionado y por id (#1863:
+        # "1850", "#01850", el "folio" que pinta el front; va primero, por llave
+        # primaria). Los dos campos los sirven los mismos índices GIN ``UPPER(col)``
+        # de ``clientes``.
         campos_nombre=("cliente__nombre", "cliente__razon_social"),
         campos_only=("oc", "estatus", "cliente__nombre", "cliente__razon_social"),
+        busca_por_id=True,
         # Mezcla códigos de SECCIÓN y de MÓDULO a propósito. En este catálogo son
         # cadenas planas —``tiene_permiso("R-CRM")`` NO implica
         # ``R-CRM-COTIZACIONES``—, así que incluir el de módulo amplía la regla a
@@ -731,6 +763,9 @@ class BusquedaGlobalAPIView(APIView):
             "por tipo. Con `q` por debajo de la longitud mínima devuelve los grupos "
             "vacíos, no un error. Los campos de nombre requieren `longitud_minima_"
             "nombre` caracteres; por debajo sólo se consultan los de código. "
+            "Las cotizaciones también se buscan por id (dígitos ASCII, con o sin `#` "
+            "y con ceros a la izquierda, desde 2 caracteres): esa coincidencia va "
+            "primera en su grupo. "
             "`grupos` sólo incluye las entidades que el usuario tiene permiso de "
             "ver, así que puede traer menos grupos que entidades hay."
         ),

@@ -386,6 +386,11 @@ class Factura(CancelacionFinanzasMixin, StatusLifecycleModel):
             or self.cfdi_cancelacion_en_curso_desde is not None
         )
 
+    # Tiene (o pudo tener, si el timbrado no se confirmó) un CFDI que el SAT no ha cancelado:
+    # el pedido ya no cambia el método ni la forma de pago que ese CFDI lleva (#1886). La misma
+    # regla que ``NotaCredito.Q_CFDI_VIGENTE``.
+    Q_CFDI_VIGENTE = (models.Q(cfdi_uuid__isnull=False) | models.Q(cfdi_pendiente=True)) & models.Q(cfdi_cancelado=False)
+
 class FacturaDetalle(models.Model):
     factura = models.ForeignKey(Factura, on_delete=models.CASCADE, related_name="factura_detalles")
     # Un renglón es de piezas (``pedido_detalle`` + talla + ``producto``) o de un
@@ -445,6 +450,10 @@ class FacturaProveedor(CancelacionFinanzasMixin, models.Model):
                                        related_name="facturas_proveedores")
     recepcion = models.ForeignKey('compras.Recepcion', on_delete=models.PROTECT, related_name="facturas_proveedores")
     moneda = models.ForeignKey('nucleo.Moneda', on_delete=models.PROTECT, related_name="facturas_proveedores")
+    # Pesos por unidad de ``moneda`` (#1854), como ``Factura.tipo_cambio``: el capturado, el
+    # del DOF o el de su OC (``services.factura_proveedor_tipo_cambio``). ``null`` en MXN
+    # (vale 1) y en las facturas anteriores a #1854.
+    tipo_cambio = models.DecimalField(max_digits=18, decimal_places=6, null=True, blank=True)
     fecha_emision = models.DateField(default=timezone.localdate)
     fecha_vencimiento = models.DateField(null=True, blank=True)
     folio = models.CharField(max_length=30, null=True, blank=True)
@@ -671,6 +680,19 @@ class CuentaPorCobrar(models.Model):
         """
         return self.empresa_id or self.factura.empresa_id
 
+    def admite_cobro_de_la_empresa(self, empresa_id):
+        """EC-1111: la CxC entra en un cobro de ``empresa_id`` sólo si ella (efectiva) Y
+        su factura son de esa empresa. Única definición de la regla: la usan las líneas
+        del cobro por API, ``CobroService.aplicar_cobro`` y el inline del admin. Toca
+        ``factura``: quien la use en un bucle debe traerla con ``select_related``."""
+        return self.empresa_efectiva_id == empresa_id and self.factura.empresa_id == empresa_id
+
+    @staticmethod
+    def mensaje_otra_empresa(cxc_id):
+        """El 400 de ``admite_cobro_de_la_empresa`` (EC-1111), el mismo en todos los caminos:
+        nombra la línea por su CxC, nunca con datos (folio, UUID) de la otra empresa."""
+        return f"La CxC {cxc_id} no pertenece a la misma empresa que el cobro."
+
     @staticmethod
     def q_de_la_empresa(empresa):
         """Filtro de las CxC de ``empresa`` (instancia o id), incluidas las antiguas
@@ -725,6 +747,12 @@ class CuentaPorPagar(CancelacionFinanzasMixin, models.Model):
     empresa = models.ForeignKey('nucleo.Empresa', on_delete=models.PROTECT, related_name="cuentas_por_pagar")
     proveedor = models.ForeignKey('terceros.Proveedor', on_delete=models.PROTECT, related_name="cuentas_por_pagar")
     factura_proveedor = models.ForeignKey(FacturaProveedor, on_delete=models.PROTECT, related_name="cuentas_por_pagar")
+    # Los de su factura al nacer (#1854): sus importes van en ``moneda`` y ``tipo_cambio``
+    # (pesos por unidad, ``null`` en MXN) los valúa en pesos. ``null`` en las anteriores a #1854.
+    moneda = models.ForeignKey(
+        'nucleo.Moneda', on_delete=models.PROTECT, related_name="cuentas_por_pagar", null=True, blank=True,
+    )
+    tipo_cambio = models.DecimalField(max_digits=18, decimal_places=6, null=True, blank=True)
     fecha_emision = models.DateField(default=timezone.localdate)
     fecha_vencimiento = models.DateField(null=True, blank=True)
     total = models.DecimalField(max_digits=18, decimal_places=2, default=0)
@@ -746,6 +774,20 @@ class CuentaPorPagar(CancelacionFinanzasMixin, models.Model):
 
     def __str__(self):
         return str(self.id)
+
+    def admite_pago_de_la_empresa(self, empresa_id):
+        """#1889, como ``CuentaPorCobrar.admite_cobro_de_la_empresa`` (EC-1111): la CxP entra
+        en un pago de ``empresa_id`` sólo si ella Y su factura de proveedor son de esa empresa.
+        Única definición de la regla: la usan las líneas del pago por API,
+        ``PagoService.aplicar_pago`` y el inline del admin. Toca ``factura_proveedor``: quien
+        la use en un bucle debe traerla con ``select_related``."""
+        return self.empresa_id == empresa_id and self.factura_proveedor.empresa_id == empresa_id
+
+    @staticmethod
+    def mensaje_otra_empresa(cxp_id):
+        """El 400 de ``admite_pago_de_la_empresa`` (#1889), el mismo en todos los caminos:
+        nombra la línea por su CxP, nunca con datos (folio) de la otra empresa."""
+        return f"La CxP {cxp_id} no pertenece a la misma empresa que el pago."
 
 class Cobro(CancelacionFinanzasMixin, models.Model):
     class OpcionesReferencia(models.TextChoices):
@@ -1069,9 +1111,29 @@ class NotaCredito(CancelacionFinanzasMixin, models.Model):
     cfdi_fecha_timbrado = models.DateTimeField(null=True, blank=True)
     cfdi_pendiente = models.BooleanField(default=False)
     cfdi_pendiente_desde = models.DateTimeField(null=True, blank=True)  # #901
+    # Cancelación del CFDI de egreso ante el SAT (auditoría 14 dic 2026), igual que en
+    # ``Factura``: ``cancelar/`` lo cancela con Facturama y solo con ``canceled`` cancela la
+    # nota en el ERP. ``solicitada``: falta que el receptor acepte; ``motivo``: el que fija el
+    # reintento; ``en_curso_desde``: la reserva mientras la llamada a Facturama está en vuelo.
+    # ``db_default``: un INSERT que omite la columna (el código anterior a estos campos, entre la
+    # migración y el deploy) recibe ``false`` en vez de fallar por NOT NULL.
+    cfdi_cancelado = models.BooleanField(default=False, db_default=False)
+    cfdi_cancelacion_solicitada = models.BooleanField(default=False, db_default=False)
+    cfdi_cancelacion_motivo = models.CharField(
+        max_length=2, choices=MotivoCancelacionSat.choices, null=True, blank=True
+    )
+    cfdi_cancelacion_en_curso_desde = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(default=timezone.now, editable=False, null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
 
+    @property
+    def cfdi_vigente(self):
+        """Tiene (o pudo tener, si el timbrado no se confirmó) un CFDI de egreso que el SAT no
+        ha cancelado: su factura no se cancela mientras tanto (``Q_CFDI_VIGENTE`` para filtrar)."""
+        return bool(self.cfdi_uuid or self.cfdi_pendiente) and not self.cfdi_cancelado
+
+    # ``cfdi_vigente`` como filtro.
+    Q_CFDI_VIGENTE = (models.Q(cfdi_uuid__isnull=False) | models.Q(cfdi_pendiente=True)) & models.Q(cfdi_cancelado=False)
 
     # La bitácora (``auditoria/bitacora.py``) acota por empresa/sucursal: las de su factura.
     @property
@@ -1315,9 +1377,12 @@ class ClaveIdempotencia(models.Model):
     el candado entre dos peticiones simultáneas con la misma clave (la segunda espera
     a que la primera confirme o revierta). Se escribe en la misma transacción que el
     documento, así que sólo existe si el alta se confirmó. ``huella`` es el SHA-256
-    del body tal como llegó; ``objeto_id`` es el ``id`` del documento creado (cobro o
-    pago, según ``endpoint``), con el que se rearma la respuesta al repetir.
-    Sin limpieza ni caducidad por ahora.
+    del body tal como llegó; ``objeto_id`` es el ``id`` del documento creado, según
+    ``endpoint``: cobro, pago, factura (``onboarding/``, ``registrar-pendiente-cobro/``,
+    ``desde-pedido/``), factura de proveedor, nota de crédito, surtido, embarque,
+    traspaso, etc.; con él se rearma la respuesta al repetir.
+    Caduca a los 30 días: ``manage.py purgar_claves_idempotencia`` (#1823) borra las
+    vencidas y debe programarse una vez al día.
     """
 
     empresa = models.ForeignKey("nucleo.Empresa", on_delete=models.CASCADE, related_name="+")

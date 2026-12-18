@@ -18,7 +18,9 @@ import re
 from decimal import Decimal
 from typing import NamedTuple
 
-from django.db.models import F, Q, Sum
+from django.db.models import Case, CharField, F, Func, Q, Sum, Value, When
+from django.db.models.functions import Coalesce, NullIf, Upper
+from django.db.models.lookups import Exact
 from django.utils import timezone
 
 from finanzas.exceptions import ErrorDeNegocio
@@ -93,6 +95,41 @@ def q_factura_del_pedido(prefijo="", *, empresa_id=None):
     return Q(**{f"{prefijo}empresa_id": empresa})
 
 
+def metodo_pago_de_la_factura(factura):
+    """PUE/PPD/NA del pedido de ``factura`` con la regla de ``pedido_de_la_factura``,
+    normalizado como lo compara el REP (``_texto(...).upper()``): ``None`` sin pedido, si
+    es de otra empresa o si queda vacío (EC-1107). De aquí deciden la validación del REP y
+    ``factura_metodo_pago``/``facturas_ppd`` de la API, para que la pantalla y el timbrado
+    nunca digan cosas distintas (un ``" ppd"`` guardado cuenta como PPD en los dos)."""
+    return _texto(getattr(pedido_de_la_factura(factura), "metodo_pago", None)).upper() or None
+
+
+#: Lo que ``str.strip()`` (``_texto``) quita: todo espacio en blanco Unicode. El ``TRIM``
+#: de Postgres solo quita espacios, así que ``BTRIM`` recibe el mismo conjunto.
+_ESPACIOS = "".join(chr(i) for i in range(0x3001) if chr(i).isspace())
+
+
+def metodo_pago_de_la_factura_en_consulta(prefijo=""):
+    """``metodo_pago_de_la_factura`` como expresión de consulta (EC-1107): la columna del
+    pedido por JOIN, sin traer la fila del pedido, recortada y en mayúsculas como
+    ``_texto(...).upper()``. ``prefijo`` como en ``q_factura_del_pedido``. Sin pedido, de
+    otra empresa o vacío: ``NULL``."""
+    metodo = Case(
+        When(q_factura_del_pedido(prefijo), then=F(f"{prefijo}pedido__metodo_pago")),
+        default=Value(None),
+        output_field=CharField(),
+    )
+    recortado = Func(metodo, Value(_ESPACIOS), function="BTRIM", output_field=CharField())
+    return NullIf(Upper(recortado), Value(""))
+
+
+def q_factura_ppd(prefijo=""):
+    """``Q`` de las facturas cuyo ``metodo_pago_de_la_factura`` es PPD (EC-1107). Sobre la
+    expresión normalizada, nunca ``NULL`` (``Coalesce``): negado en un ``exclude`` una
+    factura sin pedido cuenta como no PPD."""
+    return Q(Exact(Coalesce(metodo_pago_de_la_factura_en_consulta(prefijo), Value("")), "PPD"))
+
+
 def facturas_del_pedido(pedido):
     """Queryset de las facturas de ``pedido``: la misma regla de
     ``pedido_de_la_factura`` vista desde el pedido. Una factura de otra empresa
@@ -101,6 +138,48 @@ def facturas_del_pedido(pedido):
     from finanzas.models import Factura
 
     return Factura.objects.filter(q_factura_del_pedido(empresa_id=pedido.empresa_id), pedido_id=pedido.pk)
+
+
+#: Campos del pedido que el CFDI de ingreso copia al timbrar (``PaymentMethod`` y
+#: ``PaymentForm`` en ``construir_payload_cfdi``) y que el REP y ``factura_metodo_pago``/
+#: ``facturas_ppd`` siguen leyendo del pedido (EC-1107). Con un CFDI vigente no cambian
+#: (#1886): el SAT no deja corregir un CFDI timbrado, se cancela y se vuelve a timbrar.
+CAMPOS_DEL_PEDIDO_EN_EL_CFDI = {
+    "metodo_pago": "El método de pago ya va en el CFDI de la factura {factura} de este pedido: "
+                   "para cambiarlo, cancela antes ese CFDI.",
+    "forma_pago": "La forma de pago ya va en el CFDI de la factura {factura} de este pedido: "
+                  "para cambiarla, cancela antes ese CFDI.",
+}
+
+
+def factura_con_cfdi_vigente(pedido):
+    """``(id, folio)`` de la primera factura de ``pedido`` (regla de ``facturas_del_pedido``)
+    con un CFDI vigente (``Factura.Q_CFDI_VIGENTE``), o ``None``. Una consulta (#1886)."""
+    from finanzas.models import Factura
+
+    return (
+        facturas_del_pedido(pedido).filter(Factura.Q_CFDI_VIGENTE)
+        .order_by("id").values_list("id", "folio").first()
+    )
+
+
+def errores_pago_con_cfdi_vigente(pedido, datos):
+    """#1886: ``{campo: mensaje}`` si ``datos`` cambia el método o la forma de pago de
+    ``pedido`` y éste tiene una factura con CFDI vigente; ``{}`` si no. Solo cuenta un cambio
+    real, comparado como lo lee el timbrado (``_texto(...).upper()``): reenviar lo guardado
+    (un formulario completo) pasa, y sin cambio no se consulta. Única definición de la regla:
+    la usan el PATCH/PUT del pedido, ``editar-mesa-control/`` y el admin."""
+    cambiados = [
+        campo for campo in CAMPOS_DEL_PEDIDO_EN_EL_CFDI
+        if campo in datos and _texto(datos[campo]).upper() != _texto(getattr(pedido, campo)).upper()
+    ]
+    if not cambiados:
+        return {}
+    factura = factura_con_cfdi_vigente(pedido)
+    if factura is None:
+        return {}
+    nombre = _texto(factura[1]) or f"#{factura[0]}"
+    return {campo: CAMPOS_DEL_PEDIDO_EN_EL_CFDI[campo].format(factura=nombre) for campo in cambiados}
 
 
 def receptor_fiscal(pedido, cliente):
@@ -228,7 +307,8 @@ def _conceptos(factura, errores):
             }],
             "Total": _numero(r.total),
         }
-        identificador = producto and (_texto(producto.codigo) or _texto(producto.cod_proscai))
+        # ``codigo`` y, sin él, ``cod_proscai`` (``Producto.identificador``, #1689).
+        identificador = producto and producto.identificador
         if identificador:
             concepto["IdentificationNumber"] = identificador
         conceptos.append(concepto)
@@ -305,7 +385,7 @@ def construir_payload_rep(cobro):
     lo cobrado antes (por ``fecha_cobro``, ``id``). El IVA se desglosa con la tasa
     de los renglones de la factura.
     """
-    from finanzas.models import CobroDetalle
+    from finanzas.models import CobroDetalle, CuentaPorCobrar
 
     detalles = list(cobro.cobro_detalles.select_related(
         "cxc__factura__pedido__cliente_regimen_fiscal", "cxc__factura__cliente__sat_regimen_fiscal",
@@ -324,20 +404,30 @@ def construir_payload_rep(cobro):
     documentos = []
     for d in detalles:
         f = d.cxc.factura
+        # EC-1111: la regla de las líneas del cobro (la CxC efectiva y su factura, de la
+        # empresa del cobro), sin consultas: la factura viene en ``select_related``. Se
+        # nombra la línea por su CxC: ni el folio ni otro dato de la otra empresa.
+        if not d.cxc.admite_cobro_de_la_empresa(cobro.empresa_id):
+            errores[f"cxc{d.cxc_id}"] = CuentaPorCobrar.mensaje_otra_empresa(d.cxc_id)
+            continue
         if not f.cfdi_uuid:
             errores[f"f{f.pk}"] = f"La factura {f.folio} no está timbrada."
             continue
         if f.cancelada_o_en_cancelacion:  # #596, #733
             errores[f"f{f.pk}"] = f"La factura {f.folio} está cancelada o su cancelación está en proceso."
             continue
-        if _texto(getattr(f.pedido, "metodo_pago", None)).upper() != "PPD":
+        # EC-1107: el pedido de ``pedido_de_la_factura`` (no el de otra empresa), la misma
+        # regla que ``factura_metodo_pago``/``facturas_ppd`` de la API.
+        if _texto(metodo_pago_de_la_factura(f)).upper() != "PPD":
             errores[f"f{f.pk}"] = f"La factura {f.folio} no es PPD: no lleva complemento de pago."
             continue
         if f.moneda.codigo_iso.upper() != moneda:
             errores[f"f{f.pk}"] = f"La factura {f.folio} está en {f.moneda.codigo_iso} y el cobro en {moneda}."
             continue
+        # EC-1111: sólo cobros de la empresa de éste; uno de otra empresa sobre la misma CxC
+        # (dato viejo) no es una parcialidad de este emisor ni baja su saldo.
         previos = CobroDetalle.objects.filter(
-            cxc=d.cxc, cobro__activo=True, cobro__estatus="Aplicado",
+            cxc=d.cxc, cobro__activo=True, cobro__estatus="Aplicado", cobro__empresa_id=cobro.empresa_id,
         ).exclude(cobro=cobro).filter(_cobros_previos(cobro))
         pagado_antes = sum((p.importe_aplicado for p in previos), Decimal("0"))
         # #579: las notas de crédito emitidas también bajan el saldo.
@@ -355,8 +445,11 @@ def construir_payload_rep(cobro):
             "Taxes": _iva_proporcional(f, d.importe_aplicado),
         })
 
-    factura = detalles[0].cxc.factura if detalles else None
-    rfcs = {_texto(receptor_fiscal(pedido_de_la_factura(d.cxc.factura), d.cxc.factura.cliente).rfc).upper() for d in detalles}
+    # EC-1111: receptor y lugar de expedición sólo con las facturas de la empresa del
+    # cobro; una ajena ya rechazó el REP arriba y sus datos no deben llegar al mensaje.
+    propios = [d for d in detalles if d.cxc.admite_cobro_de_la_empresa(cobro.empresa_id)]
+    factura = propios[0].cxc.factura if propios else None
+    rfcs = {_texto(receptor_fiscal(pedido_de_la_factura(d.cxc.factura), d.cxc.factura.cliente).rfc).upper() for d in propios}
     if len(rfcs) > 1:  # #582: un REP tiene un solo receptor
         errores["receptor"] = "Las facturas del cobro tienen distinto RFC receptor: haz un cobro por receptor."
     receptor = _receptor(factura, errores) if factura else {}

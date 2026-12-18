@@ -226,7 +226,13 @@ class ProductoVarianteSerializer(EmpresaValidadaEnCreateMixin, serializers.Model
     producto_nombre = serializers.CharField(source='producto.nombre', read_only=True)
     color_nombre = serializers.CharField(source='color.nombre', read_only=True)
     talla_nombre = serializers.CharField(source='talla.nombre', read_only=True, allow_null=True, default=None)
+    # Alias de compatibilidad: es el del PRODUCTO, como lo lee el front desde EC-1054;
+    # no se reutiliza para el de la variante (#1683).
     cod_proscai = serializers.CharField(source='producto.cod_proscai', read_only=True)
+    # #1683: el mismo del producto, con su nombre, y el propio de la variante (en el
+    # catálogo oficial, igual al SKU; lo guarda ``onboarding/``).
+    producto_cod_proscai = serializers.CharField(source='producto.cod_proscai', read_only=True)
+    variante_cod_proscai = serializers.CharField(source='cod_proscai', read_only=True)
     # SKU de producción (``MP...``) de una muestra dada de alta en catálogo;
     # lo anota ``ProductoVarianteViewSet.get_queryset``.
     sku_produccion = serializers.CharField(read_only=True, default=None)
@@ -266,16 +272,22 @@ class ProductoVarianteSelectorSerializer(serializers.ModelSerializer):
     """Fila de ``producto-variante/selector/`` (EC-886): lo que leen los selectores.
 
     ``cod_proscai`` es el del producto, igual que en ``ProductoVarianteSerializer``
-    (la vista lo anota como ``producto_cod_proscai``). ``sku_produccion`` y
-    ``tiene_bom`` también los anota la vista; ``tiene_bom`` sólo existe aquí, no en
-    el listado ni en el detalle de OP."""
+    (alias de compatibilidad); ``producto_cod_proscai``, el mismo valor con su nombre
+    (la vista lo anota), y ``variante_cod_proscai``, el propio de la variante
+    (#1683). ``sku_produccion`` y ``tiene_bom`` también los anota la vista;
+    ``tiene_bom`` sólo existe aquí, no en el listado ni en el detalle de OP."""
     cod_proscai = serializers.CharField(source='producto_cod_proscai', read_only=True)
+    producto_cod_proscai = serializers.CharField(read_only=True)
+    variante_cod_proscai = serializers.CharField(source='cod_proscai', read_only=True)
     sku_produccion = serializers.CharField(read_only=True, default=None)
     tiene_bom = serializers.BooleanField(read_only=True)
 
     class Meta:
         model = ProductoVariante
-        fields = ['id', 'sku', 'nombre', 'cod_proscai', 'sku_produccion', 'tiene_bom', 'activo']
+        fields = [
+            'id', 'sku', 'nombre', 'cod_proscai', 'producto_cod_proscai', 'variante_cod_proscai',
+            'sku_produccion', 'tiene_bom', 'activo',
+        ]
         read_only_fields = fields
 
 

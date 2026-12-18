@@ -3973,6 +3973,10 @@ CLAVES_LINEA_ONBOARDING_BASE = {
     "tipos_servicio_display",
 }
 
+# Los códigos Proscai del producto y de la variante por separado (#1684), en las líneas
+# que publican ``sku``/``sku_proscai`` (OB, OR y OCM).
+CLAVES_CODIGOS_PROSCAI = {"producto_cod_proscai", "variante_cod_proscai"}
+
 
 class OnboardingReflejanteConfigCrudoTests(TestCase):
     """El GET de onboarding de OR publica el ``reflejante_config`` ÍNTEGRO.
@@ -4140,10 +4144,11 @@ class OnboardingReflejanteConfigCrudoTests(TestCase):
             "/api/v1/produccion/orden-bordado/onboarding/", pedido
         )
 
-        # Bordado suma sku/sku_proscai/existencias sobre la base.
+        # Bordado suma sku/sku_proscai/existencias sobre la base (y los dos códigos
+        # Proscai por separado, #1684).
         self.assertEqual(
             set(lineas[0].keys()),
-            CLAVES_LINEA_ONBOARDING_BASE | {"sku", "sku_proscai", "existencias"},
+            CLAVES_LINEA_ONBOARDING_BASE | {"sku", "sku_proscai", "existencias"} | CLAVES_CODIGOS_PROSCAI,
         )
         self.assertNotIn("bordado_config", lineas[0])
         # Y lo que ya publicaba sigue igual.
@@ -4162,7 +4167,7 @@ class OnboardingReflejanteConfigCrudoTests(TestCase):
         # Corte de manga suma sku/sku_proscai/producto_nombre_externo (EC-964), sin existencias.
         self.assertEqual(
             set(lineas[0].keys()),
-            CLAVES_LINEA_ONBOARDING_BASE | {"sku", "sku_proscai", "producto_nombre_externo"},
+            CLAVES_LINEA_ONBOARDING_BASE | {"sku", "sku_proscai", "producto_nombre_externo"} | CLAVES_CODIGOS_PROSCAI,
         )
         self.assertNotIn("corte_manga_config", lineas[0])
 
@@ -4184,7 +4189,8 @@ class OnboardingReflejanteConfigCrudoTests(TestCase):
         self.assertEqual(
             set(lineas[0].keys()),
             CLAVES_LINEA_ONBOARDING_BASE
-            | {"reflejante_config", "sku", "sku_proscai", "producto_nombre_externo"},  # EC-964
+            | {"reflejante_config", "sku", "sku_proscai", "producto_nombre_externo"}  # EC-964
+            | CLAVES_CODIGOS_PROSCAI,
         )
 
 
@@ -4861,8 +4867,8 @@ class OrdenProduccionPedidoOpcionalTests(TestCase):
         self.assertEqual(resp.status_code, 200, resp.data)
 
 
-#: Código de lectura de cada ``onboarding`` (#1133): ``codigos_lectura`` va por
-#: acción, así que su POST también pide el ``R-`` de la sección.
+#: Código de lectura de cada ``onboarding`` (#1133): lo pide sólo su GET; la POST pide
+#: sólo el ``C-`` (EC-1097). Las pruebas lo conceden para poder leer el onboarding.
 CODIGO_ONBOARDING = {
     "/api/v1/produccion/orden-bordado/onboarding/": "R-PRODUCCION-OB",
     "/api/v1/produccion/orden-reflejante/onboarding/": "R-PRODUCCION-OR",
@@ -5064,6 +5070,95 @@ class _OrdenTrabajoMuestraTests:
         else:
             self.assertEqual(linea["producto_nombre_externo"], "ZXCZX")
             self.assertNotIn("existencias", linea)
+
+    def _linea_proscai(self, talla, variante=None, producto=None):
+        """Línea de catálogo de ``producto`` (con ``variante`` o sin ella) en el pedido
+        del fixture, con los tres flags y una talla propia."""
+        detalle = PedidoDetalle.objects.create(pedido=self.pedido, producto=producto)
+        return PedidoDetalleTalla.objects.create(
+            pedido_detalle=detalle, talla=talla, cantidad=1, variante=variante,
+            lleva_bordado=True, lleva_reflejante=True, lleva_corte_manga=True,
+        )
+
+    def _lineas_por_pdt(self):
+        data = self._client().get(self.URL).json()
+        pedido = next(p for p in data["pedidos"] if p["id"] == self.pedido.pk)
+        return {l["pedido_detalle_talla_id"]: l for l in pedido["detalles"]}
+
+    def test_codigos_proscai_del_producto_y_de_la_variante(self):
+        """#1684: con los dos códigos llenos y distintos, ``sku_proscai`` sigue siendo
+        el del producto (EC-1054); ``producto_cod_proscai`` y ``variante_cod_proscai``
+        los publican por separado. Sin variante, sólo el del producto; en muestras,
+        ninguno."""
+        producto = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=self.empresa, nombre="Bata", cod_proscai="B00066",
+        )
+        variante = ProductoVariante.objects.create(
+            producto=producto, empresa=self.empresa, color=Color.objects.create(nombre="Arena"),
+            talla=self.talla, sku="B00066ARE2XC", cod_proscai="B00066ARE2XC", precio_base=1,
+        )
+        con_variante = self._linea_proscai(self.talla, variante, producto)
+        sin_variante = self._linea_proscai(Talla.objects.create(nombre="M"), producto=producto)
+        PedidoDetalleTalla.objects.filter(pk=self.pdt.pk).update(sku_muestra="MUE-001")
+
+        lineas = self._lineas_por_pdt()
+
+        claves = ("sku", "sku_proscai", "producto_cod_proscai", "variante_cod_proscai")
+        self.assertEqual(
+            [lineas[con_variante.pk][c] for c in claves], ["B00066ARE2XC", "B00066", "B00066", "B00066ARE2XC"],
+        )
+        self.assertEqual([lineas[sin_variante.pk][c] for c in claves], [None, None, "B00066", None])
+        self.assertEqual([lineas[self.pdt.pk][c] for c in claves], ["MUE-001", None, None, None])
+
+    def test_codigos_proscai_vacios_son_null(self):
+        """#1684: un código vacío sale ``null``, como ``sku_proscai``; sin el del
+        producto, ``sku_proscai`` toma el de la variante (#517)."""
+        producto = Producto.objects.create(tipo=_tipo_producto(), empresa=self.empresa, nombre="Bata")
+        color = Color.objects.create(nombre="Arena")
+        sin_codigos = ProductoVariante.objects.create(
+            producto=producto, empresa=self.empresa, color=color, talla=self.talla, sku="BATA-ARE", precio_base=1,
+        )
+        oficial = ProductoVariante.objects.create(
+            producto=producto, empresa=self.empresa, color=color, talla=Talla.objects.create(nombre="M"),
+            sku="B00066AREM", cod_proscai="B00066AREM", precio_base=1,
+        )
+        pdt_sin_codigos = self._linea_proscai(self.talla, sin_codigos, producto)
+        pdt_oficial = self._linea_proscai(oficial.talla, oficial, producto)
+
+        lineas = self._lineas_por_pdt()
+
+        claves = ("sku_proscai", "producto_cod_proscai", "variante_cod_proscai")
+        self.assertEqual([lineas[pdt_sin_codigos.pk][c] for c in claves], [None, None, None])
+        self.assertEqual([lineas[pdt_oficial.pk][c] for c in claves], ["B00066AREM", None, "B00066AREM"])
+
+    def test_codigos_proscai_sin_consultas_por_linea(self):
+        """#1684: los dos códigos salen de lo que el GET ya precarga (``variante__producto``
+        y ``detalles__producto``): las consultas no crecen con las líneas con variante."""
+        producto = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=self.empresa, nombre="Bata", cod_proscai="B00066",
+        )
+        color = Color.objects.create(nombre="Arena")
+
+        def agregar(desde, n):
+            for i in range(desde, desde + n):
+                talla = Talla.objects.create(nombre=f"T{i}")
+                variante = ProductoVariante.objects.create(
+                    producto=producto, empresa=self.empresa, color=color, talla=talla,
+                    sku=f"B00066ARET{i}", cod_proscai=f"B00066ARET{i}", precio_base=1,
+                )
+                self._linea_proscai(talla, variante, producto)
+
+        def consultas():
+            client = self._client()
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(client.get(self.URL).status_code, 200)
+            return len(ctx)
+
+        agregar(0, 1)
+        con_1 = consultas()
+        agregar(1, 9)
+        self.assertEqual(consultas(), con_1)
+        self.assertEqual(len(self._lineas_por_pdt()), 10)
 
     def test_muestra_con_sku_genera_orden_sin_producto(self):
         PedidoDetalleTalla.objects.filter(pk=self.pdt.pk).update(sku_muestra="MUE-001")
@@ -5435,6 +5530,198 @@ class RutaCriticaOPTests(TestCase):
                 self.assertEqual(resp.data["cantidad_real_corte"], esperado)
 
 
+class RutaCriticaPasaAPreparacionTests(TestCase):
+    """EC-1130: capturar las etapas 2 a 5 en ``ruta-critica/`` saca a la OP de
+    Pendiente (a Preparación, con su evento de auditoría). Nada más la mueve."""
+
+    E = OrdenProduccion.EstatusOrdenProduccion
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="ec1130", razon_social="EC1130 SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="MTY", nombre="Monterrey")
+        cls.produccion = Usuario.objects.create(
+            username="prod-1130", email="prod-1130@acme.test",
+            empresa=cls.empresa, sucursal_default=cls.sucursal, is_admin_empresa=True,
+        )
+
+    def setUp(self):
+        self.op = OrdenProduccion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, folio_op=f"OP-1130-{OrdenProduccion.objects.count() + 1}",
+        )
+        self.url = f"/api/v1/produccion/orden-produccion/{self.op.pk}/ruta-critica/"
+
+    def _patch(self, body):
+        client = APIClient()
+        client.force_authenticate(user=self.produccion)
+        return client.patch(self.url, body, format="json")
+
+    def _estatus(self):
+        self.op.refresh_from_db()
+        return self.op.estatus_op
+
+    def _eventos(self):
+        from auditoria.models import AuditoriaEvento
+        return AuditoriaEvento.objects.filter(accion="CAMBIO_ESTATUS", id_registro=str(self.op.pk))
+
+    def _set(self, estatus):
+        OrdenProduccion.objects.filter(pk=self.op.pk).update(estatus_op=estatus)
+
+    def test_captura_real_pasa_a_preparacion_con_auditoria_y_bitacora(self):
+        from auditoria.models import BitacoraDocumento
+        resp = self._patch({"fecha_trazo": "2026-12-01", "fecha_liberacion_paquete_tecnico": "2026-12-01"})
+
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(self._estatus(), self.E.PREPARACION)
+        evento = self._eventos().get()
+        self.assertEqual(evento.usuario, self.produccion)
+        self.assertEqual(evento.empresa_id, self.empresa.pk)
+        self.assertEqual(evento.antes_json["estatus_op"], int(self.E.PENDIENTE))
+        self.assertEqual(evento.despues_json["estatus_op"], int(self.E.PREPARACION))
+        self.assertEqual(evento.despues_json["origen"], "ruta_critica")
+        # Solo los campos de las etapas 2 a 5: el paquete técnico no cuenta.
+        self.assertEqual(evento.despues_json["campos_capturados"], ["fecha_trazo"])
+        self.assertFalse(evento.despues_json["forzado"])
+        # ``op.save()``: la bitácora del documento registra el cambio de estatus.
+        self.assertTrue(BitacoraDocumento.objects.filter(
+            tipo_documento="orden_produccion", documento_id=str(self.op.pk),
+            accion=BitacoraDocumento.Accion.ESTATUS,
+        ).exists())
+
+    def test_cada_tipo_de_campo_con_valor_cuenta(self):
+        for body in (
+            {"existencia_tela": True},                  # boolean
+            {"fecha_real_surtido_avios": "2026-12-01"},  # fecha
+            {"cantidad_real_corte": 0},                  # 0 es un valor
+            {"comentarios_telas_avios": "Llega el lunes"},  # texto
+            {"corte_recibido": True},
+        ):
+            with self.subTest(body=body):
+                self._set(self.E.PENDIENTE)
+                OrdenProduccionRutaCritica.objects.filter(op=self.op).delete()
+                self.assertEqual(self._patch(body).status_code, 200)
+                self.assertEqual(self._estatus(), self.E.PREPARACION)
+
+    def test_lo_que_no_es_captura_no_mueve_el_estatus(self):
+        OrdenProduccionRutaCritica.objects.create(
+            op=self.op, fecha_trazo=date(2026, 12, 1), kit_completo=True, cantidad_real_corte=Decimal("4"),
+        )
+        for nombre, body in (
+            ("cuerpo vacío", {}),
+            ("mismos valores", {"fecha_trazo": "2026-12-01", "kit_completo": True, "cantidad_real_corte": 4}),
+            ("solo limpiar", {"fecha_trazo": None, "kit_completo": False, "cantidad_real_corte": None}),
+            ("solo etapa 1", {"fecha_liberacion_paquete_tecnico": "2026-12-01", "estatus_paquete_tecnico": "nueva"}),
+            ("texto en blanco", {"comentarios_telas_avios": "   "}),
+            ("boolean en false", {"existencia_tela": False, "corte_externo": False}),
+        ):
+            with self.subTest(nombre):
+                self.assertEqual(self._patch(body).status_code, 200)
+                self.assertEqual(self._estatus(), self.E.PENDIENTE)
+        self.assertFalse(self._eventos().exists())
+
+    def test_cambiar_un_valor_por_otro_cuenta(self):
+        OrdenProduccionRutaCritica.objects.create(op=self.op, fecha_trazo=date(2026, 12, 1))
+        self._patch({"fecha_trazo": "2026-12-02"})
+        self.assertEqual(self._estatus(), self.E.PREPARACION)
+
+    def test_otros_estatus_no_se_tocan(self):
+        for estatus in (self.E.PREPARACION, self.E.BORDANDO, self.E.REVISION, self.E.DETENIDO):
+            with self.subTest(estatus=estatus):
+                self._set(estatus)
+                OrdenProduccionRutaCritica.objects.filter(op=self.op).delete()
+                self.assertEqual(self._patch({"kit_completo": True}).status_code, 200)
+                self.assertEqual(self._estatus(), estatus)
+        self.assertFalse(self._eventos().exists())
+
+    def test_limpiar_no_regresa_a_pendiente(self):
+        self._patch({"fecha_trazo": "2026-12-01"})
+        self.assertEqual(self._estatus(), self.E.PREPARACION)
+        self._patch({"fecha_trazo": None})
+        self.assertEqual(self._estatus(), self.E.PREPARACION)
+        self.assertEqual(self._eventos().count(), 1)
+
+    def test_recalcular_consumos_no_mueve_el_estatus(self):
+        from produccion.services.recalculo_consumo_service import RecalculoConsumoTelaService
+        url = f"/api/v1/produccion/orden-produccion/{self.op.pk}/recalcular-consumos/"
+        client = APIClient()
+        client.force_authenticate(user=self.produccion)
+        with mock.patch.object(
+            RecalculoConsumoTelaService, "recalcular", return_value={"consumo_produccion": None, "cambios": []},
+        ):
+            resp = client.post(url, {"cantidad_real_corte": 12, "productos": [1]}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(OrdenProduccionRutaCritica.objects.get(op=self.op).cantidad_real_corte, Decimal("12"))
+        self.assertEqual(self._estatus(), self.E.PENDIENTE)
+        self.assertFalse(self._eventos().exists())
+
+    def test_bloquea_la_op_antes_de_leer_su_estatus(self):
+        """La OP se relee con candado: el 409 y la transición usan el estatus de esa
+        lectura, no el de la búsqueda inicial."""
+        with mock.patch.object(
+            OrdenProduccion.objects, "select_for_update", wraps=OrdenProduccion.objects.select_for_update,
+        ) as candado:
+            self._patch({"kit_completo": True})
+        candado.assert_called_once_with()
+
+        # Si entre la búsqueda y el candado la OP se canceló, responde 409 y no escribe.
+        original = OrdenProduccion.objects.select_for_update
+
+        def cancelada_al_bloquear(*args, **kwargs):
+            OrdenProduccion.objects.filter(pk=self.op.pk).update(estatus_op=self.E.CANCELADO)
+            return original(*args, **kwargs)
+
+        otra = OrdenProduccion.objects.create(empresa=self.empresa, sucursal=self.sucursal, folio_op="OP-1130-X")
+        self.url = f"/api/v1/produccion/orden-produccion/{otra.pk}/ruta-critica/"
+        self.op = otra
+        with mock.patch.object(OrdenProduccion.objects, "select_for_update", side_effect=cancelada_al_bloquear):
+            resp = self._patch({"kit_completo": True})
+        self.assertEqual(resp.status_code, 409, resp.data)
+        self.assertFalse(OrdenProduccionRutaCritica.objects.filter(op=otra).exists())
+        self.assertEqual(self._estatus(), self.E.CANCELADO)
+
+    def test_capture_fields_cubre_todo_campo_editable(self):
+        """Un campo editable nuevo de la ruta crítica debe decidir si saca a la OP de
+        Pendiente: estar en ``CAPTURE_FIELDS`` o ser de desarrollo de producto. Las
+        fechas que sella el servidor son de solo lectura y no entran."""
+        from produccion.api.serializers import OrdenProduccionRutaCriticaSerializer
+        from produccion.services.estatus_op_service import CAPTURE_FIELDS
+        editables = {
+            nombre for nombre, campo in OrdenProduccionRutaCriticaSerializer().fields.items() if not campo.read_only
+        }
+        etapa_1 = {"fecha_liberacion_paquete_tecnico", "estatus_paquete_tecnico"}
+        self.assertEqual(editables - etapa_1, set(CAPTURE_FIELDS))
+        self.assertEqual(len(CAPTURE_FIELDS), len(set(CAPTURE_FIELDS)))
+
+    def test_op_dada_de_baja_antes_del_candado_es_404(self):
+        original = OrdenProduccion.objects.select_for_update
+
+        def baja_al_bloquear(*args, **kwargs):
+            OrdenProduccion.objects.filter(pk=self.op.pk).update(activo=False)
+            return original(*args, **kwargs)
+
+        with mock.patch.object(OrdenProduccion.objects, "select_for_update", side_effect=baja_al_bloquear):
+            resp = self._patch({"kit_completo": True})
+        self.assertEqual(resp.status_code, 404, resp.data)
+        self.assertFalse(OrdenProduccionRutaCritica.objects.filter(op=self.op).exists())
+        self.assertEqual(self._estatus(), self.E.PENDIENTE)
+        self.assertFalse(self._eventos().exists())
+
+    def test_consultas_del_patch(self):
+        """Capturar sin transición: 10 consultas, una más que antes de EC-1130 (el
+        candado de la OP). La transición suma 6: el UPDATE de la OP, su histórico, la
+        bitácora (con su savepoint) y el evento de auditoría. Ninguna crece con la OP."""
+        self._set(self.E.PREPARACION)
+        with CaptureQueriesContext(connection) as sin_transicion:
+            self._patch({"kit_completo": True})
+        self._set(self.E.PENDIENTE)
+        OrdenProduccionRutaCritica.objects.filter(op=self.op).delete()
+        with CaptureQueriesContext(connection) as con_transicion:
+            self._patch({"kit_completo": True})
+        self.assertEqual(self._estatus(), self.E.PREPARACION)
+        self.assertLessEqual(len(sin_transicion), 10, [q["sql"] for q in sin_transicion])
+        self.assertLessEqual(len(con_transicion), 16, [q["sql"] for q in con_transicion])
+
+
 class EstatusOPTests(TestCase):
     """``/orden-produccion/{op_id}/estatus/``: opciones y cambio de estatus."""
 
@@ -5534,9 +5821,9 @@ class EstatusOPTests(TestCase):
         self.assertEqual(self._client(self.lector).get(self.url).status_code, 404)
 
     def test_produccion_no_cambia_estatus_de_op_de_otra_sucursal_de_su_empresa(self):
-        """#1134: el POST usa el mismo alcance. El usuario pasa los chequeos de hoy
-        (departamento Producción y R-PRODUCCION-OP, que ``estatus`` pide también en
-        el POST), así que el 404 viene del alcance por sucursal, no de un 400/403."""
+        """#1134: el POST usa el mismo alcance. El usuario pasa los chequeos del POST
+        (departamento Producción; ``R-PRODUCCION-OP`` ya no se pide al POST desde #1873),
+        así que el 404 viene del alcance por sucursal, no de un 400/403."""
         from seguridad.models import Rol, UsuarioRol
         from seguridad.role_identity import CLAVE_DEPARTAMENTO_PRODUCCION
 
@@ -5601,17 +5888,21 @@ class EstatusOPTests(TestCase):
         self._set(self.E.PREPARACION)
         resp = self._post({"estatus_op": int(self.E.BORDANDO)})
         self.assertEqual(resp.status_code, 409, resp.data)
-        self.assertEqual(len(resp.data["bloqueos"]), 2)
+        # EC-1130: solo el kit completo; el paquete técnico ya no es requisito.
+        self.assertEqual(resp.data["bloqueos"], ["Telas y avíos: falta marcar el kit completo."])
         opcion = next(o for o in self._client().get(self.url).data["opciones"] if o["estatus_op"] == 3)
         self.assertFalse(opcion["permitido"])
         self._liberar_ruta()
         self.assertEqual(self._post({"estatus_op": int(self.E.BORDANDO)}).status_code, 200)
 
-    def test_espera_muestra_bloquea_el_paquete_tecnico(self):
+    def test_paquete_tecnico_ya_no_bloquea(self):
+        """EC-1130: desarrollo de producto salió del flujo; ni la espera de muestra ni
+        la falta de liberación impiden entrar a "En producción" con el kit completo."""
         self._set(self.E.PREPARACION)
-        self._liberar_ruta()
-        OrdenProduccionRutaCritica.objects.filter(op=self.op).update(estatus_paquete_tecnico="espera_muestra")
-        self.assertEqual(self._post({"estatus_op": int(self.E.BORDANDO)}).status_code, 409)
+        OrdenProduccionRutaCritica.objects.create(
+            op=self.op, kit_completo=True, estatus_paquete_tecnico="espera_muestra",
+        )
+        self.assertEqual(self._post({"estatus_op": int(self.E.BORDANDO)}).status_code, 200)
 
     def test_forzar_solo_admin_y_queda_en_auditoria(self):
         from auditoria.models import AuditoriaEvento
@@ -5620,7 +5911,7 @@ class EstatusOPTests(TestCase):
         self.assertEqual(resp.status_code, 200, resp.data)
         ev = AuditoriaEvento.objects.get(accion="CAMBIO_ESTATUS")
         self.assertTrue(ev.despues_json["forzado"])
-        self.assertEqual(len(ev.despues_json["bloqueos_omitidos"]), 2)
+        self.assertEqual(len(ev.despues_json["bloqueos_omitidos"]), 1)
 
     def test_completar_sella_fecha_fin(self):
         self._set(self.E.REVISION)
@@ -6508,6 +6799,8 @@ class BomDetalleTenantTests(_BomTenantBase, TestCase):
     CAMPOS_DETALLE = {
         "bom_detalle_id", "bom", "variante_produccion", "componente", "cantidad", "unidad",
         "desperdicio", "obligatorio", "observaciones", "activo", "componente_nombre", "unidad_clave",
+        # Color de la materia prima (fase 1 MP).
+        "componente_variante", "componente_variante_sku", "componente_variante_color",
     }
 
     @classmethod
@@ -8938,19 +9231,22 @@ class ConsumosResumenDetalleOpTests(_DetallesOrdenesEC880Base):
         self._consumo((self.tela, "-4"), (self.boton, "3"))
         self._consumo()  # vacío al final: tampoco cuenta
         data = self._detalle_op()
+        sin_color = {"producto_variante": None, "producto_variante_sku": None}
         self.assertEqual(data["consumos_resumen"], [
-            {"producto": self.tela.pk, "producto_nombre": "Tela", "unidad": "MTR",
+            {"producto": self.tela.pk, "producto_nombre": "Tela", **sin_color, "unidad": "MTR",
              "planeado": "120.0000", "ajustes": "6.0000", "actual": "126.0000"},
-            {"producto": self.hilo.pk, "producto_nombre": "Hilo", "unidad": None,
+            {"producto": self.hilo.pk, "producto_nombre": "Hilo", **sin_color, "unidad": None,
              "planeado": "9.0000", "ajustes": "0.0000", "actual": "9.0000"},
-            {"producto": self.boton.pk, "producto_nombre": "Boton", "unidad": None,
+            {"producto": self.boton.pk, "producto_nombre": "Boton", **sin_color, "unidad": None,
              "planeado": "0.0000", "ajustes": "3.0000", "actual": "3.0000"},
         ])
-        # ``consumos`` (historial) conserva su forma: un elemento por encabezado.
+        # ``consumos`` (historial) conserva su forma: un elemento por encabezado
+        # (y, por renglón, el color de la materia prima: fase 1 MP).
         self.assertEqual(len(data["consumos"]), 4)
         self.assertEqual(set(data["consumos"][0]), {"consumo_produccion_id", "detalles"})
         self.assertEqual(
-            set(data["consumos"][0]["detalles"][0]), {"producto", "producto_nombre", "cantidad"})
+            set(data["consumos"][0]["detalles"][0]),
+            {"producto", "producto_nombre", "producto_variante", "producto_variante_sku", "cantidad"})
 
     def test_resumen_no_crece_en_consultas_con_los_renglones(self):
         self._consumo((self.tela, "120"), (self.hilo, "9"))
@@ -9078,9 +9374,25 @@ class HabilitacionConDesperdicioTests(_OpRealEC880Base):
     def test_habilitacion_original_sin_cambios(self):
         producto = self._detalle_op(self.op_real)["productos"][0]
         tela = next(h for h in producto["habilitacion"] if h["descripcion"] == "Tela")
-        self.assertEqual(tela, {"codigo": "TEL-1", "descripcion": "Tela", "unidad": "MTR", "total": 25.84})
+        self.assertEqual(
+            tela, {"codigo": "TEL-1", "descripcion": "Tela", "unidad": "MTR", "total": 25.84, "variante": None})
         tela_d = next(h for h in producto["habilitacion_con_desperdicio"] if h["descripcion"] == "Tela")
-        self.assertEqual(tela_d, {"codigo": "TEL-1", "descripcion": "Tela", "unidad": "MTR", "total": "27.7781"})
+        self.assertEqual(
+            tela_d, {"codigo": "TEL-1", "descripcion": "Tela", "unidad": "MTR", "total": "27.7781", "variante": None})
+
+    def test_codigo_del_material_es_la_clave_de_proscai(self):
+        """#1689: el ``codigo`` de la habilitación es ``Producto.clave_material``:
+        ``cod_proscai`` aunque ``codigo`` sea distinto y, si sólo trae espacios, ``codigo``."""
+        Producto.objects.filter(pk=self.tela.pk).update(codigo="60001", cod_proscai="1FE00-NEG")
+        Producto.objects.filter(pk=self.hilo.pk).update(codigo="60002", cod_proscai="   ")
+
+        producto = self._detalle_op(self.op_real)["productos"][0]
+
+        for campo in ("habilitacion", "habilitacion_con_desperdicio"):
+            with self.subTest(campo=campo):
+                self.assertEqual(
+                    {h["descripcion"]: h["codigo"] for h in producto[campo]}, {"Tela": "1FE00-NEG", "Hilo": "60002"},
+                )
 
 
 class ConsultasDetalleYListadoOpEC880Tests(_OpRealEC880Base):
@@ -9624,9 +9936,10 @@ class ConsultasAltaYPatchOrdenServicioTests(TestCase):
         ),
     }
 
-    #: modo de alta → (ruta relativa a la orden, status del contrato).
+    #: modo de alta → (ruta relativa a la orden, status del contrato). El POST a la
+    #: colección responde 201 como el de ``onboarding/`` (#1875).
     ALTAS = {
-        "create": ("", 200),
+        "create": ("", 201),
         "onboarding": ("onboarding/", 201),
         "onboarding-completo": ("onboarding/", 201),
     }
@@ -9838,6 +10151,31 @@ class PreOrdenRecalculoTests(TestCase):
             self.assertEqual(r.status_code, 200)
             self.assertEqual(self._escrituras(ctx), [])
         self.assertEqual(PreOrdenEvento.objects.count(), eventos)
+
+    def test_sku_de_la_linea_de_compra_es_la_clave_de_proscai(self):
+        """#1689: el ``sku`` de una línea de compra sin variante es ``Producto.clave_material``:
+        ``cod_proscai`` aunque ``codigo`` sea distinto, ``codigo`` si ``cod_proscai`` sólo
+        trae espacios, y ``null`` sin ninguno."""
+        from produccion.models import PreOrdenProduccionDetalle
+
+        esperado = {}
+        for nombre, codigo, cod_proscai, sku in [
+            ("Tela 1689", "60001", "1FE00-NEG", "1FE00-NEG"),
+            ("Hilo 1689", "60002", "   ", "60002"),
+            ("Botón 1689", None, "", None),
+        ]:
+            producto = Producto.objects.create(
+                tipo=_tipo_producto(), empresa=self.empresa, nombre=nombre, codigo=codigo, cod_proscai=cod_proscai,
+            )
+            detalle = PreOrdenProduccionDetalle.objects.create(
+                pre_orden=self.solo_compra, producto=producto, tipo_linea="compra", cantidad=Decimal("2"),
+            )
+            esperado[detalle.pk] = sku
+
+        r = self._client().get(f"{self.URL}{self.solo_compra.pk}/")
+
+        self.assertEqual(r.status_code, 200, r.content[:300])
+        self.assertEqual({d["id"]: d["sku"] for d in r.json()["detalles"]}, esperado)
 
     def test_pre_orden_de_otra_empresa_404(self):
         r = self._client().get(f"{self.URL}{self.ajena.pk}/")
@@ -10789,6 +11127,126 @@ class PreOrdenResurtidoErroresDeRenglonTests(TestCase):
         self.assertEqual(resp.json(), {"lineas": ["Indica al menos un SKU."]})
 
 
+class PreOrdenResurtidoProductoDadoDeBajaTests(TestCase):
+    """#1725: el alta de resurtido (``POST pre-ordenes/``) rechaza la variante de un
+    producto dado de baja, por ``sku`` o por ``variante``, con «Producto dado de baja.»
+    en su renglón: la regla de ``catalogo-resurtido/?skus=``, que ya la dejaba en
+    ``no_encontrados``. Antes el alta la aceptaba y la resurtía."""
+
+    URL = "/api/v1/produccion/pre-ordenes/"
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="res1725", razon_social="Resurtido 1725 SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="R25", nombre="Resurtido 1725")
+        cls.usuario = Usuario.objects.create(
+            username="res1725@example.com", email="res1725@example.com", empresa=cls.empresa,
+            is_admin_empresa=True,
+        )
+        unidad = UnidadMedida.objects.get_or_create(clave="PZA", defaults={"nombre": "Pieza"})[0]
+        mp = TipoProducto.objects.get_or_create(codigo="MP", defaults={"nombre": "Materia prima"})[0]
+        tela = Producto.objects.create(tipo=mp, empresa=cls.empresa, nombre="Tela 1725")
+        color = Color.objects.create(nombre="Marino 1725", codigo="472", codigo_hex="#000080")
+        tallas = [Talla.objects.create(nombre=n) for n in ("CH", "M", "G")]
+
+        def variantes(nombre, prefijo, activo=True):
+            # Variantes activas con BOM con materiales: sin la regla, se fabricarían.
+            p = Producto.objects.create(tipo=_tipo_producto(), empresa=cls.empresa, nombre=nombre, activo=activo)
+            out = []
+            for talla in tallas:
+                v = ProductoVariante.objects.create(
+                    producto=p, empresa=cls.empresa, color=color, talla=talla, sku=f"{prefijo}-{talla.nombre}",
+                    precio_base=1,
+                )
+                bom = ListaMaterialBom.objects.create(empresa=cls.empresa, producto_variante=v)
+                BomDetalle.objects.create(bom=bom, componente=tela, cantidad=1, unidad=unidad)
+                out.append(v)
+            return out
+
+        cls.vigentes = variantes("Camisola vigente 1725", "VIG1725")
+        cls.de_baja = variantes("Camisola de baja 1725", "BAJA1725", activo=False)
+
+    def _post(self, lineas):
+        client = APIClient()
+        client.force_authenticate(self.usuario)
+        return client.post(self.URL, {
+            "origen": "resurtido", "sucursal": self.sucursal.pk, "lineas": lineas,
+            "fecha_compromiso": (timezone.localdate() + timedelta(days=7)).isoformat(),
+        }, format="json")
+
+    def _sin_resurtidos(self):
+        from produccion.models import PreOrdenEvento, PreOrdenProduccion, PreOrdenProduccionDetalle
+        self.assertFalse(PreOrdenProduccion.objects.filter(empresa=self.empresa).exists())
+        self.assertFalse(PreOrdenProduccionDetalle.objects.filter(pre_orden__empresa=self.empresa).exists())
+        self.assertFalse(PreOrdenEvento.objects.filter(pre_orden__empresa=self.empresa).exists())
+
+    def test_por_sku_o_por_variante_responde_400_sin_crear_nada(self):
+        baja = self.de_baja[0]
+        for linea, campo in (({"sku": baja.sku}, "sku"), ({"variante": baja.pk}, "variante")):
+            with self.subTest(campo=campo):
+                resp = self._post([{**linea, "cantidad": 5}])
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(resp.json(), {"lineas": {"0": {campo: ["Producto dado de baja."]}}})
+        self._sin_resurtidos()
+
+    def test_solo_los_renglones_de_baja_llevan_el_error_y_es_todo_o_nada(self):
+        resp = self._post([
+            {"sku": self.vigentes[0].sku, "cantidad": 5},
+            {"variante": self.de_baja[1].pk, "cantidad": 0},
+            {"sku": self.de_baja[2].sku, "cantidad": 3},
+        ])
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"lineas": {
+            "1": {"variante": ["Producto dado de baja."], "cantidad": ["La cantidad debe ser mayor a 0."]},
+            "2": {"sku": ["Producto dado de baja."]},
+        }})
+        self._sin_resurtidos()
+
+    def test_variante_inactiva_sigue_sin_encontrarse(self):
+        # La baja de la variante manda sobre la del producto: el mensaje de siempre.
+        ProductoVariante.objects.filter(pk__in=[self.vigentes[2].pk, self.de_baja[2].pk]).update(activo=False)
+        for v in (self.vigentes[2], self.de_baja[2]):
+            with self.subTest(sku=v.sku):
+                resp = self._post([{"sku": v.sku, "cantidad": 1}, {"variante": v.pk, "cantidad": 1}])
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(resp.json(), {"lineas": {
+                    "0": {"sku": ["SKU no encontrado."]}, "1": {"variante": ["Variante no encontrada."]},
+                }})
+
+    def test_producto_vigente_se_resurte_como_antes(self):
+        from produccion.models import PreOrdenProduccion
+        resp = self._post([{"sku": self.vigentes[0].sku, "cantidad": 5}, {"variante": self.vigentes[1].pk, "cantidad": 2}])
+        self.assertEqual(resp.status_code, 201, resp.content)
+        pre = PreOrdenProduccion.objects.get(pk=resp.json()["id"])
+        self.assertEqual((pre.origen, pre.estatus), ("resurtido", PreOrdenProduccion.Estatus.PENDIENTE_ACEPTAR))
+        self.assertEqual(
+            sorted(pre.detalles.values_list("producto_variante__sku", "tipo_linea", "cantidad")),
+            [("VIG1725-CH", "fabricado", Decimal("5")), ("VIG1725-M", "fabricado", Decimal("2"))],
+        )
+
+    def test_misma_regla_que_catalogo_resurtido(self):
+        client = APIClient()
+        client.force_authenticate(self.usuario)
+        skus = [self.vigentes[0].sku, self.de_baja[0].sku]
+        catalogo = client.get(f"{self.URL}catalogo-resurtido/", {"skus": ",".join(skus)}).json()
+        self.assertEqual(catalogo["no_encontrados"], [self.de_baja[0].sku])
+        resp = self._post([{"sku": sku, "cantidad": 1} for sku in skus])
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"lineas": {"1": {"sku": ["Producto dado de baja."]}}})
+
+    def test_consultas_constantes_sin_importar_cuantos_renglones(self):
+        def consultas(n):
+            lineas = ([{"sku": v.sku, "cantidad": 1} for v in self.de_baja[:n]]
+                      + [{"variante": v.pk, "cantidad": 1} for v in self.vigentes[:n]])
+            with CaptureQueriesContext(connection) as ctx:
+                resp = self._post(lineas)
+            self.assertEqual(resp.status_code, 400, resp.content)
+            self.assertEqual(len(resp.json()["lineas"]), n)
+            return len(ctx.captured_queries)
+
+        self.assertEqual(consultas(1), consultas(3))
+
+
 class CatalogoResurtidoSkusTests(TestCase):
     """``GET pre-ordenes/catalogo-resurtido/?skus=``: los SKU pegados en el alta de
     resurtido se resuelven en una sola consulta, sin bajar el catálogo (EC-1035).
@@ -10869,6 +11327,27 @@ class CatalogoResurtidoSkusTests(TestCase):
                 data = self._get(skus=skus, **params)
                 self.assertEqual(data["count"], 2)
                 self.assertEqual(data["no_encontrados"], ["NO-EXISTE"])
+
+    def test_codigo_del_producto_es_la_clave_de_proscai(self):
+        """#1689: el ``codigo`` del catálogo de resurtido y el ``sku`` de un producto en
+        ``disponibilidad/`` son ``Producto.clave_material``: ``cod_proscai`` aunque
+        ``codigo`` sea distinto y, si sólo trae espacios, ``codigo``."""
+        Producto.objects.filter(pk=self.camisola.pk).update(codigo="60001")
+        Producto.objects.filter(pk=self.pantalon.pk).update(codigo="60002", cod_proscai="   ")
+        esperado = {self.camisola.pk: "B00066", self.pantalon.pk: "60002"}
+
+        data = self._get(skus="B00066M/R2XC,A00007M/R2XC")
+        self.assertEqual({r["producto"]: r["codigo"] for r in data["results"]}, esperado)
+
+        sucursal = Sucursal.objects.create(empresa=self.empresa, codigo="R1689", nombre="R1689")
+        client = APIClient()
+        client.force_authenticate(self.usuario)
+        resp = client.post(
+            "/api/v1/produccion/pre-ordenes/disponibilidad/",
+            {"sucursal": sucursal.pk, "variantes": [], "productos": list(esperado)}, format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual({f["producto"]: f["sku"] for f in resp.json()}, esperado)
 
 
 class CatalogoResurtidoTipoLineaTests(TestCase):
@@ -10972,6 +11451,234 @@ class CatalogoResurtidoTipoLineaTests(TestCase):
             with self.subTest(valor), CaptureQueriesContext(connection) as con_filtro:
                 client.get(self.URL, {"tipo_linea": valor})
             self.assertEqual(len(con_filtro.captured_queries), len(sin_filtro.captured_queries))
+
+
+class CatalogoResurtidoBusquedaTests(TestCase):
+    """``GET pre-ordenes/catalogo-resurtido/?q=`` (EC-1130): además de nombre, código,
+    clave Proscai y SKU, busca la descripción del producto, la clave Proscai de sus
+    variantes activas y el SKU de producción de una muestra dada de alta en catálogo.
+    Un renglón por producto y solo la empresa del usuario."""
+
+    URL = CatalogoResurtidoSkusTests.URL
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="res1130", razon_social="Resurtido 1130 SA")
+        cls.usuario = Usuario.objects.create(
+            username="res1130@example.com", email="res1130@example.com", empresa=cls.empresa,
+            is_admin_empresa=True,
+        )
+        cls.ajena = Empresa.objects.create(codigo="res1130b", razon_social="Otra 1130 SA")
+        color = Color.objects.create(nombre="Marino 1130", codigo="472", codigo_hex="#000080")
+        tallas = [Talla.objects.create(nombre=n) for n in ("CH-1130", "M-1130")]
+
+        def producto(empresa, nombre, skus, codpro_var=("", ""), **extra):
+            p = Producto.objects.create(tipo=_tipo_producto(), empresa=empresa, nombre=nombre, **extra)
+            variantes = [
+                ProductoVariante.objects.create(
+                    producto=p, empresa=empresa, color=color, talla=talla, sku=sku, cod_proscai=cod, precio_base=1)
+                for sku, talla, cod in zip(skus, tallas, codpro_var)
+            ]
+            return p, variantes
+
+        cls.con_descripcion, _ = producto(cls.empresa, "Camisola A", ["A-CH"], descripcion="Manga larga ignífuga")
+        # Las dos variantes casan con ``q``: el producto sale una sola vez.
+        cls.con_codpro, _ = producto(cls.empresa, "Camisola B", ["B-CH", "B-M"], codpro_var=("PRXZ01", "PRXZ02"))
+        cls.muestra, (pv, _) = producto(cls.empresa, "Muestra C", ["C-CH", "C-M"])
+        VarianteProductoProduccion.objects.create(
+            empresa=cls.empresa, producto_base=cls.muestra, color=color, talla=tallas[0],
+            sku="MP777-472-CH", aplica_catalogo=True,
+        )
+        # Sin alta en catálogo o dada de baja: su SKU de producción no se busca.
+        VarianteProductoProduccion.objects.create(empresa=cls.empresa, sku="MP888-472-CH", aplica_catalogo=False)
+        VarianteProductoProduccion.objects.create(
+            empresa=cls.empresa, producto_base=cls.con_descripcion, sku="MP999-472-CH",
+            aplica_catalogo=True, activo=False,
+        )
+        # Variante inactiva: su clave Proscai no cuenta.
+        cls.var_inactiva, (inactiva,) = producto(cls.empresa, "Camisola D", ["D-CH"], codpro_var=("PRXQ09",))
+        ProductoVariante.objects.filter(pk=inactiva.pk).update(activo=False)
+        # Otra empresa con los mismos datos: nunca aparece.
+        cls.ajeno, _ = producto(
+            cls.ajena, "Camisola Ajena", ["Z-CH"], codpro_var=("PRXZ03",), descripcion="Manga larga ignífuga")
+        VarianteProductoProduccion.objects.create(
+            empresa=cls.ajena, producto_base=cls.ajeno, color=color, talla=tallas[0],
+            sku="MP777-472-M", aplica_catalogo=True,
+        )
+
+    def _buscar(self, q, user=None):
+        client = APIClient()
+        client.force_authenticate(user or self.usuario)
+        resp = client.get(self.URL, {"q": q})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        data = resp.json()
+        productos = [r["producto"] for r in data["results"]]
+        self.assertEqual(data["count"], len(productos))
+        self.assertEqual(len(productos), len(set(productos)), "producto duplicado")
+        return productos
+
+    def test_descripcion_del_producto(self):
+        self.assertEqual(self._buscar("ignífuga"), [self.con_descripcion.pk])
+
+    def test_clave_proscai_de_la_variante_sin_duplicados(self):
+        self.assertEqual(self._buscar("prxz0"), [self.con_codpro.pk])
+        self.assertEqual(self._buscar("PRXZ02"), [self.con_codpro.pk])
+        self.assertEqual(self._buscar("PRXQ09"), [])
+
+    def test_sku_de_produccion_de_muestra_con_catalogo(self):
+        self.assertEqual(self._buscar("mp777"), [self.muestra.pk])
+        self.assertEqual(self._buscar("MP888"), [])  # sin alta en catálogo
+        self.assertEqual(self._buscar("MP999"), [])  # dado de baja
+
+    def test_los_campos_de_siempre_siguen(self):
+        self.assertEqual(self._buscar("Camisola B"), [self.con_codpro.pk])
+        self.assertEqual(self._buscar("C-M"), [self.muestra.pk])
+
+    def test_aislamiento_por_empresa(self):
+        self.assertNotIn(self.ajeno.pk, self._buscar("ignífuga") + self._buscar("PRXZ03") + self._buscar("MP777"))
+        ajeno = Usuario.objects.create(
+            username="res1130b@example.com", email="res1130b@example.com", empresa=self.ajena, is_admin_empresa=True)
+        self.assertEqual(self._buscar("MP777", user=ajeno), [self.ajeno.pk])
+
+    def test_menos_de_3_caracteres_solo_campos_del_producto(self):
+        """Con 1 o 2 caracteres no se buscan variantes ni SKU de producción (sin
+        trigramas recorrerían todo el catálogo); con 3 o más, sí."""
+        # "XZ" está en la clave Proscai de las variantes de "Camisola B"; "C-" en el SKU de "Muestra C".
+        self.assertEqual(self._buscar("XZ"), [])
+        self.assertEqual(self._buscar("C-"), [])
+        self.assertEqual(self._buscar("MP"), [])
+        self.assertEqual(self._buscar("XZ0"), [self.con_codpro.pk])
+        self.assertEqual(self._buscar("MP7"), [self.muestra.pk])
+        # Los campos del producto sí con 2 caracteres.
+        self.assertEqual(set(self._buscar(" A ")), {self.con_descripcion.pk, self.con_codpro.pk, self.muestra.pk,
+                                                    self.var_inactiva.pk})
+
+    def test_buscar_no_agrega_consultas(self):
+        client = APIClient()
+        client.force_authenticate(self.usuario)
+        with CaptureQueriesContext(connection) as sin_q:
+            client.get(self.URL)
+        with CaptureQueriesContext(connection) as con_q:
+            client.get(self.URL, {"q": "Camisola"})
+        self.assertEqual(len(con_q.captured_queries), len(sin_q.captured_queries))
+
+
+class ResurtidoMuestraConCatalogoTests(TestCase):
+    """EC-1130: una muestra dada de alta en catálogo (su BOM trae ``variante_produccion``
+    y ``producto_variante``) se puede resurtir: ``boms_que_fabrican`` la cuenta como
+    fabricada y ``requeridos`` trae sus materiales. Una muestra sin catálogo no tiene
+    variante de catálogo y queda fuera."""
+
+    URL = CatalogoResurtidoSkusTests.URL
+
+    @classmethod
+    def setUpTestData(cls):
+        from produccion.models import PreOrdenProduccion, PreOrdenProduccionDetalle
+        cls.empresa = Empresa.objects.create(codigo="mue1130", razon_social="Muestras 1130 SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="M1130", nombre="Matriz 1130")
+        cls.usuario = Usuario.objects.create(
+            username="mue1130@example.com", email="mue1130@example.com", empresa=cls.empresa,
+            sucursal_default=cls.sucursal, is_admin_empresa=True,
+        )
+        cls.ajena = Empresa.objects.create(codigo="mue1130b", razon_social="Otra muestras 1130 SA")
+        unidad = UnidadMedida.objects.create(clave="MTR", nombre="Metro")
+        pt = _tipo_producto()  # antes que MP: PT fija pk=3
+        mp = TipoProducto.objects.get_or_create(codigo="MP", defaults={"nombre": "Materia prima"})[0]
+        cls.tela = Producto.objects.create(tipo=mp, empresa=cls.empresa, nombre="Tela 1130")
+        color = Color.objects.create(nombre="Marino M1130", codigo="473", codigo_hex="#000080")
+        talla = Talla.objects.create(nombre="CH-M1130")
+
+        def muestra(sku, pv=None, cantidad="2"):
+            vpp = VarianteProductoProduccion.objects.create(
+                empresa=cls.empresa, color=color, talla=talla, sku=sku, aplica_catalogo=pv is not None,
+                producto_base=pv.producto if pv else None,
+            )
+            bom = ListaMaterialBom.objects.create(empresa=cls.empresa, variante_produccion=vpp, producto_variante=pv)
+            BomDetalle.objects.create(
+                bom=bom, variante_produccion=vpp, componente=cls.tela, cantidad=Decimal(cantidad), unidad=unidad)
+            return vpp
+
+        cls.producto = Producto.objects.create(tipo=pt, empresa=cls.empresa, nombre="Muestra con catálogo")
+        cls.pv = ProductoVariante.objects.create(
+            producto=cls.producto, empresa=cls.empresa, color=color, talla=talla, sku="MCC-473-CH", precio_base=1)
+        # Así queda tras ``_alta_variante_catalogo``: el BOM de la muestra con las dos FK.
+        cls.con_catalogo = muestra("MP1130-473-CH", pv=cls.pv)
+        cls.sin_catalogo = muestra("MP1131-473-CH", cantidad="5")
+
+        def pre_orden(origen, **detalle):
+            pre = PreOrdenProduccion.objects.create(empresa=cls.empresa, sucursal=cls.sucursal, origen=origen)
+            PreOrdenProduccionDetalle.objects.create(pre_orden=pre, tipo_linea="fabricado", **detalle)
+            return pre
+
+        cls.resurtido = pre_orden("resurtido", producto_variante=cls.pv, cantidad=Decimal("3"))
+        cls.de_pedido = pre_orden("pedido", variante_produccion=cls.con_catalogo, cantidad=Decimal("1"))
+        cls.de_pedido_sin_catalogo = pre_orden("pedido", variante_produccion=cls.sin_catalogo, cantidad=Decimal("1"))
+
+    def test_boms_que_fabrican_cuenta_la_muestra_con_catalogo(self):
+        from produccion.services.pre_orden_service import boms_que_fabrican, clasificar_variantes
+        self.assertEqual(
+            set(boms_que_fabrican(self.empresa.pk).values_list("producto_variante_id", flat=True)), {self.pv.pk})
+        self.assertFalse(boms_que_fabrican(self.empresa.pk).filter(variante_produccion=self.sin_catalogo).exists())
+        self.assertFalse(boms_que_fabrican(self.ajena.pk).exists())
+        pv = ProductoVariante.objects.select_related("producto__tipo").get(pk=self.pv.pk)
+        self.assertEqual(clasificar_variantes(self.empresa.pk, [pv]), {self.pv.pk: "fabricado"})
+
+    @property
+    def TELA(self):
+        # Llave del material en ``requeridos``: (producto, color del BOM); sin color, ``None``.
+        return (self.tela.pk, None)
+
+    def test_requeridos_trae_los_materiales_de_la_muestra_en_ambos_renglones(self):
+        from produccion.services.pre_orden_service import requeridos
+        req = requeridos([self.resurtido.pk, self.de_pedido.pk, self.de_pedido_sin_catalogo.pk], self.empresa.pk)
+        self.assertEqual(req[self.resurtido.pk][self.TELA]["requerido"], Decimal("6"))   # 3 pzs x 2 m
+        self.assertEqual(req[self.de_pedido.pk][self.TELA]["requerido"], Decimal("2"))   # mismo BOM, renglón de muestra
+        self.assertEqual(req[self.de_pedido_sin_catalogo.pk][self.TELA]["requerido"], Decimal("5"))
+        # Por separado, lo mismo: un renglón no depende de que el otro venga en la llamada.
+        self.assertEqual(requeridos([self.resurtido.pk], self.empresa.pk)[self.resurtido.pk][self.TELA]["requerido"],
+                         Decimal("6"))
+        self.assertEqual(requeridos([self.resurtido.pk], self.ajena.pk), {self.resurtido.pk: {}})
+
+    def test_requeridos_misma_preorden_con_renglon_de_muestra_y_de_catalogo(self):
+        """El mismo BOM sirve a un renglón de muestra y a uno de catálogo de la misma
+        pre-orden: cada renglón suma solo sus piezas por los materiales de ese BOM,
+        una vez, sin duplicar el total."""
+        from produccion.models import PreOrdenProduccion, PreOrdenProduccionDetalle
+        from produccion.services.pre_orden_service import requeridos
+        pre = PreOrdenProduccion.objects.create(empresa=self.empresa, sucursal=self.sucursal, origen="pedido")
+        PreOrdenProduccionDetalle.objects.create(
+            pre_orden=pre, tipo_linea="fabricado", variante_produccion=self.con_catalogo, cantidad=Decimal("1"))
+        PreOrdenProduccionDetalle.objects.create(
+            pre_orden=pre, tipo_linea="fabricado", producto_variante=self.pv, cantidad=Decimal("3"))
+        req = requeridos([pre.pk], self.empresa.pk)[pre.pk]
+        self.assertEqual(list(req), [self.TELA])
+        self.assertEqual(req[self.TELA]["requerido"], Decimal("8"))  # (1 + 3) pzs x 2 m
+        # Con las otras pre-órdenes en la misma llamada, el total de esta no cambia.
+        juntas = requeridos([pre.pk, self.resurtido.pk, self.de_pedido.pk], self.empresa.pk)
+        self.assertEqual(juntas[pre.pk][self.TELA]["requerido"], Decimal("8"))
+
+    def test_catalogo_resurtido_la_ofrece_como_fabricada(self):
+        client = APIClient()
+        client.force_authenticate(self.usuario)
+        data = client.get(self.URL, {"tipo_linea": "fabricado"}).json()
+        self.assertEqual([r["producto"] for r in data["results"]], [self.producto.pk])
+        self.assertEqual([(v["sku"], v["tipo_linea"]) for v in data["results"][0]["variantes"]],
+                         [("MCC-473-CH", "fabricado")])
+        # La muestra sin catálogo no es un producto: no se encuentra ni por su SKU de producción.
+        self.assertEqual(client.get(self.URL, {"q": "MP1131"}).json()["count"], 0)
+
+    def test_el_alta_de_resurtido_la_acepta(self):
+        client = APIClient()
+        client.force_authenticate(self.usuario)
+        resp = client.post("/api/v1/produccion/pre-ordenes/", {
+            "origen": "resurtido", "sucursal": self.sucursal.pk,
+            "fecha_compromiso": (timezone.localdate() + timedelta(days=7)).isoformat(),
+            "lineas": [{"sku": "MCC-473-CH", "cantidad": 4}],
+        }, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        from produccion.models import PreOrdenProduccionDetalle
+        detalle = PreOrdenProduccionDetalle.objects.exclude(pre_orden=self.resurtido).get(producto_variante=self.pv)
+        self.assertEqual(detalle.tipo_linea, "fabricado")
 
 
 class SalidaMaquilaPermisoBordadoTests(SalidaMaquilaOrigenServicioTests):
@@ -11234,7 +11941,7 @@ class VelocidadSinPerderInformacionProduccionEC1025Tests(_OpRealEC880Base):
 
         self._especial()
         self._especial()
-        self._pre_orden(PreOrdenProduccion.Estatus.PENDIENTE_VALIDAR)
+        pre = self._pre_orden(PreOrdenProduccion.Estatus.PENDIENTE_VALIDAR)
         self._pre_orden(PreOrdenProduccion.Estatus.LISTA)
         self._salida_maquila("SM-1025-1")
         self._salida_maquila("SM-1025-2")
@@ -11253,13 +11960,15 @@ class VelocidadSinPerderInformacionProduccionEC1025Tests(_OpRealEC880Base):
                 for malo in ("limit=0", "limit=abc", "limit=1&offset=-1"):
                     self.assertEqual(self.client.get(f"{self.BASE}{url}?{malo}").status_code, 400, malo)
         # Las acciones que no son el listado no paginan.
-        for url in ("orden-bordado/onboarding/", "pre-ordenes/resumen/"):
+        for url in ("orden-bordado/onboarding/", f"pre-ordenes/{pre.pk}/historial/"):
             with self.subTest(url=url):
                 self.assertEqual(self.client.get(f"{self.BASE}{url}?limit=1").json(), self.client.get(self.BASE + url).json())
 
     def test_resumen_de_pre_ordenes_en_una_consulta_y_cuadra_con_el_listado(self):
-        # Antes: la consulta del listado con sus anotaciones, JOIN y los 4 prefetch
-        # del detalle (5 consultas). Ahora sólo lo que leen los badges.
+        # Los badges salen de ``resumen-estatus/`` (EC-1047; ``resumen/`` se retiró en
+        # #1784): una consulta agrupada, con los conteos y las urgentes del listado.
+        from collections import Counter
+
         from produccion.models import PreOrdenProduccion
 
         E, hoy = PreOrdenProduccion.Estatus, timezone.localdate()
@@ -11277,25 +11986,27 @@ class VelocidadSinPerderInformacionProduccionEC1025Tests(_OpRealEC880Base):
         self._pre_orden(E.CONVERTIDA)
         self._pre_orden(E.CANCELADA)
 
-        url = self.BASE + "pre-ordenes/resumen/"
+        url = self.BASE + "pre-ordenes/resumen-estatus/"
         self.client.get(url)
         with self.assertNumQueries(1):
             resumen = self.client.get(url).json()
-        self.assertEqual(resumen, {"urgentes": 2, "por_validar": 1, "en_compra": 2, "listas": 1})
+        por_estatus = {e["estatus"]: e for e in resumen["por_estatus"]}
+        # Las dos rojas y la lista son urgentes (``?urgente=true``); la amarilla no.
+        self.assertEqual(resumen["total"], {"pre_ordenes": 7, "urgentes": 3})
+        self.assertEqual((por_estatus[E.EN_COMPRA]["pre_ordenes"], por_estatus[E.EN_COMPRA]["urgentes"]), (2, 1))
+        self.assertEqual(por_estatus[E.PENDIENTE_VALIDAR]["pre_ordenes"], 1)
 
         filas = self.client.get(self.BASE + "pre-ordenes/").json()
-        abiertas = [f for f in filas if f["estatus"] in (E.PENDIENTE_VALIDAR, E.FALTAN_MATERIALES, E.EN_COMPRA, E.LISTA)]
-        self.assertEqual(resumen, {
-            "urgentes": sum(f["semaforo"] == "rojo" for f in abiertas),
-            "por_validar": sum(f["estatus"] == E.PENDIENTE_VALIDAR for f in abiertas),
-            "en_compra": sum(f["estatus"] == E.EN_COMPRA for f in abiertas),
-            "listas": sum(f["estatus"] == E.LISTA for f in abiertas),
-        })
+        urgentes = self.client.get(self.BASE + "pre-ordenes/", {"urgente": "true"}).json()
+        self.assertEqual(resumen["total"], {"pre_ordenes": len(filas), "urgentes": len(urgentes)})
+        self.assertEqual(
+            {estatus: e["pre_ordenes"] for estatus, e in por_estatus.items() if e["pre_ordenes"]},
+            dict(Counter(f["estatus"] for f in filas)),
+        )
         # ``?origen=`` sigue filtrando el resumen.
         self.assertEqual(self.client.get(url, {"origen": "pedido"}).json(), resumen)
         self.assertEqual(
-            self.client.get(url, {"origen": "resurtido"}).json(),
-            {"urgentes": 0, "por_validar": 0, "en_compra": 0, "listas": 0},
+            self.client.get(url, {"origen": "resurtido"}).json()["total"], {"pre_ordenes": 0, "urgentes": 0},
         )
 
     def test_cobertura_del_listado_de_ob_y_or_igual_a_la_del_detalle(self):
@@ -11685,12 +12396,19 @@ class ResumenYModoServidorOrdenesEC1046Tests(_DetallesOrdenesEC880Base):
     # --- pre-órdenes, pedidos especiales y variantes de producción ---
 
     def test_lecturas_de_pre_ordenes_especiales_y_variantes_exigen_crear_op(self):
-        for url in ("pre-ordenes/", "pre-ordenes/resumen/", "pre-ordenes/catalogo-resurtido/",
+        for url in ("pre-ordenes/", "pre-ordenes/resumen-estatus/", "pre-ordenes/catalogo-resurtido/",
                     "pedidos-especiales/", "variantes-produccion/"):
             with self.subTest(url=url):
                 self._get(url, self.sin_codigos, esperado=403)
                 self._get(url, self.lector, esperado=200)
                 self._get(url, esperado=200)  # admin de empresa
+
+    def test_resumen_de_pre_ordenes_retirado(self):
+        """#1784: los badges salen de ``resumen-estatus/`` desde EC-1047. ``resumen/`` cae
+        en el detalle con un id que no existe: 404 con C-PRODUCCION-OP, 403 sin él."""
+        self._get("pre-ordenes/resumen/", self.lector, esperado=404)
+        self._get("pre-ordenes/resumen/", esperado=404)  # admin de empresa
+        self._get("pre-ordenes/resumen/", self.sin_codigos, esperado=403)
 
     def test_pre_ordenes_por_empresa_sin_acotar_por_sucursal(self):
         """Pre-órdenes: toda la empresa activa, también para quien no es admin
@@ -11709,7 +12427,9 @@ class ResumenYModoServidorOrdenesEC1046Tests(_DetallesOrdenesEC880Base):
                 ids = {f["id"] for f in self._get("pre-ordenes/", user)}
                 self.assertLessEqual({propia.pk, norte.pk}, ids)
                 self.assertNotIn(ajena.pk, ids)
-                self.assertEqual(self._get("pre-ordenes/resumen/", user)["por_validar"], 2)
+                por_estatus = {e["estatus"]: e["pre_ordenes"]
+                               for e in self._get("pre-ordenes/resumen-estatus/", user)["por_estatus"]}
+                self.assertEqual(por_estatus["pendiente_validar"], 2)
         self._get(f"pre-ordenes/{norte.pk}/historial/", self.lector)
         self._get(f"pre-ordenes/{ajena.pk}/historial/", self.lector, esperado=404)
         self._get("pre-ordenes/", self.sin_codigos, esperado=403)
@@ -11949,8 +12669,6 @@ class ModoServidorPantallasProduccionEC1046Tests(_OpRealEC880Base):
         self._get("pre-ordenes/resumen-estatus/", self.sin_codigos, esperado=403)
         self.assertEqual(self._get("pre-ordenes/", esperado=400, urgente="quizá"), {"urgente": ["Debe ser true o false."]})
         self.assertEqual(self._una_consulta("pre-ordenes/resumen-estatus/", search="a"), 1)
-        # ``resumen/`` (badges) conserva su forma.
-        self.assertEqual(set(self._get("pre-ordenes/resumen/")), {"urgentes", "por_validar", "en_compra", "listas"})
 
     def test_busqueda_de_pre_ordenes_como_la_tabla(self):
         casos = self._pre_ordenes_variadas()
@@ -12641,7 +13359,8 @@ class PreOrdenesOrdenamientoEC1063Tests(ModoServidorPantallasProduccionEC1046Tes
         resp = self._c().get(f"{self.BASE}{self.URL}{self.casos['lista'].pk}/", {"foo": "1", "ordering": "x"})
         self.assertEqual(resp.status_code, 200, resp.content[:300])
         filas = self._get(self.URL)
-        for url in (self.URL, f"{self.URL}resumen/", f"{self.URL}resumen-estatus/"):
+        # ``resumen/`` se retiró (#1784): ``?origen=`` se valida en el listado y ``resumen-estatus/``.
+        for url in (self.URL, f"{self.URL}resumen-estatus/"):
             for valor in ("resurtidos", "xyz,pedido", ",", "PEDIDO"):
                 with self.subTest(url=url, origen=valor):
                     cuerpo = self._get(url, esperado=400, origen=valor)
@@ -13096,7 +13815,14 @@ class ListaOpModoServidorEC1063Tests(_DetallesOrdenesEC880Base):
             with self.subTest(op=op.folio_op):
                 ruta = getattr(op, "ruta_critica", None) if hasattr(op, "ruta_critica") else None
                 self.assertEqual(op.n, sum(1 for v in estado_ruta_critica(ruta).values() if v == "completo"))
-        self.assertEqual({op.n for op in ops}, {0, 1, 2, 3})
+        # EC-1130: op_b solo tenía el paquete técnico (y un corte en 0): ya no suma.
+        self.assertEqual({op.n for op in ops}, {0, 2, 3})
+
+    def test_semaforo_sin_etapa_de_desarrollo(self):
+        """EC-1130: el listado publica 4 etapas; el paquete técnico no cuenta."""
+        fila = next(f for f in self._get() if f["op_id"] == self.op_b.pk)
+        self.assertEqual(set(fila["ruta_critica"]), {"telas_avios", "trazo", "corte", "produccion"})
+        self.assertNotIn("completo", fila["ruta_critica"].values())
 
     def test_consultas_constantes_al_ordenar(self):
         def contar(**params):
@@ -13137,8 +13863,8 @@ class ArreglosRevisionEC1063Tests(PedidosEspecialesOrdenamientoYClientesEC1063Te
                 self.assertEqual(self._total("pre-ordenes/resumen-estatus/", "pre_ordenes", **params),
                                  len(self._get("pre-ordenes/", **params)))
         self.assertIn("parametros", self._get("pre-ordenes/resumen-estatus/", esperado=400, urgente="true"))
-        # ``?origen=`` inválido: 400 en el listado y sus resúmenes, ignorado en detalle y acciones.
-        for url in ("pre-ordenes/", "pre-ordenes/resumen/", "pre-ordenes/resumen-estatus/"):
+        # ``?origen=`` inválido: 400 en el listado y ``resumen-estatus/``, ignorado en detalle y acciones.
+        for url in ("pre-ordenes/", "pre-ordenes/resumen-estatus/"):
             self._get(url, esperado=400, origen="x")
         self.assertEqual(self._get(f"pre-ordenes/{pre.pk}/", origen="x")["id"], pre.pk)
         self._get(f"pre-ordenes/{pre.pk}/historial/", origen="x")
@@ -13500,3 +14226,1894 @@ class TallasEnOrdenCanonicoProduccionTests(TestCase):
         self.assertEqual(fria, caliente)
         self.assertEqual([d["variante_produccion_sku"] for d in datos["orden_produccion_detalle"]],
                          [f"MP-ORD-{n}" for n in self.CANONICO])
+
+    def _sin_leer_el_catalogo(self, url):
+        """Datos del GET; con la caché del orden fría hace las mismas consultas que con
+        ella caliente: la talla ya viene cargada y ordenar no lee el catálogo (#1828)."""
+        from django.core.cache import cache
+
+        def consultas():
+            with CaptureQueriesContext(connection) as ctx:
+                datos = self._get(url)
+            return len(ctx), datos
+
+        consultas()
+        caliente, _ = consultas()
+        cache.delete("catalogo:orden_tallas")
+        fria, datos = consultas()
+        self.assertEqual(fria, caliente, url)
+        return datos
+
+    def test_pre_orden_detalle(self):
+        """#1828: ``detalles`` de la pre-orden por línea (producto y color, en el orden de
+        captura) y, dentro, tallas de chica a grande. El renglón de compra sin variante no
+        tiene talla: queda en su propio grupo, en su lugar. Mismos renglones."""
+        from produccion.models import PreOrdenProduccion, PreOrdenProduccionDetalle
+
+        pre = PreOrdenProduccion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, origen=PreOrdenProduccion.Origen.RESURTIDO,
+        )
+        variantes = {
+            (v.producto.nombre, v.talla.nombre): v
+            for v in ProductoVariante.objects.filter(empresa=self.empresa).select_related("producto", "talla")
+        }
+        hilo = Producto.objects.create(tipo=_tipo_producto(), empresa=self.empresa, nombre="Hilo")
+        cantidades = {}
+        for i, n in enumerate(self.CAPTURA):
+            renglones = [{"producto_variante": variantes[(p, n)]} for p in ("Pantalón", "Camisola")]
+            if i == 1:  # de compra, entre las tallas
+                renglones.append({"producto": hilo, "tipo_linea": "compra"})
+            for campos in renglones:
+                cantidad = len(cantidades) + 1
+                cantidades[PreOrdenProduccionDetalle.objects.create(pre_orden=pre, cantidad=cantidad, **campos).pk] = cantidad
+        datos = self._sin_leer_el_catalogo(f"/api/v1/produccion/pre-ordenes/{pre.pk}/")
+        por_sku = {v.sku: clave for clave, v in variantes.items()}
+        self.assertEqual(
+            [por_sku.get(d["sku"], (d["nombre"], d["talla_nombre"])) for d in datos["detalles"]],
+            self.esperado_op + [("Hilo", None)],
+        )
+        self.assertEqual({d["id"]: d["cantidad"] for d in datos["detalles"]}, cantidades)
+
+    def test_pedido_especial_y_consumo_por_talla(self):
+        """#1828: el detalle del pedido especial (``detalles[].tallas``) y la matriz de
+        ``consumo-por-talla`` (``tallas`` y las llaves de ``cantidad_por_talla``) van de
+        chica a grande, no por ``id``."""
+        pedido = Pedido.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, cliente=self.pedido.cliente, moneda=self.pedido.moneda,
+            persona_pagos="Pagos", correo_facturas="p@acme.test", telefono_pagos="8100000000",
+            forma_pago="03", metodo_pago="PUE", uso_cfdi="G03", clasificacion="B", fecha_confirmacion=timezone.now(),
+        )
+        bata = PedidoDetalle.objects.create(pedido=pedido, producto_nombre_externo="Bata", color=self.linea_a.color)
+        filipina = PedidoDetalle.objects.create(
+            pedido=pedido, producto_nombre_externo="Filipina", color=self.linea_b.color,
+        )
+        for n in self.CAPTURA:  # las tallas de las dos líneas, intercaladas
+            for linea in (filipina, bata):
+                PedidoDetalleTalla.objects.create(pedido_detalle=linea, talla=self.tallas[n], cantidad=1)
+        url = f"/api/v1/produccion/pedidos-especiales/{pedido.pk}/"
+        datos = self._sin_leer_el_catalogo(url)
+        self.assertEqual(
+            {d["producto_nombre_externo"]: [t["talla_nombre"] for t in d["tallas"]] for d in datos["detalles"]},
+            {"Bata": self.CANONICO, "Filipina": self.CANONICO},
+        )
+
+        # Con SKU y BOM, la matriz de consumo de la bata.
+        tela = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=self.empresa, nombre="Tela",
+            unidad_medida=UnidadMedida.objects.get(clave="PZA-ORD"),
+        )
+        client = APIClient()
+        client.force_authenticate(self.usuario)
+        resp = client.post(f"{url}variante-onboarding/", {"pedido_detalle_id": bata.pk, "materia_prima_detalle": [
+            {"componente": tela.pk, "cantidad": "1.20", "desperdicio": "0.00", "obligatorio": True},
+        ]}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        datos = self._sin_leer_el_catalogo(f"{url}consumo-por-talla/?pedido_detalle_id={bata.pk}")
+        self.assertEqual([t["talla_nombre"] for t in datos["tallas"]], self.CANONICO)
+        talla_de = dict(PedidoDetalleTalla.objects.filter(pedido_detalle=bata).values_list("pk", "talla__nombre"))
+        self.assertEqual(
+            [talla_de[int(pk)] for pk in datos["materia_prima_detalle"][0]["cantidad_por_talla"]], self.CANONICO,
+        )
+
+
+class OnboardingPedidosSelectorTests(TestCase):
+    """EC-1096: ``onboarding/pedidos/`` de OB, OR y OCM. Los pedidos de la lista ``pedidos``
+    del onboarding (elegibilidad en SQL), con ``q``, ``limit``/``offset`` e ``ids`` y la
+    fila ligera; el ``onboarding/`` no cambia. Fixture de ``OnboardingReglasTests``."""
+
+    BASE = OnboardingReglasTests.BASE
+    #: (url del onboarding, flag de la talla, modelo del renglón de la orden, código de lectura)
+    ORDENES = (
+        ("orden-bordado/onboarding/", "lleva_bordado", OrdenBordadoDetalle, "R-PRODUCCION-OB"),
+        ("orden-reflejante/onboarding/", "lleva_reflejante", OrdenReflejanteDetalle, "R-PRODUCCION-OR"),
+        ("orden-corte-manga/onboarding/", "lleva_corte_manga", OrdenCorteMangaDetalle, "R-PRODUCCION-CM"),
+    )
+    setUpTestData = classmethod(OnboardingReglasTests.setUpTestData.__func__)
+    _pedido = OnboardingReglasTests._pedido
+    _cli = OnboardingReglasTests._cli
+    _post = OnboardingReglasTests._post
+
+    def _sel(self, user, url, **params):
+        resp = self._cli(user).get(self.BASE + url + "pedidos/", params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    def _ids(self, user, url, **params):
+        return [p["id"] for p in self._sel(user, url, **params)["results"]]
+
+    def _onb(self, user, url, **params):
+        resp = self._cli(user).get(self.BASE + url, params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    def _ok(self, sucursal=None, folio=None, **campos):
+        """Pedido elegible (5 piezas, programado a los tres destinos); ``campos`` sin ``save()``."""
+        pedido, _ = self._pedido(sucursal or self.mty, [(self.talla_ch, 5)])
+        Pedido.objects.filter(pk=pedido.pk).update(folio=folio or f"P-{pedido.pk}", **campos)
+        return pedido
+
+    def _cubierto(self, url):
+        """Pedido con una orden viva por todo lo programado: disponible 0."""
+        pedido = self._ok()
+        self.assertEqual(self._post(url, pedido).status_code, 201)
+        return pedido
+
+    def test_mismo_conjunto_y_saldo_que_el_onboarding(self):
+        """Paridad de la elegibilidad en SQL con la de ``_payload_pedidos_onboarding``,
+        caso por caso. ``detalles`` sale del onboarding; lo demás de la fila coincide."""
+        for url, flag, detalle_model, _ in self.ORDENES:
+            with self.subTest(url=url):
+                ok = self._ok()
+                parcial, (ch, g) = self._pedido(self.mty, [(self.talla_ch, 5), (self.talla_g, 20)], programado=10)
+                self.assertEqual(self._post(url, parcial, [{"pedido_detalle_talla_id": ch.pk, "cantidad": 5}]).status_code, 201)
+                retenido = self._ok(retenido=True)
+                sin_programar = self._ok(programacion_conf={})
+                inactivo = self._ok(activo=False)
+                cubierto = self._cubierto(url)
+                # Programado de más: disponible 45, pero ninguna línea con pendiente.
+                de_mas, _ = self._pedido(self.mty, [(self.talla_ch, 5)], programado=50)
+                self.assertEqual(self._post(url, de_mas).status_code, 201)
+                # Lo asignado sin talla drena la línea del mismo detalle (``pendientes_por_linea``).
+                sin_talla, _ = self._pedido(self.mty, [(self.talla_ch, 5)], programado=10)
+                self.assertEqual(self._post(url, sin_talla).status_code, 201)
+                detalle_model.objects.filter(pedido_detalle__pedido=sin_talla).update(talla=None)
+                # Sólo una muestra sin SKU: nada que ofrecer.
+                muestra, _ = self._pedido(self.mty, [(self.talla_g, 5)])
+                PedidoDetalle.objects.filter(pedido=muestra).update(producto_nombre_externo="Muestra 1096", producto=None)
+                # La talla marcada tiene cantidad 0.
+                en_cero, _ = self._pedido(self.mty, [(self.talla_ch, 0)], programado=5)
+
+                creados = {p.pk for p in (ok, parcial, retenido, sin_programar, inactivo, cubierto, de_mas, sin_talla,
+                                          muestra, en_cero)}
+                onboarding = {p["id"]: p for p in self._onb(self.admin, url)["pedidos"] if p["id"] in creados}
+                pagina = self._sel(self.admin, url)
+                selector = {p["id"]: p for p in pagina["results"] if p["id"] in creados}
+                self.assertEqual(set(onboarding), {ok.pk, parcial.pk})
+                self.assertEqual(set(selector), set(onboarding))
+                for pk, fila in selector.items():
+                    self.assertNotIn("detalles", fila)
+                    self.assertTrue(fila["elegible"])
+                    esperado = {k: v for k, v in onboarding[pk].items() if k != "detalles"}
+                    self.assertEqual({k: v for k, v in fila.items() if k != "elegible"}, esperado)
+                self.assertEqual(selector[parcial.pk]["disponible_programado"], 5.0)
+                self.assertEqual(selector[parcial.pk]["programado"]["asignado"], 5.0)
+                Pedido.objects.filter(pk__in=creados).update(activo=False)
+
+    def test_onboarding_ignora_los_parametros_nuevos(self):
+        for url, *_ in self.ORDENES:
+            with self.subTest(url=url):
+                self._ok(folio="P-IGN-1")
+                self.assertEqual(self._onb(self.admin, url), self._onb(self.admin, url, q="zzz", limit=1, offset=3, ids="1"))
+
+    def test_q_por_folio_y_cliente(self):
+        a = self._ok(folio="OB-ALFA-1096")
+        b = self._ok()
+        Cliente.objects.filter(pk=b.cliente_id).update(nombre="Textiles Beta 1096")
+        c = self._ok(cliente_razon_social="Gamma Uniformes SA de CV")
+        d = self._ok(cliente_rfc="DEL800101AB1")
+        e = self._ok(cliente_nombre="Epsilon Foto 1096")
+        no_elegible = self._ok(folio="OB-ALFA-RET", retenido=True)
+        for url, *_ in self.ORDENES:
+            for q, esperados in (
+                ("alfa-1096", [a.pk]), ("ALFA", [a.pk]), ("beta 1096", [b.pk]), ("gamma uni", [c.pk]),
+                ("del8001", [d.pk]), ("epsilon foto", [e.pk]), ("no-existe-1096", []),
+            ):
+                with self.subTest(url=url, q=q):
+                    pagina = self._sel(self.admin, url, q=q)
+                    self.assertEqual([p["id"] for p in pagina["results"]], esperados)
+                    self.assertEqual(pagina["count"], len(esperados))
+        self.assertNotIn(no_elegible.pk, self._ids(self.admin, self.ORDENES[0][0], q="alfa"))
+
+    def test_nombre_del_cliente_es_la_foto_del_pedido(self):
+        """#1870: ``cliente_nombre`` de la lista ``pedidos`` del onboarding (también con
+        ``?pedido=``) y de ``onboarding/pedidos/`` es el congelado en el pedido (el de
+        Ventas y Surtido) aunque el catálogo cambie después; vacío, el del catálogo."""
+        foto = self._ok(cliente_nombre="  Foto 1870  ")
+        Cliente.objects.filter(pk=foto.cliente_id).update(nombre="Renombrado 1870")
+        vacia = self._ok(cliente_nombre="   ")
+        sin_foto = self._ok()
+        esperado = {foto.pk: "Foto 1870", vacia.pk: "Cliente MTY", sin_foto.pk: "Cliente MTY"}
+        for url, *_ in self.ORDENES:
+            with self.subTest(url=url):
+                self.assertEqual({p["id"]: p["cliente_nombre"] for p in self._onb(self.admin, url)["pedidos"]}, esperado)
+                self.assertEqual({p["id"]: p["cliente_nombre"] for p in self._sel(self.admin, url)["results"]}, esperado)
+                for pk, nombre in esperado.items():
+                    self.assertEqual(
+                        [p["cliente_nombre"] for p in self._onb(self.admin, url, pedido=pk)["pedidos"]], [nombre],
+                    )
+
+    def test_paginacion_count_y_orden_del_onboarding(self):
+        p1, p2, p3 = self._ok(), self._ok(), self._ok()
+        for url, *_ in self.ORDENES:
+            with self.subTest(url=url):
+                pagina = self._sel(self.admin, url, limit=2)
+                self.assertEqual(pagina["count"], 3)
+                self.assertEqual([p["id"] for p in pagina["results"]], [p3.pk, p2.pk])
+                self.assertIsNotNone(pagina["next"])
+                self.assertIsNone(pagina["previous"])
+                pagina = self._sel(self.admin, url, limit=2, offset=2)
+                self.assertEqual([p["id"] for p in pagina["results"]], [p1.pk])
+                self.assertIsNone(pagina["next"])
+                # Sin ``limit``: 50 por página, en el orden del onboarding.
+                self.assertEqual(self._ids(self.admin, url), [p["id"] for p in self._onb(self.admin, url)["pedidos"]])
+                resp = self._cli(self.admin).get(self.BASE + url + "pedidos/", {"limit": "x"})
+                self.assertEqual(resp.status_code, 400, resp.content)
+
+    def test_ids_resuelve_lo_elegido_sin_q_con_su_saldo_y_dentro_del_alcance(self):
+        for url, *_ in self.ORDENES:
+            with self.subTest(url=url):
+                ok = self._ok()
+                cubierto = self._cubierto(url)  # más reciente que ``ok``
+                sin_programar = self._ok(programacion_conf={})
+                en_slt = self._ok(self.slt)
+                otra_empresa = self._ok(self.suc_b)
+                ids = ",".join(str(p.pk) for p in (cubierto, otra_empresa, ok, sin_programar, en_slt))
+                pagina = self._sel(self.admin, url, ids=ids, q="no-coincide")
+                filas = {p["id"]: p for p in pagina["results"]}
+                # Elegibles primero (desempate del onboarding: el más reciente), luego los demás.
+                self.assertEqual([p["id"] for p in pagina["results"]], [en_slt.pk, ok.pk, sin_programar.pk, cubierto.pk])
+                self.assertEqual(pagina["count"], 4)
+                self.assertNotIn(otra_empresa.pk, filas)
+                self.assertFalse(filas[cubierto.pk]["elegible"])
+                self.assertEqual(filas[cubierto.pk]["disponible_programado"], 0.0)
+                self.assertEqual(filas[cubierto.pk]["programado"]["asignado"], filas[cubierto.pk]["programado"]["cantidad"])
+                self.assertEqual((filas[sin_programar.pk]["programado"], filas[sin_programar.pk]["elegible"]), (None, False))
+                self.assertTrue(filas[ok.pk]["elegible"])
+                # Usuario de MTY: el pedido de SLT queda fuera de su alcance aunque lo pida.
+                self.assertEqual(
+                    set(self._ids(self.normal, url, ids=ids)), {ok.pk, cubierto.pk, sin_programar.pk},
+                )
+                Pedido.objects.filter(pk__in=[ok.pk, en_slt.pk]).update(activo=False)
+
+    def test_ids_sin_dados_de_baja_salvo_cancelados(self):
+        """Con la regla de lectura de Ventas (#1118, ``pedidos_leibles_q``): un pedido
+        dado de baja no sale por ``ids``; uno cancelado (también ``activo=False``) sí, no
+        elegible."""
+        ok = self._ok()
+        de_baja = self._ok(activo=False)
+        cancelado = self._ok(activo=False, estatus=Pedido.ESTATUS_CANCELADO)
+        ids = ",".join(str(p.pk) for p in (ok, de_baja, cancelado))
+        for url, *_ in self.ORDENES:
+            with self.subTest(url=url):
+                filas = {p["id"]: p["elegible"] for p in self._sel(self.admin, url, ids=ids)["results"]}
+                self.assertEqual(filas, {ok.pk: True, cancelado.pk: False})
+
+    def test_paridad_con_cantidades_fraccionarias(self):
+        """Dos líneas con residuos de 6e-10 (≤ EPS cada una, 1.2e-9 juntas): la regla es
+        por línea, así que ni el onboarding ni el selector ofrecen el pedido. El
+        disponible de lo programado (1.2e-9 > EPS) no lo rescata."""
+        for url, _flag, detalle_model, _ in self.ORDENES:
+            with self.subTest(url=url):
+                pedido, _ = self._pedido(self.mty, [(self.talla_ch, 1), (self.talla_g, 1)], programado=2)
+                self.assertEqual(self._post(url, pedido).status_code, 201)
+                renglones = detalle_model.objects.filter(pedido_detalle__pedido=pedido)
+                self.assertEqual(renglones.count(), 2)
+                renglones.update(cantidad=1 - 6e-10)
+                self.assertNotIn(pedido.pk, {p["id"] for p in self._onb(self.admin, url)["pedidos"]})
+                self.assertNotIn(pedido.pk, self._ids(self.admin, url))
+                self.assertEqual(self._sel(self.admin, url, ids=str(pedido.pk))["results"][0]["elegible"], False)
+                # Con un residuo mayor a EPS en una línea, los dos lo ofrecen.
+                renglones.filter(talla=self.talla_g).update(cantidad=1 - 2e-9)
+                self.assertIn(pedido.pk, {p["id"] for p in self._onb(self.admin, url)["pedidos"]})
+                self.assertIn(pedido.pk, self._ids(self.admin, url))
+                Pedido.objects.filter(pk=pedido.pk).update(activo=False)
+
+    def test_vacio_sin_empresa_o_sin_sucursales(self):
+        pedido = self._ok()
+        sin_empresa = Usuario.objects.create(username="sel-sin-empresa", email="sel-sin-empresa@x.test")
+        _conceder_permisos_sin_empresa(sin_empresa, [c for *_, c in self.ORDENES])
+        sin_sucursales = Usuario.objects.create(
+            username="sel-sin-suc", email="sel-sin-suc@x.test", empresa=self.empresa,
+        )
+        _conceder_permisos(sin_sucursales, self.empresa, [c for *_, c in self.ORDENES])
+        for url, *_ in self.ORDENES:
+            for user in (sin_empresa, sin_sucursales):
+                for params in ({}, {"ids": str(pedido.pk)}):
+                    with self.subTest(url=url, user=user.username, **params):
+                        pagina = self._sel(user, url, **params)
+                        self.assertEqual((pagina["count"], pagina["results"]), (0, []))
+
+    def test_alcance_por_empresa_y_sucursal(self):
+        en_mty, en_slt, en_b = self._ok(), self._ok(self.slt), self._ok(self.suc_b)
+        todos = {en_mty.pk, en_slt.pk, en_b.pk}
+        for url, *_ in self.ORDENES:
+            for user, esperados in (
+                (self.admin, {en_mty.pk, en_slt.pk}),
+                (self.root, {en_mty.pk, en_slt.pk}),
+                (self.normal, {en_mty.pk}),
+                (self.root_b, {en_b.pk}),
+            ):
+                with self.subTest(url=url, user=user.username):
+                    self.assertEqual(set(self._ids(user, url)) & todos, esperados)
+                    self.assertEqual(set(self._ids(user, url, ids=",".join(map(str, todos)))), esperados)
+
+    def test_permisos_los_del_onboarding(self):
+        solo_ob = Usuario.objects.create(
+            username="sel-ob", email="sel-ob@x.test", empresa=self.empresa, sucursal_default=self.mty,
+        )
+        _conceder_permisos(solo_ob, self.empresa, ["R-PRODUCCION-OB"])
+        sin_codigos = Usuario.objects.create(
+            username="sel-nada", email="sel-nada@x.test", empresa=self.empresa, sucursal_default=self.mty,
+        )
+        for url, *_ in self.ORDENES:
+            for user in (solo_ob, sin_codigos, self.normal, self.admin, self.root):
+                with self.subTest(url=url, user=user.username):
+                    onboarding = self._cli(user).get(self.BASE + url).status_code
+                    selector = self._cli(user).get(self.BASE + url + "pedidos/").status_code
+                    self.assertEqual(selector, onboarding)
+                    esperado = 403 if user is sin_codigos or (user is solo_ob and "bordado" not in url) else 200
+                    self.assertEqual(selector, esperado)
+
+    def test_consultas_no_crecen_con_los_pedidos(self):
+        def consultas(url, **params):
+            cli = self._cli(Usuario.objects.get(pk=self.normal.pk))
+            with CaptureQueriesContext(connection) as ctx:
+                resp = cli.get(self.BASE + url + "pedidos/", params)
+            self.assertEqual(resp.status_code, 200, resp.content)
+            return len(ctx), resp.json()["count"]
+
+        pocos = [self._ok(), self._ok()]
+        antes = {url: (consultas(url), consultas(url, ids=",".join(str(p.pk) for p in pocos))) for url, *_ in self.ORDENES}
+        muchos = pocos + [self._ok() for _ in range(6)]
+        Pedido.objects.filter(pk=muchos[-1].pk).update(retenido=True)
+        for url, *_ in self.ORDENES:
+            with self.subTest(url=url):
+                (n_lista, c_lista), (n_ids, _) = antes[url]
+                self.assertEqual(consultas(url), (n_lista, c_lista + 5))
+                self.assertEqual(consultas(url, ids=",".join(str(p.pk) for p in muchos))[0], n_ids)
+
+
+class OnboardingPedidoYCatalogosEC1097Tests(TestCase):
+    """EC-1097: GET de ``onboarding/`` de OB, OR y OCM con ``?pedido=`` (la lista acotada
+    a ese pedido, ``[]`` si no es elegible o no se ve), ``?vista=detalle`` (sin
+    ``operadores`` ni ``preview``) y ``?vista=catalogos`` (sólo ``preview``). La POST pide
+    sólo el código ``C-``. Fixture de ``OnboardingReglasTests``."""
+
+    BASE = OnboardingReglasTests.BASE
+    #: (url, clave del folio en ``preview``, código de alta, código de lectura). El de
+    #: lectura va al final: ``setUpTestData`` se lo concede a ``self.normal``.
+    ORDENES = (
+        ("orden-bordado/onboarding/", "folio_ob_sugerido", "C-PRODUCCION-OB", "R-PRODUCCION-OB"),
+        ("orden-reflejante/onboarding/", "folio_or_sugerido", "C-PRODUCCION-OR", "R-PRODUCCION-OR"),
+        ("orden-corte-manga/onboarding/", "folio_ocm_sugerido", "C-PRODUCCION-CM", "R-PRODUCCION-CM"),
+    )
+    setUpTestData = classmethod(OnboardingReglasTests.setUpTestData.__func__)
+    _pedido = OnboardingReglasTests._pedido
+    _cli = OnboardingReglasTests._cli
+    _post = OnboardingReglasTests._post
+    _ok = OnboardingPedidosSelectorTests._ok
+    _cubierto = OnboardingPedidosSelectorTests._cubierto
+
+    def _onb(self, user, url, **params):
+        resp = self._cli(user).get(self.BASE + url, params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    def _fila(self, user, url, pedido):
+        return next(p for p in self._onb(user, url)["pedidos"] if p["id"] == pedido.pk)
+
+    def _usuario(self, nombre, claves, sucursal=None):
+        user = Usuario.objects.create(
+            username=f"ec1097-{nombre}", email=f"ec1097-{nombre}@x.test", empresa=self.empresa,
+            sucursal_default=sucursal or self.mty,
+        )
+        if claves:
+            _conceder_permisos(user, self.empresa, claves)
+        return user
+
+    # --- ?pedido= ------------------------------------------------------------------------
+
+    def test_pedido_elegible_es_la_misma_fila_que_la_lista(self):
+        ok, otro = self._ok(), self._ok()
+        for url, *_ in self.ORDENES:
+            for user in (self.admin, self.normal):
+                with self.subTest(url=url, user=user.username):
+                    completa = self._onb(user, url)
+                    self.assertIn(otro.pk, [p["id"] for p in completa["pedidos"]])
+                    uno = self._onb(user, url, pedido=ok.pk)
+                    self.assertEqual(uno["pedidos"], [self._fila(user, url, ok)])
+                    self.assertEqual(uno["pedidos"][0]["detalles"], self._fila(user, url, ok)["detalles"])
+                    self.assertEqual((uno["operadores"], uno["preview"]), (completa["operadores"], completa["preview"]))
+
+    def test_no_elegible_inexistente_o_fuera_de_alcance_es_lista_vacia(self):
+        for url, *_ in self.ORDENES:
+            with self.subTest(url=url):
+                casos = {
+                    "cubierto": self._cubierto(url),
+                    "retenido": self._ok(retenido=True),
+                    "sin programar": self._ok(programacion_conf={}),
+                    "inactivo": self._ok(activo=False),
+                    "otra empresa": self._ok(self.suc_b),
+                }
+                inexistente = Pedido.objects.order_by("-pk").values_list("pk", flat=True).first() + 1000
+                for caso, pedido in (*casos.items(), ("inexistente", None)):
+                    with self.subTest(caso=caso):
+                        datos = self._onb(self.admin, url, pedido=pedido.pk if pedido else inexistente)
+                        self.assertEqual(datos["pedidos"], [])
+                        self.assertEqual(set(datos), {"pedidos", "operadores", "preview"})
+                # Otra sucursal: el admin lo ve; el usuario de MTY, no.
+                en_slt = self._ok(self.slt)
+                self.assertEqual([p["id"] for p in self._onb(self.admin, url, pedido=en_slt.pk)["pedidos"]], [en_slt.pk])
+                self.assertEqual(self._onb(self.normal, url, pedido=en_slt.pk)["pedidos"], [])
+                # Otra empresa activa: el superusuario de B no ve el de A.
+                ok = self._ok()
+                self.assertEqual(self._onb(self.root_b, url, pedido=ok.pk)["pedidos"], [])
+                Pedido.objects.filter(pk__in=[en_slt.pk, ok.pk]).update(activo=False)
+
+    def test_id_malformado_responde_400(self):
+        for url, *_ in self.ORDENES:
+            for valor in ("x", "0", "-3", "1.5"):
+                with self.subTest(url=url, valor=valor):
+                    resp = self._cli(self.admin).get(self.BASE + url, {"pedido": valor})
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertIn("pedido", resp.json())
+
+    def test_vista_detalle_sin_operadores_ni_preview(self):
+        ok = self._ok()
+        for url, *_ in self.ORDENES:
+            with self.subTest(url=url):
+                self.assertEqual(self._onb(self.admin, url, pedido=ok.pk, vista="detalle"), {"pedidos": [self._fila(self.admin, url, ok)]})
+                retenido = self._ok(retenido=True)
+                self.assertEqual(self._onb(self.admin, url, pedido=retenido.pk, vista="detalle"), {"pedidos": []})
+                # Sin ``pedido``, ``detalle`` no cambia nada (como Surtido).
+                self.assertEqual(self._onb(self.admin, url, vista="detalle"), self._onb(self.admin, url))
+
+    # --- ?vista=catalogos ----------------------------------------------------------------
+
+    def test_vista_catalogos_solo_preview(self):
+        self._ok()
+        for url, clave, *_ in self.ORDENES:
+            for user in (self.admin, self.root, self.normal, self.root_b):
+                with self.subTest(url=url, user=user.username):
+                    completa = self._onb(user, url)
+                    catalogos = self._onb(user, url, vista="catalogos")
+                    self.assertEqual(catalogos, {"preview": completa["preview"]})
+                    self.assertEqual(set(catalogos["preview"]), {clave})
+            with self.subTest(url=url, caso="folio"):
+                self.assertIsNotNone(self._onb(self.admin, url, vista="catalogos")["preview"][clave])
+
+    def test_1874_error_inesperado_del_folio_es_null_y_queda_en_el_log(self):
+        """#1874: un error inesperado al calcular el folio no tumba el GET (``null``, como
+        antes) pero ya no se traga: queda en el log con su traza. El rango agotado sigue
+        siendo ``null`` sin error."""
+        from nucleo.models import SerieFolio
+
+        for url, clave, *_ in self.ORDENES:
+            with self.subTest(url=url, caso="error"):
+                with mock.patch.object(SerieFolio, "get_siguiente_folio", side_effect=RuntimeError("serie rota")), \
+                        self.assertLogs("produccion.api.views", level="ERROR") as logs:
+                    self.assertEqual(self._onb(self.admin, url, vista="catalogos"), {"preview": {clave: None}})
+                (registro,) = logs.records
+                self.assertIsInstance(registro.exc_info[1], RuntimeError)
+                self.assertIn(str(self.mty.pk), registro.getMessage())
+            with self.subTest(url=url, caso="rango agotado"):
+                agotado = ValueError("Rango de folios agotado")
+                with mock.patch.object(SerieFolio, "get_siguiente_folio", side_effect=agotado), \
+                        self.assertNoLogs("produccion.api.views", level="ERROR"):
+                    self.assertEqual(self._onb(self.admin, url, vista="catalogos"), {"preview": {clave: None}})
+
+    def test_1875_create_responde_201_como_onboarding(self):
+        """#1875: el ``POST`` a la colección (create) y el de ``onboarding/`` son la misma
+        alta (mismo serializer y service): los dos responden 201 con las mismas claves."""
+        for url, *_ in self.ORDENES:
+            coleccion = url.removesuffix("onboarding/")
+            with self.subTest(url=coleccion):
+                por_create = self._cli(self.admin).post(self.BASE + coleccion, {"pedido": self._ok().pk}, format="json")
+                por_onboarding = self._cli(self.admin).post(self.BASE + url, {"pedido": self._ok().pk}, format="json")
+                self.assertEqual(por_create.status_code, 201, por_create.content[:300])
+                self.assertEqual(por_onboarding.status_code, 201, por_onboarding.content[:300])
+                self.assertEqual(set(por_create.json()), set(por_onboarding.json()))
+
+    def test_vista_catalogos_con_pedido_responde_400(self):
+        ok = self._ok()
+        for url, *_ in self.ORDENES:
+            for pedido in (ok.pk, "x"):
+                with self.subTest(url=url, pedido=pedido):
+                    resp = self._cli(self.admin).get(self.BASE + url, {"vista": "catalogos", "pedido": pedido})
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    # Un id malformado se rechaza antes por su propia clave.
+                    self.assertIn("pedido" if pedido == "x" else "vista", resp.json())
+
+    def test_vacio_sin_empresa_o_sin_sucursales(self):
+        ok = self._ok()
+        sin_empresa = Usuario.objects.create(username="ec1097-sin-empresa", email="ec1097-sin-empresa@x.test")
+        _conceder_permisos_sin_empresa(sin_empresa, [c for *_, c in self.ORDENES])
+        sin_sucursales = self._usuario("sin-suc", [c for *_, c in self.ORDENES])
+        Usuario.objects.filter(pk=sin_sucursales.pk).update(sucursal_default=None)
+        sin_sucursales.refresh_from_db()
+        for url, clave, *_ in self.ORDENES:
+            for user in (sin_empresa, sin_sucursales):
+                with self.subTest(url=url, user=user.username):
+                    self.assertEqual(self._onb(user, url), {"pedidos": [], "operadores": [], "preview": {clave: None}})
+                    self.assertEqual(self._onb(user, url, vista="catalogos"), {"preview": {clave: None}})
+                    self.assertEqual(self._onb(user, url, pedido=ok.pk), {"pedidos": [], "operadores": [], "preview": {clave: None}})
+                    self.assertEqual(self._onb(user, url, pedido=ok.pk, vista="detalle"), {"pedidos": []})
+
+    # --- respuesta por defecto -----------------------------------------------------------
+
+    def test_sin_parametros_la_respuesta_de_siempre(self):
+        """Mismas claves, todos los operadores activos de la empresa (sin tope ni
+        sucursal) y otro valor de ``vista`` no cambia nada."""
+        self._ok()
+        activos = set(Usuario.objects.filter(empresa=self.empresa, is_active=True).values_list("pk", flat=True))
+        for url, clave, *_ in self.ORDENES:
+            with self.subTest(url=url):
+                completa = self._onb(self.normal, url)
+                self.assertEqual(set(completa), {"pedidos", "operadores", "preview"})
+                self.assertEqual(set(completa["preview"]), {clave})
+                self.assertEqual({o["id"] for o in completa["operadores"]}, activos)
+                for vista in ("lista", "CATALOGOS", "x", ""):
+                    self.assertEqual(self._onb(self.normal, url, vista=vista), completa)
+
+    # --- permisos ------------------------------------------------------------------------
+
+    def test_post_pide_solo_el_codigo_de_alta(self):
+        for url, _, alta, lectura in self.ORDENES:
+            solo_alta = self._usuario(f"alta-{alta}", [alta])
+            solo_lectura = self._usuario(f"lectura-{lectura}", [lectura])
+            nada = self._usuario(f"nada-{alta}", [])
+            ok = self._ok()
+            for user, get_esperado, post_esperado in (
+                (solo_alta, 403, 400),  # la POST llega a la validación (cuerpo vacío)
+                (solo_lectura, 200, 403),
+                (nada, 403, 403),
+                (self.admin, 200, 400),
+            ):
+                with self.subTest(url=url, user=user.username):
+                    cli = self._cli(user)
+                    self.assertEqual(cli.get(self.BASE + url).status_code, get_esperado)
+                    # Sin el ``R-``, 403 antes de leer los parámetros.
+                    self.assertEqual(cli.get(self.BASE + url, {"pedido": "x"}).status_code, 403 if get_esperado == 403 else 400)
+                    self.assertEqual(cli.get(self.BASE + url, {"vista": "catalogos"}).status_code, get_esperado)
+                    resp = cli.post(self.BASE + url, {}, format="json")
+                    self.assertEqual(resp.status_code, post_esperado, resp.content)
+                    if post_esperado == 400:
+                        self.assertIn("pedido", resp.json())
+            # Con sólo el ``C-``, la POST crea la orden como ``create``.
+            resp = self._cli(solo_alta).post(self.BASE + url, {"pedido": ok.pk}, format="json")
+            self.assertEqual(resp.status_code, 201, resp.content)
+
+    # --- consultas -----------------------------------------------------------------------
+
+    def test_consultas_no_crecen_con_los_pedidos(self):
+        def consultas(url, **params):
+            cli = self._cli(Usuario.objects.get(pk=self.normal.pk))
+            with CaptureQueriesContext(connection) as ctx:
+                resp = cli.get(self.BASE + url, params)
+            self.assertEqual(resp.status_code, 200, resp.content)
+            return len(ctx)
+
+        elegido = self._ok()
+        antes = {
+            url: (consultas(url, pedido=elegido.pk), consultas(url, pedido=elegido.pk, vista="detalle"),
+                  consultas(url, vista="catalogos"))
+            for url, *_ in self.ORDENES
+        }
+        for _ in range(6):
+            self._ok()
+        for url, *_ in self.ORDENES:
+            with self.subTest(url=url):
+                despues = (consultas(url, pedido=elegido.pk), consultas(url, pedido=elegido.pk, vista="detalle"),
+                           consultas(url, vista="catalogos"))
+                self.assertEqual(despues, antes[url])
+
+
+class _ConsumoPorTallaBase(TestCase):
+    """Línea especial con 2XCH (2 piezas), XG (3) y 6XG (4), y otra línea con M (1),
+    para el consumo por talla del alta y de su edición."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="cpt", razon_social="CPT SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="MTY", nombre="Matriz")
+        cls.admin = Usuario.objects.create(
+            username="cpt-admin", email="cpt-admin@cpt.test", empresa=cls.empresa,
+            sucursal_default=cls.sucursal, is_admin_empresa=True,
+        )
+        cls.mtr = UnidadMedida.objects.create(clave="mtr", nombre="Metro")
+        cls.pza = UnidadMedida.objects.create(clave="pza", nombre="Pieza")
+        color = Color.objects.create(nombre="Marino", codigo="MAR", codigo_hex="#000080")
+        cls.tela, cls.hilo, cls.refuerzo = (
+            Producto.objects.create(tipo=_tipo_producto(), empresa=cls.empresa, nombre=nombre, unidad_medida=unidad)
+            for nombre, unidad in (("Tela", cls.mtr), ("Hilo", cls.pza), ("Refuerzo", cls.pza))
+        )
+        cliente = Cliente.objects.create(empresa=cls.empresa, nombre="Cliente CPT")
+        cls.pedido = Pedido.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, cliente=cliente,
+            moneda=Moneda.objects.create(codigo_iso="MXN", nombre="Peso"),
+            persona_pagos="Pagos", correo_facturas="pagos@cpt.test", telefono_pagos="8100000000",
+            forma_pago="03", metodo_pago="PUE", uso_cfdi="G03",
+            clasificacion="B", fecha_confirmacion=timezone.now(),
+        )
+        cls.linea = PedidoDetalle.objects.create(pedido=cls.pedido, producto_nombre_externo="Bata especial", color=color)
+        cls.dt = {
+            nombre: PedidoDetalleTalla.objects.create(
+                pedido_detalle=cls.linea, talla=Talla.objects.create(nombre=nombre), cantidad=piezas,
+            )
+            for nombre, piezas in (("2XCH", 2), ("XG", 3), ("6XG", 4))
+        }
+        otra = PedidoDetalle.objects.create(pedido=cls.pedido, producto_nombre_externo="Otra muestra", color=color)
+        cls.dt_otra_linea = PedidoDetalleTalla.objects.create(
+            pedido_detalle=otra, talla=Talla.objects.create(nombre="M"), cantidad=1,
+        )
+        cls.url = f"/api/v1/produccion/pedidos-especiales/{cls.pedido.pk}/variante-onboarding/"
+
+    def _post(self, *materiales):
+        client = APIClient()
+        client.force_authenticate(self.admin)
+        body = {"pedido_detalle_id": self.linea.pk, "materia_prima_detalle": list(materiales)}
+        return client.post(self.url, body, format="json")
+
+    def _material(self, componente, cantidad, desperdicio="0.00", **por_talla):
+        """``por_talla``: ``{"XG": "1.50"}`` por nombre de talla de la línea."""
+        material = {"componente": componente.pk, "cantidad": cantidad, "desperdicio": desperdicio, "obligatorio": True}
+        if por_talla:
+            material["cantidad_por_talla"] = {str(self.dt[t].pk): c for t, c in por_talla.items()}
+        return material
+
+    def _bom(self, talla):
+        """``{material: cantidad}`` del BOM de la talla."""
+        return {
+            d.componente.nombre: d.cantidad
+            for d in BomDetalle.objects.filter(
+                bom__variante_produccion__pedido_detalle=self.linea, bom__variante_produccion__talla__nombre=talla,
+            ).select_related("componente")
+        }
+
+    def _sin_alta(self):
+        self.assertFalse(VarianteProductoProduccion.objects.filter(pedido_detalle=self.linea).exists())
+        self.assertFalse(BomDetalle.objects.exists())
+
+    def _alta_bata(self):
+        """Tela con 10 % de desperdicio que cambia en 2XCH y 6XG (XG usa la base) y un
+        refuerzo que solo lleva la 6XG."""
+        resp = self._post(
+            self._material(self.tela, "1.20", desperdicio="10.00", **{"2XCH": "1.00", "6XG": "1.75"}),
+            self._material(self.refuerzo, "0.30", **{"2XCH": "0", "XG": "0.00"}),
+        )
+        self.assertEqual(resp.status_code, 201, resp.content)
+
+
+class ConsumoPorTallaOnboardingTests(_ConsumoPorTallaBase):
+    """Fabricación especial: ``cantidad_por_talla`` en ``variante-onboarding``. Cada
+    talla lleva su consumo (``0`` = el material no va en esa talla, la que no venga
+    usa ``cantidad``) y la pre-orden y la OP suman las piezas de cada talla por el
+    BOM de esa misma talla."""
+
+    def test_cada_talla_con_su_cantidad_y_la_que_no_viene_usa_la_base(self):
+        resp = self._post(
+            self._material(self.tela, "1.20", **{"2XCH": "1.00", "6XG": "1.75"}),
+            self._material(self.hilo, "8.00"),
+        )
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(len(resp.json()), 3)
+        self.assertEqual(self._bom("2XCH"), {"Tela": Decimal("1.00"), "Hilo": Decimal("8.00")})
+        self.assertEqual(self._bom("XG"), {"Tela": Decimal("1.20"), "Hilo": Decimal("8.00")})
+        self.assertEqual(self._bom("6XG"), {"Tela": Decimal("1.75"), "Hilo": Decimal("8.00")})
+
+    def test_sin_cantidad_por_talla_todas_las_tallas_llevan_lo_mismo(self):
+        resp = self._post(self._material(self.tela, "1.20"), self._material(self.hilo, "0.00"))
+        self.assertEqual(resp.status_code, 201, resp.content)
+        for talla in self.dt:
+            self.assertEqual(self._bom(talla), {"Tela": Decimal("1.20"), "Hilo": Decimal("0.00")})
+
+    def test_cero_deja_el_material_fuera_de_esa_talla(self):
+        self._alta_bata()
+        self.assertEqual(self._bom("2XCH"), {"Tela": Decimal("1.00")})
+        self.assertEqual(self._bom("XG"), {"Tela": Decimal("1.20")})
+        self.assertEqual(self._bom("6XG"), {"Tela": Decimal("1.75"), "Refuerzo": Decimal("0.30")})
+
+    def test_talla_que_no_es_de_la_linea_responde_400_en_su_renglon(self):
+        material = self._material(self.hilo, "8.00")
+        inexistente = 2_000_000_000  # mayor que cualquier id de la base de pruebas
+        material["cantidad_por_talla"] = {str(inexistente): "2.00", str(self.dt_otra_linea.pk): "1.00"}
+        resp = self._post(self._material(self.tela, "1.20"), material)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"materia_prima_detalle": {"1": {"cantidad_por_talla": [
+            f"No es talla de esta línea: {self.dt_otra_linea.pk}, {inexistente}."]}}})
+        self._sin_alta()
+
+    def test_cantidad_invalida_responde_400_en_su_renglon_con_su_talla(self):
+        material = self._material(self.tela, "1.20", **{"2XCH": "1.255", "XG": "-1", "6XG": "mucho"})
+        material["cantidad_por_talla"]["abc"] = "1.00"
+        resp = self._post(material)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(list(resp.json()), ["materia_prima_detalle"])
+        errores = resp.json()["materia_prima_detalle"]["0"]["cantidad_por_talla"]
+        # Cada mensaje con el nombre de su talla, no con su id.
+        self.assertCountEqual(errores, [
+            "Talla 2XCH: Asegúrese de que no haya más de 2 decimales.",
+            "Talla XG: Asegúrese de que este valor es mayor o igual a 0.",
+            "Talla 6XG: Se requiere un número válido.",
+            "«abc» no es un id de talla.",
+        ])
+        self._sin_alta()
+
+    def test_cantidad_base_negativa_responde_400(self):
+        resp = self._post(self._material(self.tela, "-1.00"))
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"materia_prima_detalle": {"0": {"cantidad": [
+            "Asegúrese de que este valor es mayor o igual a 0."]}}})
+        self._sin_alta()
+
+    def test_talla_que_se_queda_sin_materiales_responde_400(self):
+        resp = self._post(self._material(self.refuerzo, "0.30", **{"2XCH": "0", "XG": "0"}))
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertCountEqual(resp.json()["materia_prima_detalle"], [
+            "La talla 2XCH se quedaría sin materiales: todos sus consumos están en 0.",
+            "La talla XG se quedaría sin materiales: todos sus consumos están en 0.",
+        ])
+        self._sin_alta()
+
+    def test_reintento_incremental_cada_talla_pendiente_usa_la_suya(self):
+        PedidoDetalleTalla.objects.filter(pk=self.dt["6XG"].pk).update(cantidad=0)
+        tela = self._material(self.tela, "1.20", **{"XG": "1.50", "6XG": "1.75"})
+        self.assertEqual(self._post(tela).status_code, 201)
+        self.assertEqual(self._bom("6XG"), {})
+        # La 6XG se agrega después (editar-mesa-control): el reintento reenvía el mismo
+        # mapa, con las tallas que ya tienen SKU, y solo da de alta la pendiente.
+        PedidoDetalleTalla.objects.filter(pk=self.dt["6XG"].pk).update(cantidad=4)
+        resp = self._post(tela)
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual([v["talla_nombre"] for v in resp.json()], ["6XG"])
+        self.assertEqual(self._bom("6XG"), {"Tela": Decimal("1.75")})
+        self.assertEqual(self._bom("XG"), {"Tela": Decimal("1.50")})
+        self.assertEqual(self._bom("2XCH"), {"Tela": Decimal("1.20")})
+
+    def test_pre_orden_suma_las_piezas_de_cada_talla_por_el_bom_de_esa_talla(self):
+        from produccion.models import PreOrdenProduccion
+        from produccion.services.pre_orden_service import materiales
+
+        self._alta_bata()
+        pre = PreOrdenProduccion.objects.get(pedido=self.pedido)
+        requerido = {m["nombre"]: m["requerido"] for m in materiales(pre)}
+        # Tela: (2 × 1.00 + 3 × 1.20 + 4 × 1.75) × 1.10; refuerzo: solo las 4 de 6XG.
+        self.assertEqual(requerido, {"Tela": Decimal("13.86"), "Refuerzo": Decimal("1.20")})
+
+    def test_codigo_de_los_materiales_es_la_clave_de_proscai(self):
+        """#1689: el ``codigo`` de los materiales de la pre-orden es ``Producto.clave_material``:
+        ``cod_proscai`` aunque ``codigo`` sea distinto y, si sólo trae espacios, ``codigo``."""
+        from produccion.models import PreOrdenProduccion
+        from produccion.services.pre_orden_service import materiales
+
+        self._alta_bata()
+        Producto.objects.filter(pk=self.tela.pk).update(codigo="60001", cod_proscai="1FE00-NEG")
+        Producto.objects.filter(pk=self.refuerzo.pk).update(codigo="60002", cod_proscai="   ")
+
+        pre = PreOrdenProduccion.objects.get(pedido=self.pedido)
+        self.assertEqual({m["nombre"]: m["codigo"] for m in materiales(pre)}, {"Tela": "1FE00-NEG", "Refuerzo": "60002"})
+
+    def test_op_habilitacion_por_talla_con_el_bom_de_esa_talla(self):
+        self._alta_bata()
+        almacen = Almacen.objects.create(empresa=self.empresa, sucursal=self.sucursal, codigo="ACPT", nombre="A")
+        for producto in (self.tela, self.refuerzo):
+            Existencia.objects.create(almacen=almacen, producto=producto, cantidad=Decimal("1000"))
+        SerieFolio.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, tipo_documento="ORDEN_PRODUCCION", serie="OP",
+        )
+        renglones = []
+        for dt in self.dt.values():
+            variante = VarianteProductoProduccion.objects.get(pedido_detalle=self.linea, talla=dt.talla)
+            # El BOM que resuelve el alta de la OP para una muestra: el activo más reciente.
+            bom = ListaMaterialBom.objects.filter(variante_produccion=variante, activo=True).order_by("-bom_id").first()
+            renglones.append({"variante_produccion": variante, "pedido_detalle": self.linea, "bom": bom,
+                              "cantidad": Decimal(dt.cantidad), "unidad": self.pza})
+        op = OrdenProduccionService.save_orden_produccion(
+            {"empresa": self.empresa, "sucursal": self.sucursal, "pedido": self.pedido,
+             "orden_produccion_detalle": renglones},
+            self.admin,
+        )["op"]
+        client = APIClient()
+        client.force_authenticate(self.admin)
+        resp = client.get("/api/v1/produccion/orden-produccion/onboarding/", {"op_id": op.pk})
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        (producto,) = resp.json()["productos"]
+        habilitacion = {h["descripcion"]: h["total"] for h in producto["habilitacion"]}
+        # Sin desperdicio: 2 × 1.00 + 3 × 1.20 + 4 × 1.75 de tela; refuerzo solo en 6XG.
+        self.assertEqual(habilitacion, {"Tela": 12.6, "Refuerzo": 1.2})
+        con_desperdicio = {h["descripcion"]: Decimal(h["total"]) for h in producto["habilitacion_con_desperdicio"]}
+        self.assertEqual(con_desperdicio, {"Tela": Decimal("13.86"), "Refuerzo": Decimal("1.20")})
+        planeado = {r["producto_nombre"]: Decimal(r["planeado"]) for r in resp.json()["consumos_resumen"]}
+        self.assertEqual(planeado, con_desperdicio)
+
+
+class ConsumoPorTallaEdicionTests(_ConsumoPorTallaBase):
+    """``GET``/``PATCH`` ``pedidos-especiales/{id}/consumo-por-talla/``: la matriz
+    material × talla de una línea que ya tiene SKU y su corrección por talla. Una
+    talla que ya está en una OP no cancelada no cambia: la OP calcula con su BOM."""
+
+    def setUp(self):
+        self._alta_bata()
+        self.url_consumo = f"/api/v1/produccion/pedidos-especiales/{self.pedido.pk}/consumo-por-talla/"
+
+    def _client(self, usuario=None):
+        client = APIClient()
+        client.force_authenticate(usuario or self.admin)
+        return client
+
+    def _get(self, usuario=None, linea=None):
+        return self._client(usuario).get(self.url_consumo, {"pedido_detalle_id": (linea or self.linea).pk})
+
+    def _patch(self, *materiales, usuario=None, linea=None):
+        body = {"pedido_detalle_id": (linea or self.linea).pk, "materia_prima_detalle": list(materiales)}
+        return self._client(usuario).patch(self.url_consumo, body, format="json")
+
+    def _cambio(self, componente, **por_talla):
+        """``por_talla``: ``{"XG": "1.50"}`` por nombre de talla de la línea."""
+        return {"componente": componente.pk, "cantidad_por_talla": {str(self.dt[t].pk): c for t, c in por_talla.items()}}
+
+    def _variante(self, talla):
+        return VarianteProductoProduccion.objects.get(pedido_detalle=self.linea, talla__nombre=talla)
+
+    def _op(self, talla, folio="OP-CPT-1", estatus=OrdenProduccion.EstatusOrdenProduccion.PENDIENTE, catalogo=False):
+        """OP con el renglón de ``talla``. ``catalogo``: el renglón lleva el SKU de
+        catálogo y solo el BOM de la talla, como una OP de un SKU dado de alta."""
+        variante = self._variante(talla)
+        op = OrdenProduccion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, pedido=self.pedido, folio_op=folio, estatus_op=estatus,
+        )
+        if catalogo:
+            producto = Producto.objects.create(tipo=_tipo_producto(), empresa=self.empresa, nombre="Bata catálogo")
+            sku = {"producto_variante": ProductoVariante.objects.create(
+                producto=producto, empresa=self.empresa, color=self.linea.color, sku=f"BATA-{talla}", precio_base="100",
+            )}
+        else:
+            sku = {"variante_produccion": variante}
+        OrdenProduccionDetalle.objects.create(
+            op=op, bom=ListaMaterialBom.objects.get(variante_produccion=variante), cantidad=self.dt[talla].cantidad,
+            unidad=self.pza, pedido_detalle=self.linea, **sku,
+        )
+
+    SIN_COLOR = {"componente_variante": None, "componente_variante_sku": None, "componente_variante_color": None}
+
+    def test_get_matriz_material_por_talla(self):
+        # 7XG llegó después del alta (editar-mesa-control): sin SKU, fuera de los mapas.
+        siete = PedidoDetalleTalla.objects.create(
+            pedido_detalle=self.linea, talla=Talla.objects.create(nombre="7XG"), cantidad=2,
+        )
+        resp = self._get()
+        self.assertEqual(resp.status_code, 200, resp.content)
+        ids = {t: str(dt.pk) for t, dt in self.dt.items()}
+
+        def talla(nombre, piezas):
+            return {"id": self.dt[nombre].pk, "talla_nombre": nombre, "cantidad": piezas,
+                    "sku_produccion": f"MP{self.linea.pk}-MAR-{nombre}", "op_folios": [], "editable": True}
+
+        self.assertEqual(resp.json(), {
+            "pedido_detalle_id": self.linea.pk,
+            "tallas": [
+                talla("2XCH", 2), talla("XG", 3), talla("6XG", 4),
+                {"id": siete.pk, "talla_nombre": "7XG", "cantidad": 2, "sku_produccion": None,
+                 "op_folios": [], "editable": False},
+            ],
+            "materia_prima_detalle": [
+                {"componente": self.tela.pk, **self.SIN_COLOR, "componente_nombre": "Tela", "unidad": self.mtr.pk,
+                 "unidad_clave": "mtr", "desperdicio": "10.00",
+                 "cantidad_por_talla": {ids["2XCH"]: "1.00", ids["XG"]: "1.20", ids["6XG"]: "1.75"}},
+                {"componente": self.refuerzo.pk, **self.SIN_COLOR, "componente_nombre": "Refuerzo",
+                 "unidad": self.pza.pk, "unidad_clave": "pza", "desperdicio": "0.00",
+                 "cantidad_por_talla": {ids["2XCH"]: "0.00", ids["XG"]: "0.00", ids["6XG"]: "0.30"}},
+            ],
+        })
+
+    def test_patch_cambia_quita_y_agrega_y_recalcula_la_pre_orden(self):
+        from produccion.models import PreOrdenEvento, PreOrdenProduccion
+        from produccion.services.pre_orden_service import materiales
+
+        resp = self._patch(
+            self._cambio(self.tela, **{"2XCH": "1.00", "XG": "1.30"}),  # 2XCH igual: no es cambio
+            self._cambio(self.refuerzo, **{"6XG": "0", "XG": "0.40"}),
+        )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(self._bom("2XCH"), {"Tela": Decimal("1.00")})
+        self.assertEqual(self._bom("XG"), {"Tela": Decimal("1.30"), "Refuerzo": Decimal("0.40")})
+        self.assertEqual(self._bom("6XG"), {"Tela": Decimal("1.75")})
+        # El material que la talla no tenía copia unidad, desperdicio y obligatorio de la línea.
+        nuevo = BomDetalle.objects.get(bom__variante_produccion=self._variante("XG"), componente=self.refuerzo)
+        self.assertEqual(
+            (nuevo.unidad, nuevo.desperdicio, nuevo.obligatorio, nuevo.variante_produccion),
+            (self.pza, Decimal("0.00"), True, self._variante("XG")),
+        )
+        # Responde la matriz ya corregida.
+        self.assertEqual(resp.json()["materia_prima_detalle"][1]["cantidad_por_talla"], {
+            str(self.dt["2XCH"].pk): "0.00", str(self.dt["XG"].pk): "0.40", str(self.dt["6XG"].pk): "0.00",
+        })
+        pre = PreOrdenProduccion.objects.get(pedido=self.pedido)
+        self.assertTrue(PreOrdenEvento.objects.filter(pre_orden=pre, evento=PreOrdenEvento.Evento.BOM_EDITADO).exists())
+        requerido = {m["nombre"]: m["requerido"] for m in materiales(pre)}
+        # Tela: (2 × 1.00 + 3 × 1.30 + 4 × 1.75) × 1.10; refuerzo: las 3 piezas de XG × 0.40.
+        self.assertEqual(requerido, {"Tela": Decimal("14.19"), "Refuerzo": Decimal("1.20")})
+
+    def test_sin_cambios_no_toca_nada(self):
+        from produccion.models import PreOrdenEvento
+
+        resp = self._patch(self._cambio(self.tela, **{"2XCH": "1", "XG": "1.2", "6XG": "1.75"}))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertFalse(PreOrdenEvento.objects.filter(evento=PreOrdenEvento.Evento.BOM_EDITADO).exists())
+
+    def test_talla_en_una_op_no_cambia_y_su_valor_actual_se_acepta(self):
+        self._op("6XG")
+        resp = self._patch(self._cambio(self.tela, **{"6XG": "2.00", "XG": "1.25"}))
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"materia_prima_detalle": {"0": {"cantidad_por_talla": [
+            "Talla 6XG: ya está en la OP OP-CPT-1; su consumo ya no se puede cambiar."]}}})
+        # Con un error no se aplica nada, tampoco la talla que sí podía cambiar.
+        self.assertEqual(self._bom("6XG"), {"Tela": Decimal("1.75"), "Refuerzo": Decimal("0.30")})
+        self.assertEqual(self._bom("XG"), {"Tela": Decimal("1.20")})
+
+        # Su valor actual no es un cambio: el front puede reenviar la tira completa.
+        resp = self._patch(self._cambio(self.tela, **{"6XG": "1.75", "XG": "1.25"}))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(self._bom("XG"), {"Tela": Decimal("1.25")})
+        seis = next(t for t in resp.json()["tallas"] if t["talla_nombre"] == "6XG")
+        self.assertEqual((seis["op_folios"], seis["editable"]), (["OP-CPT-1"], False))
+
+    def test_op_cancelada_no_bloquea_y_la_de_catalogo_por_su_bom_si(self):
+        self._op("6XG", estatus=OrdenProduccion.EstatusOrdenProduccion.CANCELADO)
+        resp = self._patch(self._cambio(self.tela, **{"6XG": "2.00"}))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(self._bom("6XG"), {"Tela": Decimal("2.00"), "Refuerzo": Decimal("0.30")})
+
+        self._op("XG", folio="OP-CPT-2", catalogo=True)
+        resp = self._patch(self._cambio(self.tela, **{"XG": "1.50"}))
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json()["materia_prima_detalle"]["0"]["cantidad_por_talla"], [
+            "Talla XG: ya está en la OP OP-CPT-2; su consumo ya no se puede cambiar."])
+
+    def test_errores_de_la_linea_por_renglon(self):
+        siete = PedidoDetalleTalla.objects.create(
+            pedido_detalle=self.linea, talla=Talla.objects.create(nombre="7XG"), cantidad=2,
+        )
+        tela = self._cambio(self.tela)
+        tela["cantidad_por_talla"] = {str(self.dt_otra_linea.pk): "1.00", str(siete.pk): "1.00"}
+        resp = self._patch(self._cambio(self.hilo, XG="1.00"), tela)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"materia_prima_detalle": {
+            "0": {"componente": ["El material no está en el BOM de esta línea; agrégalo desde el módulo de BOM."]},
+            "1": {"cantidad_por_talla": [
+                f"No es talla de esta línea: {self.dt_otra_linea.pk}.",
+                "Talla 7XG: todavía no tiene SKU; dala de alta primero.",
+            ]},
+        }})
+
+    def test_errores_del_body(self):
+        casos = [
+            ([self._cambio(self.tela, **{"2XCH": "-1"})],
+             {"materia_prima_detalle": {"0": {"cantidad_por_talla": [
+                 "Talla 2XCH: Asegúrese de que este valor es mayor o igual a 0."]}}}),
+            ([self._cambio(self.tela, XG="1.30"), self._cambio(self.tela, XG="1.40")],
+             {"materia_prima_detalle": {"1": {"componente": [
+                 "Material repetido (renglón 1); junta las cantidades en un solo renglón."]}}}),
+            ([self._cambio(self.tela)],
+             {"materia_prima_detalle": {"0": {"cantidad_por_talla": ["Indica al menos una talla."]}}}),
+            ([], {"materia_prima_detalle": ["Se requiere al menos un material."]}),
+        ]
+        for materiales, esperado in casos:
+            with self.subTest(esperado=esperado):
+                resp = self._patch(*materiales)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(resp.json(), esperado)
+        self.assertEqual(self._bom("XG"), {"Tela": Decimal("1.20")})
+
+    def test_talla_que_se_queda_sin_materiales_responde_400(self):
+        resp = self._patch(self._cambio(self.tela, **{"2XCH": "0"}))
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"materia_prima_detalle": [
+            "La talla 2XCH se quedaría sin materiales: todos sus consumos están en 0."]})
+        self.assertEqual(self._bom("2XCH"), {"Tela": Decimal("1.00")})
+        # A la 6XG le queda el refuerzo: quitarle la tela sí se puede.
+        resp = self._patch(self._cambio(self.tela, **{"6XG": "0"}))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(self._bom("6XG"), {"Refuerzo": Decimal("0.30")})
+
+    def test_material_repetido_en_el_bom_de_una_talla(self):
+        BomDetalle.objects.create(
+            bom=ListaMaterialBom.objects.get(variante_produccion=self._variante("XG")),
+            componente=self.tela, cantidad=Decimal("0.10"), unidad=self.mtr,
+        )
+        tela = self._get().json()["materia_prima_detalle"][0]
+        self.assertEqual(tela["cantidad_por_talla"][str(self.dt["XG"].pk)], "1.30")  # la suma
+        resp = self._patch(self._cambio(self.tela, XG="1.50"))
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json()["materia_prima_detalle"]["0"]["cantidad_por_talla"], [
+            "Talla XG: el material está 2 veces en su BOM; corrígelo en el módulo de BOM."])
+
+    def test_permisos_empresa_y_pedido_cancelado(self):
+        sin_produccion = Usuario.objects.create(
+            username="cpt-ventas", email="cpt-ventas@cpt.test", empresa=self.empresa, sucursal_default=self.sucursal,
+        )
+        self.assertEqual(self._get(usuario=sin_produccion).status_code, 403)
+        resp = self._patch(self._cambio(self.tela, XG="1.50"), usuario=sin_produccion)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"permiso": "Acción disponible solo para producción."})
+
+        otra = Empresa.objects.create(codigo="cpt-otra", razon_social="Otra CPT SA")
+        ajeno = Usuario.objects.create(
+            username="cpt-ajeno", email="cpt-ajeno@otra.test", empresa=otra, is_admin_empresa=True,
+        )
+        self.assertEqual(self._get(usuario=ajeno).status_code, 404)
+        self.assertEqual(self._patch(self._cambio(self.tela, XG="1.50"), usuario=ajeno).status_code, 404)
+
+        resp = self._client().get(self.url_consumo)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"pedido_detalle_id": ["Este parámetro es obligatorio."]})
+        resp = self._client().get(self.url_consumo, {"pedido_detalle_id": 2_000_000_000})
+        self.assertEqual(resp.json(), {"pedido_detalle_id": ["No es una línea de producción especial de este pedido."]})
+
+        Pedido.objects.filter(pk=self.pedido.pk).update(estatus=Pedido.ESTATUS_CANCELADO)
+        self.assertEqual(self._get().status_code, 200)
+        resp = self._patch(self._cambio(self.tela, XG="1.50"))
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"pedido": ["El pedido está CANCELADO; no se puede cambiar su consumo."]})
+        self.assertEqual(self._bom("XG"), {"Tela": Decimal("1.20")})
+
+    def test_consultas_no_crecen_con_las_tallas(self):
+        linea = PedidoDetalle.objects.create(
+            pedido=self.pedido, producto_nombre_externo="Bata 11 tallas", color=self.linea.color,
+        )
+        tallas = [
+            PedidoDetalleTalla.objects.create(pedido_detalle=linea, talla=Talla.objects.create(nombre=f"T{i}"), cantidad=1)
+            for i in range(11)
+        ]
+        resp = self._client().post(self.url, {"pedido_detalle_id": linea.pk, "materia_prima_detalle": [
+            self._material(self.tela, "1.20"), self._material(self.refuerzo, "0.30"),
+        ]}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+
+        def consultas(metodo, *args, **kwargs):
+            with CaptureQueriesContext(connection) as ctx:
+                resp = metodo(*args, **kwargs)
+            self.assertEqual(resp.status_code, 200, resp.content)
+            return len(ctx)
+
+        self.assertEqual(consultas(self._get, linea=linea), consultas(self._get))
+        tela_11 = {"componente": self.tela.pk, "cantidad_por_talla": {str(dt.pk): "1.50" for dt in tallas}}
+        tela_3 = self._cambio(self.tela, **{t: "1.50" for t in self.dt})
+        self.assertEqual(consultas(self._patch, tela_11, linea=linea), consultas(self._patch, tela_3))
+
+
+class BomCantidadNoNegativaTests(_BomTenantBase, TestCase):
+    """``cantidad`` del BOM en 0 o más en todos sus consumidores (``lista-material``,
+    ``bom-detalle`` y ``variante-onboarding``): un consumo negativo restaba en la
+    pre-orden y en la habilitación de la OP."""
+
+    MENSAJE = "Asegúrese de que este valor es mayor o igual a 0."
+
+    def test_lista_material_rechaza_negativo_y_acepta_cero(self):
+        resp = self._client().post(
+            self.URL_BOM, self._body_bom(materia_prima_detalle=[self._insumo(cantidad="-0.01")]), format="json",
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"materia_prima_detalle": {"0": {"cantidad": [self.MENSAJE]}}})
+        self.assertFalse(ListaMaterialBom.objects.exists())
+
+        resp = self._client().post(
+            self.URL_BOM, self._body_bom(materia_prima_detalle=[self._insumo(cantidad="0")]), format="json",
+        )
+        self.assertEqual(resp.status_code, 201, resp.content)
+
+    def test_bom_detalle_rechaza_negativo_y_acepta_cero(self):
+        detalle = self._bom().materia_prima_detalle.get()
+        url = f"{self.URL_BOM_DETALLE}{detalle.pk}/"
+        resp = self._client().patch(url, {"cantidad": "-1"}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"cantidad": [self.MENSAJE]})
+        detalle.refresh_from_db()
+        self.assertEqual(detalle.cantidad, Decimal("1"))
+
+        resp = self._client().patch(url, {"cantidad": "0"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        detalle.refresh_from_db()
+        self.assertEqual(detalle.cantidad, Decimal("0"))
+
+
+def _mensaje_sin_serie(documento):
+    """Texto de ``SerieFolio.consumir_siguiente_folio`` sin serie activa (#1900)."""
+    return (
+        f"No se encontró una serie de folio activa para {documento} en la empresa y sucursal "
+        "indicadas. Configure la serie antes de generar el documento."
+    )
+
+
+class AltaOrdenServicioSinSerieDeFolioTests(TestCase):
+    """#1900: el alta de OB, OR y OCM (``POST orden-*/`` y ``POST orden-*/onboarding/``) sin
+    serie de folio activa de su tipo en la sucursal, o con su rango agotado, respondía 500:
+    nadie atrapaba la ``ValidationError`` de Django de ``SerieFolio.consumir_siguiente_folio``.
+    Ahora responde ``400 {"serie_folio": [<el mensaje de la serie>]}`` sin crear nada, como
+    Finanzas (EC-1115). Fixture de ``OnboardingPostProgramacionTests``."""
+
+    #: (destino, colección, modelo, renglón, ``tipo_documento`` de ``SERIES``, documento del mensaje).
+    TIPOS = (
+        ("BORDADO", "/api/v1/produccion/orden-bordado/", OrdenesBordado, OrdenBordadoDetalle,
+         "ORDEN_BORDADO", "Orden de Bordado"),
+        ("REFLEJANTE", "/api/v1/produccion/orden-reflejante/", OrdenesReflejante, OrdenReflejanteDetalle,
+         "ORDEN_REFLEJANTE", "Orden de Reflejante"),
+        ("CORTE_MANGA", "/api/v1/produccion/orden-corte-manga/", OrdenesCorteManga, OrdenCorteMangaDetalle,
+         "ORDEN_CORTE_MANGA", "Orden de Corte de Manga"),
+    )
+    #: Campo del folio de cada modelo.
+    FOLIO = {OrdenesBordado: "folio_bordado", OrdenesReflejante: "folio_reflejante", OrdenesCorteManga: "folio_ocm"}
+    #: ``create`` y ``onboarding``: el mismo ``save`` del servicio.
+    ALTAS = ("", "onboarding/")
+
+    setUpTestData = classmethod(OnboardingPostProgramacionTests.setUpTestData.__func__)
+    _pedido = OnboardingPostProgramacionTests._pedido
+    _post = OnboardingPostProgramacionTests._post
+
+    def _serie(self, tipo_documento):
+        return SerieFolio.objects.get(sucursal=self.sucursal, tipo_documento=tipo_documento)
+
+    def _programado(self, destino):
+        pedido = self._pedido()
+        _programar(pedido, (destino,))
+        return pedido
+
+    @staticmethod
+    def _conteos(modelo, detalle_model):
+        from auditoria.models import AuditoriaEvento, BitacoraDocumento
+
+        return [m.objects.count() for m in (modelo, detalle_model, AuditoriaEvento, BitacoraDocumento)]
+
+    def _rechazada_sin_rastro(self, destino, url, modelo, detalle_model, mensaje):
+        pedido = self._programado(destino)
+        antes = self._conteos(modelo, detalle_model)
+
+        resp = self._post(url, pedido)
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"serie_folio": [mensaje]})
+        self.assertEqual(self._conteos(modelo, detalle_model), antes)
+        self.assertFalse(modelo.objects.filter(pedido=pedido).exists())
+
+    def test_sin_serie_activa_responde_400_serie_folio_sin_crear_nada(self):
+        for destino, url, modelo, detalle_model, tipo_documento, documento in self.TIPOS:
+            SerieFolio.objects.filter(pk=self._serie(tipo_documento).pk).update(activo=False)
+            for alta in self.ALTAS:
+                with self.subTest(destino=destino, alta=alta or "create"):
+                    self._rechazada_sin_rastro(
+                        destino, url + alta, modelo, detalle_model, _mensaje_sin_serie(documento),
+                    )
+
+    def test_rango_agotado_responde_400_serie_folio_sin_consumirla(self):
+        for destino, url, modelo, detalle_model, tipo_documento, _ in self.TIPOS:
+            serie = self._serie(tipo_documento)
+            SerieFolio.objects.filter(pk=serie.pk).update(folio_actual=5, folio_final=5)
+            for alta in self.ALTAS:
+                with self.subTest(destino=destino, alta=alta or "create"):
+                    self._rechazada_sin_rastro(destino, url + alta, modelo, detalle_model, "Rango de folios agotado")
+                    serie.refresh_from_db()
+                    self.assertEqual(serie.folio_actual, 5)
+
+    def test_con_serie_responde_201_como_hoy(self):
+        for destino, url, modelo, _, tipo_documento, _ in self.TIPOS:
+            serie = self._serie(tipo_documento)
+            for alta in self.ALTAS:
+                with self.subTest(destino=destino, alta=alta or "create"):
+                    pedido = self._programado(destino)
+
+                    resp = self._post(url + alta, pedido)
+
+                    self.assertEqual(resp.status_code, 201, resp.content)
+                    orden = modelo.objects.get(pedido=pedido)
+                    self.assertEqual(orden.detalles.count(), 1)
+                    serie.refresh_from_db()
+                    self.assertEqual(getattr(orden, self.FOLIO[modelo]), f"{serie.serie}-{serie.folio_actual:06d}")
+
+    def test_otra_validation_error_de_django_sigue_siendo_500(self):
+        """Sólo se traduce la del folio: una ``ValidationError`` de Django de otro paso
+        (p. ej. un ``Model.clean()`` roto) es un fallo interno y sigue saliendo como 500."""
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        pedido = self._programado("BORDADO")
+        with mock.patch(
+            "produccion.services.orden_bordado_service.crear_orden_con_guardia_duplicado",
+            side_effect=DjangoValidationError("clean roto"),
+        ):
+            with self.assertRaises(DjangoValidationError):
+                self._post("/api/v1/produccion/orden-bordado/", pedido)
+        self.assertFalse(OrdenesBordado.objects.filter(pedido=pedido).exists())
+
+
+class CrearOpSinSerieDeFolioTests(TestCase):
+    """#1900: ``pre-ordenes/{id}/crear-op/`` (la única alta viva de OP) sin serie de folio
+    activa de OP en la sucursal de la pre-orden, o con su rango agotado, respondía 500.
+    Ahora responde ``400 {"serie_folio": [<el mensaje de la serie>]}`` y se revierte toda
+    la transacción: ni OP, renglones, consumos, movimientos de inventario o auditoría, y la
+    pre-orden sigue Lista sin OP. Fixture de ``PreOrdenCrearOpRetencionTests`` más un SKU
+    fabricado (BOM y existencias), para que el alta sí consuma material."""
+
+    URL = PreOrdenCrearOpRetencionTests.URL
+    _pre = PreOrdenCrearOpRetencionTests._pre
+    _crear_op = PreOrdenCrearOpRetencionTests._crear_op
+    _sin_op = PreOrdenCrearOpRetencionTests._sin_op
+
+    @classmethod
+    def setUpTestData(cls):
+        PreOrdenCrearOpRetencionTests.setUpTestData.__func__(cls)
+        cls.serie = SerieFolio.objects.get(sucursal=cls.sucursal, tipo_documento="Orden de Produccion")
+        pz = UnidadMedida.objects.get(clave="pz")
+        playera = Producto.objects.create(tipo=_tipo_producto(), empresa=cls.empresa, nombre="Playera 1900")
+        cls.variante = ProductoVariante.objects.create(
+            producto=playera, empresa=cls.empresa, sku="I1900-M", precio_base="1",
+            color=Color.objects.create(nombre="Azul", codigo="AZU", codigo_hex="#0000FF"),
+            talla=Talla.objects.create(nombre="M"),
+        )
+        cls.tela = Producto.objects.create(tipo=_tipo_producto(), empresa=cls.empresa, nombre="Tela 1900")
+        bom = ListaMaterialBom.objects.create(empresa=cls.empresa, producto_variante=cls.variante)
+        BomDetalle.objects.create(bom=bom, componente=cls.tela, cantidad=Decimal("1.5"), unidad=pz)
+        almacen = Almacen.objects.create(empresa=cls.empresa, sucursal=cls.sucursal, codigo="A1900", nombre="A")
+        cls.existencia = Existencia.objects.create(almacen=almacen, producto=cls.tela, cantidad=Decimal("100"))
+
+    def _resurtido_fabricado(self):
+        """Resurtido Lista con 10 piezas del SKU fabricado (15 m de tela)."""
+        from produccion.models import PreOrdenProduccion, PreOrdenProduccionDetalle
+
+        pre = self._pre(origen=PreOrdenProduccion.Origen.RESURTIDO)
+        PreOrdenProduccionDetalle.objects.create(
+            pre_orden=pre, producto_variante=self.variante, tipo_linea="fabricado", cantidad=Decimal("10"),
+        )
+        return pre
+
+    @staticmethod
+    def _conteos():
+        from auditoria.models import AuditoriaEvento, BitacoraDocumento
+        from produccion.models import PreOrdenEvento
+
+        return [
+            m.objects.count() for m in (
+                OrdenProduccion, OrdenProduccionDetalle, OrdenProduccionPedido, ConsumoProduccion,
+                ConsumoProduccionDetalle, MovimientoInventario, MovimientoInventarioDetalle, AuditoriaEvento,
+                BitacoraDocumento, PreOrdenEvento,
+            )
+        ]
+
+    def _rechazada_sin_rastro(self, mensaje):
+        pre = self._resurtido_fabricado()
+        antes = self._conteos()
+
+        resp = self._crear_op(pre)
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"serie_folio": [mensaje]})
+        self.assertEqual(self._conteos(), antes)
+        self._sin_op(pre)
+        self.existencia.refresh_from_db()
+        self.assertEqual(self.existencia.cantidad, Decimal("100"))
+
+    def test_sin_serie_activa_responde_400_serie_folio_sin_crear_nada(self):
+        SerieFolio.objects.filter(pk=self.serie.pk).update(activo=False)
+        self._rechazada_sin_rastro(_mensaje_sin_serie("Orden de Produccion"))
+
+    def test_rango_agotado_responde_400_serie_folio_sin_consumirla(self):
+        SerieFolio.objects.filter(pk=self.serie.pk).update(folio_actual=5, folio_final=5)
+        self._rechazada_sin_rastro("Rango de folios agotado")
+        self.serie.refresh_from_db()
+        self.assertEqual(self.serie.folio_actual, 5)
+
+    def test_con_serie_crea_la_op_y_consume_como_hoy(self):
+        from produccion.models import PreOrdenProduccion
+
+        pre = self._resurtido_fabricado()
+
+        resp = self._crear_op(pre)
+
+        self.assertEqual(resp.status_code, 201, resp.content)
+        op = OrdenProduccion.objects.get(pk=resp.json()["op_id"])
+        self.assertEqual(op.folio_op, "OP-000001")
+        self.assertEqual(op.orden_produccion_detalle.count(), 1)
+        self.assertTrue(ConsumoProduccion.objects.filter(op=op).exists())
+        self.assertTrue(MovimientoInventario.objects.filter(op=op).exists())
+        pre.refresh_from_db()
+        self.assertEqual((pre.estatus, pre.op_id), (PreOrdenProduccion.Estatus.CONVERTIDA, op.pk))
+        self.existencia.refresh_from_db()
+        self.assertEqual(self.existencia.cantidad, Decimal("85"))
+
+    def test_otra_validation_error_de_django_sigue_siendo_500(self):
+        """Sólo se traduce la del folio: una de otro paso del alta sigue saliendo como 500."""
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        pre = self._resurtido_fabricado()
+        with mock.patch.object(
+            OrdenProduccionService, "_discount_existencias", side_effect=DjangoValidationError("clean roto"),
+        ):
+            with self.assertRaises(DjangoValidationError):
+                self._crear_op(pre)
+        self._sin_op(pre)
+
+
+class EscriturasOpSinCodigoDeLecturaTests(TestCase):
+    """#1873: ``orden-produccion/{id}/estatus/`` (POST) y ``ruta-critica/`` (PATCH) ya no
+    piden el código de lectura ``R-PRODUCCION-OP``, sólo su propia regla: departamento
+    Producción (``_require_produccion``) y, para cancelar, ``D-PRODUCCION-OP``. El ``GET`` (y
+    el ``HEAD``, que también es lectura) lo sigue pidiendo, con el mismo ``403`` antes de
+    buscar la OP. Mismo arreglo que EC-1097 en el onboarding de OB, OR y OCM."""
+
+    E = OrdenProduccion.EstatusOrdenProduccion
+    LECTURA_403 = {"detail": "No tienes permiso para consultar esta información."}
+    PRODUCCION_400 = {"permiso": "Acción disponible solo para producción."}
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="i1873", razon_social="I1873 SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="MTY", nombre="Monterrey")
+
+        def usuario(nombre, claves=(), produccion=False):
+            user = Usuario.objects.create(
+                username=f"i1873-{nombre}", email=f"i1873-{nombre}@acme.test",
+                empresa=cls.empresa, sucursal_default=cls.sucursal,
+            )
+            if claves:
+                _conceder_permisos(user, cls.empresa, claves)
+            if produccion:
+                _departamento_produccion(user, cls.empresa)
+            return user
+
+        cls.lector = usuario("lector", ["R-PRODUCCION-OP"])  # lee, sin el departamento
+        cls.operador = usuario("operador", produccion=True)  # departamento, sin el R-
+        cls.cancelador = usuario("cancelador", ["D-PRODUCCION-OP"], produccion=True)
+        cls.nada = usuario("nada")
+
+    def setUp(self):
+        self.op = OrdenProduccion.objects.create(empresa=self.empresa, sucursal=self.sucursal, folio_op="OP-1873-1")
+        self.url_estatus = f"/api/v1/produccion/orden-produccion/{self.op.pk}/estatus/"
+        self.url_ruta = f"/api/v1/produccion/orden-produccion/{self.op.pk}/ruta-critica/"
+
+    def _cli(self, user):
+        client = APIClient()
+        client.force_authenticate(user=user)
+        return client
+
+    def _otra_op(self, url):
+        return url.replace(f"/{self.op.pk}/", f"/{self.op.pk + 1000}/")
+
+    # --- lectura -------------------------------------------------------------------------
+
+    def test_get_sin_codigo_de_lectura_responde_403_antes_de_buscar_la_op(self):
+        for url in (self.url_estatus, self.url_ruta):
+            for user in (self.operador, self.nada):
+                with self.subTest(url=url, user=user.username):
+                    resp = self._cli(user).get(url)
+                    self.assertEqual(resp.status_code, 403, resp.content)
+                    self.assertEqual(resp.json(), self.LECTURA_403)
+                    # Sin el ``R-``, 403 aunque la OP no exista, como con ``codigos_lectura``.
+                    self.assertEqual(self._cli(user).get(self._otra_op(url)).status_code, 403)
+            with self.subTest(url=url, user="lector"):
+                self.assertEqual(self._cli(self.lector).get(url).status_code, 200)
+                self.assertEqual(self._cli(self.lector).get(self._otra_op(url)).status_code, 404)
+
+    def test_head_es_lectura_pide_el_codigo_y_no_escribe(self):
+        for url in (self.url_estatus, self.url_ruta):
+            with self.subTest(url=url):
+                self.assertEqual(self._cli(self.operador).head(url).status_code, 403)
+                self.assertEqual(self._cli(self.lector).head(url).status_code, 200)
+        self.assertFalse(OrdenProduccionRutaCritica.objects.filter(op=self.op).exists())
+
+    # --- escritura -----------------------------------------------------------------------
+
+    def test_produccion_sin_codigo_de_lectura_cambia_estatus_y_ruta_critica(self):
+        """Antes: el ``403`` de lectura, aunque el departamento le permite escribir."""
+        cli = self._cli(self.operador)
+        resp = cli.post(self.url_estatus, {"estatus_op": int(self.E.PREPARACION)}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.op.refresh_from_db()
+        self.assertEqual(self.op.estatus_op, self.E.PREPARACION)
+
+        resp = cli.patch(self.url_ruta, {"corte_recibido": True}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertTrue(OrdenProduccionRutaCritica.objects.get(op=self.op).corte_recibido)
+
+        # El alcance de la escritura no cambia: la OP de otra empresa, o una que no existe, es 404.
+        otra = Empresa.objects.create(codigo="i1873-otra", razon_social="Otra SA")
+        ajena = OrdenProduccion.objects.create(
+            empresa=otra, sucursal=Sucursal.objects.create(empresa=otra, codigo="GDL", nombre="GDL"),
+            folio_op="OP-1873-X",
+        )
+        body = {"estatus_op": int(self.E.DETENIDO), "motivo": "Falta tela"}
+        for pk in (ajena.pk, self.op.pk + 1000):
+            with self.subTest(pk=pk):
+                base = f"/api/v1/produccion/orden-produccion/{pk}/"
+                self.assertEqual(cli.post(f"{base}estatus/", body, format="json").status_code, 404)
+                self.assertEqual(cli.patch(f"{base}ruta-critica/", {"kit_completo": True}, format="json").status_code, 404)
+        ajena.refresh_from_db()
+        self.assertEqual(ajena.estatus_op, self.E.PENDIENTE)
+        self.assertFalse(OrdenProduccionRutaCritica.objects.filter(op=ajena).exists())
+
+    def test_cancelar_sin_codigo_de_lectura_pide_solo_d_produccion_op(self):
+        body = {"estatus_op": int(self.E.CANCELADO), "motivo": "El cliente canceló"}
+        resp = self._cli(self.operador).post(self.url_estatus, body, format="json")
+        self.assertEqual(resp.status_code, 403, resp.content)
+        self.assertEqual(
+            resp.json(), {"detail": "No tienes permiso para cancelar órdenes de producción (D-PRODUCCION-OP)."},
+        )
+        self.op.refresh_from_db()
+        self.assertEqual(self.op.estatus_op, self.E.PENDIENTE)
+
+        resp = self._cli(self.cancelador).post(self.url_estatus, body, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.op.refresh_from_db()
+        self.assertEqual(self.op.estatus_op, self.E.CANCELADO)
+
+    def test_sin_el_departamento_sigue_el_400_de_produccion(self):
+        """Sin la regla de escritura, el ``400`` de ``_require_produccion`` con o sin el
+        ``R-`` (antes, sin el ``R-`` salía el ``403`` de lectura)."""
+        for user in (self.lector, self.nada):
+            for metodo, url, body in (
+                ("post", self.url_estatus, {"estatus_op": int(self.E.PREPARACION)}),
+                ("patch", self.url_ruta, {"corte_recibido": True}),
+            ):
+                with self.subTest(user=user.username, metodo=metodo):
+                    resp = getattr(self._cli(user), metodo)(url, body, format="json")
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(resp.json(), self.PRODUCCION_400)
+        self.op.refresh_from_db()
+        self.assertEqual(self.op.estatus_op, self.E.PENDIENTE)
+        self.assertFalse(OrdenProduccionRutaCritica.objects.filter(op=self.op).exists())
+
+
+class MateriaPrimaPorColorTests(TestCase):
+    """Fase 1 MP: el renglón del BOM puede pedir un color de la materia prima
+    (``componente_variante``). La OP, el recálculo, la pre-orden, las necesidades de
+    compra y la planeación toman SOLO de esa variante; sin color, todo sigue igual."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="mpcolor", razon_social="MP Color SA")
+        cls.ajena = Empresa.objects.create(codigo="mpcolor-b", razon_social="Otra MP Color SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="MPC", nombre="Matriz MPC")
+        cls.almacen = Almacen.objects.create(empresa=cls.empresa, sucursal=cls.sucursal, codigo="AMPC", nombre="A")
+        cls.usuario = Usuario.objects.create(
+            username="mpcolor@acme.test", email="mpcolor@acme.test", empresa=cls.empresa,
+            sucursal_default=cls.sucursal, is_admin_empresa=True,
+        )
+        cls.mtr = UnidadMedida.objects.create(clave="mtc", nombre="Metro MPC")
+        tipo = _tipo_producto()
+        cls.negro = Color.objects.create(nombre="NEGRO", codigo="NEG", codigo_hex="#000000")
+        cls.gris = Color.objects.create(nombre="GRIS", codigo="GRI", codigo_hex="#808080")
+        # Materia prima raíz con dos colores (como Proscai: ``1SF00-`` + artículos).
+        cls.shifon = Producto.objects.create(
+            tipo=tipo, empresa=cls.empresa, nombre="SHIFON", cod_proscai="1SF00-", unidad_medida=cls.mtr)
+        cls.neg = ProductoVariante.objects.create(
+            producto=cls.shifon, empresa=cls.empresa, color=cls.negro, sku="1SF00-NEG", cod_proscai="1SF00-NEG",
+            precio_base="1")
+        cls.gri = ProductoVariante.objects.create(
+            producto=cls.shifon, empresa=cls.empresa, color=cls.gris, sku="1SF00-GRI", cod_proscai="1SF00-GRI",
+            precio_base="1")
+        cls.otra_mp = Producto.objects.create(tipo=tipo, empresa=cls.empresa, nombre="HILO", unidad_medida=cls.mtr)
+        cls.hilo_neg = ProductoVariante.objects.create(
+            producto=cls.otra_mp, empresa=cls.empresa, color=cls.negro, sku="HIL-NEG", precio_base="1")
+        mp_ajena = Producto.objects.create(tipo=tipo, empresa=cls.ajena, nombre="SHIFON AJENO", unidad_medida=cls.mtr)
+        cls.var_ajena = ProductoVariante.objects.create(
+            producto=mp_ajena, empresa=cls.ajena, color=cls.negro, sku="AJ-NEG", precio_base="1")
+        playera = Producto.objects.create(tipo=tipo, empresa=cls.empresa, nombre="PLAYERA MPC")
+        cls.pt = ProductoVariante.objects.create(
+            producto=playera, empresa=cls.empresa, color=cls.negro, sku="PL-MPC-1", precio_base="1")
+        cls.pt2 = ProductoVariante.objects.create(
+            producto=playera, empresa=cls.empresa, color=cls.gris, sku="PL-MPC-2", precio_base="1")
+        SerieFolio.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, tipo_documento="ORDEN_PRODUCCION", serie="OPC")
+
+    def setUp(self):
+        self.client = APIClient()
+        self.client.force_authenticate(self.usuario)
+
+    # ------------------------------------------------------------------ apoyo
+
+    def _bom(self, pv, *renglones):
+        """BOM de ``pv`` con renglones ``(variante o None, cantidad por pieza)`` de SHIFON."""
+        bom = ListaMaterialBom.objects.create(empresa=self.empresa, producto_variante=pv)
+        for variante, cantidad in renglones:
+            BomDetalle.objects.create(
+                bom=bom, componente=self.shifon, componente_variante=variante, cantidad=Decimal(cantidad),
+                unidad=self.mtr)
+        return bom
+
+    def _existencias(self, neg="0", gri="0", producto="0"):
+        for variante, cantidad in ((self.neg, neg), (self.gri, gri), (None, producto)):
+            Existencia.objects.update_or_create(
+                producto=self.shifon, producto_variante=variante, almacen=self.almacen, ubicacion=None,
+                defaults={"cantidad": Decimal(cantidad)})
+
+    def _cantidades(self):
+        return {
+            e.producto_variante_id: e.cantidad
+            for e in Existencia.objects.filter(producto=self.shifon, almacen=self.almacen)
+        }
+
+    def _crear_op(self, bom, piezas):
+        return OrdenProduccionService.save_orden_produccion(
+            {
+                "empresa": self.empresa, "sucursal": self.sucursal,
+                "orden_produccion_detalle": [
+                    {"producto_variante": bom.producto_variante, "bom": bom, "cantidad": Decimal(piezas),
+                     "unidad": self.mtr},
+                ],
+            },
+            self.usuario,
+        )["op"]
+
+    def _renglon_api(self, **extra):
+        return {"componente": self.shifon.pk, "cantidad": "2.00", "unidad": self.mtr.pk, **extra}
+
+    # ------------------------------------------------------------------ BOM
+
+    def test_modelo_valida_que_el_color_sea_del_material(self):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        bom = ListaMaterialBom.objects.create(empresa=self.empresa, producto_variante=self.pt)
+        malo = BomDetalle(bom=bom, componente=self.shifon, componente_variante=self.hilo_neg, cantidad=1, unidad=self.mtr)
+        with self.assertRaises(DjangoValidationError) as ctx:
+            malo.full_clean()
+        self.assertIn("componente_variante", ctx.exception.message_dict)
+        BomDetalle(bom=bom, componente=self.shifon, componente_variante=self.neg, cantidad=1, unidad=self.mtr).full_clean()
+
+    def test_api_rechaza_color_de_otro_material_de_otra_empresa_o_sin_material(self):
+        casos = {
+            "de otro material": self._renglon_api(componente_variante=self.hilo_neg.pk),
+            "de otra empresa": self._renglon_api(componente_variante=self.var_ajena.pk),
+            "sin material": {"componente_variante": self.neg.pk, "cantidad": "2.00", "unidad": self.mtr.pk},
+        }
+        for caso, renglon in casos.items():
+            with self.subTest(caso=caso):
+                resp = self.client.post("/api/v1/produccion/lista-material/", {
+                    "producto_variante": self.pt.pk, "materia_prima_detalle": [renglon],
+                }, format="json")
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIn("componente_variante", resp.data["materia_prima_detalle"][0])
+        self.assertFalse(ListaMaterialBom.objects.filter(producto_variante=self.pt).exists())
+        # bom-detalle: cambiar solo el material deja el color de otro material -> 400.
+        bom = self._bom(self.pt, (self.neg, "1"))
+        detalle = bom.materia_prima_detalle.get()
+        resp = self.client.patch(
+            f"/api/v1/produccion/bom-detalle/{detalle.pk}/", {"componente": self.otra_mp.pk}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("componente_variante", resp.json())
+
+    def test_dos_colores_del_mismo_material_no_son_repetidos(self):
+        resp = self.client.post("/api/v1/produccion/lista-material/", {
+            "producto_variante": self.pt.pk,
+            "materia_prima_detalle": [
+                self._renglon_api(componente_variante=self.neg.pk),
+                self._renglon_api(componente_variante=self.gri.pk, cantidad="1.00"),
+                self._renglon_api(cantidad="0.50"),  # el mismo material sin color, también distinto
+            ],
+        }, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        renglones = sorted(
+            (d["componente_variante"] or 0, d["componente_variante_sku"], d["componente_variante_color"], d["cantidad"])
+            for d in resp.json()["materia_prima_detalle"]
+        )
+        self.assertEqual(renglones, sorted([
+            (self.neg.pk, "1SF00-NEG", "NEGRO", "2.00"), (self.gri.pk, "1SF00-GRI", "GRIS", "1.00"),
+            (0, None, None, "0.50"),
+        ]))
+        repetido = self.client.post("/api/v1/produccion/lista-material/", {
+            "producto_variante": self.pt2.pk,
+            "materia_prima_detalle": [
+                self._renglon_api(componente_variante=self.neg.pk), self._renglon_api(componente_variante=self.neg.pk),
+            ],
+        }, format="json")
+        self.assertEqual(repetido.status_code, 400, repetido.content)
+        self.assertIn("Material repetido", str(repetido.json()))
+
+    def test_alta_sobre_bom_existente_fusiona_por_material_y_color(self):
+        url = "/api/v1/produccion/lista-material/"
+        primero = self.client.post(url, {
+            "producto_variante": self.pt.pk, "materia_prima_detalle": [self._renglon_api(componente_variante=self.neg.pk)],
+        }, format="json")
+        self.assertEqual(primero.status_code, 201, primero.content)
+        segundo = self.client.post(url, {
+            "producto_variante": self.pt.pk,
+            "materia_prima_detalle": [
+                self._renglon_api(componente_variante=self.neg.pk, cantidad="1.00"),
+                self._renglon_api(componente_variante=self.gri.pk, cantidad="3.00"),
+            ],
+        }, format="json")
+        self.assertEqual(segundo.status_code, 201, segundo.content)
+        self.assertEqual(
+            dict(BomDetalle.objects.filter(bom__producto_variante=self.pt).values_list("componente_variante", "cantidad")),
+            {self.neg.pk: Decimal("3.00"), self.gri.pk: Decimal("3.00")},
+        )
+
+    def test_listados_del_bom_traen_el_color_sin_consultas_por_renglon(self):
+        self._bom(self.pt, (self.neg, "1"), (None, "2"))
+        urls = ("/api/v1/produccion/lista-material/", "/api/v1/produccion/bom-detalle/")
+        with CaptureQueriesContext(connection) as uno:
+            for url in urls:
+                self.assertEqual(self.client.get(url).status_code, 200)
+        self._bom(self.pt2, (self.gri, "1"), (self.neg, "2"), (None, "3"))
+        with CaptureQueriesContext(connection) as varios:
+            datos = [self.client.get(url).json() for url in urls]
+        self.assertEqual(len(varios), len(uno))
+        detalles = [d for bom in datos[0] for d in bom["materia_prima_detalle"]] + list(datos[1])
+        self.assertEqual(
+            {(d["componente_variante_sku"], d["componente_variante_color"]) for d in detalles},
+            {("1SF00-NEG", "NEGRO"), ("1SF00-GRI", "GRIS"), (None, None)},
+        )
+        bulk = self.client.get(
+            "/api/v1/produccion/lista-material/bulk/", {"producto_variante_ids": f"{self.pt.pk},{self.pt2.pk}"})
+        self.assertEqual(
+            {d["componente_variante_sku"] for item in bulk.json() for d in item["detalles"]},
+            {"1SF00-NEG", "1SF00-GRI", None},
+        )
+
+    # ------------------------------------------------------------------ OP
+
+    def test_op_consume_solo_del_color_del_bom(self):
+        self._existencias(neg="10", gri="100", producto="50")
+        bom = self._bom(self.pt, (self.neg, "2"))
+        op = self._crear_op(bom, "3")
+        self.assertEqual(self._cantidades(), {
+            self.neg.pk: Decimal("4"), self.gri.pk: Decimal("100"), None: Decimal("50"),
+        })
+        consumo = ConsumoProduccionDetalle.objects.get(consumo_produccion__op=op)
+        self.assertEqual((consumo.producto_id, consumo.producto_variante_id, consumo.cantidad),
+                         (self.shifon.pk, self.neg.pk, Decimal("6")))
+        movimiento = MovimientoInventarioDetalle.objects.get(movimiento_inventario__op=op)
+        self.assertEqual((movimiento.producto_variante_id, movimiento.cantidad), (self.neg.pk, Decimal("6")))
+
+    def test_op_falla_si_no_alcanza_el_color_aunque_haya_otro(self):
+        self._existencias(neg="10", gri="100", producto="50")
+        bom = self._bom(self.pt, (self.neg, "2"))
+        with self.assertRaises(DRFValidationError) as ctx:
+            self._crear_op(bom, "6")  # pide 12 de NEGRO
+        self.assertIn("SHIFON (1SF00-NEG)", str(ctx.exception.detail["inventario"]))
+        self.assertIn("disponible: 10", str(ctx.exception.detail["inventario"]))
+        self.assertEqual(self._cantidades(), {
+            self.neg.pk: Decimal("10"), self.gri.pk: Decimal("100"), None: Decimal("50"),
+        })
+        self.assertFalse(OrdenProduccion.objects.filter(empresa=self.empresa).exists())
+
+    def test_sin_color_toma_despues_de_los_renglones_con_color(self):
+        """El renglón sin color va primero en el BOM, pero descuenta después: si tomara
+        primero (de la existencia mayor, NEGRO) el renglón NEGRO ya no alcanzaría."""
+        self._existencias(neg="10", gri="5")
+        bom = self._bom(self.pt, (None, "4"), (self.neg, "3"))
+        op = self._crear_op(bom, "2")  # sin color: 8; NEGRO: 6
+        self.assertEqual(self._cantidades(), {self.neg.pk: Decimal("1"), self.gri.pk: Decimal("0"), None: Decimal("0")})
+        self.assertEqual(
+            dict(ConsumoProduccionDetalle.objects.filter(consumo_produccion__op=op)
+                 .values_list("producto_variante_id", "cantidad")),
+            {self.neg.pk: Decimal("6"), None: Decimal("8")},
+        )
+
+    def test_sin_color_se_comporta_como_antes(self):
+        self._existencias(neg="10", gri="100", producto="50")
+        bom = self._bom(self.pt, (None, "2"))
+        op = self._crear_op(bom, "3")
+        # De la existencia mayor (GRIS), como siempre.
+        self.assertEqual(self._cantidades(), {
+            self.neg.pk: Decimal("10"), self.gri.pk: Decimal("94"), None: Decimal("50"),
+        })
+        consumo = ConsumoProduccionDetalle.objects.get(consumo_produccion__op=op)
+        self.assertEqual((consumo.producto_variante_id, consumo.cantidad), (None, Decimal("6")))
+
+    def test_detalle_de_la_op_distingue_el_color(self):
+        self._existencias(neg="100", gri="100")
+        bom = self._bom(self.pt, (self.neg, "2"), (self.gri, "1"))
+        op = self._crear_op(bom, "3")
+        data = self.client.get("/api/v1/produccion/orden-produccion/onboarding/", {"op_id": op.pk}).json()
+        habilitacion = {h["codigo"]: h for h in data["productos"][0]["habilitacion"]}
+        self.assertEqual(habilitacion["1SF00-NEG"], {
+            "codigo": "1SF00-NEG", "descripcion": "SHIFON - NEGRO", "unidad": "MTC", "total": 6, "variante": self.neg.pk,
+        })
+        self.assertEqual(habilitacion["1SF00-GRI"]["variante"], self.gri.pk)
+        resumen = {r["producto_variante"]: r for r in data["consumos_resumen"]}
+        self.assertEqual(resumen[self.neg.pk], {
+            "producto": self.shifon.pk, "producto_nombre": "SHIFON - NEGRO", "producto_variante": self.neg.pk,
+            "producto_variante_sku": "1SF00-NEG", "unidad": "MTC", "planeado": "6.0000", "ajustes": "0.0000",
+            "actual": "6.0000",
+        })
+        self.assertEqual(resumen[self.gri.pk]["planeado"], "3.0000")
+        self.assertEqual(
+            {d["producto_variante_sku"] for d in data["consumos"][0]["detalles"]}, {"1SF00-NEG", "1SF00-GRI"})
+
+    def test_recalculo_escala_cada_color_contra_su_existencia(self):
+        from produccion.services.recalculo_consumo_service import RecalculoConsumoTelaService
+        self._existencias(neg="100", gri="100", producto="100")
+        bom = self._bom(self.pt, (self.neg, "2"), (self.gri, "1"))
+        op = self._crear_op(bom, "10")  # NEGRO 20, GRIS 10
+        resultado = RecalculoConsumoTelaService.recalcular(op.pk, self.empresa, 12, [self.shifon.pk], self.usuario)
+        self.assertEqual(
+            {(c["producto_variante_id"], c["delta"]) for c in resultado["cambios"]},
+            {(self.neg.pk, "4.0000"), (self.gri.pk, "2.0000")},
+        )
+        self.assertEqual(self._cantidades(), {
+            self.neg.pk: Decimal("76"), self.gri.pk: Decimal("88"), None: Decimal("100"),
+        })
+        self.assertEqual(
+            dict(resultado["consumo_produccion"].detalles.values_list("producto_variante_id", "cantidad")),
+            {self.neg.pk: Decimal("4"), self.gri.pk: Decimal("2")},
+        )
+
+    # ------------------------------------------------------------------ pre-orden y compras
+
+    def _pre_orden(self, piezas):
+        from produccion.models import PreOrdenProduccion, PreOrdenProduccionDetalle
+        pre = PreOrdenProduccion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, origen="resurtido",
+            estatus=PreOrdenProduccion.Estatus.FALTAN_MATERIALES)
+        PreOrdenProduccionDetalle.objects.create(
+            pre_orden=pre, tipo_linea="fabricado", producto_variante=self.pt, cantidad=Decimal(piezas))
+        return pre
+
+    def test_pre_orden_necesidades_y_oc_por_color(self):
+        from compras.api.necesidades import crear_oc_desde_necesidades
+        from compras.models import NecesidadCompra, OrdenCompraDetalle
+        from produccion.services.pre_orden_service import _ajustar_necesidades, materiales
+        from terceros.models import Proveedor
+        self._existencias(neg="4", gri="100", producto="50")
+        self._bom(self.pt, (self.neg, "2"), (None, "1"))
+        pre = self._pre_orden("5")  # NEGRO 10, sin color 5
+        mats = {m["producto_variante_id"]: m for m in materiales(pre)}
+        self.assertEqual(
+            (mats[self.neg.pk]["codigo"], mats[self.neg.pk]["nombre"], mats[self.neg.pk]["existencia"],
+             mats[self.neg.pk]["faltante"]),
+            ("1SF00-NEG", "SHIFON - NEGRO", Decimal("4"), Decimal("6")),
+        )
+        # Sin color: todo el producto (154) menos lo que el NEGRO toma de su variante (4).
+        self.assertEqual((mats[None]["existencia"], mats[None]["faltante"]), (Decimal("150"), Decimal("0")))
+
+        creadas = _ajustar_necesidades(pre, list(mats.values()), self.usuario)
+        self.assertEqual([(n.producto_id, n.producto_variante_id, n.cantidad) for n in creadas],
+                         [(self.shifon.pk, self.neg.pk, Decimal("6"))])
+
+        agrupadas = self.client.get("/api/v1/compras/necesidades/agrupadas/").json()
+        self.assertEqual(
+            [(f["material"], f["variante"], f["material_codigo"], f["material_nombre"], f["existencia"]) for f in agrupadas],
+            [(self.shifon.pk, self.neg.pk, "1SF00-NEG", "SHIFON - NEGRO", 4.0)],
+        )
+        proveedor = Proveedor.objects.create(
+            empresa=self.empresa, codigo="MPC1", nombre="Telas MPC",
+            moneda=Moneda.objects.create(codigo_iso="MXN", nombre="Peso"),
+            sat_regimen_fiscal=SatRegimenFiscal.objects.get_or_create(
+                codigo="601", defaults={"descripcion": "General de Ley"})[0],
+            sat_forma_pago=SatFormaPago.objects.get_or_create(codigo="03", defaults={"descripcion": "Transf"})[0],
+            sat_metodo_pago=SatMetodoPago.objects.get_or_create(codigo="PUE", defaults={"descripcion": "PUE"})[0],
+        )
+        oc = crear_oc_desde_necesidades(self.usuario, proveedor.pk, [creadas[0].pk])
+        det = OrdenCompraDetalle.objects.get(orden_compra=oc)
+        self.assertEqual((det.producto_id, det.producto_variante_id, det.descripcion),
+                         (self.shifon.pk, self.neg.pk, "SHIFON - NEGRO"))
+        self.assertEqual(NecesidadCompra.objects.get(pk=creadas[0].pk).orden_compra_detalle_id, det.pk)
+
+    def test_planeacion_usa_la_existencia_del_color(self):
+        from planeacion.services import capacidad
+        self._existencias(neg="7", gri="100", producto="50")
+        self._bom(self.pt, (self.neg, "2"), (None, "1"))
+        materiales = capacidad.materiales(self.empresa, [self.pt.pk])[self.pt.pk]["materiales"]
+        por_color = {m["componente_variante_id"]: m for m in materiales}
+        self.assertEqual((por_color[self.neg.pk]["existencia"], por_color[self.neg.pk]["alcanza_para"],
+                          por_color[self.neg.pk]["componente_nombre"]), (Decimal("7"), 3, "SHIFON - NEGRO"))
+        self.assertEqual(por_color[None]["existencia"], Decimal("157"))
+        self.assertEqual(capacidad.resumen_variante({"materiales": materiales})["limitante"]["componente_variante_id"],
+                         self.neg.pk)
+        componentes, _ = capacidad.necesidades({self.pt.pk: {"materiales": materiales}}, {self.pt.pk: 5})
+        self.assertEqual({(c["componente_variante_id"], c["requerido"], c["faltante"]) for c in componentes},
+                         {(self.neg.pk, Decimal("10.0000"), Decimal("3.0000")), (None, Decimal("5.0000"), Decimal("0"))})
+
+    # ------------------------------------------------------------------ issues 2026-12-18
+
+    def _resumen_actual(self, op):
+        from produccion.services.consumo_resumen import resumen_consumos
+        return {
+            d["producto_variante_id"]: d["actual"]
+            for d in resumen_consumos(ConsumoProduccionDetalle.objects.filter(consumo_produccion__op=op))
+        }
+
+    def test_cancelar_op_con_color_deja_el_resumen_en_ceros(self):
+        """#1936: la devolución se registra en el renglón de cada color."""
+        from produccion.services.cancelacion_service import devolver_consumo_op
+        self._existencias(neg="100", gri="100")
+        bom = self._bom(self.pt, (self.neg, "2"), (self.gri, "1"))
+        op = self._crear_op(bom, "3")
+        self.assertEqual(self._resumen_actual(op), {self.neg.pk: Decimal("6"), self.gri.pk: Decimal("3")})
+        devolver_consumo_op(op, self.usuario, "Prueba de cancelación por color")
+        self.assertEqual(self._resumen_actual(op), {self.neg.pk: Decimal("0"), self.gri.pk: Decimal("0")})
+        self.assertEqual(self._cantidades(), {
+            self.neg.pk: Decimal("100"), self.gri.pk: Decimal("100"), None: Decimal("0"),
+        })
+
+    def test_cancelar_op_reparte_entre_color_y_sin_color_de_la_misma_variante(self):
+        """#1936: si el renglón sin color también tomó de NEGRO, lo que regresa a
+        NEGRO se reparte: su consumo al color y el resto al renglón sin color."""
+        from produccion.services.cancelacion_service import devolver_consumo_op
+        self._existencias(neg="20")
+        bom = self._bom(self.pt, (None, "1"), (self.neg, "2"))
+        op = self._crear_op(bom, "3")  # NEGRO 6 y sin color 3, ambos de la variante NEGRO
+        self.assertEqual(self._cantidades()[self.neg.pk], Decimal("11"))
+        devolver_consumo_op(op, self.usuario, "Prueba de cancelación por color")
+        self.assertEqual(self._resumen_actual(op), {self.neg.pk: Decimal("0"), None: Decimal("0")})
+        self.assertEqual(self._cantidades()[self.neg.pk], Decimal("20"))
+
+    def test_cancelar_op_sin_color_se_registra_como_antes(self):
+        from produccion.services.cancelacion_service import devolver_consumo_op
+        self._existencias(neg="10", gri="100", producto="50")
+        bom = self._bom(self.pt, (None, "2"))
+        op = self._crear_op(bom, "3")
+        devolver_consumo_op(op, self.usuario, "Prueba de cancelación sin color")
+        devolucion = ConsumoProduccionDetalle.objects.filter(consumo_produccion__op=op, cantidad__lt=0)
+        self.assertEqual(list(devolucion.values_list("producto_variante_id", "cantidad")), [(None, Decimal("-6"))])
+        self.assertEqual(self._resumen_actual(op), {None: Decimal("0")})
+
+    def test_recalculo_descuenta_primero_los_colores(self):
+        """#1937: caso del issue. Antes respondía 400 (el sin color tomaba 3 de NEGRO)."""
+        from produccion.services.recalculo_consumo_service import RecalculoConsumoTelaService
+        self._existencias(neg="28", gri="12")
+        bom = self._bom(self.pt, (self.neg, "2"), (None, "1"))
+        op = self._crear_op(bom, "10")
+        self.assertEqual(self._cantidades(), {self.neg.pk: Decimal("8"), self.gri.pk: Decimal("2"), None: Decimal("0")})
+        resultado = RecalculoConsumoTelaService.recalcular(op.pk, self.empresa, 13, [self.shifon.pk], self.usuario)
+        self.assertEqual(
+            {(c["producto_variante_id"], c["delta"]) for c in resultado["cambios"]},
+            {(self.neg.pk, "6.0000"), (None, "3.0000")},
+        )
+        self.assertEqual(sum(self._cantidades().values()), Decimal("1"))
+
+    def test_recalculo_regresa_el_sobrante_sin_color_a_su_existencia(self):
+        """#1939: caso del issue. Las 2 del renglón sin color regresan a SHIFON sin
+        variante, no a NEGRO."""
+        from produccion.services.recalculo_consumo_service import RecalculoConsumoTelaService
+        self._existencias(neg="20", producto="40")
+        bom = self._bom(self.pt, (self.neg, "1"), (None, "1"))
+        op = self._crear_op(bom, "10")
+        self.assertEqual(self._cantidades(), {self.neg.pk: Decimal("10"), self.gri.pk: Decimal("0"), None: Decimal("30")})
+        RecalculoConsumoTelaService.recalcular(op.pk, self.empresa, 12, [self.shifon.pk], self.usuario)
+        self.assertEqual(self._cantidades(), {self.neg.pk: Decimal("8"), self.gri.pk: Decimal("0"), None: Decimal("28")})
+        RecalculoConsumoTelaService.recalcular(op.pk, self.empresa, 10, [self.shifon.pk], self.usuario)
+        self.assertEqual(self._cantidades(), {self.neg.pk: Decimal("10"), self.gri.pk: Decimal("0"), None: Decimal("30")})
+        self.assertEqual(self._resumen_actual(op), {self.neg.pk: Decimal("10"), None: Decimal("10")})
+
+    def test_bom_rechaza_color_inactivo_nuevo(self):
+        """#1938: una variante inactiva no puede ser el color nuevo de un renglón; un
+        renglón que ya la tenía se sigue pudiendo guardar."""
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        bom = self._bom(self.pt, (self.neg, "1"))
+        detalle = bom.materia_prima_detalle.get()
+        ProductoVariante.objects.filter(pk__in=[self.neg.pk, self.gri.pk]).update(activo=False)
+        self.neg.refresh_from_db()
+        self.gri.refresh_from_db()
+
+        resp = self.client.post("/api/v1/produccion/lista-material/", {
+            "producto_variante": self.pt2.pk,
+            "materia_prima_detalle": [self._renglon_api(componente_variante=self.gri.pk)],
+        }, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("inactiva", str(resp.data["materia_prima_detalle"][0]["componente_variante"]))
+        self.assertFalse(ListaMaterialBom.objects.filter(producto_variante=self.pt2).exists())
+
+        url = f"/api/v1/produccion/bom-detalle/{detalle.pk}/"
+        cambio = self.client.patch(url, {"componente_variante": self.gri.pk}, format="json")
+        self.assertEqual(cambio.status_code, 400, cambio.content)
+        self.assertIn("inactiva", str(cambio.json()["componente_variante"]))
+        mismo = self.client.patch(url, {"componente_variante": self.neg.pk, "cantidad": "3.00"}, format="json")
+        self.assertEqual(mismo.status_code, 200, mismo.content)
+        reescrito = self.client.put(f"/api/v1/produccion/lista-material/{bom.pk}/", {
+            "producto_variante": self.pt.pk,
+            "materia_prima_detalle": [self._renglon_api(componente_variante=self.neg.pk)],
+        }, format="json")
+        self.assertEqual(reescrito.status_code, 200, reescrito.content)
+
+        with self.assertRaises(DjangoValidationError) as ctx:
+            BomDetalle(bom=bom, componente=self.shifon, componente_variante=self.gri, cantidad=1,
+                       unidad=self.mtr).full_clean()
+        self.assertIn("componente_variante", ctx.exception.message_dict)
+        bom.materia_prima_detalle.get().full_clean()

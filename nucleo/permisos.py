@@ -52,6 +52,7 @@ Dos detalles de fidelidad que es fácil perder de vista:
 
 from django.core.exceptions import ImproperlyConfigured
 from django.db.models import CharField, F, Q, Value
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import SAFE_METHODS, BasePermission
 from seguridad.models import Rol, UsuarioPermiso
 
@@ -190,6 +191,19 @@ def permisos_de_la_peticion(request):
     return permisos
 
 
+def exigir_codigo(request, *codigos):
+    """``403`` si el usuario no tiene ninguno de ``codigos`` (basta uno), con la regla de
+    ``permisos_efectivos``: superusuario y admin de empresa pasan sin consultar. Para las
+    escrituras que exigen su código dentro de la acción, antes de leer el body o de buscar
+    el objeto (#1896). Mismo texto que las copias privadas de ``wms``, ``compras`` y
+    ``produccion``. Sin códigos es un error de configuración, no un endpoint abierto."""
+    if not codigos:
+        raise ImproperlyConfigured("exigir_codigo necesita al menos un código.")
+    permisos = permisos_de_la_peticion(request)
+    if not any(c in permisos for c in codigos):
+        raise PermissionDenied(f"No tienes permiso para esta acción ({' o '.join(codigos)}).")
+
+
 class LecturaPorCodigo(BasePermission):
     """Exige uno de los códigos ``R-*`` que el ViewSet declara por acción.
 
@@ -286,6 +300,18 @@ CODIGOS_CLIENTES = (
     "R-MESACONTROL", "R-MESACONTROL-CLIENTES",
     "R-CONTABILIDAD", "R-CONTABILIDAD-CLIENTES", "R-CONTABILIDAD-CXC",
 )
+# ``clientes/selector/`` (EC-1141): los de ``CODIGOS_CLIENTES`` más los de las pantallas de
+# Finanzas que filtran o eligen cliente con él. CxC y cobros son una sección
+# (``R-CONTABILIDAD-CXC``, ya incluido); notas de crédito y pagos sólo se leen con
+# ``R-CONTABILIDAD`` (ya incluido); falta Facturación. Constante aparte: el listado,
+# el detalle y los KPIs de clientes siguen con ``CODIGOS_CLIENTES``.
+CODIGOS_CLIENTES_SELECTOR = (*CODIGOS_CLIENTES, "R-CONTABILIDAD-FACTURACION")
+# Escrituras de clientes (#1896): los códigos con que el frontend muestra el alta, la
+# edición y la baja (``CustomerList``, ``QuickActions``). ``ClienteViewSet`` y la
+# herramienta ``create_cliente`` del asistente los exigen con ``exigir_codigo``.
+CODIGO_CLIENTES_CREAR = "C-CRM-CLIENTES"
+CODIGO_CLIENTES_EDITAR = "E-CRM-CLIENTES"
+CODIGO_CLIENTES_BORRAR = "D-CRM-CLIENTES"
 
 # Planeación (EC-875): tablero de rotación y necesidades de materia prima leen ventas,
 # clientes, existencias y BOM. Mismo código que la regla de módulo ``/manufacturing``
@@ -312,6 +338,12 @@ CODIGOS_PRODUCCION_ALTA_OP = ("C-PRODUCCION-OP",)
 # el módulo.
 CODIGOS_WMS_PACKING = ("R-WMS-PACKING",)
 CODIGOS_WMS_ENVIO = ("R-WMS-ENVIO",)
+# Avance de surtido por pedido (``/wms/surtido-pedidos/``, #1868): los códigos de las dos
+# pantallas del front que lo leen, Pedidos de almacén (``/wms/orders``: pestañas, detalle,
+# ``filtros/`` y ``resumen/``) y Avance de surtido (``/wms/order-fulfillment``: listado y
+# detalle). Uno basta para todas las lecturas: ``filtros/`` y ``resumen/`` no dan nada que
+# el listado no dé ya. Hasta #1868 bastaba la sesión.
+CODIGOS_WMS_SURTIDO_PEDIDOS = ("R-WMS-PEDIDOS", "R-WMS-PICKING")
 
 # Recepciones (#1510): lectura plana, con los códigos de las rutas del frontend que las
 # leen. La lista, sus filtros, el resumen por pestaña y los KPIs: Recepciones de WMS
@@ -339,6 +371,9 @@ CODIGOS_MOVIMIENTO_DETALLE = tuple(dict.fromkeys(
 CODIGOS_TRANSFERENCIA_DETALLE = tuple(dict.fromkeys(
     (*CODIGOS_CONFIGURACION, "R-WMS-PICKING", *CODIGOS_PEDIDO_NEUTRO, "R-CORE", "R-CORE-REPORTES")
 ))
+# Alta de traspaso manual (#1821): mueve inventario. El código con que el front muestra
+# "Nuevo traspaso" (``StockTransfersView``, en Configuración); ``R-CONFIGURACION`` solo lee.
+CODIGO_TRANSFERENCIA_ALTA = "C-CONFIGURACION"
 # Alta y su onboarding: los códigos de "Nuevo surtido" (EC-987), "Nuevo embarque" y
 # "Nuevo envío" en el front.
 CODIGO_WMS_PICKING_ALTA = "C-WMS-PICKING"

@@ -163,6 +163,8 @@ class ReporteContableService:
             "cuentas": cuentas,
             "total_cargos": _dos(t_cargos),
             "total_abonos": _dos(t_abonos),
-            # Con todo lo contabilizado hasta fecha_fin, cargos y abonos deben ser iguales.
-            "cuadre_correcto": abs(acum_cargos - acum_abonos) <= CENTAVO,
+            # Con todo lo contabilizado hasta fecha_fin, cargos y abonos deben ser iguales, al
+            # centavo: con la tolerancia de 0.01 la balanza "cuadraba" con POL-000008 descuadrada
+            # (auditoría 14 dic 2026).
+            "cuadre_correcto": acum_cargos == acum_abonos,
         }

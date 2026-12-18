@@ -27,6 +27,16 @@ from ventas.models import PedidoDetalleTalla
 EPS_CANTIDAD = 1e-9
 
 
+def detalle_en_ordenes_vivas(detalle_model, fk_orden, campo_estatus=None, estatus_cancelado=7):
+    """Renglones de órdenes que consumen cupo: ``activo=True`` y, con ``campo_estatus``,
+    no canceladas (``estatus_cancelado``). Única definición para ``cantidades_asignadas``
+    (Python) y el saldo en SQL de ``onboarding/pedidos/`` (EC-1096)."""
+    qs = detalle_model.objects.filter(**{f"{fk_orden}__activo": True})
+    if campo_estatus:
+        qs = qs.exclude(**{f"{fk_orden}__{campo_estatus}": estatus_cancelado})
+    return qs
+
+
 def cantidades_asignadas(detalle_model, fk_orden, pedido_ids, campo_estatus=None,
                          estatus_cancelado=7):
     """Lo ya programado en órdenes activas, para varios pedidos en una query.
@@ -54,12 +64,8 @@ def cantidades_asignadas(detalle_model, fk_orden, pedido_ids, campo_estatus=None
     ``cancelacion_service.estatus_cancelado``.
     """
     filas = (
-        detalle_model.objects
-        .filter(**{
-            f"{fk_orden}__pedido_id__in": list(pedido_ids),
-            f"{fk_orden}__activo": True,
-        })
-        .exclude(**({f"{fk_orden}__{campo_estatus}": estatus_cancelado} if campo_estatus else {}))
+        detalle_en_ordenes_vivas(detalle_model, fk_orden, campo_estatus, estatus_cancelado)
+        .filter(**{f"{fk_orden}__pedido_id__in": list(pedido_ids)})
         .values("pedido_detalle_id", "talla_id")
         .annotate(asignado=Sum("cantidad"))
     )

@@ -193,6 +193,111 @@ class TallaViewSetOrdenTests(TestCase):
         self.assertEqual(self._get(f"{TALLAS_URL}{talla.pk}/")["nombre"], "UNI")
 
 
+class TallaActivoTests(TestCase):
+    """#1831: ``?activo=`` del listado de tallas. Sin él, sólo activas (los selectores de
+    captura); ``todos``, el catálogo completo en orden canónico, con las inactivas en su
+    lugar y no al final; ``false``, sólo inactivas. Detalle y escrituras siguen sin ver
+    las inactivas."""
+
+    INACTIVAS = ("XCH", "23")
+
+    @classmethod
+    def setUpTestData(cls):
+        revueltas = list(ORDEN_CANONICO_REAL)
+        random.Random(7).shuffle(revueltas)
+        for nombre in revueltas:
+            Talla.objects.create(nombre=nombre, activo=nombre not in cls.INACTIVAS)
+        cls.empresa = Empresa.objects.create(codigo="tal-a", razon_social="Tallas SA")
+        otra = Empresa.objects.create(codigo="tal-b", razon_social="Otra SA")
+        cls.categoria = CategoriaProducto.objects.create(empresa=cls.empresa, nombre="Playeras", codigo="PLY")
+        cls.ajena = CategoriaProducto.objects.create(empresa=otra, nombre="Playeras", codigo="PLY")
+        for nombre in ("M", "XCH", "CH"):
+            talla = Talla.objects.get(nombre=nombre)
+            CategoriaProductoTalla.objects.create(categoria_producto=cls.categoria, talla=talla)
+            CategoriaProductoTalla.objects.create(categoria_producto=cls.ajena, talla=talla)
+        cls.usuario = Usuario.objects.create(username="tallas@x.test", email="tallas@x.test", empresa=cls.empresa)
+        cls.superusuario = Usuario.objects.create(
+            username="su-tallas@x.test", email="su-tallas@x.test", empresa=cls.empresa, is_superuser=True,
+        )
+        cls.inactiva = Talla.objects.get(nombre="XCH")
+
+    def _client(self, user=None):
+        client = APIClient()
+        client.force_authenticate(user=user or self.usuario)
+        return client
+
+    def _nombres(self, params):
+        resp = self._client().get(TALLAS_URL, params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return [t["nombre"] for t in resp.json()]
+
+    def test_sin_activo_o_true_solo_activas(self):
+        activas = [n for n in ORDEN_CANONICO_REAL if n not in self.INACTIVAS]
+        for params in ({}, {"activo": ""}, {"activo": "true"}, {"activo": "1"}):
+            with self.subTest(params=params):
+                self.assertEqual(self._nombres(params), activas)
+
+    def test_todos_trae_las_inactivas_en_su_lugar(self):
+        for valor in ("todos", "TODOS"):
+            with self.subTest(activo=valor):
+                self.assertEqual(self._nombres({"activo": valor}), ORDEN_CANONICO_REAL)
+        fila = self._client().get(TALLAS_URL, {"activo": "todos"}).json()[0]
+        self.assertNotIn("activo", fila)  # el serializer no lo publica
+
+    def test_false_solo_inactivas(self):
+        for valor in ("false", "0"):
+            with self.subTest(activo=valor):
+                self.assertEqual(self._nombres({"activo": valor}), ["XCH", "23"])
+
+    def test_valor_invalido_es_400(self):
+        for valor in ("si", "todas", "2"):
+            with self.subTest(activo=valor):
+                resp = self._client().get(TALLAS_URL, {"activo": valor})
+                self.assertEqual((resp.status_code, resp.json()), (400, {"activo": ["Debe ser true, false o todos."]}))
+
+    def test_con_categoria_producto_y_ordering(self):
+        casos = (
+            ({"categoria_producto": self.categoria.pk}, ["CH", "M"]),
+            ({"categoria_producto": self.categoria.pk, "activo": "todos"}, ["XCH", "CH", "M"]),
+            ({"categoria_producto": self.categoria.pk, "activo": "false"}, ["XCH"]),
+            # La categoría de otra empresa sigue sin tallas, también con ``todos`` (#760).
+            ({"categoria_producto": self.ajena.pk, "activo": "todos"}, []),
+        )
+        for params, esperados in casos:
+            with self.subTest(params=params):
+                self.assertEqual(self._nombres(params), esperados)
+        ids = [t["id"] for t in self._client().get(TALLAS_URL, {"activo": "todos", "ordering": "-id"}).json()]
+        self.assertEqual(ids, sorted(Talla.objects.values_list("id", flat=True), reverse=True))
+
+    def test_detalle_y_escrituras_no_ven_inactivas(self):
+        url = f"{TALLAS_URL}{self.inactiva.pk}/?activo=todos"
+        client = self._client(self.superusuario)
+        self.assertEqual(client.get(url).status_code, 404)
+        self.assertEqual(client.patch(url, {"nombre": "XCH2"}, format="json").status_code, 404)
+        self.assertEqual(client.delete(url).status_code, 404)
+        self.inactiva.refresh_from_db()
+        self.assertEqual((self.inactiva.nombre, self.inactiva.activo), ("XCH", False))
+
+    def test_una_consulta_con_o_sin_inactivas(self):
+        client = self._client()
+        for params in ({}, {"activo": "todos"}):
+            with self.subTest(params=params):
+                client.get(TALLAS_URL, params)
+                with self.assertNumQueries(1):
+                    client.get(TALLAS_URL, params)
+
+    def test_esquema(self):
+        from drf_spectacular.generators import SchemaGenerator
+
+        paths = SchemaGenerator().get_schema(request=None, public=True)["paths"]
+        parametros = {p["name"]: p for p in paths[TALLAS_URL]["get"]["parameters"]}
+        activo = parametros["activo"]["schema"]
+        self.assertEqual((activo["type"], sorted(activo["enum"])), ("string", ["false", "todos", "true"]))
+        self.assertEqual(parametros["categoria_producto"]["schema"], {"type": "integer"})
+        detalle = {p["name"] for p in paths[TALLAS_URL + "{id}/"]["get"]["parameters"]}
+        self.assertTrue({"activo", "categoria_producto"}.isdisjoint(detalle))
+
+
 class ColorViewSetOrdenTests(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -1051,6 +1156,8 @@ CAMPOS_LISTA_PRODUCTO = {
 CAMPOS_LISTA_VARIANTE = {
     "id", "producto_nombre", "color_nombre", "talla_nombre", "cod_proscai", "sku_produccion",
     "nombre", "sku", "precio_base", "activo", "producto", "empresa", "color", "talla",
+    # #1683
+    "producto_cod_proscai", "variante_cod_proscai",
 }
 
 
@@ -1204,7 +1311,10 @@ class ListadosCatalogoPaginacionOrdenTests(CatalogoSelectorBase):
 
 class SelectorVariantesTests(CatalogoSelectorBase):
 
-    CAMPOS = {"id", "sku", "nombre", "cod_proscai", "sku_produccion", "tiene_bom", "activo"}
+    CAMPOS = {
+        "id", "sku", "nombre", "cod_proscai", "producto_cod_proscai", "variante_cod_proscai", "sku_produccion",
+        "tiene_bom", "activo",
+    }
 
     def test_siempre_paginado_con_campos_ligeros(self):
         data = self._ok(SELECTOR_VARIANTES_URL)
@@ -1289,6 +1399,46 @@ class SelectorVariantesTests(CatalogoSelectorBase):
         filas = {f["id"]: f["cod_proscai"] for f in self._ok(SELECTOR_VARIANTES_URL)["results"]}
         self.assertEqual(filas[self.v_con_bom.pk], "PX-77")
         self.assertEqual(filas[self.v_sin_bom.pk], "")
+
+    def test_codigos_proscai_del_producto_y_de_la_variante(self):
+        """#1683: ``cod_proscai`` sigue siendo el del producto (EC-1054);
+        ``producto_cod_proscai`` es ese mismo valor con su nombre y
+        ``variante_cod_proscai`` el propio de la variante (en el catálogo oficial,
+        el SKU). Igual en el listado, el detalle, el selector y ``selector/?ids=``."""
+        Producto.objects.filter(pk=self.p_otro.pk).update(cod_proscai="B00066")
+        ProductoVariante.objects.filter(pk=self.v_con_bom.pk).update(cod_proscai="B00066ARE2XC")
+        claves = ("cod_proscai", "producto_cod_proscai", "variante_cod_proscai")
+        listado = {f["id"]: f for f in self._ok(VARIANTES_URL)}
+        selector = {f["id"]: f for f in self._ok(SELECTOR_VARIANTES_URL)["results"]}
+        fuentes = {
+            "listado": listado,
+            "selector": selector,
+            "ids": {f["id"]: f for f in self._ok(SELECTOR_VARIANTES_URL, ids=str(self.v_con_bom.pk))["results"]},
+            "detalle": {self.v_con_bom.pk: self._ok(f"{VARIANTES_URL}{self.v_con_bom.pk}/")},
+        }
+        for fuente, filas in fuentes.items():
+            with self.subTest(fuente=fuente):
+                fila = filas[self.v_con_bom.pk]
+                self.assertEqual(tuple(fila[c] for c in claves), ("B00066", "B00066", "B00066ARE2XC"))
+        # Sin código propio, ``""`` (como ``cod_proscai``); sin el del producto, también.
+        for fuente, filas in (("listado", listado), ("selector", selector)):
+            with self.subTest(fuente=fuente, sin_codigo_propio=True):
+                self.assertEqual(tuple(filas[self.v_bom_inactivo.pk][c] for c in claves), ("B00066", "B00066", ""))
+                self.assertEqual(tuple(filas[self.v_sin_bom.pk][c] for c in claves), ("", "", ""))
+
+    def test_codigos_proscai_son_de_solo_lectura(self):
+        """#1683: mandar los códigos en un ``PATCH`` no cambia ninguna columna."""
+        ProductoVariante.objects.filter(pk=self.v_con_bom.pk).update(cod_proscai="B00066ARE2XC")
+        client = APIClient()
+        client.force_authenticate(user=self.user_a)
+        resp = client.patch(
+            f"{VARIANTES_URL}{self.v_con_bom.pk}/",
+            {"cod_proscai": "X1", "producto_cod_proscai": "X2", "variante_cod_proscai": "X3"},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(ProductoVariante.objects.get(pk=self.v_con_bom.pk).cod_proscai, "B00066ARE2XC")
+        self.assertEqual(Producto.objects.get(pk=self.p_otro.pk).cod_proscai, "")
 
     def test_bom_activo_sin_empresa_no_cuenta_nada(self):
         from django.db.models import Exists
@@ -1581,6 +1731,15 @@ class SchemaCatalogoSelectorTests(SimpleTestCase):
         self.assertEqual(cod_proscai["type"], "string")
         self.assertFalse(cod_proscai.get("nullable", False))
         self.assertTrue(cod_proscai.get("readOnly"))
+
+    def test_variantes_documentan_los_dos_codigos_proscai(self):
+        # #1683: el del producto y el de la variante, de sólo lectura.
+        for componente in ("ProductoVariante", "ProductoVarianteSelector"):
+            for campo in ("producto_cod_proscai", "variante_cod_proscai"):
+                with self.subTest(componente=componente, campo=campo):
+                    propiedad = self.schema["components"]["schemas"][componente]["properties"][campo]
+                    self.assertEqual(propiedad["type"], "string")
+                    self.assertTrue(propiedad.get("readOnly"))
 
     def test_listas_documentan_arreglo_plano_o_sobre(self):
         for path, componente in (
@@ -2395,6 +2554,9 @@ class OnboardingVarianteCatalogoOficialTests(TestCase):
         variante = ProductoVariante.objects.get(pk=resp.json()["id"])
         self.assertEqual((variante.sku, variante.cod_proscai), ("A00007MAR2XC", "A00007MAR2XC"))
         self.assertEqual(variante.empresa_id, self.empresa_a.pk)
+        # #1683: la respuesta trae el código del producto y el de la variante (su SKU).
+        codigos = [resp.json()[c] for c in ("cod_proscai", "producto_cod_proscai", "variante_cod_proscai")]
+        self.assertEqual(codigos, ["A00007", "A00007", "A00007MAR2XC"])
 
     def test_oficial_conserva_la_diagonal_del_color(self):
         resp = self._post(self.oficial, self.marino_rojo, self.m)
@@ -2453,6 +2615,7 @@ class OnboardingVarianteCatalogoOficialTests(TestCase):
         self.assertEqual(resp.status_code, 201, resp.content)
         self.assertEqual(resp.json()["sku"], "60001-703-2XCH")
         self.assertEqual(ProductoVariante.objects.get(pk=resp.json()["id"]).cod_proscai, "")
+        self.assertEqual(resp.json()["variante_cod_proscai"], "")  # #1683
 
     def test_producto_dado_de_baja_es_400(self):
         # #1690: la baja es lógica (#531); no se le crean variantes.
@@ -2526,6 +2689,37 @@ class OnboardingVarianteCatalogoOficialTests(TestCase):
         with mock.patch.object(ProductoVarianteOnboardingSerializer, "save", side_effect=IntegrityError("fk")):
             with self.assertRaises(IntegrityError):
                 self._post(self.oficial, self.marino, self.dos_xch)
+
+
+class CodigoVisibleProductoTests(SimpleTestCase):
+    """Las dos reglas de código visible del producto (#1689, EC-1056): ``identificador``
+    (documentos y etiquetas) lleva ``codigo`` primero; ``clave_material`` (compras y
+    producción), ``cod_proscai`` primero. Ambas recortan espacios y dan ``""`` sin código."""
+
+    CASOS = [
+        # (codigo, cod_proscai, identificador, clave_material)
+        ("60001", "1FE00-NEG", "60001", "1FE00-NEG"),
+        ("60001", "", "60001", "60001"),
+        (None, "1FE00-NEG", "1FE00-NEG", "1FE00-NEG"),
+        ("   ", "1FE00-NEG", "1FE00-NEG", "1FE00-NEG"),
+        ("60001", "   ", "60001", "60001"),
+        (" 60001 ", " 1FE00-NEG ", "60001", "1FE00-NEG"),
+        (None, "", "", ""),
+        ("  ", "  ", "", ""),
+    ]
+
+    def test_staticmethods_para_filas_de_values(self):
+        for codigo, cod_proscai, identificador, clave in self.CASOS:
+            with self.subTest(codigo=codigo, cod_proscai=cod_proscai):
+                self.assertEqual(Producto.identificador_de(codigo, cod_proscai), identificador)
+                self.assertEqual(Producto.clave_material_de(codigo, cod_proscai), clave)
+
+    def test_propiedades_de_la_instancia(self):
+        for codigo, cod_proscai, identificador, clave in self.CASOS:
+            with self.subTest(codigo=codigo, cod_proscai=cod_proscai):
+                producto = Producto(codigo=codigo, cod_proscai=cod_proscai)
+                self.assertEqual(producto.identificador, identificador)
+                self.assertEqual(producto.clave_material, clave)
 
 
 def _migracion_claves_proscai():

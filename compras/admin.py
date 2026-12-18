@@ -330,8 +330,8 @@ class CalidadInspeccionDetalleInline(admin.TabularInline):
 
 @admin.register(CalidadInspeccion)
 class CalidadInspeccionAdmin(admin.ModelAdmin):
-    list_display = ("id", "recepcion", "inspector", "fecha", "estado")
-    list_filter = ("estado", "fecha")
+    list_display = ("id", "recepcion", "inspector", "fecha", "estado", "auditoria_externa")
+    list_filter = ("estado", "auditoria_externa", "fecha")
     search_fields = ("id", "recepcion__folio", "inspector__nombre", "inspector__numero_empleado")
     ordering = ("-fecha", "-id")
     autocomplete_fields = ("recepcion", "inspector")

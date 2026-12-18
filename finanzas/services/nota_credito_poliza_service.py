@@ -22,7 +22,9 @@ def _lineas(nota):
     folio = nota.folio or str(nota.pk)
     tc = tipo_cambio_de(factura)
     total, impuestos = a_mxn(nota.total, tc), a_mxn(nota.impuestos, tc)
-    subtotal = nota.subtotal if tc == 1 else total - impuestos
+    # Devoluciones se queda con el redondeo, como el ingreso de la factura: el tipo de cambio o el
+    # centavo que los importes de la nota toleran (#1537). En una nota que cuadra es su subtotal.
+    subtotal = total - impuestos
     return [
         {"concepto": ConceptoContable.DEVOLUCIONES_VENTAS, "cargo": subtotal,
          "referencia": folio},
@@ -67,6 +69,13 @@ class NotaCreditoPolizaService:
             lineas=lambda: _lineas(nota),
             usuario=usuario,
         )
+
+    @staticmethod
+    def existe(nota):
+        """La nota ya tiene su póliza (no la contrapóliza)."""
+        return Poliza.objects.filter(
+            empresa_id=nota.factura.empresa_id, origen_tipo=ORIGEN, origen_id=nota.pk, poliza_reversa_de__isnull=True,
+        ).exists()
 
     @staticmethod
     def cancelar(nota, usuario=None):

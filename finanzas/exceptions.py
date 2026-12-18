@@ -36,6 +36,13 @@ CONCURRENT_OPERATION_MESSAGE = (
     "Otra operación está modificando estos registros en este momento. Intente de nuevo."
 )
 
+# Violación de un índice único (auditoría 14 dic 2026): dos peticiones guardaron el mismo dato a
+# la vez y la base de datos rechazó a la segunda. Antes salía como 500 en HTML.
+UNIQUE_VIOLATION = "23505"
+DUPLICATE_RECORD_MESSAGE = (
+    "Otra operación registró este mismo dato al mismo tiempo. Recarga y revisa antes de volver a intentar."
+)
+
 
 class ConcurrentOperationError(Exception):
     """Un servicio no pudo tomar sus bloqueos porque otra transacción ya los tiene.

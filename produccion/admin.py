@@ -38,12 +38,13 @@ class ListaMaterialBomAdmin(admin.ModelAdmin):
 
 @admin.register(BomDetalle)
 class BomDetalleAdmin(admin.ModelAdmin):
-    list_display = ("bom_detalle_id", "bom", "componente", "cantidad")
+    list_display = ("bom_detalle_id", "bom", "componente", "componente_variante", "cantidad")
     list_filter = ("bom__empresa", "bom__producto_variante")
     search_fields = ("bom_detalle_id", "bom__bom_id", "bom__producto_variante__sku", "componente__nombre")
     ordering = ("-bom_detalle_id",)
-    autocomplete_fields = ("bom", "componente")
-    list_select_related = ("bom", "componente")
+    # Sin autocompletar, el select del color cargaría todas las variantes del catálogo.
+    autocomplete_fields = ("bom", "componente", "componente_variante")
+    list_select_related = ("bom", "componente", "componente_variante")
 
 @admin.register(RutaProduccion)
 class RutaProduccionAdmin(admin.ModelAdmin):
@@ -73,7 +74,7 @@ class ConsumoProduccionInline(admin.TabularInline):
 class ConsumoProduccionDetalleInline(admin.TabularInline):
     model = ConsumoProduccionDetalle
     extra = 0
-    autocomplete_fields = ("producto",)
+    autocomplete_fields = ("producto", "producto_variante")
 
 @admin.register(OrdenProduccion)
 class OrdenProduccionAdmin(admin.ModelAdmin):

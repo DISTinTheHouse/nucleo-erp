@@ -1,3 +1,5 @@
+from collections import defaultdict
+
 from nucleo.middleware import ip_auditoria
 from decimal import Decimal, ROUND_HALF_UP
 
@@ -6,7 +8,7 @@ from django.db.models import Sum
 from rest_framework.exceptions import ValidationError
 
 from auditoria.models import AuditoriaEvento
-from catalogo.models import Producto
+from catalogo.models import Producto, ProductoVariante
 from inventarios.services import costeo
 from inventarios.models import Existencia, MovimientoInventario, MovimientoInventarioDetalle, TipoMovimiento
 from produccion.models import ConsumoProduccion, ConsumoProduccionDetalle, OrdenProduccion
@@ -34,18 +36,55 @@ class RecalculoConsumoTelaService:
         return Decimal(str(value)).quantize(QTY_PRECISION, rounding=ROUND_HALF_UP)
 
     @staticmethod
-    def _devolver(op, producto, cantidad):
-        """Regresa ``cantidad`` a la existencia de la que salió el consumo."""
-        origen = (
-            MovimientoInventarioDetalle.objects.filter(
-                movimiento_inventario__op=op,
-                movimiento_inventario__tipo_movimiento=TipoMovimiento.SALIDA,
-                producto=producto,
-            )
-            .order_by("id")
-            .first()
+    def _nombre(producto, variante=None):
+        if variante is None:
+            return producto.nombre
+        return ProductoVariante.nombre_material_de(producto.nombre, variante.color.nombre)
+
+    @staticmethod
+    def _variantes_sin_color(op, producto):
+        """Variantes (``None`` = el producto) de las que el renglón SIN color de
+        ``producto`` tiene algo neto tomado en la OP: lo neto que salió de cada
+        variante (salidas menos entradas de la OP) menos lo que consumen los
+        renglones con ese color."""
+        netos = defaultdict(Decimal)
+        for var, tipo, cantidad in MovimientoInventarioDetalle.objects.filter(
+            movimiento_inventario__op=op,
+            movimiento_inventario__recepcion__isnull=True,
+            movimiento_inventario__transferencia__isnull=True,
+            movimiento_inventario__tipo_movimiento__in=[TipoMovimiento.SALIDA, TipoMovimiento.ENTRADA],
+            producto=producto,
+        ).values_list("producto_variante_id", "movimiento_inventario__tipo_movimiento", "cantidad"):
+            netos[var] += Decimal(str(cantidad or 0)) * (1 if tipo == TipoMovimiento.SALIDA else -1)
+        for var, cantidad in ConsumoProduccionDetalle.objects.filter(
+            consumo_produccion__op=op, producto=producto, producto_variante__isnull=False,
+        ).values("producto_variante_id").annotate(t=Sum("cantidad")).values_list("producto_variante_id", "t"):
+            netos[var] -= Decimal(str(cantidad or 0))
+        return {var for var, neto in netos.items() if neto > 0}
+
+    @staticmethod
+    def _devolver(op, producto, cantidad, variante=None):
+        """Regresa ``cantidad`` a la existencia de la que salió el consumo. Con color
+        (``variante``), solo a una existencia de esa variante."""
+        salidas = MovimientoInventarioDetalle.objects.filter(
+            movimiento_inventario__op=op,
+            movimiento_inventario__tipo_movimiento=TipoMovimiento.SALIDA,
+            producto=producto,
         )
-        filtro = models.Q(producto_id=producto.pk) | models.Q(producto_variante__producto_id=producto.pk)
+        if variante is not None:
+            salidas = salidas.filter(producto_variante_id=variante.pk)
+            filtro = models.Q(producto_variante_id=variante.pk)
+        else:
+            filtro = models.Q(producto_id=producto.pk) | models.Q(producto_variante__producto_id=producto.pk)
+            # Sin color: solo de la existencia de la que salió este renglón (#1939),
+            # no de la de un color que consumió otro renglón del mismo material.
+            propias = RecalculoConsumoTelaService._variantes_sin_color(op, producto)
+            if propias:
+                de_propias = models.Q(producto_variante_id__in=propias - {None})
+                if None in propias:
+                    de_propias |= models.Q(producto_variante__isnull=True)
+                salidas = salidas.filter(de_propias)
+        origen = salidas.order_by("id").first()
         qs = Existencia.objects.select_for_update(of=("self",)).filter(
             almacen__empresa_id=op.empresa_id, almacen__sucursal_id=op.sucursal_id
         ).filter(filtro)
@@ -56,7 +95,10 @@ class RecalculoConsumoTelaService:
             ).first()
         existencia = existencia or qs.order_by("id").first()
         if existencia is None:
-            raise ValidationError({"inventario": f"No hay existencia de {producto.nombre} donde regresar el sobrante."})
+            raise ValidationError({"inventario": (
+                f"No hay existencia de {RecalculoConsumoTelaService._nombre(producto, variante)} "
+                "donde regresar el sobrante."
+            )})
         antes = RecalculoConsumoTelaService._q(existencia.cantidad)
         existencia.cantidad = antes + cantidad
         existencia.stock = max(int(existencia.cantidad), 0)
@@ -79,7 +121,9 @@ class RecalculoConsumoTelaService:
 
         ``cantidad_real``: piezas reales (>= las planeadas de la OP).
         ``productos``: ids de las telas a recalcular (el catálogo no las
-        distingue; las elige el usuario). Los demás insumos no se tocan."""
+        distingue; las elige el usuario). Los demás insumos no se tocan. Cada
+        color de una tela elegida (``producto_variante`` del consumo) se recalcula
+        por separado con el mismo factor, contra la existencia de ese color."""
         op = OrdenProduccion.objects.select_for_update().filter(pk=op_id, empresa=empresa).first()
         if op is None:
             return None
@@ -110,43 +154,58 @@ class RecalculoConsumoTelaService:
 
         # Planeado = cantidad del material en el consumo inicial de la OP (0 si
         # no está); actual = suma de todos sus renglones. Misma regla que
-        # ``consumos_resumen`` del detalle (EC-880).
-        por_producto = {d["producto_id"]: d for d in resumen_consumos(base)}
-        telas = list(Producto.objects.filter(pk__in=ids).order_by("pk"))
+        # ``consumos_resumen`` del detalle (EC-880). Material = producto + color.
+        materiales = sorted(
+            (d for d in resumen_consumos(base) if d["producto_id"] in ids),
+            # Con color primero, como el alta de la OP: el renglón sin color puede
+            # tomar de cualquier variante y dejaría sin existencia a un color (#1937).
+            key=lambda d: (d["producto_id"], d["producto_variante_id"] is None, d["producto_variante_id"] or 0),
+        )
+        telas = Producto.objects.in_bulk(ids)
+        variantes = ProductoVariante.objects.select_related("color").in_bulk(
+            {d["producto_variante_id"] for d in materiales} - {None}
+        )
         # Sin planeado (no está en el consumo inicial) el objetivo sería 0 y se
         # devolvería al inventario todo lo consumido: se rechaza, no se omite.
-        sin_planeado = [p for p in telas if por_producto[p.pk]["planeado"] == 0]
+        sin_planeado = [d for d in materiales if d["planeado"] == 0]
         if sin_planeado:
-            nombres = ", ".join(f"{p.nombre} ({p.pk})" for p in sin_planeado)
+            nombres = ", ".join(
+                f"{RecalculoConsumoTelaService._nombre(telas[d['producto_id']], variantes.get(d['producto_variante_id']))}"
+                f" ({d['producto_id']})"
+                for d in sin_planeado
+            )
             raise ValidationError({
                 "productos": f"Sin consumo planeado en la OP, no se pueden recalcular: {nombres}."
             })
 
         movimientos_salida, movimientos_entrada = [], []
         resumen = []
-        for producto in telas:
-            planeado = RecalculoConsumoTelaService._q(por_producto[producto.pk]["planeado"])
-            actual = RecalculoConsumoTelaService._q(por_producto[producto.pk]["actual"])
+        for dato in materiales:
+            producto = telas[dato["producto_id"]]
+            variante = variantes.get(dato["producto_variante_id"])
+            planeado = RecalculoConsumoTelaService._q(dato["planeado"])
+            actual = RecalculoConsumoTelaService._q(dato["actual"])
             objetivo = RecalculoConsumoTelaService._q(planeado * factor)
             delta = objetivo - actual
             if delta == 0:
                 continue
             if delta > 0:
                 consumos = OrdenProduccionService._discount_existencias(
-                    [{"producto": producto, "cantidad": delta}], op.empresa, op.sucursal
+                    [{"producto": producto, "variante": variante, "cantidad": delta}], op.empresa, op.sucursal
                 )
                 movimientos_salida.extend(consumos)
             else:
-                movimientos_entrada.append(RecalculoConsumoTelaService._devolver(op, producto, -delta))
-            resumen.append((producto, delta, actual, objetivo))
+                movimientos_entrada.append(RecalculoConsumoTelaService._devolver(op, producto, -delta, variante))
+            resumen.append((producto, variante, delta, actual, objetivo))
 
         if not resumen:
             return {"op": op, "consumo_produccion": None, "movimientos": [], "cambios": []}
 
         consumo = ConsumoProduccion.objects.create(op=op)
-        ConsumoProduccionDetalle.objects.bulk_create(
-            [ConsumoProduccionDetalle(consumo_produccion=consumo, producto=p, cantidad=d) for p, d, _a, _r in resumen]
-        )
+        ConsumoProduccionDetalle.objects.bulk_create([
+            ConsumoProduccionDetalle(consumo_produccion=consumo, producto=p, producto_variante=v, cantidad=d)
+            for p, v, d, _a, _r in resumen
+        ])
 
         movimientos = []
         for tipo, items in ((TipoMovimiento.SALIDA, movimientos_salida), (TipoMovimiento.ENTRADA, movimientos_entrada)):
@@ -174,8 +233,9 @@ class RecalculoConsumoTelaService:
             movimientos.append(mov)
 
         cambios = [
-            {"producto_id": p.pk, "consumido_antes": str(a), "consumido_despues": str(r), "delta": str(d)}
-            for p, d, a, r in resumen
+            {"producto_id": p.pk, "producto_variante_id": v.pk if v is not None else None,
+             "consumido_antes": str(a), "consumido_despues": str(r), "delta": str(d)}
+            for p, v, d, a, r in resumen
         ]
         ip = ua = None
         if request is not None:

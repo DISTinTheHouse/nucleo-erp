@@ -1,3 +1,6 @@
+from dataclasses import dataclass
+import logging
+
 from django.db.models.functions import JSONObject
 from django.contrib.postgres.expressions import ArraySubquery
 import math
@@ -48,8 +51,9 @@ from nucleo.permisos import (
     CODIGOS_PRODUCCION_OP,
     CODIGOS_PRODUCCION_OR,
     LecturaPorCodigo,
+    permisos_de_la_peticion,
 )
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import SAFE_METHODS, IsAuthenticated
 from produccion.services.common import EPS_CANTIDAD, config_como_dict, pendientes_por_linea
 from produccion.scope import (
     ordenes_bordado_base,
@@ -97,6 +101,8 @@ from produccion.api.serializers import (
     leer_mapa_pdt,
     nombre_cancelado_por,
     AltaCatalogoInputSerializer,
+    ConsumoPorTallaInputSerializer,
+    ConsumoPorTallaSerializer,
     ListaMaterialBomSerializer,
     BomDetalleSerializer,
     BomBulkItemSerializer,
@@ -140,6 +146,10 @@ from produccion.services.orden_produccion_service import OrdenProduccionService
 from produccion.services import estatus_op_service
 from produccion.services.recalculo_consumo_service import RecalculoConsumoTelaService
 from produccion.services.orden_corte_manga_service import OrdenCorteMangaService
+from produccion.api import onboarding_pedidos as pedidos_onboarding
+from wms.services.picking_pipeline.context import parse_pk_estricto
+
+logger = logging.getLogger(__name__)
 
 
 def _tallas_ot_prefetch(flag, con_variante=False):
@@ -374,9 +384,13 @@ def _payload_pedidos_onboarding(pedidos_qs, config_attr, cantidades_asignadas_fn
             if incluir_sku:
                 var = dt.variante
                 linea["sku"] = var.sku if var else dt.sku_muestra
-                # El código Proscai vive en el producto (el de la variante nunca se llena);
-                # mismo valor que publica el catálogo en ``ProductoVarianteSerializer``.
+                # El código Proscai del PRODUCTO (contrato del front desde EC-1054), con el
+                # de la variante sólo si el del producto está vacío: en el catálogo oficial
+                # el de la variante es el SKU (EC-1057). Los dos, además, por separado
+                # (#1684): el del producto de la línea (null en muestras) y el de la variante.
                 linea["sku_proscai"] = (var.producto.cod_proscai or var.cod_proscai or None) if var else None
+                linea["producto_cod_proscai"] = getattr(det.producto, "cod_proscai", None) or None
+                linea["variante_cod_proscai"] = (var.cod_proscai or None) if var else None
                 if incluir_existencias:
                     linea["existencias"] = existencias.get(dt.variante_id, 0) if var else None
             if incluir_nombre_externo:
@@ -401,7 +415,7 @@ def _payload_pedidos_onboarding(pedidos_qs, config_attr, cantidades_asignadas_fn
             "id": p.id,
             "folio": p.folio,
             "cliente": p.cliente_id,
-            "cliente_nombre": getattr(p.cliente, "nombre", None),
+            "cliente_nombre": pedidos_onboarding.selector_pedidos.nombre_cliente_pedido(p),
             "sucursal": p.sucursal_id,
             "sucursal_nombre": getattr(p.sucursal, "nombre", None),
             "detalles": lineas,
@@ -410,6 +424,192 @@ def _payload_pedidos_onboarding(pedidos_qs, config_attr, cantidades_asignadas_fn
             "disponible_programado": programado["disponible"] if programado else None,
         })
     return pedidos_payload
+
+
+# --- EC-1097: GET de ``onboarding/`` de OB, OR y OCM ------------------------------------
+
+#: ``vista`` del GET de onboarding (EC-1097). ``detalle`` con ``pedido``: sólo ``pedidos``
+#: (el paso 2); ``catalogos`` sin ``pedido``: sólo ``preview`` (el paso 1, que elige el
+#: pedido en ``onboarding/pedidos/``). Otro valor, o ``detalle`` sin ``pedido``, no cambia
+#: nada, como ``?vista=`` de los onboardings de WMS (EC-987).
+VISTA_ONBOARDING_DETALLE = "detalle"
+VISTA_ONBOARDING_CATALOGOS = "catalogos"
+
+
+@dataclass(frozen=True)
+class _OnboardingOrden:
+    """Lo que distingue el GET de onboarding de OB, OR y OCM: flag de la talla, campo de
+    configuración, destino programado, servicio que cuenta lo ya asignado, folio de la
+    vista previa y las opciones de ``_payload_pedidos_onboarding`` de cada uno."""
+
+    codigos_lectura: tuple
+    flag: str
+    config_attr: str
+    destino: str
+    servicio: type
+    clave_preview: str
+    funcion_preview: str
+    opciones: dict
+
+
+_ONBOARDING_OB = _OnboardingOrden(
+    CODIGOS_PRODUCCION_OB, "lleva_bordado", "bordado_config", "BORDADO", OrdenBordadoService,
+    "folio_ob_sugerido", "preview_ob_folio", {"incluir_sku": True},
+)
+_ONBOARDING_OR = _OnboardingOrden(
+    CODIGOS_PRODUCCION_OR, "lleva_reflejante", "reflejante_config", "REFLEJANTE", OrdenReflejanteService,
+    "folio_or_sugerido", "preview_or_folio",
+    {
+        # Sólo reflejante: su config es un ARREGLO, así que los cuatro campos derivados
+        # (``posicion_sugerida``/``ubicaciones``/``foto``/``notas``) salen vacíos y sin
+        # esto la línea no llevaría NINGÚN dato de reflejante. Bordado y corte de manga
+        # tienen config con forma de objeto y ya lo publican por esa vía.
+        "incluir_config_crudo": True,
+        # Muestras como en Bordado (EC-964): sin SKU no se ofrecen; con SKU salen con
+        # ``sku`` y ``producto_nombre_externo``. Sin existencias: no se usan aquí y
+        # costarían una query más.
+        "incluir_sku": True, "incluir_existencias": False, "incluir_nombre_externo": True,
+    },
+)
+_ONBOARDING_OCM = _OnboardingOrden(
+    CODIGOS_PRODUCCION_CM, "lleva_corte_manga", "corte_manga_config", "CORTE_MANGA", OrdenCorteMangaService,
+    "folio_ocm_sugerido", "preview_ocm_folio",
+    # Como Reflejante (EC-964), sin el config crudo.
+    {"incluir_sku": True, "incluir_existencias": False, "incluir_nombre_externo": True},
+)
+
+
+def _vista_onboarding_orden(request):
+    """``(pedido_id, vista)`` del GET de onboarding de OB, OR y OCM (EC-1097).
+
+    ``pedido`` no numérico o ``<= 0``: 400 con su clave (``parse_pk_estricto``, como
+    Surtido). ``vista=catalogos`` con ``pedido``: 400, porque piden cosas opuestas.
+    ``vista`` es ``None`` cuando no cambia la respuesta."""
+    pedido_id = parse_pk_estricto(request.query_params.get("pedido"), "pedido")
+    vista = request.query_params.get("vista")
+    if vista == VISTA_ONBOARDING_CATALOGOS and pedido_id is not None:
+        raise error_de_parametro(
+            "vista", "`catalogos` no trae pedidos: no se combina con `pedido` (usa `vista=detalle`).",
+        )
+    if vista == VISTA_ONBOARDING_CATALOGOS or (vista == VISTA_ONBOARDING_DETALLE and pedido_id is not None):
+        return pedido_id, vista
+    return pedido_id, None
+
+
+def _preview_folio_onboarding(user, empresa, funcion):
+    """Folio siguiente con la sucursal por omisión del usuario, sólo si es de la empresa
+    activa (#1039); ``None`` sin serie, con el rango agotado o si falla.
+
+    #1874: la vista previa no bloquea el formulario, pero un error inesperado (BD, formato
+    de la serie, un bug) queda en el log con su traza: antes se veía igual que "sin serie"
+    y solo se descubría en el alta, que sí consume folio."""
+    sucursal_default = getattr(user, "sucursal_default", None)
+    if sucursal_default is None or sucursal_default.empresa_id != empresa.pk:
+        return None
+    try:
+        from produccion.utils import folios
+
+        return getattr(folios, funcion)(empresa.pk, sucursal_default.pk)
+    except Exception:
+        logger.exception(
+            "No se pudo calcular la vista previa del folio (%s) de la empresa %s, sucursal %s.",
+            funcion, empresa.pk, sucursal_default.pk,
+        )
+        return None
+
+
+def _onboarding_orden_get(request, tipo):
+    """GET de ``onboarding/`` de OB, OR y OCM: ``pedidos`` (con ``detalles`` por talla),
+    ``operadores`` y ``preview``. Pide el código ``R-`` aquí y no en ``codigos_lectura``,
+    que es por acción: ahí también lo exigía a la POST de alta (EC-1097).
+
+    - Sin parámetros: la respuesta de siempre.
+    - ``?pedido=``: ``pedidos`` acotada a ese pedido, ``[]`` si no existe, está fuera de
+      alcance o ya no es elegible (la elegibilidad no cambia; como
+      ``recepciones/onboarding/?orden_compra_id=``, #1578). Con ``vista=detalle``, sin
+      ``operadores`` ni ``preview``.
+    - ``?vista=catalogos``: sólo ``preview``; los pedidos se eligen en
+      ``onboarding/pedidos/`` y ``operadores`` no lo usa el alta (``usuario_asignado`` es
+      siempre quien la crea).
+    """
+    if not any(c in permisos_de_la_peticion(request) for c in tipo.codigos_lectura):
+        raise PermissionDenied(LecturaPorCodigo.message)
+    pedido_id, vista = _vista_onboarding_orden(request)
+    con_pedidos = vista != VISTA_ONBOARDING_CATALOGOS
+    con_operadores = vista is None
+    con_preview = vista != VISTA_ONBOARDING_DETALLE
+
+    def respuesta(pedidos=(), operadores=(), preview=None):
+        payload = {}
+        if con_pedidos:
+            payload["pedidos"] = list(pedidos)
+        if con_operadores:
+            payload["operadores"] = list(operadores)
+        if con_preview:
+            payload["preview"] = {tipo.clave_preview: preview}
+        return Response(payload)
+
+    user = request.user
+    empresa = getattr(user, "empresa", None)
+    if empresa is None:
+        return respuesta()
+    sucursal_ids = _sucursales_onboarding(user)
+    if sucursal_ids is not None and not sucursal_ids:
+        return respuesta()
+
+    pedidos_payload = ()
+    if con_pedidos:
+        pedidos_qs = (
+            Pedido.objects.filter(
+                empresa=empresa,
+                activo=True,
+                **({} if sucursal_ids is None else {"sucursal_id__in": sucursal_ids}),
+                **({} if pedido_id is None else {"pk": pedido_id}),
+            )
+            .filter(_con_talla_que(tipo.flag))
+            .select_related("cliente", "sucursal")
+            .prefetch_related(
+                "detalles",
+                _tallas_ot_prefetch(tipo.flag, con_variante=True),
+                "detalles__producto",
+                "detalles__color",
+            )
+            .order_by("-created_at", "-id")
+        )
+        pedidos_payload = _payload_pedidos_onboarding(
+            pedidos_qs,
+            tipo.config_attr,
+            tipo.servicio.cantidades_asignadas_por_pedidos,
+            destino_programacion=tipo.destino,
+            sucursal_ids_existencias=sucursal_ids,
+            **tipo.opciones,
+        )
+
+    operadores = ()
+    if con_operadores:
+        operadores = [
+            {"id": u.id, "nombre": nombre_para_mostrar_usuario(u)}
+            for u in Usuario.objects.filter(empresa=empresa, is_active=True).order_by(
+                "first_name", "last_name", "email",
+            )
+        ]
+    preview = _preview_folio_onboarding(user, empresa, tipo.funcion_preview) if con_preview else None
+    return respuesta(pedidos_payload, operadores, preview)
+
+
+def _onboarding_orden_schema(clave_preview):
+    """OpenAPI del GET de ``onboarding/`` de OB, OR y OCM (EC-1097)."""
+    return extend_schema(methods=["GET"], parameters=[
+        OpenApiParameter("pedido", OpenApiTypes.INT, description=(
+            "Sólo ese pedido: `pedidos` trae su fila completa (con `detalles`) o `[]` si no "
+            "existe, está fuera de tu alcance o ya no es elegible. Id no numérico o <= 0: 400."
+        )),
+        OpenApiParameter("vista", OpenApiTypes.STR, enum=[VISTA_ONBOARDING_DETALLE, VISTA_ONBOARDING_CATALOGOS], description=(
+            f"`detalle`, con `pedido`: sin `operadores` ni `preview`. `catalogos`, sin `pedido`: "
+            f"sólo `preview` (`{clave_preview}`); con `pedido` es 400. Otro valor, o `detalle` "
+            "sin `pedido`, no cambia nada."
+        )),
+    ])
 
 
 def _con_detalles_prefetcheados(orden, detalle_model):
@@ -483,6 +683,13 @@ def _componentes_bom():
     return Producto._base_manager.only('nombre')
 
 
+def _colores_bom():
+    """``componente_variante`` de los renglones del BOM: sólo lo que publica el
+    serializer (``componente_variante_sku`` y ``componente_variante_color``). Sin
+    renglones con color, Django no lanza la consulta."""
+    return ProductoVariante._base_manager.select_related('color').only('sku', 'color__nombre')
+
+
 def _lectura(codigos, *acciones):
     """``codigos_lectura`` de un ViewSet de producción (#1133): ``list``,
     ``retrieve`` y las acciones GET extra, todas con los mismos códigos."""
@@ -532,6 +739,7 @@ class ListaMaterialBomViewSet(viewsets.ModelViewSet):
             # de las columnas de ``Producto`` (miles de renglones en el listado).
             Prefetch('materia_prima_detalle__componente', queryset=_componentes_bom()),
             'materia_prima_detalle__unidad',
+            Prefetch('materia_prima_detalle__componente_variante', queryset=_colores_bom()),
         )
 
         # Misma forma que el resto de los filtros: ``{"producto_variante_id": ["..."]}`` (#1627).
@@ -585,7 +793,7 @@ class ListaMaterialBomViewSet(viewsets.ModelViewSet):
         all_detalles = BomDetalle.objects.filter(
             bom_id__in=[bom.bom_id for bom in bom_by_variante.values()],
             activo=True,
-        ).select_related('componente', 'unidad')
+        ).select_related('componente', 'unidad', 'componente_variante__color')
 
         detalles_by_bom = {}
         for detalle in all_detalles:
@@ -618,6 +826,7 @@ class BomDetalleViewSet(viewsets.ModelViewSet):
         # prefetch (no join) para no alterar la consulta base ni su orden.
         queryset = BomDetalle.objects.filter(bom__empresa=empresa).prefetch_related(
             Prefetch('componente', queryset=_componentes_bom()), 'unidad',
+            Prefetch('componente_variante', queryset=_colores_bom()),
         )
 
         return queryset
@@ -805,7 +1014,7 @@ class PaginacionOpcional(PageNumberPagination):
     OpenApiParameter("ordering", OpenApiTypes.STR, description=(
         "EC-1063: columnas separadas por coma, `-` para descendente: `folio_op`, `pedido` (folio del "
         "pedido principal), `centro_confeccion` (sin centro, `Interno`), `fecha_pedido`, `fecha_vence`, "
-        "`cantidad_total`, `ruta_critica` (etapas completas, 0 a 5), `fecha_inicio`, `fecha_fin`, "
+        "`cantidad_total`, `ruta_critica` (etapas completas, 0 a 4), `fecha_inicio`, `fecha_fin`, "
         "`estatus_op`, `prioridad`, `pedido__folio`, `sucursal__nombre`. Nulos al final y desempate "
         "`-op_id`. Otro nombre → 400. Un parámetro que el listado no soporta también → 400.")),
     OpenApiParameter("page", OpenApiTypes.INT, description="Con `page` o `page_size`, `{count, results}`."),
@@ -815,9 +1024,13 @@ class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
     queryset = OrdenProduccion.objects.all()
     serializer_class = OrdenProduccionSerializer
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
+    # ``ruta_critica`` y ``estatus`` piden ``R-PRODUCCION-OP`` sólo en su GET (y HEAD), dentro
+    # de la acción: declararlas aquí lo exigía también al PATCH/POST, que tienen su propia
+    # regla (departamento Producción y, para cancelar, ``D-PRODUCCION-OP``) (#1873, como EC-1097).
     codigos_lectura = _lectura(
-        CODIGOS_PRODUCCION_OP, "onboarding", "ruta_critica_bulk", "ruta_critica", "estatus", "kpis", "resumen",
+        CODIGOS_PRODUCCION_OP, "onboarding", "ruta_critica_bulk", "kpis", "resumen",
     )
+    acciones_sin_codigo = ("ruta_critica", "estatus")
     # EC-1063: listado en modo servidor. Sin estos parámetros, la respuesta de siempre
     # (arreglo plano; ``{count, results}`` sólo con ``page``/``page_size``).
     filter_backends = [DjangoFilterBackend, BusquedaSoloListadoFilter, OrdenamientoDeVista]
@@ -967,7 +1180,9 @@ class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
                         ),
                         Prefetch(
                             "bom__materia_prima_detalle",
-                            queryset=BomDetalle.objects.select_related("componente", "unidad"),
+                            queryset=BomDetalle.objects.select_related(
+                                "componente", "unidad", "componente_variante__color",
+                            ),
                         ),
                     ),
                 ),
@@ -1336,6 +1551,11 @@ class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
         # (mismo criterio IDOR que ``get_op_detalle``): 404, no 403, para no
         # revelar la existencia de la OP a otra empresa. Mismo alcance que el
         # detalle: sucursales permitidas y solo OPs activas.
+        # Leer (GET y HEAD) pide ``R-PRODUCCION-OP`` aquí, antes de buscar la OP, con el
+        # mismo 403 de ``LecturaPorCodigo``; el PATCH sólo su propia regla (#1873).
+        lectura = request.method in SAFE_METHODS
+        if lectura and not any(c in permisos_de_la_peticion(request) for c in CODIGOS_PRODUCCION_OP):
+            raise PermissionDenied(LecturaPorCodigo.message)
         empresa = getattr(request.user, 'empresa', None)
         op = (
             ordenes_produccion_visibles(OrdenProduccion.objects.all(), request.user)
@@ -1345,7 +1565,7 @@ class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
         if op is None:
             return Response({'msg': 'Orden de producción no encontrada'}, status=status.HTTP_404_NOT_FOUND)
 
-        if request.method == 'GET':
+        if lectura:
             # Leer no escribe: sin renglón aún se devuelven los valores por
             # defecto sin persistirlos; el renglón nace en el primer PATCH.
             instance = (
@@ -1358,21 +1578,36 @@ class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
         # ruta crítica -- mismo patrón que ``exigir_mesa_control`` en
         # ``ventas.api.views`` para ``Pedido.clasificacion``/``fecha_confirmacion``.
         self._require_produccion(request.user)
-        if op.estatus_op in (
-            OrdenProduccion.EstatusOrdenProduccion.COMPLETADO,
-            OrdenProduccion.EstatusOrdenProduccion.CANCELADO,
-        ):
-            return Response(
-                {'msg': f'La OP tiene estatus «{op.get_estatus_op_display()}»: su ruta crítica ya no se puede editar.'},
-                status=status.HTTP_409_CONFLICT,
-            )
-        # Bloqueo de fila: dos PATCH simultáneos no se pisan el sellado de fechas.
         with transaction.atomic():
+            # La OP primero y su estatus leído DESPUÉS del candado (EC-1130): un
+            # ``estatus/`` simultáneo (Detenido, Cancelado) no se cruza con el 409
+            # ni con el paso automático a Preparación. Mismo orden que ``estatus/``.
+            # ``op`` ya salió del alcance del usuario; aquí se revalida que siga activa:
+            # dada de baja entre la búsqueda y el candado, 404 sin escribir nada.
+            op = OrdenProduccion.objects.select_for_update().filter(pk=op.pk, activo=True).first()
+            if op is None:
+                return Response({'msg': 'Orden de producción no encontrada'}, status=status.HTTP_404_NOT_FOUND)
+            if op.estatus_op in (
+                OrdenProduccion.EstatusOrdenProduccion.COMPLETADO,
+                OrdenProduccion.EstatusOrdenProduccion.CANCELADO,
+            ):
+                return Response(
+                    {'msg': f'La OP tiene estatus «{op.get_estatus_op_display()}»: su ruta crítica ya no se puede editar.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            # Bloqueo de fila: dos PATCH simultáneos no se pisan el sellado de fechas.
             OrdenProduccionRutaCritica.objects.get_or_create(op=op)
             instance = OrdenProduccionRutaCritica.objects.select_for_update().get(op=op)
+            antes = {campo: getattr(instance, campo) for campo in estatus_op_service.CAPTURE_FIELDS}
             serializer = OrdenProduccionRutaCriticaSerializer(instance, data=request.data, partial=True)
             serializer.is_valid(raise_exception=True)
             serializer.save()
+            # Capturar las etapas 2 a 5 saca a la OP de Pendiente (EC-1130).
+            capturados = estatus_op_service.captured_fields(antes, instance)
+            if capturados:
+                estatus_op_service.move_to_preparation_on_capture(
+                    op, instance, request.user, capturados, request=request,
+                )
         return Response(serializer.data)
 
     @action(detail=True, methods=['get', 'post'], url_path='estatus')
@@ -1382,13 +1617,18 @@ class OrdenProduccionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
         abrir el menú de estatus cueste 1-2 queries; el alcance es el mismo
         que list/detail: solo la empresa activa (#507). 404 si la OP es de
         otra empresa."""
+        # Leer (GET y HEAD) pide ``R-PRODUCCION-OP`` aquí, antes de buscar la OP, con el
+        # mismo 403 de ``LecturaPorCodigo``; el POST sólo su propia regla (#1873).
+        lectura = request.method in SAFE_METHODS
+        if lectura and not any(c in permisos_de_la_peticion(request) for c in CODIGOS_PRODUCCION_OP):
+            raise PermissionDenied(LecturaPorCodigo.message)
         empresa = getattr(request.user, 'empresa', None)
         visibles = (
             ordenes_produccion_visibles(OrdenProduccion.objects.all(), request.user).filter(activo=True)
             if empresa else OrdenProduccion.objects.none()
         )
 
-        if request.method == 'GET':
+        if lectura:
             op = visibles.only('op_id', 'folio_op', 'estatus_op').filter(pk=pk).first()
             if op is None:
                 return Response({'msg': 'Orden de producción no encontrada'}, status=status.HTTP_404_NOT_FOUND)
@@ -1892,7 +2132,10 @@ class OrdenBordadoViewSet(_ListadoOrdenServicioMixin, ListadoPaginableMixin, _Es
     queryset = OrdenesBordado.objects.filter()
     serializer_class = OrdenBordadoSerializer
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
-    codigos_lectura = _lectura(CODIGOS_PRODUCCION_OB, "onboarding", "resumen")
+    # ``onboarding`` pide ``R-PRODUCCION-OB`` sólo en su GET (``_onboarding_orden_get``):
+    # declararlo aquí lo exigía también a la POST de alta, que pide sólo ``C-`` (EC-1097).
+    codigos_lectura = _lectura(CODIGOS_PRODUCCION_OB, "onboarding_pedidos", "resumen")
+    acciones_sin_codigo = ("onboarding",)
     permiso_editar = "E-PRODUCCION-OB"
     permiso_borrar = "D-PRODUCCION-OB"
     campo_estatus = "estatus_bordado"
@@ -2156,9 +2399,29 @@ class OrdenBordadoViewSet(_ListadoOrdenServicioMixin, ListadoPaginableMixin, _Es
         orden_bordado = OrdenBordadoService.save(serializer.validated_data, request.user)
         return Response(
             _respuesta_alta(orden_bordado, OrdenBordadoDetalle, OrdenBordadoSerializer, "bordado_config", OrdenBordadoService._tallas_bordado_qs),
-            status=status.HTTP_200_OK,
+            status=status.HTTP_201_CREATED,  # #1875: como el POST de onboarding/
         )
 
+    @extend_schema(
+        summary="Pedidos del onboarding, para el selector (paginado)",
+        description=(
+            "Los pedidos de la lista `pedidos` de `onboarding/` (mismo alcance, elegibilidad, "
+            "permisos y orden), sin `detalles` y con búsqueda en servidor (EC-1096). "
+            "Mismo contrato que los `selector/`: `q`, `limit`/`offset` e `ids`."
+        ),
+        parameters=[*pedidos_onboarding.selector_pedidos.PARAMETROS_OPENAPI],
+        responses=pedidos_onboarding.PaginaPedidosOrdenSerializer,
+        filters=False,
+    )
+    @action(detail=False, methods=["get"], url_path="onboarding/pedidos", url_name="onboarding-pedidos")
+    def onboarding_pedidos(self, request):
+        user = request.user
+        empresa = getattr(user, "empresa", None)
+        return pedidos_onboarding.responder(
+            request, pedidos_onboarding.BORDADO, empresa, _sucursales_onboarding(user) if empresa else None,
+        )
+
+    @_onboarding_orden_schema("folio_ob_sugerido")
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
         """Onboarding para OrdenBordado (patrón WMS picking/packing/despacho).
@@ -2173,67 +2436,8 @@ class OrdenBordadoViewSet(_ListadoOrdenServicioMixin, ListadoPaginableMixin, _Es
         Body opcional `detalles_override[]` permite que el usuario elija
         por cada línea qué cantidad incluir en la OB (en vez del 100%).
         """
-        if request.method == "GET":
-            user = request.user
-            empresa = getattr(user, "empresa", None)
-            empty = {"pedidos": [], "operadores": [], "preview": {"folio_ob_sugerido": None}}
-            if empresa is None:
-                return Response(empty)
-
-            sucursal_ids = _sucursales_onboarding(user)
-            if sucursal_ids is not None and not sucursal_ids:
-                return Response(empty)
-
-            pedidos_qs = (
-                Pedido.objects.filter(
-                    empresa=empresa,
-                    activo=True,
-                    **({} if sucursal_ids is None else {"sucursal_id__in": sucursal_ids}),
-                )
-                .filter(_con_talla_que("lleva_bordado"))
-                .select_related("cliente", "sucursal")
-                .prefetch_related(
-                    "detalles",
-                    _tallas_ot_prefetch("lleva_bordado", con_variante=True),
-                    "detalles__producto",
-                    "detalles__color",
-                )
-                .order_by("-created_at", "-id")
-            )
-
-            operadores_qs = (
-                Usuario.objects.filter(empresa=empresa, is_active=True)
-                .order_by("first_name", "last_name", "email")
-            )
-
-            preview_folio = None
-            sucursal_default = getattr(user, "sucursal_default", None)
-            # Solo si es de la empresa activa (#1039).
-            if sucursal_default is not None and sucursal_default.empresa_id == empresa.pk:
-                try:
-                    from produccion.utils.folios import preview_ob_folio
-
-                    preview_folio = preview_ob_folio(empresa.pk, sucursal_default.pk)
-                except Exception:
-                    preview_folio = None
-
-            pedidos_payload = _payload_pedidos_onboarding(
-                pedidos_qs,
-                "bordado_config",
-                OrdenBordadoService.cantidades_asignadas_por_pedidos,
-                destino_programacion="BORDADO",
-                incluir_sku=True,
-                sucursal_ids_existencias=sucursal_ids,
-            )
-
-            return Response({
-                "pedidos": pedidos_payload,
-                "operadores": [
-                    {"id": u.id, "nombre": nombre_para_mostrar_usuario(u)}
-                    for u in operadores_qs
-                ],
-                "preview": {"folio_ob_sugerido": preview_folio},
-            })
+        if request.method in SAFE_METHODS:  # HEAD también: es lectura
+            return _onboarding_orden_get(request, _ONBOARDING_OB)
 
         _exigir_codigo(request.user, "C-PRODUCCION-OB", "crear órdenes")  # EC-899
         serializer = self.get_serializer(data=request.data)
@@ -2442,7 +2646,10 @@ class OrdenReflejanteViewSet(
     http_method_names = ['get', 'post', 'patch', 'delete']
     serializer_class = OrdenReflejanteSerializer
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
-    codigos_lectura = _lectura(CODIGOS_PRODUCCION_OR, "onboarding", "resumen")
+    # ``onboarding`` pide ``R-PRODUCCION-OR`` sólo en su GET (``_onboarding_orden_get``):
+    # declararlo aquí lo exigía también a la POST de alta, que pide sólo ``C-`` (EC-1097).
+    codigos_lectura = _lectura(CODIGOS_PRODUCCION_OR, "onboarding_pedidos", "resumen")
+    acciones_sin_codigo = ("onboarding",)
     permiso_editar = "E-PRODUCCION-OR"
     permiso_borrar = "D-PRODUCCION-OR"
     campo_estatus = "estatus_reflejante"
@@ -2614,7 +2821,7 @@ class OrdenReflejanteViewSet(
         orden_reflejante = OrdenReflejanteService.save(serializer.validated_data, request.user)
         return Response(
             _respuesta_alta(orden_reflejante, OrdenReflejanteDetalle, OrdenReflejanteSerializer, "reflejante_config", OrdenReflejanteService._tallas_reflejante_qs),
-            status=status.HTTP_200_OK,
+            status=status.HTTP_201_CREATED,  # #1875: como el POST de onboarding/
         )
 
     def perform_destroy(self, instance):
@@ -2640,6 +2847,26 @@ class OrdenReflejanteViewSet(
             "cancelado_por_nombre": nombre_cancelado_por(orden),
         })
 
+    @extend_schema(
+        summary="Pedidos del onboarding, para el selector (paginado)",
+        description=(
+            "Los pedidos de la lista `pedidos` de `onboarding/` (mismo alcance, elegibilidad, "
+            "permisos y orden), sin `detalles` y con búsqueda en servidor (EC-1096). "
+            "Mismo contrato que los `selector/`: `q`, `limit`/`offset` e `ids`."
+        ),
+        parameters=[*pedidos_onboarding.selector_pedidos.PARAMETROS_OPENAPI],
+        responses=pedidos_onboarding.PaginaPedidosOrdenSerializer,
+        filters=False,
+    )
+    @action(detail=False, methods=["get"], url_path="onboarding/pedidos", url_name="onboarding-pedidos")
+    def onboarding_pedidos(self, request):
+        user = request.user
+        empresa = getattr(user, "empresa", None)
+        return pedidos_onboarding.responder(
+            request, pedidos_onboarding.REFLEJANTE, empresa, _sucursales_onboarding(user) if empresa else None,
+        )
+
+    @_onboarding_orden_schema("folio_or_sugerido")
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
         """Onboarding para OrdenReflejante (patrón WMS picking/packing/despacho).
@@ -2654,78 +2881,8 @@ class OrdenReflejanteViewSet(
         Body opcional `detalles_override[]` permite seleccionar líneas
         y cantidades para OR parciales.
         """
-        if request.method == "GET":
-            user = request.user
-            empresa = getattr(user, "empresa", None)
-            empty = {"pedidos": [], "operadores": [], "preview": {"folio_or_sugerido": None}}
-            if empresa is None:
-                return Response(empty)
-
-            sucursal_ids = _sucursales_onboarding(user)
-            if sucursal_ids is not None and not sucursal_ids:
-                return Response(empty)
-
-            pedidos_qs = (
-                Pedido.objects.filter(
-                    empresa=empresa,
-                    activo=True,
-                    **({} if sucursal_ids is None else {"sucursal_id__in": sucursal_ids}),
-                )
-                .filter(_con_talla_que("lleva_reflejante"))
-                .select_related("cliente", "sucursal")
-                .prefetch_related(
-                    "detalles",
-                    _tallas_ot_prefetch("lleva_reflejante", con_variante=True),
-                    "detalles__producto",
-                    "detalles__color",
-                )
-                .order_by("-created_at", "-id")
-            )
-
-            operadores_qs = (
-                Usuario.objects.filter(empresa=empresa, is_active=True)
-                .order_by("first_name", "last_name", "email")
-            )
-
-            preview_folio = None
-            sucursal_default = getattr(user, "sucursal_default", None)
-            # Solo si es de la empresa activa (#1039).
-            if sucursal_default is not None and sucursal_default.empresa_id == empresa.pk:
-                try:
-                    from produccion.utils.folios import preview_or_folio
-
-                    preview_folio = preview_or_folio(empresa.pk, sucursal_default.pk)
-                except Exception:
-                    preview_folio = None
-
-            pedidos_payload = _payload_pedidos_onboarding(
-                pedidos_qs,
-                "reflejante_config",
-                OrdenReflejanteService.cantidades_asignadas_por_pedidos,
-                # Sólo reflejante: su config es un ARREGLO, así que los cuatro
-                # campos derivados (``posicion_sugerida``/``ubicaciones``/
-                # ``foto``/``notas``) salen vacíos y sin esto la línea no
-                # llevaría NINGÚN dato de reflejante. Bordado y corte de manga
-                # tienen config con forma de objeto y ya lo publican por esa
-                # vía, así que no se activa ahí y su respuesta no cambia.
-                incluir_config_crudo=True,
-                destino_programacion="REFLEJANTE",
-                # Muestras como en Bordado (EC-964): sin SKU no se ofrecen; con SKU
-                # salen con ``sku`` y ``producto_nombre_externo``. Sin existencias:
-                # no se usan aquí y costarían una query más.
-                incluir_sku=True,
-                incluir_existencias=False,
-                incluir_nombre_externo=True,
-            )
-
-            return Response({
-                "pedidos": pedidos_payload,
-                "operadores": [
-                    {"id": u.id, "nombre": nombre_para_mostrar_usuario(u)}
-                    for u in operadores_qs
-                ],
-                "preview": {"folio_or_sugerido": preview_folio},
-            })
+        if request.method in SAFE_METHODS:  # HEAD también: es lectura
+            return _onboarding_orden_get(request, _ONBOARDING_OR)
 
         _exigir_codigo(request.user, "C-PRODUCCION-OR", "crear órdenes")  # EC-899
         serializer = self.get_serializer(data=request.data)
@@ -2909,7 +3066,10 @@ class OrdenesCorteMangaViewSet(
     http_method_names = ['get', 'post', 'patch', 'delete']
     serializer_class = OrdenesCorteMangaSerializer
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
-    codigos_lectura = _lectura(CODIGOS_PRODUCCION_CM, "onboarding", "resumen")
+    # ``onboarding`` pide ``R-PRODUCCION-CM`` sólo en su GET (``_onboarding_orden_get``):
+    # declararlo aquí lo exigía también a la POST de alta, que pide sólo ``C-`` (EC-1097).
+    codigos_lectura = _lectura(CODIGOS_PRODUCCION_CM, "onboarding_pedidos", "resumen")
+    acciones_sin_codigo = ("onboarding",)
     permiso_editar = "E-PRODUCCION-CM"
     permiso_borrar = "D-PRODUCCION-CM"
     campo_estatus = "estatus_corte"
@@ -3033,7 +3193,7 @@ class OrdenesCorteMangaViewSet(
         orden_corte_manga = OrdenCorteMangaService.save(serializer.validated_data, request.user)
         return Response(
             _respuesta_alta(orden_corte_manga, OrdenCorteMangaDetalle, OrdenesCorteMangaSerializer, "corte_manga_config", OrdenCorteMangaService._tallas_corte_manga_qs),
-            status=status.HTTP_200_OK,
+            status=status.HTTP_201_CREATED,  # #1875: como el POST de onboarding/
         )
 
     def perform_destroy(self, instance):
@@ -3059,6 +3219,26 @@ class OrdenesCorteMangaViewSet(
             "cancelado_por_nombre": nombre_cancelado_por(orden),
         })
 
+    @extend_schema(
+        summary="Pedidos del onboarding, para el selector (paginado)",
+        description=(
+            "Los pedidos de la lista `pedidos` de `onboarding/` (mismo alcance, elegibilidad, "
+            "permisos y orden), sin `detalles` y con búsqueda en servidor (EC-1096). "
+            "Mismo contrato que los `selector/`: `q`, `limit`/`offset` e `ids`."
+        ),
+        parameters=[*pedidos_onboarding.selector_pedidos.PARAMETROS_OPENAPI],
+        responses=pedidos_onboarding.PaginaPedidosOrdenSerializer,
+        filters=False,
+    )
+    @action(detail=False, methods=["get"], url_path="onboarding/pedidos", url_name="onboarding-pedidos")
+    def onboarding_pedidos(self, request):
+        user = request.user
+        empresa = getattr(user, "empresa", None)
+        return pedidos_onboarding.responder(
+            request, pedidos_onboarding.CORTE_MANGA, empresa, _sucursales_onboarding(user) if empresa else None,
+        )
+
+    @_onboarding_orden_schema("folio_ocm_sugerido")
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
         """Onboarding para OrdenesCorteManga (patrón WMS picking/packing/despacho).
@@ -3073,71 +3253,8 @@ class OrdenesCorteMangaViewSet(
         Body opcional `detalles_override[]` permite seleccionar líneas
         y cantidades para OCM parciales.
         """
-        if request.method == "GET":
-            user = request.user
-            empresa = getattr(user, "empresa", None)
-            empty = {"pedidos": [], "operadores": [], "preview": {"folio_ocm_sugerido": None}}
-            if empresa is None:
-                return Response(empty)
-
-            sucursal_ids = _sucursales_onboarding(user)
-            if sucursal_ids is not None and not sucursal_ids:
-                return Response(empty)
-
-            pedidos_qs = (
-                Pedido.objects.filter(
-                    empresa=empresa,
-                    activo=True,
-                    **({} if sucursal_ids is None else {"sucursal_id__in": sucursal_ids}),
-                )
-                .filter(_con_talla_que("lleva_corte_manga"))
-                .select_related("cliente", "sucursal")
-                .prefetch_related(
-                    "detalles",
-                    _tallas_ot_prefetch("lleva_corte_manga", con_variante=True),
-                    "detalles__producto",
-                    "detalles__color",
-                )
-                .order_by("-created_at", "-id")
-            )
-
-            operadores_qs = (
-                Usuario.objects.filter(empresa=empresa, is_active=True)
-                .order_by("first_name", "last_name", "email")
-            )
-
-            preview_folio = None
-            sucursal_default = getattr(user, "sucursal_default", None)
-            # Solo si es de la empresa activa (#1039).
-            if sucursal_default is not None and sucursal_default.empresa_id == empresa.pk:
-                try:
-                    from produccion.utils.folios import preview_ocm_folio
-
-                    preview_folio = preview_ocm_folio(empresa.pk, sucursal_default.pk)
-                except Exception:
-                    preview_folio = None
-
-            pedidos_payload = _payload_pedidos_onboarding(
-                pedidos_qs,
-                "corte_manga_config",
-                OrdenCorteMangaService.cantidades_asignadas_por_pedidos,
-                destino_programacion="CORTE_MANGA",
-                # Muestras como en Bordado (EC-964): sin SKU no se ofrecen; con SKU
-                # salen con ``sku`` y ``producto_nombre_externo``. Sin existencias:
-                # no se usan aquí y costarían una query más.
-                incluir_sku=True,
-                incluir_existencias=False,
-                incluir_nombre_externo=True,
-            )
-
-            return Response({
-                "pedidos": pedidos_payload,
-                "operadores": [
-                    {"id": u.id, "nombre": nombre_para_mostrar_usuario(u)}
-                    for u in operadores_qs
-                ],
-                "preview": {"folio_ocm_sugerido": preview_folio},
-            })
+        if request.method in SAFE_METHODS:  # HEAD también: es lectura
+            return _onboarding_orden_get(request, _ONBOARDING_OCM)
 
         _exigir_codigo(request.user, "C-PRODUCCION-CM", "crear órdenes")  # EC-899
         serializer = self.get_serializer(data=request.data)
@@ -3184,6 +3301,240 @@ def _categoria_de_linea(categorias, detalle):
         return detalle.categoria_producto
     por_color = categorias.get(detalle.producto_nombre_externo, {})
     return por_color.get(detalle.color_id) or por_color.get(None) or next(iter(por_color.values()), None)
+
+
+def _insumos_por_talla(detalle, detalles_bom, tallas):
+    """``{PedidoDetalleTalla.id: [renglones del BOM]}`` de las tallas que se dan de
+    alta en ``variante-onboarding``. Cada renglón usa su ``cantidad_por_talla`` de
+    esa talla si la trae (``0`` = el material no va en la talla) y si no
+    ``cantidad``; sin ``cantidad_por_talla`` todas las tallas llevan lo mismo.
+
+    ``400`` si un id no es talla de la línea (en el renglón del material, como los
+    errores de DRF) o si una talla se quedaría sin materiales: sin insumos su SKU
+    no entraría a la pre-orden y el alta incremental ya no la volvería a generar."""
+    renglones = [
+        ({k: v for k, v in d.items() if k != 'cantidad_por_talla'}, d.get('cantidad_por_talla') or {})
+        for d in detalles_bom
+    ]
+    if any(por_talla for _, por_talla in renglones):
+        # Todas las tallas de la línea, no solo las pendientes: un reintento
+        # incremental puede reenviar las de las tallas que ya tienen SKU.
+        de_la_linea = set(
+            PedidoDetalleTalla.objects.filter(pedido_detalle=detalle).values_list('pk', flat=True)
+        )
+        errores = {}
+        for i, (_, por_talla) in enumerate(renglones):
+            ajenas = sorted(set(por_talla) - de_la_linea)
+            if ajenas:
+                errores[i] = {'cantidad_por_talla': [
+                    f"No es talla de esta línea: {', '.join(str(t) for t in ajenas)}."
+                ]}
+        if errores:
+            raise ValidationError({'materia_prima_detalle': errores_por_renglon(errores)})
+    insumos = {}
+    for dt in tallas:
+        insumos[dt.pk] = [
+            campos if dt.pk not in por_talla else {**campos, 'cantidad': por_talla[dt.pk]}
+            for campos, por_talla in renglones
+            if por_talla.get(dt.pk) != 0
+        ]
+    sin_materiales = [dt.talla.nombre for dt in tallas if not insumos[dt.pk]]
+    if sin_materiales:
+        raise ValidationError({'materia_prima_detalle': [
+            f"La talla {nombre} se quedaría sin materiales: todos sus consumos están en 0."
+            for nombre in sin_materiales
+        ]})
+    return insumos
+
+
+@dataclass
+class _ConsumoDeLinea:
+    """Consumo por talla de una línea especial (``_consumo_de_linea``)."""
+    detalle: object
+    tallas: list  # ``PedidoDetalleTalla`` de la línea, por id
+    variantes: dict  # talla_id -> ``VarianteProductoProduccion`` activa
+    bom_de: dict  # variante_id -> bom_id vigente
+    renglones: dict  # (variante_id, (componente_id, componente_variante_id)) -> [``BomDetalle``]
+    materiales: dict  # (componente_id, componente_variante_id) -> su primer ``BomDetalle`` en la línea
+    ops: dict  # variante_id -> {folio de OP}
+
+
+def _linea_especial(pedido, pedido_detalle_id):
+    detalle = _detalles_especiales_qs().filter(pedido=pedido, pk=pedido_detalle_id).first()
+    if detalle is None:
+        raise ValidationError({'pedido_detalle_id': ['No es una línea de producción especial de este pedido.']})
+    return detalle
+
+
+def _consumo_de_linea(pedido, detalle):
+    """Lo que leen el GET y el PATCH de ``consumo-por-talla``, en 5 consultas sin
+    importar cuántas tallas o materiales tenga la línea: sus tallas, sus SKU
+    activos, el BOM vigente de cada SKU (el activo más reciente, el mismo que toma
+    el alta de la OP), sus materiales y las OP no canceladas ni dadas de baja en
+    las que ya está cada talla. La OP llega por el SKU de producción o por el BOM
+    (la de un SKU de catálogo solo trae el BOM)."""
+    tallas = list(
+        PedidoDetalleTalla.objects.filter(pedido_detalle=detalle).select_related('talla').order_by('id')
+    )
+    variantes = {
+        v.talla_id: v
+        for v in variantes_produccion_activas().filter(pedido_detalle=detalle).only('id', 'sku', 'talla_id')
+    }
+    vids = [v.pk for v in variantes.values()]
+    bom_de = {}
+    for bom_id, vid in ListaMaterialBom.objects.filter(
+        variante_produccion_id__in=vids, activo=True, empresa_id=pedido.empresa_id,
+    ).values_list('bom_id', 'variante_produccion_id'):
+        bom_de[vid] = max(bom_de.get(vid, 0), bom_id)
+    variante_de_bom = {bom_id: vid for vid, bom_id in bom_de.items()}
+    renglones, materiales = defaultdict(list), {}
+    for d in (
+        BomDetalle.objects.filter(bom_id__in=list(variante_de_bom), activo=True, componente__isnull=False)
+        .select_related('componente', 'unidad', 'componente_variante__color').order_by('bom_detalle_id')
+    ):
+        # Material = componente + color (``componente_variante``): dos colores, dos filas.
+        material = (d.componente_id, d.componente_variante_id)
+        renglones[(variante_de_bom[d.bom_id], material)].append(d)
+        materiales.setdefault(material, d)
+    ops = defaultdict(set)
+    for vid, vid_bom, folio in (
+        OrdenProduccionDetalle.objects.filter(
+            Q(variante_produccion_id__in=vids) | Q(bom__variante_produccion_id__in=vids),
+            activo=True, op__activo=True,
+        )
+        .exclude(op__estatus_op=OrdenProduccion.EstatusOrdenProduccion.CANCELADO)
+        .values_list('variante_produccion_id', 'bom__variante_produccion_id', 'op__folio_op')
+    ):
+        for v in {vid, vid_bom} & set(vids):
+            ops[v].add(folio)
+    return _ConsumoDeLinea(detalle, tallas, variantes, bom_de, renglones, materiales, ops)
+
+
+def _matriz_consumo(estado):
+    """Matriz material × talla (``ConsumoPorTallaSerializer``). ``cantidad_por_talla``
+    trae todas las tallas con BOM: ``0`` si el material no va en esa talla. Las tallas,
+    de chica a grande (#1828; la talla ya viene cargada: no consulta)."""
+    con_bom = []
+    tallas = []
+    for dt in ordenar_tallas(estado.tallas):
+        variante = estado.variantes.get(dt.talla_id)
+        tiene_bom = variante is not None and variante.pk in estado.bom_de
+        folios = sorted(estado.ops.get(variante.pk, ())) if variante else []
+        if tiene_bom:
+            con_bom.append((dt, variante))
+        tallas.append({
+            'id': dt.pk,
+            'talla_nombre': dt.talla.nombre,
+            'cantidad': dt.cantidad,
+            'sku_produccion': (variante.sku or None) if variante else None,
+            'op_folios': folios,
+            'editable': tiene_bom and not folios,
+        })
+    materiales = []
+    for material, primero in estado.materiales.items():
+        por_talla, desperdicios = {}, set()
+        for dt, variante in con_bom:
+            renglones = estado.renglones.get((variante.pk, material), [])
+            por_talla[dt.pk] = sum((r.cantidad for r in renglones), Decimal('0'))
+            desperdicios.update(r.desperdicio for r in renglones)
+        color = primero.componente_variante
+        materiales.append({
+            'componente': material[0],
+            'componente_variante': material[1],
+            'componente_variante_sku': color.sku if color else None,
+            'componente_variante_color': color.color.nombre if color else None,
+            'componente_nombre': primero.componente.nombre,
+            'unidad': primero.unidad_id,
+            'unidad_clave': primero.unidad.clave,
+            'desperdicio': next(iter(desperdicios)) if len(desperdicios) == 1 else None,
+            'cantidad_por_talla': por_talla,
+        })
+    return {'pedido_detalle_id': estado.detalle.pk, 'tallas': tallas, 'materia_prima_detalle': materiales}
+
+
+def _plan_consumo_por_talla(estado, materiales):
+    """``(borrar, actualizar, crear)`` de ``BomDetalle`` para el PATCH de
+    ``consumo-por-talla``, o ``400`` con todos los errores.
+
+    Solo cambia lo que difiere del BOM actual: un valor igual al actual no cuenta,
+    aunque la talla ya esté en una OP. ``0`` quita el material de la talla; un
+    material que la talla no tenía se agrega con la unidad, el desperdicio y lo
+    obligatorio de su primer renglón en la línea. Una talla que ya está en una OP
+    no cambia (la OP calcula con su BOM cada vez que se consulta), ni una talla
+    que se quedaría sin materiales."""
+    por_id = {dt.pk: dt for dt in estado.tallas}
+    errores, borrar, actualizar, crear, tocadas = {}, [], [], [], {}
+    for i, material in enumerate(materiales):
+        # El material es el componente con su color (``componente_variante``, opcional).
+        llave = (material['componente'], material.get('componente_variante'))
+        primero = estado.materiales.get(llave)
+        if primero is None:
+            errores[i] = {'componente': [
+                'El material no está en el BOM de esta línea; agrégalo desde el módulo de BOM.'
+            ]}
+            continue
+        mensajes = []
+        ajenas = sorted(t for t in material['cantidad_por_talla'] if t not in por_id)
+        if ajenas:
+            mensajes.append(f"No es talla de esta línea: {', '.join(str(t) for t in ajenas)}.")
+        for talla_id, nueva in material['cantidad_por_talla'].items():
+            dt = por_id.get(talla_id)
+            if dt is None:
+                continue
+            talla = dt.talla.nombre
+            variante = estado.variantes.get(dt.talla_id)
+            if variante is None:
+                mensajes.append(f"Talla {talla}: todavía no tiene SKU; dala de alta primero.")
+                continue
+            bom_id = estado.bom_de.get(variante.pk)
+            if bom_id is None:
+                mensajes.append(f"Talla {talla}: su SKU no tiene BOM activo.")
+                continue
+            actuales = estado.renglones.get((variante.pk, llave), [])
+            if sum((r.cantidad for r in actuales), Decimal('0')) == nueva:
+                continue
+            folios = sorted(estado.ops.get(variante.pk, ()))
+            if folios:
+                en = 'la OP' if len(folios) == 1 else 'las OP'
+                mensajes.append(f"Talla {talla}: ya está en {en} {', '.join(folios)}; su consumo ya no se puede cambiar.")
+                continue
+            if len(actuales) > 1:
+                mensajes.append(
+                    f"Talla {talla}: el material está {len(actuales)} veces en su BOM; corrígelo en el módulo de BOM."
+                )
+                continue
+            tocadas[variante.pk] = talla
+            if not actuales:
+                crear.append(BomDetalle(
+                    bom_id=bom_id, variante_produccion_id=variante.pk, componente_id=llave[0],
+                    componente_variante_id=llave[1],
+                    cantidad=nueva, unidad_id=primero.unidad_id, desperdicio=primero.desperdicio,
+                    obligatorio=primero.obligatorio,
+                ))
+            elif nueva == 0:
+                borrar.append((variante.pk, actuales[0]))
+            else:
+                actuales[0].cantidad = nueva
+                actualizar.append(actuales[0])
+        if mensajes:
+            errores[i] = {'cantidad_por_talla': mensajes}
+    if errores:
+        raise ValidationError({'materia_prima_detalle': errores_por_renglon(errores)})
+    # Mismo criterio que el alta: sin materiales, el SKU saldría de la pre-orden.
+    quedan = defaultdict(set)
+    for variante_id, llave in estado.renglones:
+        quedan[variante_id].add(llave)
+    for variante_id, renglon in borrar:
+        quedan[variante_id].discard((renglon.componente_id, renglon.componente_variante_id))
+    for renglon in crear:
+        quedan[renglon.variante_produccion_id].add((renglon.componente_id, renglon.componente_variante_id))
+    sin_materiales = [talla for variante_id, talla in tocadas.items() if not quedan[variante_id]]
+    if sin_materiales:
+        raise ValidationError({'materia_prima_detalle': [
+            f"La talla {talla} se quedaría sin materiales: todos sus consumos están en 0."
+            for talla in sin_materiales
+        ]})
+    return [renglon for _, renglon in borrar], actualizar, crear
 
 
 def _categoria_para_alta(pedido, detalle, tallas):
@@ -3882,7 +4233,9 @@ class PedidoEspecialViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mixins.
     """
 
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
-    codigos_lectura = _lectura(CODIGOS_PRODUCCION_ALTA_OP, "resumen", "clientes")  # EC-1046, EC-1063
+    codigos_lectura = _lectura(
+        CODIGOS_PRODUCCION_ALTA_OP, "resumen", "clientes", "consumo_por_talla",
+    )  # EC-1046, EC-1063
     # EC-1063: listado estricto y ``?ordering=`` por las columnas de la tabla.
     filter_backends = [DjangoFilterBackend, BusquedaSoloListadoFilter, OrdenamientoDeVista]
     parametros_listado = frozenset({
@@ -4118,7 +4471,10 @@ class PedidoEspecialViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mixins.
         talla con cantidad de la línea especial indicada, cada una con su
         propia ``ListaMaterialBom`` -- mismo detalle de insumos enviado una
         sola vez, reutilizado para todas las tallas. Un solo POST, un solo
-        formulario de materiales; nada que capturar por talla.
+        formulario de materiales. El material cuyo consumo cambia por talla
+        trae ``cantidad_por_talla`` (``{"<tallas[].id>": "1.60"}``): cada
+        talla usa la suya, la que no venga usa ``cantidad`` y ``0`` deja el
+        material fuera de esa talla.
 
         Incremental: un reintento solo genera SKU para las tallas con cantidad
         que aún no tienen; si no falta ninguna, responde 400.
@@ -4147,7 +4503,7 @@ class PedidoEspecialViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mixins.
         # Con contexto: ``BomDetalleSerializer`` valida ``componente`` contra la
         # empresa de ``request.user`` y sin ``request`` rechaza todo.
         serializer = VarianteProduccionOnboardingSerializer(
-            data=request.data, context=self.get_serializer_context()
+            data=request.data, context={**self.get_serializer_context(), 'pedido': pedido}
         )
         serializer.is_valid(raise_exception=True)
         pedido_detalle_id = serializer.validated_data['pedido_detalle_id']
@@ -4227,6 +4583,8 @@ class PedidoEspecialViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mixins.
             if not tallas:
                 raise ValidationError({'pedido_detalle_id': 'La línea no tiene tallas con cantidad.'})
 
+            insumos_por_talla = _insumos_por_talla(detalle, detalles_bom, tallas)
+
             alta_catalogo = serializer.validated_data.get('alta_catalogo', False)
             if alta_catalogo:
                 categoria = _categoria_para_alta(pedido, detalle, [dt.talla for dt in tallas])
@@ -4274,7 +4632,7 @@ class PedidoEspecialViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mixins.
                         )
                         BomDetalle.objects.bulk_create([
                             BomDetalle(bom=bom, **{**detalle_bom, "variante_produccion": variante})
-                            for detalle_bom in detalles_bom
+                            for detalle_bom in insumos_por_talla[dt.pk]
                         ])
                         if alta_catalogo:
                             _alta_variante_catalogo(
@@ -4355,6 +4713,66 @@ class PedidoEspecialViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mixins.
                 _alta_variante_catalogo(v, producto, precio if precio is not None else detalle.precio_unitario)
         return Response(VarianteProduccionSerializer(variantes, many=True).data, status=status.HTTP_201_CREATED)
 
+    @extend_schema(
+        parameters=[OpenApiParameter(
+            "pedido_detalle_id", OpenApiTypes.INT, required=True,
+            description="Línea especial del pedido (`detalles[].id`).",
+        )],
+        responses={200: ConsumoPorTallaSerializer, 400: OpenApiResponse(description="Validación")},
+    )
+    @action(detail=True, methods=['get'], url_path='consumo-por-talla')
+    def consumo_por_talla(self, request, pk=None):
+        """Consumo por talla de una línea que ya tiene SKU: la matriz material ×
+        talla del BOM vigente de cada talla, para verlo y corregirlo en la misma
+        tira de tallas del alta. Cada talla trae sus OP y si se puede editar."""
+        pedido = self.get_object()
+        pedido_detalle_id = entero_param(request, 'pedido_detalle_id', positivo=True)
+        if pedido_detalle_id is None:
+            raise error_de_parametro('pedido_detalle_id', 'Este parámetro es obligatorio.')
+        estado = _consumo_de_linea(pedido, _linea_especial(pedido, pedido_detalle_id))
+        return Response(ConsumoPorTallaSerializer(_matriz_consumo(estado)).data)
+
+    @extend_schema(
+        request=ConsumoPorTallaInputSerializer,
+        responses={200: ConsumoPorTallaSerializer, 400: OpenApiResponse(description="Validación")},
+    )
+    @consumo_por_talla.mapping.patch
+    def editar_consumo_por_talla(self, request, pk=None):
+        """Corrige el consumo por talla de una línea que ya tiene SKU, con la forma
+        de ``cantidad_por_talla`` del alta: por material, solo las tallas que
+        cambian (``0`` = el material ya no va en esa talla). Las tallas que ya
+        están en una OP no cambian. Recalcula la pre-orden y responde la matriz."""
+        pedido = self.get_object()
+        _require_produccion(request.user)
+        if pedido.estatus == Pedido.ESTATUS_CANCELADO:
+            raise ValidationError({'pedido': ['El pedido está CANCELADO; no se puede cambiar su consumo.']})
+        if not pedido.activo:
+            raise ValidationError({'pedido': ['El pedido está dado de baja; no se puede cambiar su consumo.']})
+        serializer = ConsumoPorTallaInputSerializer(
+            data=request.data, context={**self.get_serializer_context(), 'pedido': pedido}
+        )
+        serializer.is_valid(raise_exception=True)
+        with transaction.atomic():
+            # Mismo candado que ``crear-op`` y la pre-orden: una OP que nace al mismo
+            # tiempo espera, y la talla que ya entró a una OP no se edita.
+            Pedido.objects.select_for_update().filter(pk=pedido.pk).values_list('pk', flat=True).first()
+            detalle = _linea_especial(pedido, serializer.validated_data['pedido_detalle_id'])
+            estado = _consumo_de_linea(pedido, detalle)
+            borrar, actualizar, crear = _plan_consumo_por_talla(
+                estado, serializer.validated_data['materia_prima_detalle']
+            )
+            if borrar or actualizar or crear:
+                if borrar:
+                    BomDetalle.objects.filter(pk__in=[r.pk for r in borrar]).delete()
+                if actualizar:
+                    BomDetalle.objects.bulk_update(actualizar, ['cantidad'])
+                if crear:
+                    BomDetalle.objects.bulk_create(crear)
+                from produccion.services.pre_orden_service import sincronizar_pre_orden
+                sincronizar_pre_orden(pedido.pk, usuario=request.user)
+                estado = _consumo_de_linea(pedido, detalle)
+        return Response(ConsumoPorTallaSerializer(_matriz_consumo(estado)).data)
+
 
 def _compromiso_pre_orden():
     """``pre_orden_service.compromiso`` como expresión (EC-1046): la
@@ -4416,8 +4834,8 @@ def _estatus_display_pre_orden_sql():
 
 def _origen_pre_orden_param(request):
     """``?origen=pedido`` o ``?origen=pedido,resurtido`` → lista; vacío → ``None``. Un
-    valor fuera de ``PreOrdenProduccion.Origen`` → 400 (#1749), en el listado,
-    ``resumen/`` y ``resumen-estatus/``, como ``?estatus=`` (#1736)."""
+    valor fuera de ``PreOrdenProduccion.Origen`` → 400 (#1749), en el listado y
+    ``resumen-estatus/``, como ``?estatus=`` (#1736)."""
     valor = (request.query_params.get("origen") or "").strip()
     if not valor:
         return None
@@ -4482,7 +4900,7 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
     # EC-1046: el código de la ruta ``/manufacturing/pre-orders`` (crear OP), en
     # todas las lecturas; antes bastaba con estar autenticado.
     codigos_lectura = _lectura(
-        CODIGOS_PRODUCCION_ALTA_OP, "resumen", "historial", "catalogo_resurtido", "resumen_estatus", "disponibilidad",
+        CODIGOS_PRODUCCION_ALTA_OP, "historial", "catalogo_resurtido", "resumen_estatus", "disponibilidad",
     )
     # EC-1063: listado estricto y ``?ordering=`` por las columnas de la tabla.
     filter_backends = [DjangoFilterBackend, BusquedaSoloListadoFilter, OrdenamientoDeVista]
@@ -4531,10 +4949,10 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
         empresa = getattr(self.request.user, "empresa", None)
         if empresa is None:
             return PreOrdenProduccion.objects.none()
-        # ``?origen=`` filtra (y se valida) sólo en el listado y sus resúmenes; el
-        # detalle y las acciones lo ignoran, como antes (#1749).
+        # ``?origen=`` filtra (y se valida) sólo en el listado y ``resumen-estatus/``;
+        # el detalle y las acciones lo ignoran, como antes (#1749).
         origen = (_origen_pre_orden_param(self.request)
-                  if self.action in ("list", "resumen", "resumen_estatus") else None)
+                  if self.action in ("list", "resumen_estatus") else None)
         if self.action == "resumen_estatus":
             # EC-1046: conteos por estatus y urgentes, con los filtros del listado
             # salvo ``estatus``; solo lo que piden la agrupación y el semáforo.
@@ -4545,22 +4963,6 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
             if pedido is not None:
                 qs = qs.filter(pedido_id=pedido)
             return _filtrar_busqueda_pre_ordenes(self.request, qs)
-        if self.action == "resumen":
-            # Los badges sólo leen estatus, faltantes, la fecha estimada del
-            # material y la fecha compromiso (la capturada o la del pedido): 1
-            # consulta, sin las anotaciones, los JOIN y los 4 prefetch del
-            # detalle, que aquí no se usaban (EC-1025).
-            qs = (
-                PreOrdenProduccion.objects.filter(empresa=empresa)
-                .select_related("pedido")
-                .only("id", "estatus", "materiales_faltantes", "fecha_compromiso", "pedido",
-                      "pedido__clasificacion", "pedido__fecha_clasificacion",
-                      "pedido__fecha_confirmacion", "pedido__created_at")
-                .annotate(fem=_fecha_estimada_material(OuterRef("pk")))
-            )
-            if origen:
-                qs = qs.filter(origen__in=origen)
-            return qs.order_by("-id")
         piezas = (
             PreOrdenProduccionDetalle.objects.filter(pre_orden_id=OuterRef("pk")).order_by()
             .values("pre_orden_id").annotate(t=Sum("cantidad")).values("t")[:1]
@@ -4627,7 +5029,9 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
                     "producto__unidad_medida").order_by("id")),
                 Prefetch("detalles__necesidades", queryset=NecesidadCompra.objects.select_related("orden_compra").order_by("id")),
                 Prefetch("necesidades", queryset=NecesidadCompra.objects.select_related(
-                    "producto", "unidad", "pedido", "orden_compra").order_by("fecha_requerida", "id")),
+                    # ``producto_variante__color``: el material con su color (``material_nombre``).
+                    "producto", "unidad", "pedido", "orden_compra", "producto_variante__color",
+                ).order_by("fecha_requerida", "id")),
                 "ordenes_compra",
             )
         return qs.order_by("-id")
@@ -4672,7 +5076,8 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
             "ellas son urgentes (la pestaña \"Urgentes\": `?urgente=true` del listado), más el total, "
             "con los filtros del listado salvo `estatus`: `{total: {pre_ordenes, urgentes}, "
             "por_estatus: [{estatus, estatus_display, pre_ordenes, urgentes}]}`. Una consulta. "
-            "Parámetro no soportado (incluido `estatus`) → 400. `resumen/` (badges) no cambia."
+            "Parámetro no soportado (incluido `estatus`) → 400. Los badges salen de aquí: `resumen/` "
+            "se retiró (#1784)."
         ),
     )
     @action(detail=False, methods=["get"], url_path="resumen-estatus")
@@ -4685,41 +5090,6 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
             queryset, "estatus", PreOrdenProduccion.Estatus.choices, clave="pre_ordenes",
             condiciones={"urgentes": _q_pre_orden_urgente()},
         ))
-
-    @extend_schema(
-        deprecated=True,
-        responses={200: inline_serializer("PreOrdenesResumenBadges", {
-            "urgentes": serializers.IntegerField(),
-            "por_validar": serializers.IntegerField(),
-            "en_compra": serializers.IntegerField(),
-            "listas": serializers.IntegerField(),
-        })},
-        description=(
-            "**Deprecado (#1784): usa `resumen-estatus/`.** Conteos de los badges de las pre-órdenes "
-            "abiertas de la empresa: `{urgentes, por_validar, en_compra, listas}`. `urgentes` cuenta solo "
-            "el semáforo rojo, no la regla de `?urgente=true` ni de `resumen-estatus/`. Solo lee `origen`: "
-            "cualquier otro parámetro se ignora. El frontend ya no lo llama (EC-1047). Se conserva sin "
-            "cambios mientras se confirma que ningún otro cliente lo usa."
-        ),
-    )
-    @action(detail=False, methods=["get"], url_path="resumen")
-    def resumen(self, request):
-        """Conteos para los badges: ``{urgentes, por_validar, en_compra, listas}``.
-        ``urgentes`` = semáforo rojo. 1 consulta. Deprecado (#1784): el frontend usa
-        ``resumen-estatus/`` desde EC-1047; no se retira hasta confirmar que nadie más
-        lo llama."""
-        from produccion.services.pre_orden_service import compromiso, semaforo
-        E = PreOrdenProduccion.Estatus
-        out = {"urgentes": 0, "por_validar": 0, "en_compra": 0, "listas": 0}
-        abiertas = self.get_queryset().filter(
-            estatus__in=[E.PENDIENTE_VALIDAR, E.FALTAN_MATERIALES, E.EN_COMPRA, E.LISTA]
-        )
-        for p in abiertas:
-            out["por_validar"] += p.estatus == E.PENDIENTE_VALIDAR
-            out["en_compra"] += p.estatus == E.EN_COMPRA
-            out["listas"] += p.estatus == E.LISTA
-            out["urgentes"] += semaforo(p.estatus, p.materiales_faltantes, p.fem, compromiso(p)) == "rojo"
-        return Response(out)
 
     @action(detail=True, methods=["get"], url_path="historial")
     def historial(self, request, pk=None):
@@ -4824,7 +5194,11 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
     def _resolver_variantes(self, empresa, lineas_in):
         """Cada renglón trae ``variante`` (id), ``sku`` o ``producto`` (id, para
         productos sin variante). Devuelve ``(items_por_renglon, errores)`` con
-        ``ProductoVariante`` o ``Producto``; 3 consultas para toda la lista."""
+        ``ProductoVariante`` o ``Producto``; 3 consultas para toda la lista.
+
+        Solo variantes activas de un producto activo, la regla de
+        ``catalogo-resurtido``: la de un producto dado de baja da "Producto dado de
+        baja." en su renglón (#1725), con el producto que ya trae la consulta."""
         from catalogo.models import Producto, ProductoVariante
         ids, skus, prods = set(), set(), set()
         for t in lineas_in:
@@ -4857,10 +5231,14 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
                 v = por_id.get(int(t["variante"]))
                 if v is None:
                     errs[i]["variante"] = "Variante no encontrada."
+                elif not v.producto.activo:
+                    errs[i]["variante"], v = "Producto dado de baja.", None
             elif t.get("sku"):
                 encontradas = por_sku.get(str(t["sku"]).strip(), [])
                 if len(encontradas) == 1:
                     v = encontradas[0]
+                    if not v.producto.activo:
+                        errs[i]["sku"], v = "Producto dado de baja.", None
                 else:
                     errs[i]["sku"] = "SKU no encontrado." if not encontradas else "SKU repetido en el catálogo; usa la variante."
             elif str(t.get("producto") or "").isdigit():
@@ -4874,8 +5252,10 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
 
     @action(detail=False, methods=["get"], url_path="catalogo-resurtido")
     def catalogo_resurtido(self, request):
-        """Buscador paginado para el alta de resurtido: ``?q=`` (nombre, código,
-        clave Proscai o SKU), ``?tipo=MP,PT,COMPRAS``, ``?limit=`` (50, tope 200)
+        """Buscador paginado para el alta de resurtido: ``?q=`` (del producto: nombre,
+        código, clave Proscai o descripción; de sus variantes activas: SKU o clave
+        Proscai; o el SKU de producción de una muestra dada de alta en catálogo,
+        EC-1130), ``?tipo=MP,PT,COMPRAS``, ``?limit=`` (50, tope 200)
         y ``?offset=``. Un renglón por producto con sus variantes activas y el
         ``tipo_linea`` de cada una (``fabricado``/``compra``/``null``). 4 consultas.
 
@@ -4890,7 +5270,7 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
         sus variantes listadas tiene BOM; ``compra``, el producto es de compra. La
         regla es la de ``tipo_linea``. Las variantes de cada producto no se filtran
         (cada una trae su ``tipo_linea``). Otro valor → 400."""
-        from catalogo.models import Producto, ProductoVariante
+        from catalogo.models import Producto, ProductoVariante, VarianteProductoProduccion
         from produccion.services.pre_orden_service import (
             boms_que_fabrican, clasificar_variantes, es_comprable, q_producto_comprable,
         )
@@ -4904,10 +5284,27 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
             qs = qs.filter(tipo__codigo__in=tipos)
         q = (p.get("q") or "").strip()
         if q:
-            qs = qs.filter(
+            # Variantes y SKU de producción en subconsultas sin correlación (``pk IN``),
+            # que PostgreSQL resuelve una vez con sus índices trigram; el ``Exists``
+            # correlacionado dentro del OR recorría las variantes por producto (~0.3 s
+            # con el catálogo oficial, EC-1130). ``pk IN`` no duplica productos.
+            busqueda = (
                 Q(nombre__icontains=q) | Q(codigo__icontains=q) | Q(cod_proscai__icontains=q)
-                | Exists(ProductoVariante.objects.filter(producto_id=OuterRef("pk"), activo=True, sku__icontains=q))
+                | Q(descripcion__icontains=q)
             )
+            # Con menos de 3 caracteres pg_trgm no tiene trigramas y las subconsultas
+            # recorrerían todas las variantes: solo los campos del producto.
+            if len(q) >= 3:
+                busqueda |= (
+                    Q(pk__in=ProductoVariante.objects.filter(empresa=empresa, activo=True).filter(
+                        Q(sku__icontains=q) | Q(cod_proscai__icontains=q)).values("producto_id"))
+                    # SKU de producción: el de una muestra promovida a catálogo (la misma
+                    # regla que ``sku_produccion`` del catálogo de variantes).
+                    | Q(pk__in=VarianteProductoProduccion.objects.filter(
+                        empresa=empresa, activo=True, aplica_catalogo=True, producto_base__isnull=False,
+                        sku__icontains=q).values("producto_base_id"))
+                )
+            qs = qs.filter(busqueda)
         skus = list(dict.fromkeys(s for s in re.split(r"[\s,;]+", p.get("skus") or "") if s))
         if len(skus) > 200:
             # Antes se recortaba en silencio y los sobrantes no salían ni en
@@ -4947,7 +5344,8 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
         for pr in pagina:
             u = pr.unidad_medida
             resultados.append({
-                "producto": pr.pk, "nombre": pr.nombre, "codigo": pr.cod_proscai or pr.codigo or "",
+                # ``codigo``: ``cod_proscai`` y, sin él, ``codigo`` (``Producto.clave_material``, #1689).
+                "producto": pr.pk, "nombre": pr.nombre, "codigo": pr.clave_material,
                 "tipo": pr.tipo.codigo if pr.tipo_id else None,
                 "unidad": u.clave if u else None, "unidad_id": pr.unidad_medida_id,
                 # Pedir el producto sin variante: solo si es de compra.
@@ -4975,7 +5373,8 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
         """Alta de resurtido de planeación (sin pedido), muchos SKUs de una sucursal:
         ``{origen: "resurtido", sucursal, fecha_compromiso, lineas: [{variante | sku, cantidad}], notas?}``.
         Cada SKU se clasifica: con BOM → fabricado; sin BOM y de compra → compra;
-        si no, error en su renglón. Nace en Pendiente de aceptar. Requiere ``C-PRODUCCION-OP``."""
+        si no, error en su renglón. La variante de un producto dado de baja también es
+        error en su renglón (#1725). Nace en Pendiente de aceptar. Requiere ``C-PRODUCCION-OP``."""
         from datetime import date
         from nucleo.models import Sucursal
         from catalogo.models import ProductoVariante
@@ -5107,7 +5506,9 @@ class PreOrdenProduccionViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mix
             for vid in ids if vid in validas
         ]
         if pids:
-            prods = {pk: (cod or cod2 or "") for pk, cod, cod2 in Producto.objects.filter(pk__in=pids, empresa=empresa)
+            # ``sku`` del producto: ``cod_proscai`` y, sin él, ``codigo`` (#1689).
+            prods = {pk: Producto.clave_material_de(codigo, cod_proscai)
+                     for pk, cod_proscai, codigo in Producto.objects.filter(pk__in=pids, empresa=empresa)
                      .values_list("pk", "cod_proscai", "codigo")}
             dp = disponibilidad_productos(empresa.pk, int(suc), list(prods))
             filas += [

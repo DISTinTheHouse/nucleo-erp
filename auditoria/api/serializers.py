@@ -20,8 +20,10 @@ class BitacoraDocumentoSerializer(serializers.ModelSerializer):
 
     @extend_schema_field({"type": "string", "format": "decimal", "nullable": True})
     def get_total(self, obj):
-        # Sin permiso de importes (EC-784), ``null`` (#1063).
-        if not self.context.get("ver_importes", False) or obj.total is None:
+        # Sin permiso de importes, ``null`` (#1063): la regla del módulo del documento
+        # (#1848, ``ReglasDeImportes`` de la vista). Sin reglas en el contexto, nada.
+        reglas = self.context.get("ver_importes")
+        if reglas is None or obj.total is None or not reglas.ver(obj.tipo_documento):
             return None
         return str(obj.total)
 

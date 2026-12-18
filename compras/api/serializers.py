@@ -425,6 +425,30 @@ class RecepcionRelacionadaSerializer(serializers.ModelSerializer):
         ]
 
 
+#: Esquema de ``faltantes_autorizar`` (#1882), el mismo en el detalle y en el listado.
+ESQUEMA_FALTANTES_AUTORIZAR = {
+    "type": "array", "nullable": True,
+    "items": {"type": "string", "enum": ["renglones", "proveedor", "precio", "almacen", "tipo_cambio"]},
+}
+
+
+class OrdenCompraListSerializer(OrdenCompraSerializer):
+    """El listado de OC más ``faltantes_autorizar`` (EC-1142), con el mismo contrato que
+    el detalle. Los conteos vienen anotados por ``con_renglones_para_autorizar`` en el
+    queryset del listado: ninguna consulta por fila."""
+
+    faltantes_autorizar = serializers.SerializerMethodField()
+
+    @extend_schema_field(ESQUEMA_FALTANTES_AUTORIZAR)
+    def get_faltantes_autorizar(self, obj):
+        from compras.services.orden_compra_view_service import faltantes_para_autorizar
+
+        return faltantes_para_autorizar(obj, obj.renglones_total, obj.renglones_sin_precio)
+
+    class Meta(OrdenCompraSerializer.Meta):
+        fields = OrdenCompraSerializer.Meta.fields + ["faltantes_autorizar"]
+
+
 class OrdenCompraRetrieveSerializer(OrdenCompraSerializer):
     detalles = OrdenCompraDetalleReadSerializer(many=True, read_only=True, source='ordencompradetalle_set')
     recepciones = RecepcionRelacionadaSerializer(
@@ -434,6 +458,19 @@ class OrdenCompraRetrieveSerializer(OrdenCompraSerializer):
     )
     pedido_vinculado = serializers.SerializerMethodField()
     documentos = serializers.SerializerMethodField()
+    # Lo que ``aceptar/`` le pediría hoy (#1882): ``[]`` se puede autorizar, ``null`` ya no
+    # aplica por su estatus. De los renglones ya precargados (``detalles``): sin consultas.
+    faltantes_autorizar = serializers.SerializerMethodField()
+
+    @extend_schema_field(ESQUEMA_FALTANTES_AUTORIZAR)
+    def get_faltantes_autorizar(self, obj):
+        from compras.services.orden_compra_view_service import ESTATUS_AUTORIZABLES_OC, faltantes_para_autorizar
+
+        if obj.estatus not in ESTATUS_AUTORIZABLES_OC:
+            return None
+        renglones = obj.ordencompradetalle_set.all()
+        sin_precio = sum(1 for r in renglones if r.precio is not None and r.precio <= 0)
+        return faltantes_para_autorizar(obj, len(renglones), sin_precio)
 
     def get_pedido_vinculado(self, obj):
         from compras.services.orden_compra_view_service import pedido_vinculado_de_oc
@@ -444,7 +481,9 @@ class OrdenCompraRetrieveSerializer(OrdenCompraSerializer):
         return listar_documentos_orden_compra(obj)
 
     class Meta(OrdenCompraSerializer.Meta):
-        fields = OrdenCompraSerializer.Meta.fields + ['detalles', 'recepciones', 'pedido_vinculado', 'documentos']
+        fields = OrdenCompraSerializer.Meta.fields + [
+            'detalles', 'recepciones', 'pedido_vinculado', 'documentos', 'faltantes_autorizar',
+        ]
 
 
 class OrdenCompraOnboardingHeaderSerializer(serializers.Serializer):
@@ -922,6 +961,7 @@ class CalidadInspeccionSerializer(serializers.ModelSerializer):
             "estado",
             "estado_label",
             "observaciones",
+            "auditoria_externa",
             "detalles",
             "motivo_anulacion",
             "fecha_anulacion",
@@ -929,7 +969,7 @@ class CalidadInspeccionSerializer(serializers.ModelSerializer):
             "anulada_por_nombre",
             "tiene_devolucion_pendiente",
         ]
-        read_only_fields = ["motivo_anulacion", "fecha_anulacion", "anulada_por"]
+        read_only_fields = ["auditoria_externa", "motivo_anulacion", "fecha_anulacion", "anulada_por"]
 
     def get_anulada_por_nombre(self, obj):
         return _nombre_usuario(obj.anulada_por) if obj.anulada_por_id else None
@@ -956,7 +996,16 @@ class CalidadInspeccionInputSerializer(serializers.Serializer):
     inspector = serializers.IntegerField()
     fecha = serializers.DateField(required=False, allow_null=True)
     observaciones = serializers.CharField(required=False, allow_null=True, allow_blank=True)
-    detalle = CalidadInspeccionDetalleInputSerializer(many=True)
+    # Casilla «Auditoría externa»: se acepta toda la mercancía. Sin ``detalle`` (o vacío)
+    # la vista libera lo recibido de cada renglón; con él, todo debe ir así (lo valida la vista).
+    auditoria_externa = serializers.BooleanField(required=False, default=False)
+    detalle = CalidadInspeccionDetalleInputSerializer(many=True, required=False)
+
+    def validate(self, attrs):
+        # Sin la casilla ``detalle`` sigue obligatorio, con el mismo error de DRF.
+        if not attrs["auditoria_externa"] and attrs.get("detalle") is None:
+            raise serializers.ValidationError({"detalle": [self.fields["detalle"].error_messages["required"]]})
+        return attrs
 
 
 class RecepcionRFIDLecturaSerializer(serializers.ModelSerializer):

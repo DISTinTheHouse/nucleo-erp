@@ -121,8 +121,8 @@ _PROCESOS_OT = (
 
 _EstatusOP = OrdenProduccion.EstatusOrdenProduccion
 #: Hitos de ``OrdenProduccionRutaCritica``; la OP en ``COMPLETADO`` es el último.
+#: El paquete técnico (desarrollo de producto) ya no es hito (EC-1130).
 _HITOS_OP = (
-    ("paquete_tecnico", "ruta_critica__fecha_liberacion_paquete_tecnico"),
     ("kit_completo", "ruta_critica__kit_completo"),
     ("trazo", "ruta_critica__fecha_trazo"),
     ("corte", "ruta_critica__fecha_real_corte"),

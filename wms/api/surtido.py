@@ -42,6 +42,10 @@ EC-988 (pestañas "Por surtir" y "Surtidos" de Pedidos WMS en modo servidor):
   ``completo``, ``pendientes``), sin los demás filtros.
 - ``resumen/``: ``por_surtir`` y ``surtidos`` (los números de las pestañas), sin
   parámetros, en una consulta.
+
+Permiso (#1868): toda lectura pide ``R-WMS-PEDIDOS`` (Pedidos de almacén) o
+``R-WMS-PICKING`` (Avance de surtido), ``CODIGOS_WMS_SURTIDO_PEDIDOS``; superusuario y
+admin de empresa pasan siempre. Antes bastaba la sesión.
 """
 from decimal import Decimal
 
@@ -58,13 +62,16 @@ from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import mixins
 from rest_framework.decorators import action
 from rest_framework.pagination import PageNumberPagination
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.viewsets import GenericViewSet
 from nucleo.kpis import error_de_parametro
 
+from catalogo.tallas import ordenar_tallas
 from inventarios.models import MovimientoInventarioDetalle
 from nucleo.listados import OrdenamientoPorColumnas
-from nucleo.selectores import q_param
+from nucleo.permisos import CODIGOS_WMS_SURTIDO_PEDIDOS, LecturaPorCodigo
+from nucleo.selectores import id_de_busqueda, q_param
 from ventas.models import Pedido, PedidoDetalleTalla
 from wms.api.pickings_listado import _valores_param
 from wms.models import DespachoDetalle, Picking, PickingDetalle, PackingDetalle
@@ -329,8 +336,9 @@ def poblacion(qs, params):
 
 def filtrar(request, qs):
     """Filtros de columna del listado: ``sucursal``, ``cliente``, ``q`` (folio o
-    cliente), ``destino`` y ``etapa`` (uno o varios separados por coma; uno fuera de
-    catálogo → 400, como ``pickings_listado``)."""
+    cliente; si es un id, "123" o "#123", también ese pedido, #1864), ``destino`` y
+    ``etapa`` (uno o varios separados por coma; uno fuera de catálogo → 400, como
+    ``pickings_listado``)."""
     params = request.query_params
     for nombre in ("sucursal", "cliente"):
         valor = _id_param(params, nombre)
@@ -338,7 +346,11 @@ def filtrar(request, qs):
             qs = qs.filter(**{f"{nombre}_id": valor})
     q = q_param(request)
     if q:
-        qs = qs.filter(Q(folio__icontains=q) | Q(cliente_nombre__icontains=q))
+        condicion = Q(folio__icontains=q) | Q(cliente_nombre__icontains=q)
+        # El id va sobre ``qs``, ya acotado por empresa y sucursal (``documentos_wms_visibles``).
+        if (pk := id_de_busqueda(q)) is not None:
+            condicion |= Q(pk=pk)
+        qs = qs.filter(condicion)
     destinos = _valores_param(request, "destino", frozenset(DESTINOS), "Destino inexistente.")
     if destinos is not None:
         # Alguna programación a ese destino (``@>`` sobre el JSON).
@@ -431,7 +443,10 @@ PARAMETROS_POBLACION_OPENAPI = (
 )
 PARAMETROS_LISTADO_OPENAPI = (
     *PARAMETROS_POBLACION_OPENAPI,
-    OpenApiParameter("q", OpenApiTypes.STR, description="Contiene, en el folio o en `cliente_nombre`."),
+    OpenApiParameter("q", OpenApiTypes.STR, description=(
+        "Contiene, en el folio o en `cliente_nombre`; si son dígitos ASCII, con o sin `#` "
+        "delante y con o sin ceros a la izquierda, también el id exacto del pedido."
+    )),
     OpenApiParameter("sucursal", OpenApiTypes.INT, description="Id de la sucursal del pedido."),
     OpenApiParameter("cliente", OpenApiTypes.INT, description="Id del cliente del pedido."),
     OpenApiParameter("destino", OpenApiTypes.STR, description=(
@@ -451,6 +466,15 @@ class _Pagina(PageNumberPagination):
 
 
 class SurtidoPedidoViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet):
+    # #1868: cada lectura pide el código de una de las pantallas del front que la usan
+    # (``R-WMS-PEDIDOS`` o ``R-WMS-PICKING``); antes bastaba la sesión. El alcance no cambia.
+    permission_classes = [IsAuthenticated, LecturaPorCodigo]
+    codigos_lectura = {
+        "list": CODIGOS_WMS_SURTIDO_PEDIDOS,
+        "retrieve": CODIGOS_WMS_SURTIDO_PEDIDOS,
+        "filtros": CODIGOS_WMS_SURTIDO_PEDIDOS,
+        "resumen": CODIGOS_WMS_SURTIDO_PEDIDOS,
+    }
     pagination_class = _Pagina
     # Sólo ``?ordering=`` con lista blanca (EC-988); los NULL (folio, fecha de
     # confirmación) al final. Sin él, el orden de ``get_queryset`` (``-id``).
@@ -529,7 +553,8 @@ class SurtidoPedidoViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, Gen
             "talla",
         ).order_by("pedido_detalle_id", "id")
         renglones = []
-        for t in tallas:
+        # Por línea y, dentro, tallas de chica a grande (#1828); ``talla`` ya viene cargada.
+        for t in ordenar_tallas(tallas, grupo=lambda t: t.pedido_detalle_id):
             det = t.pedido_detalle
             renglones.append({
                 "pedido_detalle_talla_id": t.pk, "pedido_detalle_id": det.pk,

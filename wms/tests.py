@@ -5,15 +5,18 @@ global): el pre-chequeo del serializer (400) y la red de seguridad del service
 (409), más el bucle acotado de regeneración para EPC generados por backend.
 """
 
+import io
 import json
 import re
+from datetime import timedelta
+from datetime import timezone as dt_timezone
 from decimal import Decimal
 from unittest.mock import patch
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, connections, transaction
 from django.db.transaction import TransactionManagementError
-from django.test import TestCase, TransactionTestCase
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from rest_framework.exceptions import ValidationError
 from rest_framework.test import APIClient
 
@@ -238,6 +241,80 @@ class GeneracionEPCTests(EtiquetaRFIDBaseTestCase):
             f"^FO40,360^A0N,18,18^FDEPC: {epc[:16]}...{epc[-8:]}^FS", "^XZ",
         ]))
         self.assertEqual(zpl_rfid_vigente(nuevo), nuevo)
+
+
+class EtiquetaRFIDCodigoVisibleTests(EtiquetaRFIDBaseTestCase):
+    """#1689: la vista previa, el ZPL y el código de barras de la etiqueta llevan
+    ``Producto.identificador``: ``codigo`` aunque ``cod_proscai`` sea distinto (que sigue
+    en su línea ``PROSCAI:``) y, si ``codigo`` está vacío o sólo trae espacios,
+    ``cod_proscai``. Sin ninguno, cada salida su respaldo de siempre."""
+
+    def _codigos(self, codigo, cod_proscai):
+        Producto.objects.filter(pk=self.producto.pk).update(codigo=codigo, cod_proscai=cod_proscai)
+
+    def _variante(self):
+        from catalogo.models import Color, ProductoVariante
+
+        color = Color.objects.create(nombre="NEGRO", codigo="NEG", codigo_hex="#000000")
+        return ProductoVariante.objects.create(
+            producto=self.producto, empresa=self.empresa, color=color, sku="PB01-NEG", precio_base=Decimal("1"),
+        )
+
+    def _preview(self, **ids):
+        return RFIDLabelService.onboarding_preview(self.usuario, cantidad=1, rfid_mode=False, **ids)
+
+    def test_producto_con_los_dos_codigos_lleva_codigo(self):
+        self._codigos("60001", "1FE00-NEG")
+
+        payload = self._preview(producto_id=self.producto.pk)
+
+        preview = payload["preview_data"]
+        self.assertEqual(preview["header"], "COD 60001 · Playera básica")
+        self.assertEqual(preview["primary_line"], "COD: 60001")
+        self.assertEqual(preview["meta_line"], "PROSCAI: 1FE00-NEG")
+        self.assertEqual(preview["barcode_value"], "60001")
+        self.assertEqual([e["barcode_value"] for e in payload["etiquetas"]], ["60001"])
+        self.assertIn("^FDCODIGO: 60001^FS", payload["zpl_normal"])
+        self.assertIn("^FDPROSCAI: 1FE00-NEG^FS", payload["zpl_normal"])
+        self.assertIn("^BCN,90,Y,N,N^FD60001^FS", payload["zpl_normal"])
+
+    def test_variante_lleva_el_codigo_del_producto(self):
+        self._codigos("60001", "1FE00-NEG")
+
+        payload = self._preview(variante_id=self._variante().pk)
+
+        self.assertEqual(payload["preview_data"]["meta_line"], "COD: 60001")
+        self.assertEqual(payload["preview_data"]["barcode_value"], "PB01-NEG")
+        self.assertIn("^FDCOD: 60001^FS", payload["zpl_normal"])
+
+    def test_codigo_con_solo_espacios_cae_en_cod_proscai(self):
+        self._codigos("   ", "1FE00-NEG")
+        variante = self._variante()
+
+        payload = self._preview(producto_id=self.producto.pk)
+
+        self.assertEqual(payload["preview_data"]["primary_line"], "COD: 1FE00-NEG")
+        self.assertEqual(payload["preview_data"]["barcode_value"], "1FE00-NEG")
+        self.assertIn("^FDCODIGO: 1FE00-NEG^FS", payload["zpl_normal"])
+        # Ya es el código impreso: no se repite en la línea ``PROSCAI:``.
+        self.assertNotIn("^FDPROSCAI:", payload["zpl_normal"])
+        en_variante = self._preview(variante_id=variante.pk)
+        self.assertEqual(en_variante["preview_data"]["meta_line"], "COD: 1FE00-NEG")
+        self.assertIn("^FDCOD: 1FE00-NEG^FS", en_variante["zpl_normal"])
+
+    def test_sin_codigos_cada_salida_usa_su_respaldo(self):
+        self._codigos(None, "  ")
+        variante = self._variante()
+        pk = self.producto.pk
+
+        payload = self._preview(producto_id=pk)
+
+        self.assertEqual(payload["preview_data"]["primary_line"], f"COD: {pk}")
+        self.assertEqual(payload["preview_data"]["barcode_value"], str(pk))
+        self.assertIn(f"^FDCODIGO: PROD-{pk}^FS", payload["zpl_normal"])
+        en_variante = self._preview(variante_id=variante.pk)
+        self.assertEqual(en_variante["preview_data"]["meta_line"], "")
+        self.assertNotIn("^FDCOD:", en_variante["zpl_normal"])
 
 
 class LayerBServiceColisionTests(EtiquetaRFIDBaseTestCase):
@@ -2454,6 +2531,81 @@ class PackingDespachoEC574Tests(_SurtidoPorEmpacarTestCase):
         self.assertIn(self.picking.pk, [fila["id"] for fila in onboarding["pickings"]])
         self._empacar_ok((self.linea_m, 1))
 
+    def test_almacen_empaque_es_donde_estaba_al_empacar(self):
+        """#1852: ``almacen_empaque`` es el almacén actual del picking al empacar y no cambia
+        si el picking se mueve después. ``picking_almacen*`` sigue siendo el ``almacen`` del
+        picking: aquí el origen, porque la TR del alta llevó las prendas a EMBARQUE."""
+        import uuid
+
+        def empaque(fila):
+            return fila["almacen_empaque"], fila["almacen_empaque_nombre"], fila["picking_almacen_nombre"]
+
+        cuerpo = {"picking": self.picking.pk, "packing_detalle": [
+            {"picking_detalle": self.linea_m.pk, "cantidad_empacada": "1"}]}
+        clave = {"Idempotency-Key": str(uuid.uuid4())}
+        alta = self.api.post("/api/v1/wms/packings/", cuerpo, format="json", headers=clave)
+        self.assertEqual(alta.status_code, 201, alta.content)
+        repetida = self.api.post("/api/v1/wms/packings/", cuerpo, format="json", headers=clave)
+        url = f"/api/v1/wms/packings/{alta.json()['id']}/"
+        fila = next(f for f in self.api.get("/api/v1/wms/packings/").json() if f["id"] == alta.json()["id"])
+        esperado = (self.destino.pk, "Embarque", "Terminado")
+        for respuesta in (alta.json(), repetida.json(), self.api.get(url).json(), fila):
+            self.assertEqual(empaque(respuesta), esperado)
+
+        cancelado = self.api.post(f"{url}cancelar/", {"motivo": "Prueba #1852"}, format="json")
+        self.assertEqual(cancelado.status_code, 200, cancelado.content)
+        self.assertEqual(empaque(cancelado.json()), esperado)
+        trasladar = f"/api/v1/wms/pickings/{self.picking.pk}/trasladar/"
+        for almacen in (self.otro, self.destino):
+            resp = self.api.post(trasladar, {"almacen": almacen.pk}, format="json")
+            self.assertEqual(resp.status_code, 200, resp.content)
+            self.assertEqual(empaque(self.api.get(url).json()), (self.destino.pk, "Embarque", almacen.nombre))
+        # Trasladado a EMBARQUE: el ``almacen`` del picking ya es ese.
+        self.assertEqual(empaque(self._empacar_ok((self.linea_m, 1))), (self.destino.pk, "Embarque", "Embarque"))
+
+    def test_migracion_llena_el_almacen_de_los_packings_vivos_recientes(self):
+        """#1852: ``0045`` llena ``almacen_empaque`` con la regla de ``Picking.almacen_actual`` en
+        los packings vivos desde el 14-nov-2026 00:00 de México (06:00 UTC). Los cancelados, los
+        anteriores y los que ya lo tienen no cambian."""
+        import importlib
+        from datetime import datetime
+
+        from django.db import connection
+        from wms.models import Packing, Picking, Transferencia
+
+        backfill = importlib.import_module("wms.migrations.0045_packing_almacen_empaque").BACKFILL_SQL
+        comun = dict(empresa=self.empresa, sucursal=self.sucursal, pedido=self.pedido, operador=self.usuario,
+                     usuario=self.usuario)
+        sin_tr = Picking.objects.create(folio="PK-1852-A", almacen=self.otro, **comun)
+        tr_cancelada = Picking.objects.create(
+            folio="PK-1852-B", almacen=self.origen, almacen_destino=self.destino, **comun,
+            transferencia=Transferencia.objects.create(
+                empresa=self.empresa, sucursal=self.sucursal, almacen_origen=self.origen,
+                almacen_destino=self.destino, folio="TR-1852", usuario=self.usuario,
+                status=Transferencia.TransferenciaStatus.CANCELADA,
+            ),
+        )
+
+        def packing(folio, picking, creado=None, **extra):
+            pk = Packing.objects.create(folio=folio, picking=picking, **comun, **extra).pk
+            if creado:
+                Packing.objects.filter(pk=pk).update(created_at=creado)
+            return pk
+
+        limite = datetime(2026, 11, 14, 6, tzinfo=dt_timezone.utc)
+        esperado = {
+            packing("PA-1852-1", self.picking): self.destino.pk,  # TR del alta COMPLETADA: el destino
+            packing("PA-1852-2", sin_tr): self.otro.pk,
+            packing("PA-1852-3", tr_cancelada): self.origen.pk,
+            packing("PA-1852-4", self.picking, creado=limite): self.destino.pk,
+            packing("PA-1852-5", self.picking, creado=limite - timedelta(seconds=1)): None,
+            packing("PA-1852-6", self.picking, estado=Packing.EstadoPacking.CANCELADO): None,
+            packing("PA-1852-7", self.picking, almacen_empaque=self.otro): self.otro.pk,
+        }
+        with connection.cursor() as cursor:
+            cursor.execute(backfill)
+        self.assertEqual(dict(Packing.objects.filter(pk__in=esperado).values_list("pk", "almacen_empaque_id")), esperado)
+
     def test_traslado_rechazado_tras_empacar(self):
         self._empacar_ok((self.linea_m, 1))
         resp = self.api.post(
@@ -3308,6 +3460,33 @@ class SurtidoPedidosTests(TestCase):
         r = self.api.get(SURTIDO_URL, {"q": self.d["pedido"].folio, "sucursal": self.d["sucursal"].pk})
         self.assertEqual([x["id"] for x in r.data["results"]], [self.d["pedido"].pk])
 
+    def test_q_por_id_del_pedido(self):
+        """#1864: sin folio el pedido se exporta como "#<id>"; ``q`` con ese id (con o sin
+        "#", con ceros) lo encuentra, sólo dentro del alcance y con las mismas consultas."""
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        from ventas.models import Pedido
+
+        pk = self.d["pedido"].pk
+        self.api.get(SURTIDO_URL, {"q": self.d["pedido"].folio})
+        with CaptureQueriesContext(connection) as por_folio:
+            r = self.api.get(SURTIDO_URL, {"q": self.d["pedido"].folio})
+        consultas = len(por_folio)  # antes de otra petición: cada una limpia el registro
+        self.assertEqual([x["id"] for x in r.data["results"]], [pk])
+        Pedido.objects.filter(pk=pk).update(folio=None)
+        for q in (str(pk), f"#{pk}", f"# {pk}", f"#0{pk}"):
+            with self.subTest(q=q):
+                r = self.api.get(SURTIDO_URL, {"q": q})
+                self.assertEqual([x["id"] for x in r.data["results"]], [pk])
+        with self.assertNumQueries(consultas):
+            self.api.get(SURTIDO_URL, {"q": f"#{pk}"})
+        r = self.api.get(SURTIDO_URL, {"q": f"#{self.otra['pedido'].pk}", "estatus": "todos"})
+        self.assertEqual(r.data["results"], [])
+        for q in ("²", "9" * 5000, "#"):
+            with self.subTest(q=q[:10]):
+                self.assertEqual(self.api.get(SURTIDO_URL, {"q": q}).status_code, 200)
+
     def test_alcance_multi_tenant(self):
         r = self.api.get(SURTIDO_URL, {"estatus": "todos"})
         self.assertNotIn(self.otra["pedido"].pk, [x["id"] for x in r.data["results"]])
@@ -3717,6 +3896,7 @@ class SurtidoPedidosPestanasEC988Tests(TestCase):
             username="norte988@example.com", email="norte988@example.com", empresa=self.empresa,
             sucursal_default=self.norte,
         )
+        _conceder_codigos(operador, "R-WMS-PEDIDOS")  # #1868: el código de la pantalla
         api = _api_de(operador)
         self.assertEqual([x["id"] for x in self._lista(api=api, por_surtir=1)["results"]], [self.en_proceso.pk])
         self.assertEqual(api.get(f"{SURTIDO_URL}resumen/").json()["por_surtir"], 1)
@@ -3737,6 +3917,137 @@ class SurtidoPedidosPestanasEC988Tests(TestCase):
             self.api.get(f"{SURTIDO_URL}filtros/", {"por_surtir": 1})
         with self.assertNumQueries(1):
             self.api.get(f"{SURTIDO_URL}resumen/")
+
+
+class SurtidoPedidosPermisoLectura1868Tests(TestCase):
+    """#1868: las lecturas de ``surtido-pedidos`` piden el código de una de las dos
+    pantallas del front que las llaman: ``R-WMS-PEDIDOS`` (Pedidos de almacén,
+    ``/wms/orders``) o ``R-WMS-PICKING`` (Avance de surtido, ``/wms/order-fulfillment``).
+    Antes bastaba la sesión: ``?por_surtir=1`` le daba a cualquiera la lista que el
+    onboarding de picking protege con ``C-WMS-PICKING``. El alcance no cambia."""
+
+    NEGADO = {"detail": "No tienes permiso para consultar esta información."}
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.d = _documentos_wms("sp1")
+        cls.ajena = _documentos_wms("sp2")
+        cls.pedido = cls.d["pedido"]
+        detalle = f"{SURTIDO_URL}{cls.pedido.pk}/"
+        cls.urls = (
+            SURTIDO_URL, f"{SURTIDO_URL}?por_surtir=1", f"{SURTIDO_URL}?estatus=todos&completo=1", detalle,
+            f"{SURTIDO_URL}filtros/", f"{SURTIDO_URL}filtros/?por_surtir=1", f"{SURTIDO_URL}resumen/",
+        )
+
+    def _usuario(self, nombre, *claves, sucursal=None, **extra):
+        return _usuario_wms(self.d["empresa"], sucursal or self.d["sucursal"], f"1868-{nombre}", *claves, **extra)
+
+    def _estados(self, user):
+        api = _api_de(user)
+        return {url: api.get(url).status_code for url in self.urls}
+
+    def test_sin_codigo_de_las_pantallas_es_403(self):
+        """El de módulo, el del alta de surtido y los de otras secciones no abren nada."""
+        for claves in ((), ("R-WMS",), ("C-WMS-PICKING",), ("R-WMS-PACKING", "R-WMS-ENVIO"), ("R-CRM-PEDIDOS",)):
+            user = self._usuario("-".join(claves).lower() or "sin", *claves)
+            api = _api_de(user)
+            for url in self.urls:
+                with self.subTest(claves=claves, url=url):
+                    resp = api.get(url)
+                    self.assertEqual((resp.status_code, resp.json()), (403, self.NEGADO))
+        # El caso del issue: sin códigos de WMS, 403 en el onboarding y ahora también aquí.
+        api = _api_de(self._usuario("issue"))
+        self.assertEqual(api.get("/api/v1/wms/pickings/onboarding/").status_code, 403)
+        self.assertEqual(api.get(SURTIDO_URL, {"por_surtir": 1}).status_code, 403)
+
+    def test_cualquiera_de_los_dos_codigos_abre_todas_las_lecturas(self):
+        for clave in ("R-WMS-PEDIDOS", "R-WMS-PICKING"):
+            with self.subTest(clave=clave):
+                estados = self._estados(self._usuario(clave.lower(), clave))
+                self.assertEqual(set(estados.values()), {200}, estados)
+
+    def test_admin_y_superusuario_pasan_sin_codigo(self):
+        for extra in ({"is_admin_empresa": True}, {"is_superuser": True}):
+            with self.subTest(**extra):
+                estados = self._estados(self._usuario(next(iter(extra)), **extra))
+                self.assertEqual(set(estados.values()), {200}, estados)
+
+    def test_un_deny_gana_y_el_codigo_de_otra_empresa_no_cuenta(self):
+        from seguridad.models import Permiso, UsuarioPermiso
+
+        negado = self._usuario("deny", "R-WMS-PEDIDOS")
+        UsuarioPermiso.objects.create(
+            usuario=negado, permiso=Permiso.objects.get(clave="R-WMS-PEDIDOS"),
+            tipo=UsuarioPermiso.TIPO_DENY, empresa=self.d["empresa"],
+        )
+        self.assertEqual(set(self._estados(negado).values()), {403})
+        ajeno = self._usuario("ajeno", "R-WMS-PEDIDOS", "R-WMS-PICKING")
+        ajeno.overrides_permisos.update(empresa=self.ajena["empresa"])
+        self.assertEqual(set(self._estados(ajeno).values()), {403})
+
+    def test_head_pide_el_mismo_codigo_que_get(self):
+        for nombre, claves in (("sin", ()), ("pedidos", ("R-WMS-PEDIDOS",)), ("picking", ("R-WMS-PICKING",))):
+            api = _api_de(self._usuario(f"head-{nombre}", *claves))
+            for url in self.urls:
+                with self.subTest(nombre=nombre, url=url):
+                    self.assertEqual(api.head(url).status_code, api.get(url).status_code)
+
+    def test_el_codigo_no_amplia_el_alcance(self):
+        """Con el código: su sucursal, nunca otra empresa (404 en el detalle, como antes)."""
+        propio = _api_de(self._usuario("propio", "R-WMS-PEDIDOS"))
+        self.assertEqual([x["id"] for x in propio.get(SURTIDO_URL, {"estatus": "todos"}).json()["results"]],
+                         [self.pedido.pk])
+        self.assertEqual(propio.get(f"{SURTIDO_URL}{self.ajena['pedido'].pk}/").status_code, 404)
+        norte = Sucursal.objects.create(empresa=self.d["empresa"], codigo="Nsp1", nombre="Norte sp1")
+        otra_sucursal = _api_de(self._usuario("norte", "R-WMS-PEDIDOS", "R-WMS-PICKING", sucursal=norte))
+        self.assertEqual(otra_sucursal.get(SURTIDO_URL, {"estatus": "todos"}).json()["count"], 0)
+        self.assertEqual(otra_sucursal.get(f"{SURTIDO_URL}{self.pedido.pk}/").status_code, 404)
+        self.assertEqual(otra_sucursal.get(f"{SURTIDO_URL}filtros/", {"estatus": "todos"}).json(),
+                         {"clientes": [], "sucursales": []})
+        self.assertEqual(otra_sucursal.get(f"{SURTIDO_URL}resumen/").json()["surtidos"], 0)
+
+    def test_sin_sesion_no_entra(self):
+        for url in self.urls:
+            with self.subTest(url=url):
+                self.assertIn(APIClient().get(url).status_code, (401, 403))
+
+    def test_escrituras_siguen_en_405_y_options_no_pide_codigo(self):
+        api = _api_de(self._usuario("metodos"))
+        detalle = f"{SURTIDO_URL}{self.pedido.pk}/"
+        for url, metodo in [(SURTIDO_URL, "post"), (f"{SURTIDO_URL}resumen/", "post")] + [
+            (detalle, metodo) for metodo in ("put", "patch", "delete")
+        ]:
+            with self.subTest(url=url, metodo=metodo):
+                self.assertEqual(getattr(api, metodo)(url, {}, format="json").status_code, 405)
+        resp = api.options(detalle)
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotIn(self.pedido.folio, resp.content.decode())
+
+    def test_el_codigo_cuesta_una_consulta_fija(self):
+        """Quien no es admin paga 1 consulta por petición (sus códigos), no por fila."""
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from ventas.models import Pedido
+
+        for n in range(3):  # más filas visibles en la misma sucursal
+            copia = Pedido.objects.get(pk=self.pedido.pk)
+            copia.pk, copia.folio = None, f"P-sp1-{n}"
+            copia.save()
+        admin = _api_de(self._usuario("q-admin", is_admin_empresa=True))
+        con_codigo = _api_de(self._usuario("q-codigo", "R-WMS-PICKING"))
+
+        def consultas(api, url, params):
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(api.get(url, params).status_code, 200)
+            return len(ctx.captured_queries)
+
+        for url, params in (
+            (SURTIDO_URL, {"estatus": "todos", "page_size": 1}), (SURTIDO_URL, {"estatus": "todos", "page_size": 200}),
+            (SURTIDO_URL, {"por_surtir": 1}), (f"{SURTIDO_URL}{self.pedido.pk}/", {}),
+            (f"{SURTIDO_URL}filtros/", {"estatus": "todos"}), (f"{SURTIDO_URL}resumen/", {}),
+        ):
+            with self.subTest(url=url, params=params):
+                self.assertEqual(consultas(con_codigo, url, params), consultas(admin, url, params) + 1)
 
 
 class TransferenciaPickingBackfillTests(TestCase):
@@ -6606,6 +6917,22 @@ class EtiquetasRFIDListadoDetalleEC989Tests(TestCase):
         self.assertIn("zpl_individual", preview)
         self.assertIn("scans", api.get(f"{self.URL}scans/", {"limit": 1}).json())
 
+    def test_buscar_etiqueta_el_producto_con_su_identificador(self):
+        """#1689: un producto sin variantes se ofrece como ``"<codigo> - <nombre>"`` aunque
+        ``cod_proscai`` sea distinto; con ``codigo`` sólo de espacios, con ``cod_proscai``."""
+        api = self._api(self.admin)
+        overol = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=self.empresa, nombre="Overol", codigo="60001", cod_proscai="1FE00-NEG",
+        )
+        for codigo, esperado in [("60001", "60001 - Overol"), ("   ", "1FE00-NEG - Overol")]:
+            with self.subTest(codigo=codigo):
+                Producto.objects.filter(pk=overol.pk).update(codigo=codigo)
+                resultados = api.get(f"{self.URL}buscar/", {"q": "Overol"}).json()["resultados"]
+                self.assertEqual(
+                    [(r["tipo"], r["producto_id"], r["label"]) for r in resultados],
+                    [("producto", overol.pk, esperado)],
+                )
+
 
 class EtiquetasRFIDAlta201LigeraTests(TestCase):
     """#1488: los POST de impresión responden la fila ligera del listado, sin los EPC
@@ -7365,10 +7692,11 @@ class PackingsListadoEC986Tests(_ListadoWmsEC986Mixin, TestCase):
     # La fila completa y el detalle, en su orden: el contrato sin ``vista``.
     CAMPOS_COMPLETOS = [
         "id", "cancelado_por_nombre", "packing_detalle", "cajas", "pedido_folio", "pedido_vinculado",
-        "picking_folio", "picking_estado", "picking_almacen", "picking_almacen_nombre", "operador_nombre",
-        "usuario_nombre", "motivo_cancelacion", "fecha_cancelacion", "folio", "estado", "numero_cajas",
-        "peso_total", "volumen_total", "observaciones", "fecha_inicio", "fecha_fin", "created_at",
-        "updated_at", "cancelado_por", "empresa", "sucursal", "pedido", "picking", "operador", "usuario",
+        "picking_folio", "picking_estado", "picking_almacen", "picking_almacen_nombre", "almacen_empaque_nombre",
+        "operador_nombre", "usuario_nombre", "motivo_cancelacion", "fecha_cancelacion", "folio", "estado",
+        "numero_cajas", "peso_total", "volumen_total", "observaciones", "fecha_inicio", "fecha_fin", "created_at",
+        "updated_at", "cancelado_por", "empresa", "sucursal", "pedido", "picking", "almacen_empaque", "operador",
+        "usuario",
     ]
 
     @classmethod
@@ -7904,6 +8232,102 @@ class DespachosListadoEC986Tests(_ListadoWmsEC986Mixin, TestCase):
             mes="", cliente="", transporte="", con_guia="", piezas_min="", piezas_max="",
         )
 
+    def test_packing_filtra_el_listado(self):
+        """#1861: ``?packing=`` (o su alias ``packing_id``, como ``onboarding/``) filtra por el
+        packing, en la fila completa y en la ligera. Antes se ignoraba y respondía todos los
+        despachos visibles: un script canceló despachos ajenos confiando en ese filtro."""
+        reenvio = _despacho_wms(self.d, self.cancelado.packing)  # otro despacho del mismo packing
+        for nombre in ("packing", "packing_id"):
+            with self.subTest(nombre=nombre):
+                self._assert_filtra({self.fedex}, **{nombre: self.fedex.packing_id})
+                self._assert_filtra({self.cancelado, reenvio}, **{nombre: self.cancelado.packing_id})
+                self._assert_filtra({reenvio}, estado="ACTIVO", **{nombre: self.cancelado.packing_id})
+                # Un packing sin despachos o inexistente: nada.
+                self._assert_filtra(set(), **{nombre: self.d["packing"].pk})
+                self._assert_filtra(set(), **{nombre: 2**63 - 1})
+        # Con los dos manda ``packing``; vacío (o sólo espacios) cuenta como ausente.
+        self._assert_filtra({self.fedex}, packing=self.fedex.packing_id, packing_id=self.local.packing_id)
+        self._assert_filtra({self.local}, packing="", packing_id=self.local.packing_id)
+        self._assert_filtra({self.local}, packing=" ", packing_id=self.local.packing_id)
+        self._assert_filtra(
+            {self.local, self.fedex, self.con_guia, self.sin_dato, self.cancelado, self.sin_fecha, reenvio},
+            packing="", packing_id=" ",
+        )
+
+    def test_packing_se_aplica_despues_del_alcance(self):
+        """#1861: el packing de otra empresa o de una sucursal no permitida responde ``[]``, también
+        al superusuario: el filtro no abre nada fuera del alcance."""
+        self._assert_filtra(set(), packing=self.ajeno.packing_id)
+        self.assertEqual(self._ids(self.ajena["usuario"], packing=self.ajeno.packing_id), [self.ajeno.pk])
+        superusuario = _usuario_wms(self.d["empresa"], self.d["sucursal"], "super-1861", is_superuser=True)
+        self.assertEqual(self._ids(superusuario, packing_id=self.ajeno.packing_id), [])
+        de_sucursal = _usuario_wms(self.d["empresa"], self.otra_sucursal, "sucursal-1861", "R-WMS-ENVIO")
+        self.assertEqual(self._ids(de_sucursal, packing=self.local.packing_id), [])
+        self.assertEqual(self._ids(de_sucursal, packing=self.sin_dato.packing_id), [self.sin_dato.pk])
+
+    def test_packing_invalido_es_400(self):
+        """#1861: entero mayor a 0 (``entero_param``, como ``cliente``); la clave del 400 es el
+        parámetro que se mandó."""
+        api = _api_de(self.d["usuario"])
+        for nombre in ("packing", "packing_id"):
+            for valor, mensaje in (
+                ("x", "Debe ser un entero válido."),
+                ("1.5", "Debe ser un entero válido."),
+                ("²", "Debe ser un entero válido."),
+                ("9" * 25, "Debe ser un entero válido."),
+                ("0", "Debe ser un entero mayor a 0."),
+                ("-1", "Debe ser un entero mayor a 0."),
+            ):
+                for params in ({nombre: valor}, {nombre: valor, "vista": "lista", "limit": 5}):
+                    with self.subTest(**params):
+                        resp = api.get(self.URL, params)
+                        self.assertEqual((resp.status_code, resp.json()), (400, {nombre: [mensaje]}))
+
+    SOPORTADOS_1861 = (
+        "cliente, con_guia, entregado, estado, limit, mes, offset, ordering, packing, packing_id, "
+        "piezas_max, piezas_min, search, transporte, vista"
+    )
+
+    def test_parametro_no_soportado_es_400(self):
+        """#1861: el listado responde 400 ante un parámetro que no lee, en vez de 200 como si lo
+        hubiera aplicado (``validar_parametros``, como los listados estrictos de #1748)."""
+        api = _api_de(self.d["usuario"])
+        for params, extra in (
+            ({"pedido": self.d["pedido"].pk}, "pedido"),
+            ({"vista": "lista", "limit": 5, "packing_folio": "PACK-D1"}, "packing_folio"),
+            ({"search": "pack", "rango_piezas": "1-50", "piezas": "1"}, "piezas, rango_piezas"),
+        ):
+            with self.subTest(params=params):
+                resp = api.get(self.URL, params)
+                self.assertEqual((resp.status_code, resp.json()), (400, {"parametros": [
+                    f"Parámetros no soportados: {extra}. Soportados: {self.SOPORTADOS_1861}."
+                ]}))
+        # ``format`` es de DRF y siempre pasa.
+        self.assertEqual(api.get(self.URL, {"format": "json", "vista": "lista"}).status_code, 200)
+        # Sin el código de lectura, el 403 va antes que el parámetro.
+        sin_codigo = _usuario_wms(self.d["empresa"], self.d["sucursal"], "sin-codigo-1861")
+        self.assertEqual(_api_de(sin_codigo).get(self.URL, {"pedido": 1}).status_code, 403)
+        # Sólo el listado es estricto: el detalle, ``filtros/`` y ``onboarding/`` no cambian.
+        for url in (f"{self.URL}{self.local.pk}/", f"{self.URL}filtros/", f"{self.URL}onboarding/"):
+            with self.subTest(url=url):
+                self.assertEqual(api.get(url, {"pedido": 1}).status_code, 200)
+
+    def test_admite_lo_que_lee_y_lo_que_manda_el_front(self):
+        """#1861: lo que manda la tabla de Envíos del front (``getShipmentsPage``: ``vista``,
+        ``limit``, ``offset``, ``search``, ``ordering`` y los filtros, ``rango_piezas`` ya
+        traducido a ``piezas_min``/``piezas_max``) y lo demás que lee el listado: 200, juntos."""
+        del_front = {  # ``_lista`` agrega ``vista=lista``
+            "limit": 50, "offset": 0, "search": "pack", "ordering": "-transporte,-id", "estado": "ACTIVO",
+            "mes": "2026-11", "cliente": self.cliente_2.pk, "transporte": "FEDEX", "con_guia": "true",
+            "piezas_min": 51, "piezas_max": 201,
+        }
+        self.assertEqual([f["id"] for f in self._lista(**del_front)["results"]], [self.fedex.pk])
+        otros = {
+            "entregado": "true", "packing": self.fedex.packing_id, "packing_id": self.fedex.packing_id,
+            "format": "json",
+        }
+        self.assertEqual([f["id"] for f in self._get(**otros)], [self.fedex.pk])
+
     def test_orden_por_cada_columna(self):
         filas = {f["id"]: f for f in self._lista()}
         for campo, valor in (
@@ -8101,6 +8525,9 @@ class DespachosListadoEC986Tests(_ListadoWmsEC986Mixin, TestCase):
                 "piezas_min": 0, "transporte": "LOCAL,SIN_DATO",
             }, 2),
             ({}, 2),  # el listado completo, con su precarga
+            # #1861: el filtro por packing va en la misma consulta.
+            ({"vista": "lista", "packing": self.local.packing_id}, 1),
+            ({"packing_id": self.local.packing_id}, 2),
         )
 
         def medir():
@@ -8116,6 +8543,7 @@ class DespachosListadoEC986Tests(_ListadoWmsEC986Mixin, TestCase):
                 {**self.d, "usuario": _usuario_wms(self.d["empresa"], self.d["sucursal"], f"u-{n}")},
                 _packing_wms(self.d, f"PACK-N{n}", [1, 2, 3]), tipo_envio="LOCAL", chofer=self.chofer,
             )
+            _despacho_wms(self.d, self.local.packing)  # más despachos del mismo packing
         medir()
 
     def test_filtros_en_una_consulta(self):
@@ -8613,6 +9041,44 @@ class VistaDetalleOnboardingEC987Tests(_OnboardingsEC987Fixture):
                 self.assertEqual(self._consultas(url, vista="detalle", **params), ligera)
 
 
+class NombreClienteOnboardings1870Tests(_OnboardingsEC987Fixture):
+    """#1870: ``cliente_nombre`` en los onboardings de packing y despacho (lista y paso 2)
+    y en sus ``selector/`` es el congelado en el pedido (el de Ventas y Surtido) aunque
+    el catálogo cambie después; vacío o sólo espacios, el del catálogo. Las consultas no
+    cambian (``VistaDetalleOnboardingEC987Tests.test_consultas_que_ahorra``)."""
+
+    def setUp(self):
+        super().setUp()
+        self.packing, _ = self._crear_packing("K-1870", self.picking, (self.linea_m, 1))
+
+    def _nombres(self):
+        """``cliente_nombre`` de ``self.picking`` y ``self.packing`` en cada respuesta."""
+        def de(filas, documento):
+            return next(f["cliente_nombre"] for f in filas if f["id"] == documento.pk)
+
+        empacar = self._get_ok(f"{self.PACKINGS}onboarding/", picking=self.picking.pk)
+        despachar = self._get_ok(f"{self.DESPACHOS}onboarding/", packing=self.packing.pk)
+        return {
+            "packing: lista": de(empacar["pickings"], self.picking),
+            "packing: paso 2": empacar["picking"]["cliente_nombre"],
+            "pickings/selector/": de(self._get_ok(f"{self.PICKINGS}selector/")["results"], self.picking),
+            "despacho: lista": de(despachar["packings"], self.packing),
+            "despacho: paso 2": despachar["packing"]["cliente_nombre"],
+            "packings/selector/": de(self._get_ok(f"{self.PACKINGS}selector/")["results"], self.packing),
+        }
+
+    def test_la_foto_del_pedido_y_el_catalogo_si_esta_vacia(self):
+        from terceros.models import Cliente
+        from ventas.models import Pedido
+
+        Cliente.objects.filter(pk=self.pedido.cliente_id).update(nombre="Cliente Renombrado")
+        for foto, esperado in (("  Cliente Foto  ", "Cliente Foto"), ("   ", "Cliente Renombrado"), (None, "Cliente Renombrado")):
+            Pedido.objects.filter(pk=self.pedido.pk).update(cliente_nombre=foto)
+            with self.subTest(foto=foto):
+                nombres = self._nombres()
+                self.assertEqual(nombres, dict.fromkeys(nombres, esperado))
+
+
 class TopesOnboardingPickingEC987Tests(_OnboardingsEC987Fixture):
     """Las banderas ``*_truncado``; origen y destino se filtran antes del tope y siempre
     están en ``almacenes``. ``self.empresa`` tiene 3 almacenes y 1 usuario."""
@@ -8893,6 +9359,41 @@ class SelectoresEC987Tests(_OnboardingsEC987Fixture):
         self.assertEqual(self._ids(self.SEL_PICKINGS, q="bordados"), [])
         self.assertIn(sin_mover.pk, self._ids(self.SEL_PICKINGS, q="embarq"))
 
+    def test_buscan_y_muestran_el_nombre_de_cliente_del_pedido(self):
+        """#1926: los selectores buscan el nombre guardado en el pedido (el que muestran)
+        y, de respaldo, el del catálogo; el listado y el detalle de pickings lo
+        resuelven igual: primero el del pedido."""
+        from terceros.models import Cliente
+
+        cliente = Cliente.objects.create(empresa=self.empresa, nombre="Hospital Catálogo")
+        pedido = self._pedido_copia("PED-1926", cliente=cliente, cliente_nombre="Clínica Renombrada")
+        picking, (a,) = self._crear_picking("SURT-1926", 2, pedido=pedido)
+        packing, _ = self._crear_packing("EMB-1926", picking, (a, 1))
+        for url, documento in ((self.SEL_PICKINGS, picking), (self.SEL_PACKINGS, packing)):
+            for q in ("renombrada", "hospital catál"):
+                with self.subTest(url=url, q=q):
+                    self.assertEqual(self._ids(url, q=q), [documento.pk])
+        detalle = self._get_ok(f"{self.PICKINGS}{picking.pk}/")
+        self.assertEqual(detalle["cliente_nombre"], "Clínica Renombrada")
+        for params in ({}, {"resumen": "1"}):
+            with self.subTest(**params):
+                datos = self._get_ok(self.PICKINGS, **params)
+                filas = {f["id"]: f for f in (datos["results"] if isinstance(datos, dict) else datos)}
+                self.assertEqual(filas[picking.pk]["cliente_nombre"], "Clínica Renombrada")
+        # Sin foto en el pedido, el del catálogo.
+        type(pedido).objects.filter(pk=pedido.pk).update(cliente_nombre="  ")
+        self.assertEqual(self._get_ok(f"{self.PICKINGS}{picking.pk}/")["cliente_nombre"], "Hospital Catálogo")
+
+    def test_packings_busca_por_almacen_de_empaque(self):
+        """#1928: el packing se encuentra por el almacén donde se empacó, también si
+        el picking conserva otro almacén de origen."""
+        from inventarios.models import Almacen
+
+        patio = Almacen.objects.create(codigo="PAT", nombre="Patio Empaque", empresa=self.empresa, sucursal=self.sucursal)
+        picking, (a,) = self._crear_picking("SURT-1928", 2)
+        packing, _ = self._crear_packing("EMB-1928", picking, (a, 1), almacen_empaque=patio)
+        self.assertEqual(self._ids(self.SEL_PACKINGS, q="patio emp"), [packing.pk])
+
     def test_ids_no_salta_las_exclusiones_ni_aplica_q(self):
         cerrados = self._no_candidatos()
         for url, vigente in ((self.SEL_PICKINGS, self.picking), (self.SEL_PACKINGS, self.packing)):
@@ -9130,6 +9631,91 @@ class PackingVolumenM3Tests(_SurtidoPorEmpacarTestCase):
 
         self.assertEqual(Packing.objects.get(pk=con_cajas).volumen_total, Decimal("0.036"))
         self.assertEqual(Packing.objects.get(pk=libre.pk).volumen_total, Decimal("0.850"))
+
+
+class TallasEnOrdenCanonicoWms1828Tests(_SurtidoPorEmpacarTestCase):
+    """#1828: el onboarding de picking, el detalle de surtido y el packing (detalle,
+    ``cajas[].contenido`` y PDF) dan las tallas de chica a grande dentro de cada línea
+    (y caja), como el resto del ERP (EC-1080). Solo cambia el orden de la salida.
+
+    La línea del pedido tiene M y G y una CH dada de alta después: por ``id`` salía M, G, CH.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        from catalogo.models import Talla
+        from ventas.models import PedidoDetalleTalla
+
+        super().setUpTestData()
+        cls.linea = cls.talla_m.pedido_detalle_id
+        PedidoDetalleTalla.objects.create(pedido_detalle_id=cls.linea, talla=Talla.objects.create(nombre="CH"), cantidad=1)
+        cls.esperado = [(cls.linea, "CH"), (cls.linea, "M"), (cls.linea, "G"), (cls.detalle_muestra.pk, "CH")]
+
+    def _get(self, url, params=None):
+        resp = self.api.get(url, params)
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        return resp
+
+    def test_onboarding_de_picking(self):
+        filas = self._get("/api/v1/wms/pickings/onboarding/", {"pedido": self.pedido.pk}).json()["picking_detalle"]
+        self.assertEqual([(f["pedido_detalle"], f["talla_nombre"]) for f in filas], self.esperado)
+
+    def test_detalle_de_surtido(self):
+        filas = self._get(f"{SURTIDO_URL}{self.pedido.pk}/").json()["renglones"]
+        self.assertEqual([(f["pedido_detalle_id"], f["talla"]) for f in filas], self.esperado)
+
+    def test_packing_por_cajas(self):
+        """Cada caja captura G antes que M; el alta y el detalle responden M, G por caja."""
+        alta = self.api.post("/api/v1/wms/packings/", {"picking": self.picking.pk, "cajas": [
+            {"numero": n, "peso": "1.000", "contenido": [
+                {"picking_detalle": self.linea_g.pk, "cantidad": "1"},
+                {"picking_detalle": self.linea_m.pk, "cantidad": "2"},
+            ]} for n in (1, 2)
+        ]}, format="json")
+        self.assertEqual(alta.status_code, 201, alta.content)
+        detalle = self._get(f"/api/v1/wms/packings/{alta.json()['id']}/").json()
+        for packing in (alta.json(), detalle):
+            self.assertEqual(
+                [(d["caja_numero"], d["talla_nombre"]) for d in packing["packing_detalle"]],
+                [(1, "M"), (1, "G"), (2, "M"), (2, "G")],
+            )
+            self.assertEqual([[f["talla_nombre"] for f in c["contenido"]] for c in packing["cajas"]], [["M", "G"]] * 2)
+
+    def test_pdf_sin_caja(self):
+        from pypdf import PdfReader
+
+        packing = self._empacar_ok((self.linea_g, 2), (self.linea_m, 4))
+        pdf = self._get(f"/api/v1/wms/packings/{packing['id']}/pdf/").content
+        # pypdf saca una celda por línea: SKU, producto, color, talla, cantidad.
+        celdas = "\n".join(pagina.extract_text() for pagina in PdfReader(io.BytesIO(pdf)).pages).splitlines()
+        self.assertIn("Sin caja", celdas)
+        self.assertEqual([celdas[i + 2] for i, celda in enumerate(celdas) if celda == "Playera"], ["M", "G"])
+
+    def test_ordenar_no_suma_consultas(self):
+        """Una talla o renglones más, las mismas consultas: el orden lee las tallas ya cargadas."""
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        from catalogo.models import Talla
+        from ventas.models import PedidoDetalleTalla
+
+        def consultas(url, params=None):
+            with CaptureQueriesContext(connection) as ctx:
+                self._get(url, params)
+            return len(ctx.captured_queries)
+
+        lecturas = [("/api/v1/wms/pickings/onboarding/", {"pedido": self.pedido.pk}), (f"{SURTIDO_URL}{self.pedido.pk}/",)]
+        antes = [consultas(*lectura) for lectura in lecturas]
+        PedidoDetalleTalla.objects.create(pedido_detalle_id=self.linea, talla=Talla.objects.create(nombre="XCH"), cantidad=1)
+        self.assertEqual([consultas(*lectura) for lectura in lecturas], antes)
+
+        uno = self._empacar_ok((self.linea_m, 1))["id"]
+        tres = self._empacar_ok((self.linea_g, 2), (self.linea_m, 3))["id"]
+        for sufijo in ("", "pdf/"):
+            with self.subTest(sufijo=sufijo):
+                self.assertEqual(
+                    consultas(f"/api/v1/wms/packings/{tres}/{sufijo}"), consultas(f"/api/v1/wms/packings/{uno}/{sufijo}"),
+                )
 
 
 class LecturasRFIDOrdenDeConfirmacionTests(TransactionTestCase):
@@ -9655,6 +10241,38 @@ class TransferenciasListadoServidorTests(TestCase):
             validos.pop("generado_en", None)
             self.assertEqual(validos, base)
 
+    def test_un_nombre_desconocido_es_400_en_listado_y_filtros(self):
+        """#1708: un nombre que el listado no lee (``?estatus=`` por ``status``, ``?page=``) →
+        400 ``{"parametros": [...]}`` en el listado y en ``filtros/``, con el mismo conjunto;
+        antes se ignoraba con 200. ``format`` pasa; el 403 va antes; el detalle no cambia."""
+        soportados = (
+            "Soportados: almacen, almacen_destino, almacen_origen, fecha_desde, fecha_hasta, limit, offset, "
+            "ordering, search, status, usuario, vista."
+        )
+        for accion in ("", "filtros/"):
+            for nombre in ("estatus", "page"):
+                with self.subTest(accion=accion, nombre=nombre):
+                    resp = self._get(accion, **{nombre: "2"})
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertEqual(resp.json(), {"parametros": [f"Parámetros no soportados: {nombre}. {soportados}"]})
+                    self.assertEqual(self._get(accion, user=self.lector, **{nombre: "2"}).status_code, 403)
+            with self.subTest(accion=accion, nombre="format"):
+                self.assertEqual(self._get(accion, format="json").status_code, 200)
+        resp = self._get(f"{self.t1.pk}/", estatus="X", page="2")
+        self.assertEqual((resp.status_code, resp.json()["id"]), (200, self.t1.pk))
+
+    def test_los_parametros_que_manda_el_front_pasan(self):
+        """#1708: la tabla (filtros, ``search``, ``ordering``, ``vista`` y página) y ``filtros/``
+        sin parámetros, como los manda el front."""
+        resp = self._get(
+            status="COMPLETADA,CANCELADA", almacen=self.alfa.pk, usuario=self.admin.pk, fecha_desde="2026-12-01",
+            fecha_hasta="2026-12-07", search="TR-00", ordering="-fecha_creacion,-id", vista="lista", limit=25,
+            offset=0,
+        )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual([f["id"] for f in resp.json()["results"]], [self.t1.pk, self.t3.pk, self.t4.pk])
+        self.assertEqual(self._get("filtros/").status_code, 200)
+
     def test_offset_sin_limit_se_valida_y_se_ignora(self):
         self.assertEqual(self._get(offset="-1").status_code, 400)
         self.assertEqual(self._get(offset="x").status_code, 400)
@@ -10087,7 +10705,8 @@ class HotfixGoLivePickingTests(_OnboardingsEC987Fixture):
                 "pedido": pedido, "almacen": self.origen, "almacen_destino": self.destino, "operador": self.usuario,
                 "picking_detalle": [{"pedido_detalle_talla": talla.pk, "cantidad_asignada": Decimal("1.5")}],
             }, self.usuario)
-        self.assertIn("Solo se aceptan piezas enteras.", str(ctx.exception.detail))
+        # #1826: el texto limpio, sin el nombre del campo; la llave ya dice dónde falló.
+        self.assertEqual(ctx.exception.detail, {"picking_detalle": "Solo se aceptan piezas enteras."})
         self.assertEqual(self._escrito(), antes)
 
 
@@ -10138,18 +10757,28 @@ class HotfixGoLiveEmpaqueTests(_SurtidoPorEmpacarTestCase):
                          (primero.json()["id"], primero.json()["folio"]))
         self.assertEqual(Packing.objects.filter(picking=self.picking).count(), 1)
 
+    # #1825: el 400 habla en lenguaje de negocio; los ids repetidos (internos) van al log.
+    MENSAJE_REPETIDOS = "Hay renglones del embarque repetidos. Revisa la captura e inténtalo de nuevo."
+
     def test_despacho_rechaza_packing_detalle_repetido_sin_tocar_inventario(self):
         packing = self._empacar_ok((self.linea_m, 4), (self.linea_g, 2))
         repetido = packing["packing_detalle"][0]["id"]
         antes = self._escrito()
 
-        resp = self.api.post("/api/v1/wms/despachos/", {
-            "packing": packing["id"], "despacho_detalle": [{"packing_detalle": repetido}] * 2,
-            "tipo_envio": "PAQUETERIA", "paqueteria": "ESTAFETA", "guia": "G-HF",
-        }, format="json")
+        with self.assertLogs("wms.api.serializers", "WARNING") as logs:
+            resp = self.api.post("/api/v1/wms/despachos/", {
+                "packing": packing["id"], "despacho_detalle": [{"packing_detalle": repetido}] * 2,
+                "tipo_envio": "PAQUETERIA", "paqueteria": "ESTAFETA", "guia": "G-HF",
+            }, format="json")
 
         self.assertEqual(resp.status_code, 400, resp.content)
-        self.assertIn(f"vienen repetidos: [{repetido}]", json.dumps(resp.json(), ensure_ascii=False))
+        self.assertEqual(resp.json(), {"despacho_detalle": [self.MENSAJE_REPETIDOS]})
+        self.assertNotIn(str(repetido), resp.content.decode())
+        self.assertNotIn("packing_detalle", resp.content.decode())
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(
+            logs.records[0].args, ([repetido], packing["id"], self.usuario.pk),  # ids, packing y usuario
+        )
         self.assertEqual(self._escrito(), antes)
 
     def test_el_servicio_de_despacho_tambien_rechaza_repetidos(self):
@@ -10159,13 +10788,16 @@ class HotfixGoLiveEmpaqueTests(_SurtidoPorEmpacarTestCase):
         packing = self._empacar_ok((self.linea_m, 4), (self.linea_g, 2))
         repetido = packing["packing_detalle"][0]["id"]
         antes = self._escrito()
-        with self.assertRaises(ValidationError) as ctx:
+        with self.assertRaises(ValidationError) as ctx, \
+                self.assertLogs("wms.services.despacho_service", "WARNING") as logs:
             DespachoService.handle_store({
                 "packing": Packing.objects.get(pk=packing["id"]),
                 "despacho_detalle": [{"packing_detalle": repetido}, {"packing_detalle": repetido}],
                 "tipo_envio": "PAQUETERIA", "paqueteria": "ESTAFETA", "guia": "G-HF",
             }, self.usuario)
-        self.assertIn("vienen repetidos", str(ctx.exception.detail))
+        self.assertEqual(ctx.exception.detail, {"despacho_detalle": self.MENSAJE_REPETIDOS})
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(logs.records[0].args, ([repetido], packing["id"]))  # ids y packing
         self.assertEqual(self._escrito(), antes)
 
     def test_la_salida_del_despacho_y_su_reintegro_dejan_stock_igual_a_las_piezas(self):
@@ -10193,6 +10825,184 @@ class HotfixGoLiveEmpaqueTests(_SurtidoPorEmpacarTestCase):
         )
         self.assertEqual(cancelado.status_code, 200, cancelado.content)
         self.assertEqual(espejo_al_dia(), antes)
+
+
+class PackingPendienteFraccionario1830Tests(_SurtidoPorEmpacarTestCase):
+    """#1830: un surtido anterior a #1814 con pendiente de empacar fraccionario (2.5) se
+    empaca completo. La fracción pasa solo si la línea suma exactamente ese pendiente
+    fraccionario; lo demás sigue en piezas enteras, con los mismos mensajes y rutas."""
+
+    PACKINGS = "/api/v1/wms/packings/"
+    MSG = "Solo se aceptan piezas enteras."
+
+    def setUp(self):
+        from wms.models import PickingDetalle
+
+        super().setUp()
+        # Surtido heredado: antes de #1814 el alta aceptaba 2.5 piezas (aquí, por ORM).
+        PickingDetalle.objects.filter(pk=self.linea_m.pk).update(
+            cantidad_asignada=Decimal("2.5"), cantidad_surtida=Decimal("2.5")
+        )
+
+    def _cajas(self, *cajas, api=None):
+        """Alta por ``cajas``; cada caja, una tupla de ``(línea, cantidad)``."""
+        return (api or self.api).post(self.PACKINGS, {"picking": self.picking.pk, "cajas": [
+            {"numero": n, "peso": "1.000", "contenido": [
+                {"picking_detalle": linea.pk, "cantidad": str(cantidad)} for linea, cantidad in filas
+            ]}
+            for n, filas in enumerate(cajas, start=1)
+        ]}, format="json")
+
+    def _empacado(self, resp):
+        """``[(picking_detalle, cantidad_empacada)]`` del packing creado."""
+        self.assertEqual(resp.status_code, 201, resp.content)
+        return sorted((d["picking_detalle"], Decimal(d["cantidad_empacada"])) for d in resp.json()["packing_detalle"])
+
+    @staticmethod
+    def _escrito():
+        from wms.models import Packing, PackingCaja, PackingDetalle
+
+        return Packing.objects.count(), PackingCaja.objects.count(), PackingDetalle.objects.count()
+
+    def _assert_400(self, resp, esperado):
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), esperado)
+
+    def _error_caja(self, *rutas):
+        """Error de piezas enteras en ``cajas[caja].contenido[renglón].cantidad``, la forma
+        de DRF 3.18 (solo lo que falla, índices desde 0)."""
+        errores = {}
+        for caja, renglon in rutas:
+            errores.setdefault(str(caja), {"contenido": {}})["contenido"][str(renglon)] = {"cantidad": [self.MSG]}
+        return {"cajas": errores}
+
+    def _error_renglon(self, renglon=0):
+        return {"packing_detalle": {str(renglon): {"cantidad_empacada": [self.MSG]}}}
+
+    def test_con_cajas_el_pendiente_fraccionario_se_empaca_completo(self):
+        resp = self._cajas([(self.linea_m, "2.5"), (self.linea_g, 2)])
+        self.assertEqual(self._empacado(resp), [(self.linea_m.pk, Decimal("2.5")), (self.linea_g.pk, Decimal("2"))])
+        # Completa: ya no queda nada de la línea.
+        resp = self._cajas([(self.linea_m, 1)])
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("ya no tiene cantidad pendiente", json.dumps(resp.json(), ensure_ascii=False))
+
+    def test_sin_cajas_el_pendiente_fraccionario_se_empaca_completo(self):
+        # Con los ceros de relleno con que lo devuelve el onboarding.
+        self.assertEqual(
+            self._empacado(self._empacar((self.linea_m, "2.5000"))), [(self.linea_m.pk, Decimal("2.5"))]
+        )
+
+    def test_repartido_en_cajas_cuenta_la_suma_de_la_linea(self):
+        resp = self._cajas([(self.linea_m, 2)], [(self.linea_m, "0.5"), (self.linea_g, 2)])
+        self.assertEqual(
+            self._empacado(resp),
+            [(self.linea_m.pk, Decimal("0.5")), (self.linea_m.pk, Decimal("2")), (self.linea_g.pk, Decimal("2"))],
+        )
+
+    def test_el_residuo_fraccionario_se_empaca_despues_de_la_parte_entera(self):
+        # Sin cajas se puede empacar menos que lo pendiente, en piezas enteras (como hoy);
+        # el 0.5 que queda ya es todo el pendiente y se empaca completo, también por cajas.
+        self.assertEqual(self._empacado(self._empacar((self.linea_m, 2))), [(self.linea_m.pk, Decimal("2"))])
+        self.assertEqual(self._empacado(self._cajas([(self.linea_m, "0.5")])), [(self.linea_m.pk, Decimal("0.5"))])
+
+    def test_otra_fraccion_en_la_linea_fraccionaria_es_400_sin_escrituras(self):
+        antes = self._escrito()
+        for cantidad in ("0.5", "2.4", "1.5", "3.5"):
+            with self.subTest(cantidad=cantidad):
+                self._assert_400(self._cajas([(self.linea_m, cantidad)]), self._error_caja((0, 0)))
+                self._assert_400(self._empacar((self.linea_m, cantidad)), self._error_renglon())
+        # 2 + 0.4 no completa la línea: el error va en el renglón fraccionario.
+        self._assert_400(self._cajas([(self.linea_g, 2), (self.linea_m, 2)], [(self.linea_m, "0.4")]),
+                         self._error_caja((1, 0)))
+        self._assert_400(self._empacar((self.linea_g, 1), (self.linea_m, "0.4")), self._error_renglon(1))
+        self.assertEqual(self._escrito(), antes)
+
+    def test_fraccion_en_linea_con_pendiente_entero_sigue_siendo_400(self):
+        antes = self._escrito()
+        self._assert_400(self._cajas([(self.linea_g, "1.5")]), self._error_caja((0, 0)))
+        self._assert_400(self._empacar((self.linea_g, "1.5")), self._error_renglon())
+        # Aunque las fracciones sumen el pendiente entero (2): solo pasa un pendiente fraccionario.
+        self._assert_400(self._cajas([(self.linea_g, "1.5")], [(self.linea_g, "0.5")]),
+                         self._error_caja((0, 0), (1, 0)))
+        self.assertEqual(self._escrito(), antes)
+
+    def test_piezas_enteras_en_la_linea_fraccionaria_siguen_como_hoy(self):
+        # Con cajas la línea va completa (2 de 2.5 no alcanza); sin cajas, 2 pasa.
+        resp = self._cajas([(self.linea_m, 2)])
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"cajas": [
+            f"picking_detalle {self.linea_m.pk}: las cajas suman 2.0000 y lo pendiente de empacar es 2.5000."]})
+        self.assertEqual(self._empacado(self._empacar((self.linea_m, 2))), [(self.linea_m.pk, Decimal("2"))])
+
+    def test_el_servicio_repite_la_regla(self):
+        """Sin pasar por el serializer, como otros llamadores del servicio."""
+        from wms.models import Picking
+        from wms.services.packing_service import PackingService
+
+        def alta(cantidad, cajas=False):
+            filas = [{"picking_detalle": self.linea_m.pk, "cantidad": Decimal(cantidad)}]
+            data = {"picking": Picking.objects.get(pk=self.picking.pk)}
+            if cajas:
+                data["cajas"] = [{"numero": 1, "peso": Decimal("1"), "contenido": filas}]
+            else:
+                data["packing_detalle"] = [{"picking_detalle": f["picking_detalle"], "cantidad_empacada": f["cantidad"]}
+                                           for f in filas]
+            return PackingService.handle_store(data, self.usuario)
+
+        antes = self._escrito()
+        for cantidad, cajas, campo in (("0.5", True, "cajas"), ("2.4", False, "packing_detalle")):
+            with self.subTest(cantidad=cantidad, cajas=cajas):
+                with self.assertRaises(ValidationError) as ctx:
+                    alta(cantidad, cajas)
+                # #1826: sin el sufijo del campo (con cajas, además, no era ``cantidad_empacada``).
+                self.assertEqual(ctx.exception.detail, {campo: self.MSG})
+        self.assertEqual(self._escrito(), antes)
+        packing = alta("2.5", cajas=True)
+        self.assertEqual(list(packing.packing_detalle.values_list("cantidad_empacada", flat=True)), [Decimal("2.5")])
+
+    def test_un_picking_ajeno_no_revela_su_pendiente_fraccionario(self):
+        # El serializer no acota ``picking``; el servicio rechaza después el de otra empresa.
+        # La fracción exacta responde como cualquier otra (piezas enteras en el renglón): el
+        # pendiente de un picking ajeno no se descubre probando cantidades.
+        otra = Empresa.objects.create(codigo="wms-1830-otra", razon_social="Otra 1830 SA")
+        ajeno = _api_de(_usuario_wms(
+            otra, Sucursal.objects.create(empresa=otra, codigo="B", nombre="B"), "wms-1830-ajeno",
+            is_admin_empresa=True,
+        ))
+        antes = self._escrito()
+        for cantidad in ("2.5", "0.5"):
+            with self.subTest(cantidad=cantidad):
+                self._assert_400(self._cajas([(self.linea_m, cantidad)], api=ajeno), self._error_caja((0, 0)))
+        resp = self._cajas([(self.linea_g, 2)], api=ajeno)
+        self.assertEqual((resp.status_code, resp.json()), (400, ["El picking no pertenece a la empresa del usuario."]))
+        self.assertEqual(self._escrito(), antes)
+
+    def test_lo_empacado_fraccionario_se_despacha_completo(self):
+        """El despacho manda renglones completos de packing (sin cantidad propia): sale lo
+        empacado, 2.5, y el inventario de EMBARQUE baja eso; al cancelarlo, regresa."""
+        from inventarios.models import Existencia, MovimientoInventarioDetalle
+
+        def en_embarque():
+            filas = list(Existencia.objects.filter(almacen=self.destino).values_list("cantidad", "stock"))
+            self.assertEqual([s for _, s in filas], [max(int(c), 0) for c, _ in filas])  # espejo al día
+            return sum((c for c, _ in filas), Decimal("0"))
+
+        packing = self._cajas([(self.linea_m, "2.5")])
+        self.assertEqual(packing.status_code, 201, packing.content)
+        antes = en_embarque()
+
+        resp = self._despachar(packing.json())
+
+        self.assertEqual(resp.status_code, 201, resp.content)
+        salida = MovimientoInventarioDetalle.objects.get(movimiento_inventario__despacho_id=resp.json()["id"])
+        self.assertEqual(salida.cantidad, Decimal("2.5"))
+        self.assertEqual(en_embarque(), antes - Decimal("2.5"))
+        cancelado = self.api.post(
+            f"/api/v1/wms/despachos/{resp.json()['id']}/cancelar/", {"motivo": "Prueba #1830"}, format="json"
+        )
+        self.assertEqual(cancelado.status_code, 200, cancelado.content)
+        self.assertEqual(en_embarque(), antes)
 
 
 class HotfixGoLiveTransferenciaTests(TestCase):
@@ -10294,6 +11104,408 @@ class HotfixGoLiveTransferenciaTests(TestCase):
         Existencia.objects.filter(producto=self.producto, almacen=self.origen).update(stock=0)  # espejo desfasado
         self.assertEqual(self._post("2").status_code, 201)
         self.assertEqual(self._saldos(), {self.origen.pk: [(Decimal("3"), 3)], self.destino.pk: [(Decimal("2"), 2)]})
+
+
+class AltaTransferenciaPermiso1821Tests(TestCase):
+    """#1821: el alta manual de TR (``POST transferencias/``) mueve inventario y pide
+    ``C-CONFIGURACION``, el código con que el front muestra "Nuevo traspaso"
+    (``StockTransfersView``, en Configuración), antes de leer el body y de apartar la
+    ``Idempotency-Key``, como las altas de picking y packing. Superusuario y admin de
+    empresa pasan. El código no amplía el alcance; listar y ``revertir/`` no cambian."""
+
+    URL = "/api/v1/wms/transferencias/"
+    CODIGO = "C-CONFIGURACION"
+
+    @classmethod
+    def setUpTestData(cls):
+        from inventarios.models import Almacen, Existencia
+        from nucleo.models import SerieFolio
+
+        cls.empresa = Empresa.objects.create(codigo="tr-1821", razon_social="TR 1821 SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="MTZ", nombre="Matriz")
+        SerieFolio.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, tipo_documento="Transferencia", serie="A", prefijo="TR",
+        )
+        kw = dict(empresa=cls.empresa, sucursal=cls.sucursal, permite_salida=True, permite_entrada=True)
+        cls.origen = Almacen.objects.create(codigo="MP", nombre="Materia prima", **kw)
+        cls.destino = Almacen.objects.create(codigo="PT", nombre="Terminado", **kw)
+        cls.producto = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=cls.empresa, nombre="Playera", codigo="T1821"
+        )
+        Existencia.objects.create(producto=cls.producto, almacen=cls.origen, stock=10, cantidad=Decimal("10"))
+
+    def _usuario(self, nombre, *claves, **extra):
+        return _usuario_wms(self.empresa, self.sucursal, f"tr1821-{nombre}", *claves, **extra)
+
+    def _body(self):
+        return {
+            "almacen_origen": self.origen.pk, "almacen_destino": self.destino.pk,
+            "transferencia_detalle": [{"producto": self.producto.pk, "cantidad": "1"}],
+        }
+
+    @staticmethod
+    def _escrito():
+        """Lo que escribe el alta: documento, movimientos, existencias y claves apartadas."""
+        from finanzas.models import ClaveIdempotencia
+        from inventarios.models import Existencia, MovimientoInventario
+        from wms.models import Transferencia, TransferenciaDetalle
+
+        modelos = (Transferencia, TransferenciaDetalle, MovimientoInventario, ClaveIdempotencia)
+        return [m.objects.count() for m in modelos], sorted(Existencia.objects.values_list("pk", "cantidad", "stock"))
+
+    def _assert_403(self, resp):
+        self.assertEqual(resp.status_code, 403, resp.content)
+        self.assertEqual(resp.json(), {"detail": "No tienes permiso para esta acción (C-CONFIGURACION)."})
+
+    def test_sin_el_codigo_es_403_y_no_escribe_nada(self):
+        """Con body válido o vacío, con o sin ``Idempotency-Key``: el permiso va antes que
+        el body y que la clave. Ni el código de lectura de traspasos ni los de WMS bastan."""
+        import uuid
+
+        otros = ("R-CONFIGURACION", "E-CONFIGURACION", "R-WMS", "C-WMS-PICKING", "WMS-CANCELAR")
+        antes = self._escrito()
+        for api in (_api_de(self._usuario("sin")), _api_de(self._usuario("otros", *otros))):
+            for body in (self._body(), {}):
+                for headers in ({}, {"Idempotency-Key": str(uuid.uuid4())}):
+                    with self.subTest(body=bool(body), clave=bool(headers)):
+                        self._assert_403(api.post(self.URL, body, format="json", headers=headers))
+        self.assertEqual(self._escrito(), antes)
+
+    def test_con_el_codigo_por_grant_o_por_rol_da_de_alta(self):
+        from seguridad.models import Permiso, Rol, RolPermiso, UsuarioRol
+
+        por_rol = self._usuario("rol")
+        rol = Rol.objects.create(empresa=self.empresa, codigo="TR-1821", nombre="TR-1821", estatus=Rol.Estatus.ACTIVO)
+        permiso, _ = Permiso.objects.get_or_create(clave=self.CODIGO, defaults={"nombre": self.CODIGO})
+        RolPermiso.objects.create(rol=rol, permiso=permiso)
+        UsuarioRol.objects.create(usuario=por_rol, rol=rol, empresa=self.empresa)
+        for user in (self._usuario("grant", self.CODIGO), por_rol):
+            with self.subTest(user=user.username):
+                resp = _api_de(user).post(self.URL, self._body(), format="json")
+                self.assertEqual(resp.status_code, 201, resp.content)
+                self.assertEqual(resp.json()["almacen_origen"], self.origen.pk)
+
+    def test_admin_y_superusuario_no_necesitan_el_codigo(self):
+        for extra in ({"is_admin_empresa": True}, {"is_superuser": True}):
+            with self.subTest(**extra):
+                resp = _api_de(self._usuario(next(iter(extra)), **extra)).post(self.URL, self._body(), format="json")
+                self.assertEqual(resp.status_code, 201, resp.content)
+
+    def test_la_clave_del_403_queda_libre_para_el_alta_con_el_codigo(self):
+        import uuid
+
+        from finanzas.models import ClaveIdempotencia
+        from seguridad.models import Permiso, UsuarioPermiso
+
+        user = self._usuario("despues")
+        headers = {"Idempotency-Key": str(uuid.uuid4())}
+        self._assert_403(_api_de(user).post(self.URL, self._body(), format="json", headers=headers))
+        UsuarioPermiso.objects.create(
+            usuario=user, permiso=Permiso.objects.get_or_create(clave=self.CODIGO, defaults={"nombre": self.CODIGO})[0],
+            tipo=UsuarioPermiso.TIPO_GRANT, empresa=self.empresa,
+        )
+        primero = _api_de(user).post(self.URL, self._body(), format="json", headers=headers)
+        repetido = _api_de(user).post(self.URL, self._body(), format="json", headers=headers)
+        self.assertEqual((primero.status_code, repetido.status_code), (201, 201), repetido.content)
+        self.assertEqual(repetido.json()["id"], primero.json()["id"])
+        self.assertEqual(ClaveIdempotencia.objects.filter(usuario=user).count(), 1)
+
+    def test_deny_gana_y_el_codigo_de_otra_empresa_no_cuenta(self):
+        from seguridad.models import Permiso, UsuarioPermiso
+
+        # ``_conceder_codigos`` da un GRANT; el DENY del mismo permiso va en otra fila.
+        negado = self._usuario("deny", self.CODIGO)
+        UsuarioPermiso.objects.create(
+            usuario=negado, permiso=Permiso.objects.get(clave=self.CODIGO),
+            tipo=UsuarioPermiso.TIPO_DENY, empresa=self.empresa,
+        )
+        ajeno = self._usuario("ajeno", self.CODIGO)
+        ajeno.overrides_permisos.update(empresa=Empresa.objects.create(codigo="tr-1821-x", razon_social="Otra SA"))
+        antes = self._escrito()
+        for user in (negado, ajeno):
+            with self.subTest(user=user.username):
+                self._assert_403(_api_de(user).post(self.URL, self._body(), format="json"))
+        self.assertEqual(self._escrito(), antes)
+
+    def test_el_codigo_no_abre_otra_empresa_ni_otra_sucursal(self):
+        otra = Empresa.objects.create(codigo="tr-1821-b", razon_social="Otra SA")
+        matriz_b = Sucursal.objects.create(empresa=otra, codigo="MTB", nombre="Matriz B")
+        norte = Sucursal.objects.create(empresa=self.empresa, codigo="NTE", nombre="Norte")
+        antes = self._escrito()
+        for user in (
+            _usuario_wms(otra, matriz_b, "tr1821-b", self.CODIGO),
+            _usuario_wms(self.empresa, norte, "tr1821-n", self.CODIGO),
+        ):
+            with self.subTest(user=user.username):
+                resp = _api_de(user).post(self.URL, self._body(), format="json")
+                self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(self._escrito(), antes)
+
+    def test_almacen_de_otra_empresa_responde_como_uno_inexistente(self):
+        """#1929: origen o destino de otra empresa, para admin y superusuario (que no
+        pasan por la revisión de sucursal) y con origen propio y destino ajeno: el
+        mismo ``400`` por campo que un id que no existe, sin escribir nada."""
+        from inventarios.models import Almacen
+
+        otra = Empresa.objects.create(codigo="tr-1929-b", razon_social="Otra 1929 SA")
+        matriz_b = Sucursal.objects.create(empresa=otra, codigo="MB9", nombre="Matriz B")
+        ajeno = Almacen.objects.create(codigo="AJ", nombre="Ajeno", empresa=otra, sucursal=matriz_b)
+        inexistente = Almacen.objects.order_by("-pk").values_list("pk", flat=True).first() + 1000
+        antes = self._escrito()
+        usuarios = (
+            self._usuario("admin-1929", is_admin_empresa=True),
+            self._usuario("super-1929", is_superuser=True),
+            self._usuario("codigo-1929", self.CODIGO),
+        )
+        for user in usuarios:
+            for campo in ("almacen_origen", "almacen_destino"):
+                respuestas = {}
+                for caso, almacen in (("ajeno", ajeno.pk), ("inexistente", inexistente)):
+                    body = {**self._body(), campo: almacen}
+                    respuestas[caso] = _api_de(user).post(self.URL, body, format="json")
+                with self.subTest(user=user.username, campo=campo):
+                    self.assertEqual(respuestas["ajeno"].status_code, 400, respuestas["ajeno"].content)
+                    self.assertEqual(list(respuestas["ajeno"].json()), [campo])
+                    self.assertEqual(
+                        respuestas["ajeno"].json()[campo][0].replace(str(ajeno.pk), "X"),
+                        respuestas["inexistente"].json()[campo][0].replace(str(inexistente), "X"),
+                    )
+        self.assertEqual(self._escrito(), antes)
+
+    def test_almacen_sin_empresa_se_sigue_aceptando(self):
+        """#1929 deja abierta la pregunta de negocio de los almacenes sin empresa (#112):
+        mientras tanto el alta los acepta como antes."""
+        from inventarios.models import Almacen
+
+        sin_empresa = Almacen.objects.create(codigo="SE", nombre="Sin empresa", permite_entrada=True)
+        body = {**self._body(), "almacen_destino": sin_empresa.pk}
+        resp = _api_de(self._usuario("sin-emp", is_admin_empresa=True)).post(self.URL, body, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+
+    def test_el_codigo_del_alta_no_abre_el_listado_ni_revertir(self):
+        """``C-CONFIGURACION`` es sólo el del alta: listar sigue pidiendo ``R-CONFIGURACION``
+        y revertir ``WMS-CANCELAR`` (o Mesa de Control), como antes."""
+        api = _api_de(self._usuario("solo-alta", self.CODIGO))
+        resp = api.post(self.URL, self._body(), format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(api.get(self.URL).status_code, 403)
+        revertir = api.post(f"{self.URL}{resp.json()['id']}/revertir/", {"motivo": "Prueba #1821"}, format="json")
+        self.assertEqual(revertir.status_code, 403, revertir.content)
+
+
+class TransferenciaPiezasEnterasProductoTerminadoTests(TestCase):
+    """#1858 y #1860: en el alta manual de TR, un renglón de producto terminado (el
+    ``producto`` del renglón o el de su ``producto_variante``, con ``tipo.codigo`` PT) sólo
+    acepta piezas enteras, como surtido y embarque (#1814): 400 en
+    ``transferencia_detalle[i].cantidad`` y no se mueve nada. Antes respondía 201 y la
+    existencia quedaba con ``cantidad`` fraccionaria y ``stock`` truncado. Materia prima,
+    los demás tipos y los productos sin tipo siguen aceptando fracciones (metro o kilo)."""
+
+    URL = "/api/v1/wms/transferencias/"
+    MENSAJE = "Solo se aceptan piezas enteras."
+
+    @classmethod
+    def setUpTestData(cls):
+        from catalogo.models import Color, ProductoVariante, Talla
+        from inventarios.models import Almacen, Existencia, Ubicacion
+        from nucleo.models import SerieFolio
+
+        cls.empresa = Empresa.objects.create(codigo="tr-pza", razon_social="TR Piezas SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="MTZ", nombre="Matriz")
+        cls.admin = Usuario.objects.create(
+            username="tr-pza-admin", email="tr-pza-admin@example.com",
+            empresa=cls.empresa, sucursal_default=cls.sucursal, is_admin_empresa=True,
+        )
+        SerieFolio.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, tipo_documento="Transferencia", serie="A", prefijo="TR",
+        )
+        kw = dict(empresa=cls.empresa, sucursal=cls.sucursal, permite_salida=True, permite_entrada=True)
+        cls.origen = Almacen.objects.create(codigo="ALM-00", nombre="Producto terminado", **kw)
+        cls.destino = Almacen.objects.create(codigo="APT", nombre="Apartados", **kw)
+        cls.ubicacion_destino = Ubicacion.objects.create(almacen=cls.destino, pasillo="D1")
+        color = Color.objects.create(nombre="MARINO TR-PZA", codigo="MAR", codigo_hex="#000080")
+        materia_prima = TipoProducto.objects.get_or_create(codigo="MP", defaults={"nombre": "Materia prima"})[0]
+        cls.playera = Producto.objects.create(
+            tipo=_tipo_producto(), empresa=cls.empresa, nombre="Playera", codigo="TPZA"
+        )
+        cls.playera_m = ProductoVariante.objects.create(
+            producto=cls.playera, empresa=cls.empresa, color=color, talla=Talla.objects.create(nombre="M-TR-PZA"),
+            sku="TPZA-MAR-M", precio_base=Decimal("100"),
+        )
+        cls.tela = Producto.objects.create(tipo=materia_prima, empresa=cls.empresa, nombre="Tela", codigo="TELA")
+        # Materia prima por color y sin talla (el onboarding de variante sólo exige talla en PT).
+        cls.tela_marino = ProductoVariante.objects.create(
+            producto=cls.tela, empresa=cls.empresa, color=color, sku="TELA-MAR", precio_base=Decimal("50"),
+        )
+        cls.hilo_sin_tipo = Producto.objects.create(empresa=cls.empresa, nombre="Hilo", codigo="HILO")
+        for campo, articulo in (
+            ("producto", cls.playera), ("producto_variante", cls.playera_m), ("producto", cls.tela),
+            ("producto_variante", cls.tela_marino), ("producto", cls.hilo_sin_tipo),
+        ):
+            Existencia.objects.create(almacen=cls.origen, stock=100, cantidad=Decimal("100"), **{campo: articulo})
+
+    def _post(self, *renglones):
+        return _api_de(self.admin).post(self.URL, {
+            "almacen_origen": self.origen.pk, "almacen_destino": self.destino.pk,
+            "transferencia_detalle": list(renglones),
+        }, format="json")
+
+    def _escrito(self):
+        from inventarios.models import Existencia, MovimientoInventario
+        from wms.models import Transferencia, TransferenciaDetalle
+
+        return (
+            [Transferencia.objects.count(), TransferenciaDetalle.objects.count(), MovimientoInventario.objects.count()],
+            list(Existencia.objects.filter(almacen__in=(self.origen, self.destino)).order_by("pk")
+                 .values_list("pk", "cantidad", "stock")),
+        )
+
+    def _saldo(self, almacen, **articulo):
+        """``(cantidad, stock)`` del artículo en el almacén (``None`` si no hay fila)."""
+        from inventarios.models import Existencia
+
+        return Existencia.objects.filter(almacen=almacen, **articulo).values_list("cantidad", "stock").first()
+
+    def test_prenda_con_fraccion_responde_400_en_el_renglon_y_no_mueve_nada(self):
+        antes = self._escrito()
+        for renglon in (
+            {"producto_variante": self.playera_m.pk, "cantidad": "0.5"},
+            {"producto": self.playera.pk, "cantidad": "1.5"},
+            {"producto_variante": self.playera_m.pk, "cantidad": "2.0001"},
+        ):
+            with self.subTest(renglon=renglon):
+                resp = self._post(renglon)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(resp.json(), {"transferencia_detalle": {"0": {"cantidad": [self.MENSAJE]}}})
+        self.assertEqual(self._escrito(), antes)
+
+    def test_prenda_con_piezas_enteras_se_traspasa(self):
+        # Un entero con decimales en cero sigue siendo entero.
+        for renglon in (
+            {"producto_variante": self.playera_m.pk, "cantidad": "2"},
+            {"producto_variante": self.playera_m.pk, "cantidad": "2.0000"},
+            {"producto": self.playera.pk, "cantidad": 3},
+        ):
+            with self.subTest(renglon=renglon):
+                self.assertEqual(self._post(renglon).status_code, 201)
+        self.assertEqual(self._saldo(self.origen, producto_variante=self.playera_m), (Decimal("96"), 96))
+        self.assertEqual(self._saldo(self.destino, producto_variante=self.playera_m), (Decimal("4"), 4))
+        self.assertEqual(self._saldo(self.destino, producto=self.playera), (Decimal("3"), 3))
+
+    def test_materia_prima_y_sin_tipo_siguen_aceptando_fracciones(self):
+        for articulo in (
+            {"producto": self.tela}, {"producto_variante": self.tela_marino}, {"producto": self.hilo_sin_tipo},
+        ):
+            campo, valor = next(iter(articulo.items()))
+            with self.subTest(articulo=valor):
+                resp = self._post({campo: valor.pk, "cantidad": "0.5"})
+                self.assertEqual(resp.status_code, 201, resp.content)
+                self.assertEqual(self._saldo(self.origen, **articulo), (Decimal("99.5"), 99))
+                self.assertEqual(self._saldo(self.destino, **articulo), (Decimal("0.5"), 0))
+
+    def test_renglones_mezclados_solo_marcan_las_prendas_con_fraccion_y_no_guardan_nada(self):
+        antes = self._escrito()
+        resp = self._post(
+            {"producto": self.tela.pk, "cantidad": "0.5"},
+            {"producto_variante": self.playera_m.pk, "cantidad": "2"},
+            {"producto_variante": self.playera_m.pk, "cantidad": "0.5"},
+            {"producto_variante": self.tela_marino.pk, "cantidad": "1.25"},
+            {"producto": self.playera.pk, "cantidad": "1.75"},
+            {"producto": self.hilo_sin_tipo.pk, "cantidad": "0.3"},
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"transferencia_detalle": {
+            "2": {"cantidad": [self.MENSAJE]}, "4": {"cantidad": [self.MENSAJE]},
+        }})
+        self.assertEqual(self._escrito(), antes)
+
+    def test_la_muestra_va_por_el_tipo_de_su_producto_base(self):
+        """La TR mueve la existencia de la muestra (``variante_produccion`` manda en la llave
+        de existencia), así que cuenta el tipo de su ``producto_base`` aunque el renglón
+        traiga otro ``producto`` o ``producto_variante``. Sin producto base, el del renglón."""
+        from catalogo.models import Color, VarianteProductoProduccion
+        from inventarios.models import Existencia
+
+        color = Color.objects.create(nombre="ROJO TR-PZA", codigo="ROJ", codigo_hex="#FF0000")
+        muestra_pt = VarianteProductoProduccion.objects.create(
+            empresa=self.empresa, nombre="Muestra PT", sku="TPZA-MUE-PT", color=color, producto_base=self.playera,
+        )
+        muestra_sin_base = VarianteProductoProduccion.objects.create(
+            empresa=self.empresa, nombre="Muestra sin base", sku="TPZA-MUE-0", color=color,
+        )
+        for muestra in (muestra_pt, muestra_sin_base):
+            Existencia.objects.create(almacen=self.origen, stock=10, cantidad=Decimal("10"), variante_produccion=muestra)
+        antes = self._escrito()
+        for renglon in (
+            {"variante_produccion": muestra_pt.pk, "producto": self.tela.pk, "cantidad": "0.5"},
+            {"variante_produccion": muestra_pt.pk, "producto_variante": self.tela_marino.pk, "cantidad": "0.5"},
+            {"variante_produccion": muestra_sin_base.pk, "producto": self.playera.pk, "cantidad": "0.5"},
+        ):
+            with self.subTest(renglon=renglon):
+                resp = self._post(renglon)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(resp.json(), {"transferencia_detalle": {"0": {"cantidad": [self.MENSAJE]}}})
+        self.assertEqual(self._escrito(), antes)
+        resp = self._post({"variante_produccion": muestra_pt.pk, "producto": self.playera.pk, "cantidad": "2"})
+        self.assertEqual(resp.status_code, 201, resp.content)
+        resp = self._post({"variante_produccion": muestra_sin_base.pk, "producto": self.tela.pk, "cantidad": "0.5"})
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(self._saldo(self.origen, variante_produccion=muestra_pt), (Decimal("8"), 8))
+        self.assertEqual(self._saldo(self.origen, variante_produccion=muestra_sin_base), (Decimal("9.5"), 9))
+
+    def test_la_fraccion_y_la_ubicacion_ajena_salen_en_la_misma_respuesta(self):
+        antes = self._escrito()
+        resp = self._post(
+            {"producto": self.tela.pk, "cantidad": "1", "ubicacion_origen": self.ubicacion_destino.pk},
+            {"producto_variante": self.playera_m.pk, "cantidad": "0.5", "ubicacion_destino": self.ubicacion_destino.pk},
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"transferencia_detalle": {
+            "0": {"ubicacion_origen": ["La ubicación no pertenece al almacén de origen."]},
+            "1": {"cantidad": [self.MENSAJE]},
+        }})
+        self.assertEqual(self._escrito(), antes)
+
+    def test_los_tipos_salen_en_una_consulta_sin_importar_los_renglones(self):
+        """Los tipos de todos los renglones se leen en una sola consulta, y en ninguna si
+        todas las cantidades son enteras: el costo de la regla no crece con los renglones."""
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        articulos = (
+            {"producto": self.tela.pk}, {"producto_variante": self.tela_marino.pk}, {"producto": self.hilo_sin_tipo.pk},
+        )
+
+        def consultas(cantidad, renglones):
+            with CaptureQueriesContext(connection) as ctx:
+                resp = self._post(*[{**articulos[i % len(articulos)], "cantidad": cantidad} for i in range(renglones)])
+            self.assertEqual(resp.status_code, 201, resp.content)
+            return len(ctx.captured_queries), sum('"tipo_producto"' in q["sql"] for q in ctx.captured_queries)
+
+        consultas("1", len(articulos))  # calienta: filas destino y lo que se lee una vez por proceso
+        for renglones in (1, 9):
+            with self.subTest(renglones=renglones):
+                total_enteras, tipos_enteras = consultas("1", renglones)
+                total_fracciones, tipos_fracciones = consultas("0.5", renglones)
+                self.assertEqual((tipos_enteras, tipos_fracciones), (0, 1))
+                self.assertEqual(total_fracciones, total_enteras + 1)
+
+    def test_la_reversa_de_una_tr_historica_con_fraccion_sigue_valiendo(self):
+        """Las TR de prendas con fracción que ya existen (antes de #1858) se pueden revertir:
+        la reversa la arma el servidor con las cantidades de la original, sin este serializer."""
+        from wms.models import Transferencia
+        from wms.services.transferencia_service import TransferenciaService
+
+        historica = TransferenciaService.handle_store({
+            "almacen_origen": self.origen, "almacen_destino": self.destino,
+            "transferencia_detalle": [{"producto_variante": self.playera_m, "cantidad": Decimal("0.5")}],
+        }, self.admin)
+        resp = _api_de(self.admin).post(f"{self.URL}{historica.pk}/revertir/", {"motivo": "Prueba #1858"}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        historica.refresh_from_db()
+        self.assertEqual(historica.status, Transferencia.TransferenciaStatus.CANCELADA)
+        self.assertEqual(self._saldo(self.origen, producto_variante=self.playera_m), (Decimal("100"), 100))
+        self.assertEqual(self._saldo(self.destino, producto_variante=self.playera_m), (Decimal("0"), 0))
 
 
 class HotfixGoLivePickingConcurrenciaTests(TransactionTestCase):
@@ -10589,3 +11801,1598 @@ class ProgramarSinExistenciaTests(_OnboardingsEC987Fixture):
         self.assertEqual(resp.status_code, 400, resp.content)
         self.assertIn("excede la existencia disponible en el almacén origen", str(resp.json()))
         self.assertEqual(self._huella(), antes)
+
+
+class OnboardingPickingSkuBaseTests(TestCase):
+    """EC-1093: ``picking_detalle[].sku_base`` del onboarding es el SKU de modelo/color
+    de la VARIANTE que se surte (``catalogo.codigos.sku_base_variante``): concuerda con
+    ``producto_variante_sku`` y ``color_nombre`` de la fila aunque el renglón del pedido
+    tenga otro color. ``producto.codigo + color.codigo`` en el catálogo interno, prefijo
+    del SKU de la variante en el oficial de Proscai, ``None`` si no se puede armar."""
+
+    URL = "/api/v1/wms/pickings/onboarding/"
+
+    @classmethod
+    def setUpTestData(cls):
+        from catalogo.models import Color
+
+        PickingGeneraTransferenciaTests.setUpTestData.__func__(cls)
+        # El renglón base (``PL01`` sin color ni variante) es un caso que no se puede armar.
+        cls.sin_variante = cls.talla_row
+        cls.marino = Color.objects.create(nombre="Marino", codigo="703", codigo_hex="#000080")
+        cls.rojo = Color.objects.create(nombre="Rojo", codigo="300", codigo_hex="#FF0000")
+        cls.sin_codigo = Color.objects.create(nombre="Sin código", codigo="", codigo_hex="#FFFFFF")
+
+    @classmethod
+    def _renglon(cls, producto, color_linea, skus, color_variante=None, **extra):
+        """Renglón del pedido con color ``color_linea`` y una talla por SKU; cada talla
+        con su variante del color ``color_variante`` (por omisión, el del renglón)."""
+        from catalogo.models import ProductoVariante, Talla
+        from ventas.models import PedidoDetalle, PedidoDetalleTalla
+
+        detalle = PedidoDetalle.objects.create(pedido=cls.pedido, producto=producto, color=color_linea, **extra)
+        filas = []
+        for sku in skus:
+            talla = Talla.objects.create(nombre=f"T-{sku}")
+            variante = ProductoVariante.objects.create(
+                producto=producto, empresa=cls.empresa, color=color_variante or color_linea, talla=talla,
+                sku=sku, precio_base=1,
+            )
+            filas.append(PedidoDetalleTalla.objects.create(
+                pedido_detalle=detalle, talla=talla, cantidad=1, variante=variante,
+            ))
+        return filas
+
+    def _oficial(self, cod_proscai):
+        return Producto.objects.create(
+            tipo=_tipo_producto(), empresa=self.empresa, nombre=f"Camisola {cod_proscai}", cod_proscai=cod_proscai,
+        )
+
+    def setUp(self):
+        self.api = APIClient()
+        self.api.force_authenticate(self.usuario)
+
+    def _get(self):
+        resp = self.api.get(f"{self.URL}?pedido={self.pedido.pk}&almacen_origen={self.origen.pk}&vista=detalle")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp
+
+    def _filas(self):
+        filas = self._get().json()["picking_detalle"]
+        for fila in filas:
+            self.assertIn("sku_base", fila)
+        return {f["pedido_detalle_talla"]: f for f in filas}
+
+    def test_interno_proscai_y_no_armable(self):
+        interno = self._renglon(self.producto, self.marino, ["PL01703M"])[0]
+        # ``204`` es el código propio del color; el SKU oficial trae ``ARE``.
+        proscai = self._renglon(self._oficial("B00066"), self.marino, ["B00066ARE2XC", "B00066ARECH"])
+        diagonal = self._renglon(self._oficial("B00067"), self.marino, ["B00067M/R2XC"])[0]
+        ajeno = self._renglon(self._oficial("B00068"), self.marino, ["X00001ARECH"])[0]
+        sin_talla = self._renglon(self._oficial("B00069"), self.marino, ["B00069ARE"])[0]
+        color_sin_codigo = self._renglon(self.producto, self.sin_codigo, ["PL01M"])[0]
+
+        filas = self._filas()
+        self.assertEqual(filas[interno.pk]["sku_base"], "PL01703")
+        self.assertEqual({filas[t.pk]["sku_base"] for t in proscai}, {"B00066ARE"})
+        self.assertEqual(filas[diagonal.pk]["sku_base"], "B00067M/R")
+        for talla in (ajeno, sin_talla, color_sin_codigo, self.sin_variante):
+            self.assertIsNone(filas[talla.pk]["sku_base"], talla)
+
+    def test_muestra_es_none(self):
+        from ventas.models import PedidoDetalle, PedidoDetalleTalla
+        from catalogo.models import Talla
+
+        muestra = PedidoDetalleTalla.objects.create(
+            pedido_detalle=PedidoDetalle.objects.create(
+                pedido=self.pedido, color=self.marino, producto_nombre_externo="Muestra bordada",
+            ),
+            talla=Talla.objects.create(nombre="MU"), cantidad=1,
+        )
+        self.assertIsNone(self._filas()[muestra.pk]["sku_base"])
+
+    def test_sigue_a_la_variante_si_el_color_del_renglon_difiere(self):
+        """Renglón Marino con tallas cuya variante es Roja: ``sku_base`` sale del color de
+        la variante, igual que ``producto_variante_sku`` y ``color_nombre`` de la fila."""
+        interno = self._renglon(self.producto, self.marino, ["PL01300M"], color_variante=self.rojo)[0]
+        # Proscai: dos tallas del mismo renglón con variantes de colores distintos; por
+        # renglón daría ``None`` (prefijos mezclados), por variante cada una el suyo.
+        mezclado = self._renglon(self._oficial("B00070"), self.marino, ["B00070ARE2XC"], color_variante=self.rojo)[0]
+        from ventas.models import PedidoDetalleTalla
+        from catalogo.models import ProductoVariante, Talla
+
+        otra_talla = Talla.objects.create(nombre="T-B00070BLACH")
+        otra = PedidoDetalleTalla.objects.create(
+            pedido_detalle=mezclado.pedido_detalle, talla=otra_talla, cantidad=1,
+            variante=ProductoVariante.objects.create(
+                producto=mezclado.pedido_detalle.producto, empresa=self.empresa, color=self.marino,
+                talla=otra_talla, sku="B00070BLACH", precio_base=1,
+            ),
+        )
+
+        filas = self._filas()
+        fila = filas[interno.pk]
+        self.assertEqual(
+            (fila["sku_base"], fila["producto_variante_sku"], fila["color_nombre"]), ("PL01300", "PL01300M", "Rojo"),
+        )
+        self.assertTrue(fila["producto_variante_sku"].startswith(fila["sku_base"]))
+        for talla, esperado, color in ((mezclado, "B00070ARE", "Rojo"), (otra, "B00070BLA", "Marino")):
+            fila = filas[talla.pk]
+            self.assertEqual((fila["sku_base"], fila["color_nombre"]), (esperado, color))
+            self.assertTrue(fila["producto_variante_sku"].startswith(fila["sku_base"]))
+
+    def test_no_suma_consultas_por_renglon(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        self._renglon(self.producto, self.marino, ["PL01703M"])
+        self._renglon(self._oficial("B00071"), self.marino, ["B00071ARE2XC"])
+        with CaptureQueriesContext(connection) as pocos:
+            self._get()
+        self._renglon(self.producto, self.rojo, ["PL01300G", "PL01300XG"])
+        self._renglon(self._oficial("B00072"), self.marino, ["B00072BLA2XC", "B00072BLACH"], color_variante=self.rojo)
+        self._renglon(self._oficial("B00073"), self.marino, ["B00073M/R2XC"])
+        with CaptureQueriesContext(connection) as muchos:
+            resp = self._get()
+        self.assertEqual(len(resp.json()["picking_detalle"]), 1 + 2 + 5)
+        self.assertEqual(len(muchos), len(pocos))
+
+
+class OnboardingPedidosPickingSelectorTests(TestCase):
+    """EC-1096: ``pickings/onboarding/pedidos/``. Los pedidos por surtir del onboarding de
+    picking (``pedidos_por_surtir_q``) sin su tope de 50, con ``q``, ``limit``/``offset``
+    e ``ids`` y la fila ligera; el ``onboarding/`` (tope y ``pedidos_truncado``) no cambia."""
+
+    URL = "/api/v1/wms/pickings/onboarding/pedidos/"
+    ONB = "/api/v1/wms/pickings/onboarding/"
+
+    @classmethod
+    def setUpTestData(cls):
+        from catalogo.models import Talla
+        from inventarios.models import Almacen
+        from nucleo.models import Moneda
+
+        cls.empresa = Empresa.objects.create(codigo="ec1096", razon_social="EC1096 SA")
+        cls.otra = Empresa.objects.create(codigo="ec1096b", razon_social="EC1096 B SA")
+        cls.mty = Sucursal.objects.create(empresa=cls.empresa, codigo="MTY", nombre="Monterrey")
+        cls.slt = Sucursal.objects.create(empresa=cls.empresa, codigo="SLT", nombre="Saltillo")
+        cls.suc_b = Sucursal.objects.create(empresa=cls.otra, codigo="GDL", nombre="Guadalajara")
+        cls.admin = Usuario.objects.create(
+            username="ec1096-admin", email="ec1096-admin@x.test", empresa=cls.empresa, sucursal_default=cls.mty,
+            is_admin_empresa=True,
+        )
+        cls.root_b = Usuario.objects.create(
+            username="ec1096-root-b", email="ec1096-root-b@x.test", empresa=cls.otra, sucursal_default=cls.suc_b,
+            is_superuser=True,
+        )
+        cls.normal = _usuario_wms(cls.empresa, cls.mty, "1096-normal", "C-WMS-PICKING")
+        cls.solo_packing = _usuario_wms(cls.empresa, cls.mty, "1096-packing", "C-WMS-PACKING")
+        cls.moneda = Moneda.objects.create(codigo_iso="MXN", nombre="Peso")
+        cls.talla = Talla.objects.create(nombre="M-1096")
+        cls.productos = {
+            e.pk: Producto.objects.create(tipo=_tipo_producto(), empresa=e, nombre=f"Playera {e.codigo}", codigo=codigo)
+            for e, codigo in ((cls.empresa, "Q1096"), (cls.otra, "Q1097"))
+        }
+        cls.almacen = Almacen.objects.create(
+            empresa=cls.empresa, sucursal=cls.mty, codigo="EMB", nombre="EMBARQUE", permite_entrada=True,
+        )
+
+    def _pedido(self, sucursal=None, folio=None, cantidad=5, muestra=False, **campos):
+        """Pedido autorizado, programado a EMBARQUE, con ``cantidad`` piezas surtibles
+        pendientes; ``campos`` sin pasar por ``save()``."""
+        from terceros.models import Cliente
+        from ventas.models import Pedido, PedidoDetalle, PedidoDetalleTalla
+
+        sucursal = sucursal or self.mty
+        pedido = Pedido.objects.create(
+            empresa=sucursal.empresa, sucursal=sucursal, estatus=3,
+            cliente=Cliente.objects.create(empresa=sucursal.empresa, nombre=f"Cliente {sucursal.codigo}"),
+            moneda=self.moneda, persona_pagos="Pagos", correo_facturas="pagos@x.test", telefono_pagos="8100000000",
+            forma_pago="03", metodo_pago="PUE", uso_cfdi="G03",
+            programacion_conf={"programaciones": [{"destino": "EMBARQUE", "cantidad": cantidad, "comentarios": "c"}]},
+        )
+        detalle = PedidoDetalle.objects.create(
+            pedido=pedido, **({"producto_nombre_externo": "Muestra 1096"} if muestra
+                              else {"producto": self.productos[sucursal.empresa_id]}),
+        )
+        PedidoDetalleTalla.objects.create(pedido_detalle=detalle, talla=self.talla, cantidad=cantidad)
+        Pedido.objects.filter(pk=pedido.pk).update(folio=folio or f"P-{pedido.pk}", **campos)
+        return Pedido.objects.get(pk=pedido.pk)
+
+    def _surtir_todo(self, pedido):
+        """Picking vivo a EMBARQUE por todas las piezas: ya no queda nada por surtir."""
+        from wms.models import Picking, PickingDetalle
+        from ventas.models import PedidoDetalleTalla
+
+        picking = Picking.objects.create(
+            folio=f"PK-{pedido.pk}", empresa=pedido.empresa, sucursal=pedido.sucursal, pedido=pedido,
+            operador=self.admin, usuario=self.admin, almacen=self.almacen, programacion_destino="EMBARQUE",
+        )
+        for talla in PedidoDetalleTalla.objects.filter(pedido_detalle__pedido=pedido):
+            PickingDetalle.objects.create(
+                picking=picking, pedido_detalle=talla.pedido_detalle, pedido_detalle_talla=talla,
+                producto=talla.pedido_detalle.producto, cantidad_solicitada=talla.cantidad,
+                cantidad_asignada=talla.cantidad, cantidad_surtida=talla.cantidad, estado="SURTIDA",
+            )
+        return pedido
+
+    def _sel(self, user=None, **params):
+        resp = _api_de(user or self.admin).get(self.URL, params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    def _ids(self, user=None, **params):
+        return [p["id"] for p in self._sel(user, **params)["results"]]
+
+    def _onb(self, user=None, **params):
+        resp = _api_de(user or self.admin).get(self.ONB, params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    def test_mismo_conjunto_orden_y_saldo_que_el_onboarding(self):
+        ok = self._pedido()
+        parcial = self._pedido(cantidad=8)
+        from wms.models import Picking, PickingDetalle
+        from ventas.models import PedidoDetalleTalla
+
+        talla = PedidoDetalleTalla.objects.get(pedido_detalle__pedido=parcial)
+        picking = Picking.objects.create(
+            folio="PK-PARCIAL", empresa=self.empresa, sucursal=self.mty, pedido=parcial, operador=self.admin,
+            usuario=self.admin, almacen=self.almacen, programacion_destino="EMBARQUE",
+        )
+        PickingDetalle.objects.create(
+            picking=picking, pedido_detalle=talla.pedido_detalle, pedido_detalle_talla=talla,
+            producto=talla.pedido_detalle.producto, cantidad_solicitada=3, cantidad_asignada=3, cantidad_surtida=3,
+            estado="SURTIDA",
+        )
+        no_elegibles = [
+            self._pedido(retenido=True), self._pedido(estatus=1), self._pedido(activo=False),
+            self._pedido(programacion_conf={}), self._surtir_todo(self._pedido()), self._pedido(muestra=True),
+        ]
+        onboarding = self._onb(pedidos_limit=500)["pedidos"]
+        pagina = self._sel()
+        self.assertEqual([p["id"] for p in onboarding], [parcial.pk, ok.pk])
+        self.assertEqual([p["id"] for p in pagina["results"]], [parcial.pk, ok.pk])
+        self.assertEqual(pagina["count"], 2)
+        for viejo, fila in zip(onboarding, pagina["results"]):
+            self.assertTrue(fila.pop("elegible"))
+            viejo["programaciones"] = [
+                {k: v for k, v in x.items() if k != "almacen_sugerido"} for x in viejo["programaciones"]
+            ]
+            self.assertEqual(fila, viejo)
+        self.assertEqual(
+            pagina["results"][0]["programaciones"],
+            [{"destino": "EMBARQUE", "cantidad": 8, "comentarios": "c", "surtido": 3.0, "pendiente": 5.0}],
+        )
+        self.assertFalse(set(self._ids(q="P-")) & {p.pk for p in no_elegibles})
+
+    def test_onboarding_sin_cambios_tope_y_truncado(self):
+        p1, p2, p3 = self._pedido(), self._pedido(), self._pedido()
+        onboarding = self._onb(pedidos_limit=2)
+        self.assertEqual([p["id"] for p in onboarding["pedidos"]], [p3.pk, p2.pk])
+        self.assertTrue(onboarding["pedidos_truncado"])
+        self.assertEqual(self._onb(), self._onb(q="zzz", limit=1, offset=2, ids=str(p1.pk)))
+        self.assertEqual(self._sel(limit=2)["count"], 3)
+
+    def test_q_por_folio_y_cliente(self):
+        from terceros.models import Cliente
+
+        a = self._pedido(folio="PK-ALFA-1096")
+        b = self._pedido()
+        Cliente.objects.filter(pk=b.cliente_id).update(nombre="Textiles Beta 1096")
+        c = self._pedido(cliente_razon_social="Gamma Uniformes SA de CV")
+        d = self._pedido(cliente_rfc="DEL800101AB1")
+        e = self._pedido(cliente_nombre="Epsilon Foto 1096")
+        self._pedido(folio="PK-ALFA-RET", retenido=True)
+        for q, esperados in (
+            ("alfa-1096", [a.pk]), ("alfa", [a.pk]), ("BETA 1096", [b.pk]), ("gamma uni", [c.pk]),
+            ("del8001", [d.pk]), ("epsilon foto", [e.pk]), ("no-existe-1096", []),
+        ):
+            with self.subTest(q=q):
+                pagina = self._sel(q=q)
+                self.assertEqual(([p["id"] for p in pagina["results"]], pagina["count"]), (esperados, len(esperados)))
+
+    def test_q_por_id_del_pedido(self):
+        """#1864: sin folio la fila se pinta "Pedido #<id>"; ``q`` con ese id (con o sin
+        "#", con ceros) lo encuentra, sólo entre los elegibles de su alcance."""
+        from ventas.models import Pedido
+
+        sin_folio = self._pedido()
+        Pedido.objects.filter(pk=sin_folio.pk).update(folio=None)
+        de_otra_empresa = self._pedido(self.suc_b)
+        retenido = self._pedido(retenido=True)
+        for q in (str(sin_folio.pk), f"#{sin_folio.pk}", f"# {sin_folio.pk}", f"#0{sin_folio.pk}"):
+            with self.subTest(q=q):
+                self.assertEqual(self._ids(q=q), [sin_folio.pk])
+        self.assertEqual(self._ids(q=f"#{de_otra_empresa.pk}"), [])
+        self.assertEqual(self._ids(q=f"#{retenido.pk}"), [])
+        self.assertEqual(self._ids(self.root_b, q=f"#{de_otra_empresa.pk}"), [de_otra_empresa.pk])
+        for q in ("²", "9" * 5000):
+            with self.subTest(q=q[:10]):
+                self.assertEqual(self._ids(q=q), [])
+
+    def test_nombre_del_cliente_es_la_foto_del_pedido(self):
+        """#1870: ``cliente_nombre`` de la lista ``pedidos`` del onboarding, de su
+        ``?pedido=`` y de ``onboarding/pedidos/`` es el congelado en el pedido (el de
+        Ventas y Surtido) aunque el catálogo cambie después; vacío, el del catálogo."""
+        from terceros.models import Cliente
+
+        foto = self._pedido(cliente_nombre="  Foto 1870  ")
+        Cliente.objects.filter(pk=foto.cliente_id).update(nombre="Renombrado 1870")
+        vacia = self._pedido(cliente_nombre="   ")
+        sin_foto = self._pedido()
+        esperado = {foto.pk: "Foto 1870", vacia.pk: "Cliente MTY", sin_foto.pk: "Cliente MTY"}
+        self.assertEqual({p["id"]: p["cliente_nombre"] for p in self._onb()["pedidos"]}, esperado)
+        self.assertEqual({p["id"]: p["cliente_nombre"] for p in self._sel()["results"]}, esperado)
+        for pk, nombre in esperado.items():
+            with self.subTest(pedido=pk):
+                self.assertEqual(self._onb(pedido=pk, vista="detalle")["pedido"]["cliente_nombre"], nombre)
+
+    def test_paginacion_y_count_sin_el_tope_de_50(self):
+        pedidos = [self._pedido() for _ in range(3)]
+        pagina = self._sel(limit=2)
+        self.assertEqual((pagina["count"], len(pagina["results"])), (3, 2))
+        self.assertEqual([p["id"] for p in pagina["results"]], [pedidos[2].pk, pedidos[1].pk])
+        self.assertIsNotNone(pagina["next"])
+        pagina = self._sel(limit=2, offset=2)
+        self.assertEqual([p["id"] for p in pagina["results"]], [pedidos[0].pk])
+        self.assertIsNone(pagina["next"])
+        self.assertEqual(_api_de(self.admin).get(self.URL, {"offset": "-1"}).status_code, 400)
+
+    def test_ids_resuelve_lo_elegido_sin_q_con_su_saldo_y_dentro_del_alcance(self):
+        ok = self._pedido()
+        surtido = self._surtir_todo(self._pedido())  # más reciente que ``ok``
+        retenido = self._pedido(retenido=True)
+        en_slt = self._pedido(self.slt)
+        otra_empresa = self._pedido(self.suc_b)
+        ids = ",".join(str(p.pk) for p in (surtido, otra_empresa, ok, retenido, en_slt))
+        pagina = self._sel(ids=ids, q="no-coincide")
+        self.assertEqual([p["id"] for p in pagina["results"]], [en_slt.pk, ok.pk, retenido.pk, surtido.pk])
+        filas = {p["id"]: p for p in pagina["results"]}
+        self.assertEqual([filas[p.pk]["elegible"] for p in (en_slt, ok, retenido, surtido)], [True, True, False, False])
+        self.assertEqual(filas[surtido.pk]["programaciones"][0]["pendiente"], 0.0)
+        self.assertEqual(filas[retenido.pk]["programaciones"][0]["pendiente"], 5.0)
+        self.assertEqual(set(self._ids(self.normal, ids=ids)), {ok.pk, retenido.pk, surtido.pk})
+        self.assertEqual(self._ids(self.root_b, ids=ids), [otra_empresa.pk])
+
+    def test_ids_sin_dados_de_baja_salvo_cancelados(self):
+        """Regla de lectura de Ventas (#1118, ``pedidos_leibles_q``): un dado de baja no
+        sale por ``ids``; uno cancelado (también ``activo=False``) sí, no elegible."""
+        from ventas.models import Pedido
+
+        ok = self._pedido()
+        de_baja = self._pedido(activo=False)
+        cancelado = self._pedido(activo=False, estatus=Pedido.ESTATUS_CANCELADO)
+        ids = ",".join(str(p.pk) for p in (ok, de_baja, cancelado))
+        filas = {p["id"]: p["elegible"] for p in self._sel(ids=ids)["results"]}
+        self.assertEqual(filas, {ok.pk: True, cancelado.pk: False})
+
+    def test_vacio_sin_empresa_o_sin_sucursales(self):
+        pedido = self._pedido()
+        for user in (
+            _usuario_wms(None, None, "1096-sin-empresa", "C-WMS-PICKING"),
+            _usuario_wms(self.empresa, None, "1096-sin-suc", "C-WMS-PICKING"),
+        ):
+            for params in ({}, {"ids": str(pedido.pk)}):
+                with self.subTest(user=user.username, **params):
+                    pagina = self._sel(user, **params)
+                    self.assertEqual((pagina["count"], pagina["results"]), (0, []))
+
+    def test_alcance_por_empresa_y_sucursal(self):
+        en_mty, en_slt, en_b = self._pedido(), self._pedido(self.slt), self._pedido(self.suc_b)
+        for user, esperados in (
+            (self.admin, [en_slt.pk, en_mty.pk]), (self.normal, [en_mty.pk]), (self.root_b, [en_b.pk]),
+        ):
+            with self.subTest(user=user.username):
+                self.assertEqual(self._ids(user), esperados)
+                self.assertEqual([p["id"] for p in self._onb(user)["pedidos"]], esperados)
+
+    def test_permisos_los_del_onboarding(self):
+        for user, esperado in ((self.solo_packing, 403), (self.normal, 200), (self.admin, 200)):
+            with self.subTest(user=user.username):
+                self.assertEqual(_api_de(user).get(self.ONB).status_code, esperado)
+                self.assertEqual(_api_de(user).get(self.URL).status_code, esperado)
+
+    def test_consultas_no_crecen_con_los_pedidos(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        def consultas(**params):
+            api = _api_de(Usuario.objects.get(pk=self.normal.pk))
+            with CaptureQueriesContext(connection) as ctx:
+                resp = api.get(self.URL, params)
+            self.assertEqual(resp.status_code, 200, resp.content)
+            return len(ctx)
+
+        pocos = [self._pedido(), self._pedido()]
+        lista, por_ids = consultas(), consultas(ids=",".join(str(p.pk) for p in pocos))
+        muchos = pocos + [self._pedido() for _ in range(6)] + [self._surtir_todo(self._pedido())]
+        self.assertEqual(consultas(), lista)
+        self.assertEqual(consultas(ids=",".join(str(p.pk) for p in muchos)), por_ids)
+
+
+class VistaCatalogosOnboardingPickingEC1097Tests(_OnboardingsEC987Fixture):
+    """EC-1097: ``pickings/onboarding/?vista=catalogos`` es el paso 1 sin ``pedidos`` ni
+    ``pedidos_truncado`` (los trae paginados ``onboarding/pedidos/``); lo demás, igual que
+    la respuesta de siempre. Con ``pedido`` es 400."""
+
+    URL = "/api/v1/wms/pickings/onboarding/"
+    SIN_PEDIDOS = {"pedidos", "pedidos_truncado"}
+
+    def setUp(self):
+        super().setUp()
+        self.por_surtir = self._pedido_por_surtir("P-1097")
+
+    def test_quita_solo_los_pedidos(self):
+        completa = self._get_ok(self.URL)
+        catalogos = self._get_ok(self.URL, vista="catalogos")
+        self.assertIn(self.por_surtir.pk, [p["id"] for p in completa["pedidos"]])
+        self.assertEqual(set(completa) - set(catalogos), self.SIN_PEDIDOS)
+        self.assertEqual(catalogos, {k: v for k, v in completa.items() if k not in self.SIN_PEDIDOS})
+        self.assertTrue(catalogos["operadores"] and catalogos["almacenes_origen"] and catalogos["almacenes_destino"])
+
+    def test_los_almacenes_pedidos_se_siguen_resolviendo(self):
+        datos = self._get_ok(self.URL, vista="catalogos", almacen_origen=self.origen.pk, almacen_destino=self.destino.pk)
+        self.assertEqual((datos["almacen_origen"]["id"], datos["almacen_destino"]["id"]), (self.origen.pk, self.destino.pk))
+        self.assertNotIn("pedidos", datos)
+
+    def test_con_pedido_responde_400(self):
+        for clave in ("pedido", "pedido_id"):
+            with self.subTest(clave=clave):
+                resp = self.api.get(self.URL, {"vista": "catalogos", clave: self.por_surtir.pk})
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIn("vista", resp.json())
+
+    def test_sin_parametros_no_cambia(self):
+        """Sin ``vista`` u otro valor, la respuesta de siempre (con ``pedidos``)."""
+        completa = self._get_ok(self.URL)
+        for vista in ("CATALOGOS", "x", ""):
+            with self.subTest(vista=vista):
+                self.assertEqual(self._get_ok(self.URL, vista=vista), completa)
+
+    def test_sin_empresa_mismas_claves_sin_pedidos(self):
+        sin_empresa = Usuario.objects.create(username="ec1097-root", email="ec1097-root@x.test", is_superuser=True)
+        vacio = self._get_ok(self.URL, sin_empresa)
+        catalogos = self._get_ok(self.URL, sin_empresa, vista="catalogos")
+        self.assertEqual(catalogos, {k: v for k, v in vacio.items() if k not in self.SIN_PEDIDOS})
+        self.assertTrue(self.SIN_PEDIDOS <= set(vacio))
+
+    def test_alcance_por_empresa_y_sucursal(self):
+        from inventarios.models import Almacen
+
+        otra = Empresa.objects.create(codigo="ec1097-b", razon_social="EC1097 B")
+        suc_b = Sucursal.objects.create(empresa=otra, codigo="B1", nombre="B1")
+        almacen_b = Almacen.objects.create(
+            codigo="PT-B", nombre="PT B", empresa=otra, sucursal=suc_b, permite_salida=True, permite_entrada=True,
+        )
+        admin_b = _usuario_wms(otra, suc_b, "ec1097-admin-b", is_admin_empresa=True)
+        datos = self._get_ok(self.URL, admin_b, vista="catalogos")
+        self.assertEqual([a["id"] for a in datos["almacenes"]], [almacen_b.pk])
+        self.assertEqual([o["id"] for o in datos["operadores"]], [admin_b.pk])
+
+        # Otra sucursal de la misma empresa: un usuario de ahí no ve los almacenes de MTZ.
+        suc_2 = Sucursal.objects.create(empresa=self.empresa, codigo="S2", nombre="S2")
+        almacen_2 = Almacen.objects.create(
+            codigo="PT-2", nombre="PT 2", empresa=self.empresa, sucursal=suc_2, permite_salida=True,
+        )
+        en_s2 = _usuario_wms(self.empresa, suc_2, "ec1097-s2", "C-WMS-PICKING")
+        datos = self._get_ok(self.URL, en_s2, vista="catalogos")
+        self.assertEqual([a["id"] for a in datos["almacenes"]], [almacen_2.pk])
+        self.assertNotIn(self.usuario.pk, [o["id"] for o in datos["operadores"]])
+
+    def test_pedidos_limit_no_se_valida_sin_lista(self):
+        """Con ``vista=catalogos`` ``pedidos_limit`` no tiene efecto: ni ``0`` es 400."""
+        for limite in ("0", "x"):
+            with self.subTest(limite=limite):
+                datos = self._get_ok(self.URL, vista="catalogos", pedidos_limit=limite)
+                self.assertNotIn("pedidos", datos)
+        # Sin ``vista=catalogos`` se sigue validando.
+        self.assertEqual(self.api.get(self.URL, {"pedidos_limit": "0"}).status_code, 400)
+
+    def test_consultas_no_crecen_con_los_pedidos(self):
+        antes = self._consultas(self.URL, vista="catalogos")
+        for n in range(5):
+            self._pedido_por_surtir(f"P-1097-{n}")
+        self.assertEqual(self._consultas(self.URL, vista="catalogos"), antes)
+
+
+class WmsAccionesIdempotentes1850Tests(_SurtidoPorEmpacarTestCase):
+    """#1850: ``Idempotency-Key`` en ``trasladar/`` del surtido y en el alta de despacho
+    (``POST despachos/`` y ``POST despachos/onboarding/``). Sin la clave, el reintento tras
+    una respuesta perdida respondía un 400 (ya está en ese almacén, ya se despachó) que no
+    dice si la primera petición se aplicó. Con ella, la misma respuesta sin otra TR, otro
+    despacho ni otro movimiento de inventario."""
+
+    TRASLADAR = "/api/v1/wms/pickings/{}/trasladar/"
+    DESPACHOS = "/api/v1/wms/despachos/"
+
+    @staticmethod
+    def _escrito():
+        from inventarios.models import Existencia, MovimientoInventario
+        from wms.models import Despacho, Transferencia
+
+        return (
+            Transferencia.objects.count(), MovimientoInventario.objects.count(), Despacho.objects.count(),
+            sorted(Existencia.objects.values_list("pk", "cantidad")),
+        )
+
+    def _trasladar(self, almacen, clave=None, picking=None):
+        headers = {"Idempotency-Key": str(clave)} if clave else {}
+        return self.api.post(
+            self.TRASLADAR.format((picking or self.picking).pk), {"almacen": almacen.pk}, format="json",
+            headers=headers,
+        )
+
+    def _despachar_con(self, packing, clave=None, url=None):
+        headers = {"Idempotency-Key": str(clave)} if clave else {}
+        return self.api.post(url or self.DESPACHOS, {
+            "packing": packing["id"], "despacho_detalle": [{"packing_detalle": d["id"]} for d in packing["packing_detalle"]],
+            "tipo_envio": "PAQUETERIA", "paqueteria": "ESTAFETA", "guia": "G-1850",
+        }, format="json", headers=headers)
+
+    # --- trasladar/ ------------------------------------------------------------------
+
+    def test_trasladar_reintento_con_la_misma_clave_no_crea_otra_tr(self):
+        import uuid
+
+        clave = uuid.uuid4()
+        primero = self._trasladar(self.otro, clave)
+        self.assertEqual(primero.status_code, 200, primero.content)
+        antes = self._escrito()
+
+        repetido = self._trasladar(self.otro, clave)
+
+        self.assertEqual(repetido.status_code, 200, repetido.content)
+        self.assertEqual(repetido.json(), primero.json())
+        self.assertEqual(self._escrito(), antes)
+        sin_clave = self._trasladar(self.otro)
+        self.assertEqual(sin_clave.status_code, 400, sin_clave.content)  # ya está ahí
+
+    def test_trasladar_misma_clave_con_otro_almacen_es_400(self):
+        import uuid
+
+        from inventarios.models import Almacen
+
+        clave = uuid.uuid4()
+        self.assertEqual(self._trasladar(self.otro, clave).status_code, 200)
+        antes = self._escrito()
+        apartados = Almacen.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, codigo="APA", nombre="APARTADOS",
+            permite_entrada=True, permite_salida=True,
+        )
+
+        resp = self._trasladar(apartados, clave)
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"idempotency_key": [
+            "Este surtido ya se registró con otros datos. Revisa el listado antes de registrar otro."]})
+        self.assertEqual(resp["X-Error-Code"], "idempotency_mismatch")
+        self.assertEqual(self._escrito(), antes)
+
+    def test_trasladar_la_clave_no_choca_con_la_del_alta(self):
+        """Va por acción: la clave del alta del surtido no se repite como traslado."""
+        import uuid
+
+        from finanzas.models import ClaveIdempotencia
+
+        clave = uuid.uuid4()
+        ClaveIdempotencia.objects.create(
+            empresa=self.empresa, usuario=self.usuario, endpoint="wms.pickings", clave=clave,
+            huella="x" * 64, objeto_id=self.picking.pk, status_code=201,
+        )
+        resp = self._trasladar(self.otro, clave)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.picking.refresh_from_db()
+        self.assertEqual(self.picking.almacen_id, self.otro.pk)
+
+    # --- alta de despacho -------------------------------------------------------------
+
+    def test_despacho_reintento_con_la_misma_clave_no_despacha_dos_veces(self):
+        import uuid
+
+        for n, url in enumerate((self.DESPACHOS, f"{self.DESPACHOS}onboarding/")):
+            with self.subTest(url=url):
+                linea = self.linea_m if n == 0 else self.linea_g
+                packing = self._empacar_ok((linea, 1))
+                clave = uuid.uuid4()
+                primero = self._despachar_con(packing, clave, url)
+                self.assertEqual(primero.status_code, 201, primero.content)
+                antes = self._escrito()
+
+                repetido = self._despachar_con(packing, clave, url)
+
+                self.assertEqual(repetido.status_code, 201, repetido.content)
+                self.assertEqual(repetido.json(), primero.json())
+                self.assertEqual(self._escrito(), antes)
+                sin_clave = self._despachar_con(packing, url=url)
+                self.assertEqual(sin_clave.status_code, 400, sin_clave.content)
+
+    def test_despacho_misma_clave_con_otro_body_es_400(self):
+        import uuid
+
+        packing = self._empacar_ok((self.linea_m, 1))
+        otro = self._empacar_ok((self.linea_g, 1))
+        clave = uuid.uuid4()
+        self.assertEqual(self._despachar_con(packing, clave).status_code, 201)
+        antes = self._escrito()
+
+        resp = self._despachar_con(otro, clave)
+
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"idempotency_key": [
+            "Este despacho ya se registró con otros datos. Revisa el listado antes de registrar otro."]})
+        self.assertEqual(resp["X-Error-Code"], "idempotency_mismatch")
+        self.assertEqual(self._escrito(), antes)
+
+    def test_despacho_cancelado_se_repite_con_su_estado(self):
+        """La repetición responde el estado actual (cancelado), no otro despacho."""
+        import uuid
+
+        packing = self._empacar_ok((self.linea_m, 1))
+        clave = uuid.uuid4()
+        primero = self._despachar_con(packing, clave)
+        cancelar = self.api.post(
+            f"{self.DESPACHOS}{primero.json()['id']}/cancelar/", {"motivo": "Guía equivocada"}, format="json",
+        )
+        self.assertEqual(cancelar.status_code, 200, cancelar.content)
+        antes = self._escrito()
+
+        repetido = self._despachar_con(packing, clave)
+
+        self.assertEqual(repetido.status_code, 201, repetido.content)
+        self.assertEqual((repetido.json()["id"], repetido.json()["estado"]), (primero.json()["id"], "CANCELADO"))
+        self.assertEqual(self._escrito(), antes)
+
+
+class _CuerpoDHL:
+    """``raw`` de la respuesta: sirve el cuerpo por ``read1``. Con ``reloj``/``paso`` cada
+    lectura adelanta un reloj falso (respuesta lenta); con ``sin_fin`` nunca termina."""
+
+    def __init__(self, cuerpo=b"", bloque=None, reloj=None, paso=0, sin_fin=False):
+        self._cuerpo = cuerpo
+        self._pos = 0
+        self._bloque = bloque
+        self._reloj = reloj
+        self._paso = paso
+        self._sin_fin = sin_fin
+        self.lecturas = 0
+        self.connection = None
+
+    def read1(self, amt, decode_content=True):
+        self.lecturas += 1
+        if self._reloj is not None:
+            self._reloj.ahora += self._paso
+        if self._sin_fin:
+            return b" "
+        n = min(amt, self._bloque or amt)
+        parte = self._cuerpo[self._pos:self._pos + n]
+        self._pos += n
+        return parte
+
+
+class _RespuestaDHL:
+    """Respuesta HTTP mínima para simular ``requests.get(..., stream=True)`` (sin MagicMock:
+    se serializa con ``--parallel``)."""
+
+    def __init__(self, status_code=200, data=None, headers=None, raw=None):
+        import json
+
+        self.status_code = status_code
+        self.headers = headers or {}
+        self.raw = raw or _CuerpoDHL(b"" if data is None else json.dumps(data).encode())
+        self.cerrada = False
+
+    @property
+    def ok(self):
+        return self.status_code < 400
+
+    def close(self):
+        self.cerrada = True
+
+
+class _RelojFalso:
+    def __init__(self):
+        self.ahora = 1000.0
+
+    def monotonic(self):
+        return self.ahora
+
+
+class _SocketFalso:
+    def __init__(self):
+        self.timeouts = []
+
+    def settimeout(self, segundos):
+        self.timeouts.append(segundos)
+
+
+def _envio_dhl(guia, codigo="transit", descripcion="Llegó a la instalación de DHL", fecha="2026-12-15T10:30:00-06:00"):
+    """Forma de ``TrackingShipments`` de la spec v1.5.8 (ejemplo ``trackingShipments``)."""
+    return {
+        "url": f"/track/shipments?trackingNumber={guia}",
+        "shipments": [{
+            "id": guia,
+            "service": "express",
+            "origin": {"address": {"addressLocality": "MONTERREY - MEXICO"}},
+            "destination": {"address": {"addressLocality": "GUADALAJARA - MEXICO"}},
+            "status": {
+                "timestamp": fecha,
+                "location": {"address": {"addressLocality": "GUADALAJARA - MEXICO"}},
+                "statusCode": codigo,
+                "status": codigo,
+                "description": descripcion,
+            },
+            "events": [
+                {
+                    "timestamp": fecha,
+                    "location": {"address": {"addressLocality": "GUADALAJARA - MEXICO"}},
+                    "statusCode": codigo,
+                    "status": codigo,
+                    "description": descripcion,
+                },
+                {
+                    "timestamp": "2026-12-14T18:00:00",
+                    "location": {"address": {"addressLocality": "MONTERREY", "countryCode": "MX"}},
+                    "statusCode": "pre-transit",
+                    "description": "Envío recolectado",
+                },
+            ],
+        }],
+    }
+
+
+_PROBLEMA_404 = {"title": "No result found", "status": 404, "detail": "No shipment with given tracking number found."}
+
+
+@override_settings(DHL_API_KEY="clave-falsa-de-prueba", RASTREO_TTL_MINUTOS=60, DHL_INTERVALO_SEGUNDOS=5,
+                   DHL_LIMITE_DIARIO=250)
+class RastreoDespachoDhlEC1120Tests(TestCase):
+    """EC-1120: ``GET despachos/{id}/rastreo/`` consulta DHL bajo demanda, guarda el último
+    rastreo por guía y nunca toca el despacho."""
+
+    GET = "wms.services.rastreo.dhl.requests.get"
+
+    @classmethod
+    def setUpTestData(cls):
+        from wms.models import Despacho, DespachoGuia, PackingCaja
+
+        cls.d = _documentos_wms("RA")
+        cls.packing = cls.d["packing"]
+        cls.caja1 = PackingCaja.objects.create(packing=cls.packing, numero=1)
+        cls.caja2 = PackingCaja.objects.create(packing=cls.packing, numero=2)
+        cls.unica = _despacho_wms(cls.d, cls.packing, tipo_envio="PAQUETERIA", paqueteria="DHL", guia="1234567890")
+        cls.por_caja = _despacho_wms(cls.d, cls.packing, tipo_envio="PAQUETERIA", paqueteria="DHL", guia="111")
+        DespachoGuia.objects.create(despacho=cls.por_caja, caja=cls.caja1, guia="111")
+        DespachoGuia.objects.create(despacho=cls.por_caja, caja=cls.caja2, guia="222")
+        cls.fedex = _despacho_wms(cls.d, cls.packing, tipo_envio="PAQUETERIA", paqueteria="FEDEX", guia="F1")
+        cls.local = _despacho_wms(cls.d, cls.packing, tipo_envio="LOCAL")
+        cls.cancelado = _despacho_wms(
+            cls.d, cls.packing, tipo_envio="PAQUETERIA", paqueteria="DHL", guia="999", estado=Despacho.Estado.CANCELADO,
+        )
+        cls.otra = _documentos_wms("RB")
+        cls.ajeno = _despacho_wms(cls.otra, cls.otra["packing"], tipo_envio="PAQUETERIA", paqueteria="DHL", guia="555")
+
+    def setUp(self):
+        self.api = _api_de(self.d["usuario"])
+
+    def _url(self, despacho):
+        return f"/api/v1/wms/despachos/{despacho.pk}/rastreo/"
+
+    def _snapshot(self, despacho, guia, estatus="EN_TRANSITO", hace=timedelta(minutes=5), **campos):
+        from django.utils import timezone
+        from wms.models import RastreoGuia
+
+        return RastreoGuia.objects.create(
+            despacho=despacho, guia=guia, paqueteria="DHL", estatus=estatus, descripcion="Guardado",
+            consultado_en=timezone.now() - hace, **campos,
+        )
+
+    def _liberar_intervalo(self):
+        from django.utils import timezone
+        from wms.models import CuotaRastreo
+
+        CuotaRastreo.objects.update(ultima_llamada=timezone.now() - timedelta(seconds=10))
+
+    def test_guia_unica_consulta_dhl_en_espanol_y_guarda_el_rastreo(self):
+        from wms.models import RastreoGuia
+
+        with patch(self.GET, return_value=_RespuestaDHL(200, _envio_dhl("1234567890"),
+                                                        {"Content-Language": "es"})) as get:
+            resp = self.api.get(self._url(self.unica))
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        get.assert_called_once()
+        _, kwargs = get.call_args
+        self.assertEqual(get.call_args.args[0], "https://api-eu.dhl.com/track/shipments")
+        self.assertEqual(kwargs["params"],
+                         {"trackingNumber": "1234567890", "language": "es", "originCountryCode": "MX"})
+        self.assertEqual(kwargs["headers"]["DHL-API-Key"], "clave-falsa-de-prueba")
+        self.assertEqual((kwargs["timeout"].total, kwargs["stream"]), (2, True))
+        data = resp.json()
+        self.assertEqual((data["paqueteria"], data["atribucion"], data["mensaje"]),
+                         ("DHL", "Delivered by Deutsche Post DHL Group", None))
+        (guia,) = data["guias"]
+        self.assertEqual((guia["guia"], guia["caja"], guia["caja_numero"]), ("1234567890", None, None))
+        self.assertEqual((guia["estatus"], guia["estatus_display"], guia["codigo_paqueteria"]),
+                         ("EN_TRANSITO", "En tránsito", "transit"))
+        self.assertEqual(guia["descripcion"], "Llegó a la instalación de DHL")
+        self.assertEqual(guia["ultimo_evento"]["ubicacion"], "GUADALAJARA - MEXICO")
+        self.assertEqual(guia["ultimo_evento"]["fecha"], "2026-12-15T10:30:00-06:00")
+        self.assertEqual([e["estatus"] for e in guia["eventos"]], ["EN_TRANSITO", "PREPARACION"])
+        self.assertEqual(guia["eventos"][1]["ubicacion"], "MONTERREY, MX")
+        self.assertFalse(guia["vencido"])
+        rastreo = RastreoGuia.objects.get(despacho=self.unica)
+        self.assertEqual((rastreo.guia, rastreo.estatus, rastreo.idioma), ("1234567890", "EN_TRANSITO", "es"))
+
+    def test_url_final_con_el_default_y_con_el_valor_desplegado(self):
+        """``DHL_BASE_URL`` es la URL completa: una sola ``/track/shipments``."""
+        from django.conf import settings
+
+        from wms.services.rastreo.dhl import ClienteDHL
+
+        casos = {
+            None: "https://api-eu.dhl.com/track/shipments",  # default de settings.py
+            "https://api-eu.dhl.com/track/shipments": "https://api-eu.dhl.com/track/shipments",
+            "https://api-eu.dhl.com/track/shipments/": "https://api-eu.dhl.com/track/shipments",
+        }
+        for valor, esperada in casos.items():
+            with self.subTest(valor=valor):
+                ajustes = {} if valor is None else {"DHL_BASE_URL": valor}
+                with override_settings(**ajustes), \
+                        patch(self.GET, return_value=_RespuestaDHL(200, _envio_dhl("1234567890"))) as get:
+                    ClienteDHL().consultar("1234567890")
+                self.assertEqual(get.call_args.args[0], esperada)
+                if valor is None:
+                    self.assertEqual(settings.DHL_BASE_URL, esperada)
+
+    def test_vigente_no_consulta_y_vencido_si(self):
+        snapshot = self._snapshot(self.unica, "1234567890", hace=timedelta(minutes=30))
+        with patch(self.GET) as get:
+            resp = self.api.get(self._url(self.unica))
+        self.assertEqual(resp.status_code, 200)
+        get.assert_not_called()
+        self.assertFalse(resp.json()["guias"][0]["vencido"])
+
+        type(snapshot).objects.filter(pk=snapshot.pk).update(consultado_en=snapshot.consultado_en - timedelta(hours=1))
+        with patch(self.GET, return_value=_RespuestaDHL(200, _envio_dhl("1234567890"))) as get:
+            resp = self.api.get(self._url(self.unica))
+        get.assert_called_once()
+        self.assertEqual(resp.json()["guias"][0]["descripcion"], "Llegó a la instalación de DHL")
+
+    def test_entregada_nunca_se_vuelve_a_consultar_ni_toca_el_despacho(self):
+        with patch(self.GET, return_value=_RespuestaDHL(200, _envio_dhl("1234567890", "delivered", "Entregado"))):
+            resp = self.api.get(self._url(self.unica))
+        self.assertEqual(resp.json()["guias"][0]["estatus"], "ENTREGADO")
+        self.unica.refresh_from_db()
+        self.assertIsNone(self.unica.fecha_entrega)  # informativo: no llama a ``entregar``
+        self.assertEqual((self.unica.recibio, self.unica.entregado_por_id), ("", None))
+
+        from wms.models import RastreoGuia
+
+        RastreoGuia.objects.update(consultado_en=RastreoGuia.objects.get().consultado_en - timedelta(days=3))
+        self._liberar_intervalo()
+        with patch(self.GET) as get:
+            resp = self.api.get(self._url(self.unica))
+        get.assert_not_called()
+        self.assertFalse(resp.json()["guias"][0]["vencido"])
+
+    def test_una_llamada_por_peticion_con_varias_guias(self):
+        """DHL recibe una guía por llamada y una llamada cada 5 s: cada petición actualiza
+        a lo más una guía; las demás esperan a la siguiente consulta."""
+        with patch(self.GET, side_effect=lambda url, params, **kw: _RespuestaDHL(
+                200, _envio_dhl(params["trackingNumber"]))) as get:
+            primera = self.api.get(self._url(self.por_caja)).json()
+            self.assertEqual(get.call_count, 1)
+            self.assertEqual([g["estatus"] for g in primera["guias"]], ["EN_TRANSITO", "SIN_CONSULTAR"])
+            self.assertEqual([g["caja_numero"] for g in primera["guias"]], [1, 2])
+            self.assertEqual(primera["guias"][1]["caja"], self.caja2.pk)
+            self.assertIn("pendientes", primera["mensaje"])
+
+            # Antes de 5 s no se llama otra vez.
+            segunda = self.api.get(self._url(self.por_caja)).json()
+            self.assertEqual(get.call_count, 1)
+            self.assertIn("hace unos segundos", segunda["mensaje"])
+
+            self._liberar_intervalo()
+            tercera = self.api.get(self._url(self.por_caja)).json()
+            self.assertEqual(get.call_count, 2)
+            self.assertEqual(get.call_args.kwargs["params"]["trackingNumber"], "222")
+            self.assertEqual([g["estatus"] for g in tercera["guias"]], ["EN_TRANSITO", "EN_TRANSITO"])
+            self.assertIsNone(tercera["mensaje"])
+
+    def test_tope_diario_no_llama(self):
+        from django.utils import timezone
+        from wms.models import CuotaRastreo
+
+        hoy = timezone.now().astimezone(dt_timezone.utc).date()
+        CuotaRastreo.objects.create(paqueteria="DHL", fecha=hoy, llamadas=250)
+        self._snapshot(self.unica, "1234567890", hace=timedelta(hours=3))
+        with patch(self.GET) as get:
+            resp = self.api.get(self._url(self.unica))
+        get.assert_not_called()
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("límite diario", resp.json()["mensaje"])
+        self.assertTrue(resp.json()["guias"][0]["vencido"])
+
+    def test_guia_no_encontrada_es_estado_de_la_guia(self):
+        with patch(self.GET, return_value=_RespuestaDHL(404, _PROBLEMA_404)):
+            resp = self.api.get(self._url(self.unica))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        guia = resp.json()["guias"][0]
+        self.assertEqual((guia["estatus"], guia["vencido"]), ("NO_ENCONTRADA", False))
+        self.assertIn("no reconoce", guia["mensaje"])
+
+    def _envios_ajenos(self, guia):
+        """Forma de la respuesta real del despacho 98: envíos de otros países que traen la
+        guía como referencia; el de Tailandia también en ``pieceIds``."""
+        def ajeno(id_, servicio, pais, codigo, piezas=()):
+            return {"id": id_, "service": servicio, "status": {"statusCode": codigo, "timestamp": "2026-09-23T16:00:48+07:00",
+                                                               "location": {"address": {"countryCode": pais}}},
+                    "origin": {"address": {"countryCode": pais}},
+                    "details": {"references": [{"number": guia, "type": "customer-reference"}],
+                                "pieceIds": list(piezas)}}
+        return {"shipments": [ajeno("TH1", "ecommerce-apac", "TH", "failure", piezas=[guia]),
+                              ajeno("SE1", "freight", "SE", "delivered"),
+                              ajeno("SE2", "freight", "SE", "delivered"), ajeno("TR1", "freight", "TR", "delivered")]}
+
+    def test_envios_ajenos_que_solo_mencionan_la_guia_son_no_encontrada(self):
+        from wms.models import RastreoGuia
+
+        with patch(self.GET, return_value=_RespuestaDHL(200, self._envios_ajenos("1234567890"))):
+            resp = self.api.get(self._url(self.unica))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        (guia,) = resp.json()["guias"]
+        self.assertEqual((guia["estatus"], guia["codigo_paqueteria"], guia["eventos"]), ("NO_ENCONTRADA", "", []))
+        self.assertIsNone(guia["ultimo_evento"])
+        rastreo = RastreoGuia.objects.get(despacho=self.unica)
+        self.assertEqual((rastreo.estatus, rastreo.ubicacion, rastreo.eventos), ("NO_ENCONTRADA", "", []))
+
+    def test_envios_ajenos_con_historial_lo_conservan(self):
+        previo = self._snapshot(self.unica, "1234567890", hace=timedelta(hours=2), ubicacion="MONTERREY, MX")
+        with patch(self.GET, return_value=_RespuestaDHL(200, self._envios_ajenos("1234567890"))):
+            resp = self.api.get(self._url(self.unica))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        (guia,) = resp.json()["guias"]
+        self.assertEqual((guia["estatus"], guia["descripcion"]), ("EN_TRANSITO", "Guardado"))
+        self.assertIn("ya no devuelve", guia["mensaje"])
+        previo.refresh_from_db()
+        self.assertEqual(previo.ubicacion, "MONTERREY, MX")
+
+    def test_429_con_rastreo_guardado_lo_muestra_vencido(self):
+        self._snapshot(self.unica, "1234567890", hace=timedelta(hours=2))
+        with patch(self.GET, return_value=_RespuestaDHL(429, {"title": "Too Many Requests", "status": 429})):
+            resp = self.api.get(self._url(self.unica))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        data = resp.json()
+        self.assertIn("límite de consultas de DHL", data["mensaje"])
+        self.assertEqual((data["guias"][0]["descripcion"], data["guias"][0]["vencido"]), ("Guardado", True))
+
+    def test_429_sin_rastreo_guardado_es_error(self):
+        with patch(self.GET, return_value=_RespuestaDHL(429, {"title": "Too Many Requests", "status": 429})):
+            resp = self.api.get(self._url(self.unica))
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(resp.json()["error"], "RASTREO_LIMITE")
+        self.assertIn("límite", resp.json()["detail"])
+
+    def test_timeout(self):
+        import requests
+
+        with patch(self.GET, side_effect=requests.Timeout()):
+            resp = self.api.get(self._url(self.unica))
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(resp.json()["error"], "RASTREO_TIMEOUT")
+        self.assertEqual(resp.json()["detail"], "DHL no respondió a tiempo.")
+
+        from wms.models import RastreoGuia
+
+        # El intento fallido quedó registrado en espera, sin datos.
+        intento = RastreoGuia.objects.get(despacho=self.unica)
+        self.assertEqual(intento.estatus, "SIN_CONSULTAR")
+        self.assertIsNotNone(intento.reintentar_desde)
+        intento.delete()
+        self._snapshot(self.unica, "1234567890", hace=timedelta(hours=2))
+        self._liberar_intervalo()
+        with patch(self.GET, side_effect=requests.Timeout()):
+            resp = self.api.get(self._url(self.unica))
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.json()["guias"][0]["vencido"])
+        self.assertIn("no respondió a tiempo", resp.json()["mensaje"])
+
+    def test_tope_total_corta_una_respuesta_lenta_y_usa_lo_guardado(self):
+        """Cada lectura llega a tiempo, pero la suma pasa de ``DHL_TIMEOUT``: se corta en el
+        tope, se cierra la respuesta y aplica el mismo respaldo que un timeout."""
+        from wms.models import RastreoGuia
+
+        self._snapshot(self.unica, "1234567890", hace=timedelta(hours=2))
+        reloj = _RelojFalso()
+        cuerpo = _CuerpoDHL(reloj=reloj, paso=1, sin_fin=True)
+        cuerpo.connection = type("Conexion", (), {})()
+        cuerpo.connection.sock = _SocketFalso()
+        respuesta = _RespuestaDHL(200, raw=cuerpo)
+        with patch("wms.services.rastreo.dhl.reloj", reloj), patch(self.GET, return_value=respuesta):
+            resp = self.api.get(self._url(self.unica))
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertIn("no respondió a tiempo", resp.json()["mensaje"])
+        self.assertTrue(resp.json()["guias"][0]["vencido"])
+        self.assertEqual(resp.json()["guias"][0]["descripcion"], "Guardado")
+        # 2 s de tope y 1 s por lectura: dos lecturas, ni una más, y la conexión cerrada.
+        self.assertEqual(cuerpo.lecturas, 2)
+        self.assertEqual(reloj.ahora, 1002.0)
+        self.assertTrue(respuesta.cerrada)
+        # El socket solo espera lo que queda del tope.
+        self.assertEqual(cuerpo.connection.sock.timeouts, [2.0, 1.0])
+        self.assertIsNotNone(RastreoGuia.objects.get(despacho=self.unica).reintentar_desde)
+
+    def test_tope_total_sin_rastreo_guardado_es_timeout(self):
+        reloj = _RelojFalso()
+        cuerpo = _CuerpoDHL(reloj=reloj, paso=2, sin_fin=True)
+        with patch("wms.services.rastreo.dhl.reloj", reloj), \
+                patch(self.GET, return_value=_RespuestaDHL(200, raw=cuerpo)):
+            resp = self.api.get(self._url(self.unica))
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(resp.json()["error"], "RASTREO_TIMEOUT")
+        self.assertEqual(cuerpo.lecturas, 1)
+
+    def test_respuesta_por_partes_dentro_del_tope(self):
+        import json
+
+        reloj = _RelojFalso()
+        cuerpo = _CuerpoDHL(json.dumps(_envio_dhl("1234567890")).encode(), bloque=100, reloj=reloj, paso=0.01)
+        with patch("wms.services.rastreo.dhl.reloj", reloj), \
+                patch(self.GET, return_value=_RespuestaDHL(200, raw=cuerpo)):
+            resp = self.api.get(self._url(self.unica))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json()["guias"][0]["estatus"], "EN_TRANSITO")
+        self.assertGreater(cuerpo.lecturas, 5)
+
+    def test_5xx_sin_rastreo_guardado(self):
+        with patch(self.GET, return_value=_RespuestaDHL(500, {"title": "Internal", "status": 500, "extra": "x"})):
+            resp = self.api.get(self._url(self.unica))
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(resp.json()["details"], {"title": "Internal", "status": 500})
+
+    @override_settings(DHL_API_KEY="")
+    def test_sin_key_no_configurado(self):
+        with patch(self.GET) as get:
+            resp = self.api.get(self._url(self.unica))
+        get.assert_not_called()
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(resp.json()["error"], "RASTREO_NO_CONFIGURADO")
+        self.assertIn("no está configurado", resp.json()["detail"])
+
+        self._snapshot(self.unica, "1234567890", hace=timedelta(hours=2))
+        with patch(self.GET) as get:
+            resp = self.api.get(self._url(self.unica))
+        get.assert_not_called()
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("no está configurado", resp.json()["mensaje"])
+
+    def test_solo_paqueteria_dhl_activa_con_guia(self):
+        from wms.models import Despacho
+
+        sin_guia = _despacho_wms(self.d, self.packing, tipo_envio="PAQUETERIA", paqueteria="DHL")
+        casos = {
+            self.fedex: "solo está disponible para envíos por paquetería DHL",
+            self.local: "solo está disponible para envíos por paquetería DHL",
+            self.cancelado: "cancelado",
+            sin_guia: "no tiene guía",
+        }
+        self.assertEqual(self.cancelado.estado, Despacho.Estado.CANCELADO)
+        with patch(self.GET) as get:
+            for despacho, texto in casos.items():
+                with self.subTest(despacho=despacho.pk):
+                    resp = self.api.get(self._url(despacho))
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertIn(texto, resp.json()["detail"])
+        get.assert_not_called()
+
+    def test_otra_empresa_404_y_permiso(self):
+        with patch(self.GET, return_value=_RespuestaDHL(200, _envio_dhl("555"))) as get:
+            self.assertEqual(self.api.get(self._url(self.ajeno)).status_code, 404)
+            sin = _usuario_wms(self.d["empresa"], self.d["sucursal"], "rastreo-sin", "R-WMS")
+            self.assertEqual(_api_de(sin).get(self._url(self.unica)).status_code, 403)
+            con = _usuario_wms(self.d["empresa"], self.d["sucursal"], "rastreo-con", "R-WMS-ENVIO")
+            self.assertEqual(_api_de(con).get(self._url(self.unica)).status_code, 200)
+        self.assertEqual(get.call_count, 1)
+
+    def test_consultas_no_crecen_con_las_guias(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        self._snapshot(self.unica, "1234567890")
+        self._snapshot(self.por_caja, "111")
+        self._snapshot(self.por_caja, "222")
+        conteos = {}
+        with patch(self.GET) as get:
+            for despacho in (self.unica, self.por_caja):
+                with CaptureQueriesContext(connection) as ctx:
+                    self.assertEqual(self.api.get(self._url(despacho)).status_code, 200)
+                conteos[despacho.pk] = len(ctx.captured_queries)
+        get.assert_not_called()
+        self.assertEqual(conteos[self.unica.pk], conteos[self.por_caja.pk], conteos)
+
+    def test_listado_y_detalle_nunca_llaman_a_dhl(self):
+        with patch(self.GET) as get:
+            for url in ("/api/v1/wms/despachos/", "/api/v1/wms/despachos/?vista=lista&limit=5",
+                        "/api/v1/wms/despachos/filtros/", f"/api/v1/wms/despachos/{self.unica.pk}/"):
+                with self.subTest(url=url):
+                    self.assertEqual(self.api.get(url).status_code, 200)
+        get.assert_not_called()
+
+    def test_purga_30_dias_despues_de_la_entrega(self):
+        from django.core.management import call_command
+        from django.utils import timezone
+        from wms.models import RastreoGuia
+
+        viejo = self._snapshot(self.unica, "1234567890", estatus="ENTREGADO",
+                               fecha_estatus=timezone.now() - timedelta(days=31),
+                               eventos=[{"fecha": "x", "estatus": "ENTREGADO", "codigo": "delivered",
+                                         "descripcion": "Entregado", "ubicacion": "GDL"}])
+        reciente = self._snapshot(self.por_caja, "111", estatus="ENTREGADO",
+                                  fecha_estatus=timezone.now() - timedelta(days=5), eventos=[{"fecha": "x"}])
+        with patch(self.GET) as get:
+            guia = self.api.get(self._url(self.unica)).json()["guias"][0]
+        get.assert_not_called()
+        self.assertEqual((guia["estatus"], guia["eventos"], guia["descripcion"]), ("ENTREGADO", [], ""))
+        self.assertIn("30 días", guia["mensaje"])
+        reciente.refresh_from_db()
+        self.assertEqual(reciente.eventos, [{"fecha": "x"}])
+
+        RastreoGuia.objects.filter(pk=reciente.pk).update(fecha_estatus=timezone.now() - timedelta(days=40))
+        call_command("purgar_rastreo_paqueteria", stdout=io.StringIO())
+        reciente.refresh_from_db()
+        viejo.refresh_from_db()
+        self.assertEqual((reciente.eventos, viejo.estatus), ([], "ENTREGADO"))
+        self.assertIsNotNone(reciente.eventos_purgados_en)
+
+
+@override_settings(DHL_API_KEY="clave-falsa-de-prueba", RASTREO_TTL_MINUTOS=60, DHL_INTERVALO_SEGUNDOS=5,
+                   DHL_LIMITE_DIARIO=250, RASTREO_REINTENTO_MINUTOS=15, RASTREO_PAUSA_LIMITE_MINUTOS=15,
+                   RASTREO_PAUSA_CREDENCIAL_MINUTOS=60)
+class RastreoFallasYGuiasEC1120Tests(TestCase):
+    """EC-1120 (revisión): una guía que falla no bloquea a las demás, 401/429 pausan la
+    paquetería, un 404 no borra el historial, guía general y guías repetidas por caja."""
+
+    GET = RastreoDespachoDhlEC1120Tests.GET
+
+    @classmethod
+    def setUpTestData(cls):
+        from wms.models import DespachoGuia, PackingCaja
+
+        cls.d = _documentos_wms("RF")
+        packing = cls.d["packing"]
+        cls.cajas = [PackingCaja.objects.create(packing=packing, numero=n) for n in (1, 2, 3)]
+        cls.tres = _despacho_wms(cls.d, packing, tipo_envio="PAQUETERIA", paqueteria="DHL", guia="G1")
+        for caja, guia in zip(cls.cajas, ("G1", "G2", "G3")):
+            DespachoGuia.objects.create(despacho=cls.tres, caja=caja, guia=guia)
+        cls.unica = _despacho_wms(cls.d, packing, tipo_envio="PAQUETERIA", paqueteria="DHL", guia="U1")
+        # Guía general distinta de las de caja, y una guía repetida en dos cajas.
+        cls.mixto = _despacho_wms(cls.d, packing, tipo_envio="PAQUETERIA", paqueteria="DHL", guia="MASTER1")
+        DespachoGuia.objects.create(despacho=cls.mixto, caja=cls.cajas[0], guia="P1")
+        DespachoGuia.objects.create(despacho=cls.mixto, caja=cls.cajas[1], guia="P1")
+
+    def setUp(self):
+        self.api = _api_de(self.d["usuario"])
+
+    def _url(self, despacho):
+        return f"/api/v1/wms/despachos/{despacho.pk}/rastreo/"
+
+    _liberar_intervalo = RastreoDespachoDhlEC1120Tests._liberar_intervalo
+    _snapshot = RastreoDespachoDhlEC1120Tests._snapshot
+
+    @staticmethod
+    def _dhl(fallan=(), estado=500):
+        def responder(url, params, **kwargs):
+            guia = params["trackingNumber"]
+            if guia in fallan:
+                return _RespuestaDHL(estado, {"title": "Error", "status": estado})
+            return _RespuestaDHL(200, _envio_dhl(guia))
+        return responder
+
+    def test_guia_que_falla_no_bloquea_a_las_demas(self):
+        with patch(self.GET, side_effect=self._dhl(fallan={"G1"})) as get:
+            primera = self.api.get(self._url(self.tres))
+            self.assertEqual(primera.status_code, 502)  # sin ningún dato que mostrar
+            for esperada in ("G2", "G3"):
+                self._liberar_intervalo()
+                resp = self.api.get(self._url(self.tres))
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertEqual(get.call_args.kwargs["params"]["trackingNumber"], esperada)
+            self._liberar_intervalo()
+            final = self.api.get(self._url(self.tres)).json()
+        # G1 sigue en espera: la cuarta petición no llama.
+        self.assertEqual(get.call_count, 3)
+        self.assertEqual(final["mensaje"], "Las guías pendientes fallaron hace poco; se reintentarán más tarde.")
+        g1, g2, g3 = final["guias"]
+        self.assertEqual((g1["estatus"], g2["estatus"], g3["estatus"]), ("SIN_CONSULTAR", "EN_TRANSITO", "EN_TRANSITO"))
+        self.assertIn("DHL respondió con un error. Se reintentará después de las", g1["mensaje"])
+
+    def test_falla_de_una_guia_con_datos_conserva_su_rastreo(self):
+        self._snapshot(self.unica, "U1", hace=timedelta(hours=2),
+                       eventos=[{"fecha": "x", "estatus": "EN_TRANSITO"}])
+        with patch(self.GET, side_effect=self._dhl(fallan={"U1"})):
+            guia = self.api.get(self._url(self.unica)).json()["guias"][0]
+        self.assertEqual((guia["estatus"], guia["descripcion"], len(guia["eventos"])), ("EN_TRANSITO", "Guardado", 1))
+        self.assertTrue(guia["vencido"])
+        self.assertIn("Se reintentará después de las", guia["mensaje"])
+
+    def test_401_y_429_pausan_todas_las_llamadas(self):
+        from django.utils import timezone
+        from wms.models import CuotaRastreo, RastreoGuia
+
+        for estado, minutos, texto in ((401, 60, "credencial"), (429, 15, "límite de consultas")):
+            with self.subTest(estado=estado):
+                CuotaRastreo.objects.all().delete()
+                RastreoGuia.objects.all().delete()
+                self._snapshot(self.unica, "U1", hace=timedelta(hours=2))
+                self._snapshot(self.tres, "G1", hace=timedelta(hours=2))
+                with patch(self.GET, side_effect=self._dhl(fallan={"U1"}, estado=estado)) as get:
+                    resp = self.api.get(self._url(self.unica))
+                    self.assertEqual(resp.status_code, 200)
+                    self.assertIn(texto, resp.json()["mensaje"])
+                    self._liberar_intervalo()
+                    # Pausa global: ni la misma guía ni otro despacho llaman.
+                    for despacho in (self.unica, self.tres):
+                        data = self.api.get(self._url(despacho)).json()
+                        self.assertIn("en pausa hasta las", data["mensaje"])
+                self.assertEqual(get.call_count, 1)
+                restante = (CuotaRastreo.objects.get().pausado_hasta - timezone.now()).total_seconds()
+                self.assertAlmostEqual(restante, minutos * 60, delta=30)
+                # La guía no queda castigada: la pausa es de la paquetería.
+                self.assertIsNone(RastreoGuia.objects.get(guia="U1").reintentar_desde)
+
+    def test_404_con_historial_lo_conserva(self):
+        from django.utils import timezone
+        from wms.models import RastreoGuia
+
+        snapshot = self._snapshot(self.unica, "U1", hace=timedelta(hours=2),
+                                  eventos=[{"fecha": "x", "estatus": "EN_TRANSITO"}])
+        with patch(self.GET, return_value=_RespuestaDHL(404, _PROBLEMA_404)):
+            guia = self.api.get(self._url(self.unica)).json()["guias"][0]
+        self.assertEqual((guia["estatus"], guia["descripcion"], len(guia["eventos"])), ("EN_TRANSITO", "Guardado", 1))
+        self.assertEqual(guia["mensaje"], "DHL ya no devuelve esta guía; se muestra el último rastreo guardado.")
+        self.assertFalse(guia["vencido"])
+        snapshot.refresh_from_db()
+        self.assertGreater(snapshot.consultado_en, timezone.now() - timedelta(minutes=1))
+        self.assertEqual(RastreoGuia.objects.filter(despacho=self.unica).count(), 1)
+
+    def test_guia_general_distinta_y_guia_repetida_en_cajas(self):
+        from wms.models import RastreoGuia
+
+        with patch(self.GET, side_effect=self._dhl()) as get:
+            primera = self.api.get(self._url(self.mixto)).json()
+            self._liberar_intervalo()
+            segunda = self.api.get(self._url(self.mixto)).json()
+        self.assertEqual([c.kwargs["params"]["trackingNumber"] for c in get.call_args_list], ["P1", "MASTER1"])
+        self.assertEqual([g["guia"] for g in primera["guias"]], ["P1", "MASTER1"])
+        p1, master = segunda["guias"]
+        self.assertEqual(p1["cajas"], [
+            {"caja": self.cajas[0].pk, "caja_numero": 1}, {"caja": self.cajas[1].pk, "caja_numero": 2},
+        ])
+        self.assertEqual((p1["caja"], p1["caja_numero"]), (self.cajas[0].pk, 1))
+        self.assertEqual((master["caja"], master["caja_numero"], master["cajas"]), (None, None, []))
+        self.assertEqual((p1["estatus"], master["estatus"]), ("EN_TRANSITO", "EN_TRANSITO"))
+        self.assertEqual(RastreoGuia.objects.filter(despacho=self.mixto).count(), 2)
+
+    def test_200_malformado_es_falla_de_dhl_no_guia_no_encontrada(self):
+        for cuerpo in ([], {"foo": 1}, {"shipments": "x"}, {"shipments": ["x"]}):
+            with self.subTest(cuerpo=cuerpo):
+                from wms.models import CuotaRastreo, RastreoGuia
+
+                CuotaRastreo.objects.all().delete()
+                RastreoGuia.objects.all().delete()
+                with patch(self.GET, return_value=_RespuestaDHL(200, cuerpo)):
+                    resp = self.api.get(self._url(self.unica))
+                self.assertEqual(resp.status_code, 502)
+                self.assertEqual(resp.json()["error"], "RASTREO_API_ERROR")
+        RastreoGuia.objects.all().delete()
+        CuotaRastreo.objects.all().delete()
+        with patch(self.GET, return_value=_RespuestaDHL(200, {"shipments": []})):
+            guia = self.api.get(self._url(self.unica)).json()["guias"][0]
+        self.assertEqual(guia["estatus"], "NO_ENCONTRADA")
+
+    def test_lectura_guardada_no_escribe_y_la_purga_va_con_la_llamada(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from django.utils import timezone
+        from wms.models import RastreoGuia
+
+        self._snapshot(self.unica, "U1")
+        for n in range(3):  # entregadas de otros despachos, hace más de 30 días
+            self._snapshot(self.tres, f"G{n + 1}", estatus="ENTREGADO",
+                           fecha_estatus=timezone.now() - timedelta(days=31), eventos=[{"fecha": "x"}])
+        # Servido de lo guardado: ni DHL ni escrituras.
+        with patch(self.GET) as get, CaptureQueriesContext(connection) as ctx:
+            self.assertEqual(self.api.get(self._url(self.unica)).status_code, 200)
+        get.assert_not_called()
+        escrituras = [q["sql"] for q in ctx.captured_queries
+                      if q["sql"].split(" ", 1)[0] in ("UPDATE", "INSERT", "DELETE")]
+        self.assertEqual(escrituras, [])
+        self.assertEqual(RastreoGuia.objects.filter(estatus="ENTREGADO").exclude(eventos=[]).count(), 3)
+        # Lo vencido de otro despacho tampoco se muestra al leer (sin escribir).
+        guias = self.api.get(self._url(self.tres)).json()["guias"]
+        self.assertTrue(all(g["eventos"] == [] for g in guias if g["estatus"] == "ENTREGADO"))
+        self.assertEqual(RastreoGuia.objects.filter(estatus="ENTREGADO").exclude(eventos=[]).count(), 3)
+
+        # La petición que sí llama a DHL purga en bloque, una vez.
+        RastreoGuia.objects.filter(guia="U1").update(consultado_en=timezone.now() - timedelta(hours=2))
+        with patch(self.GET, side_effect=self._dhl()), CaptureQueriesContext(connection) as ctx:
+            self.assertEqual(self.api.get(self._url(self.unica)).status_code, 200)
+        purgas = [q["sql"] for q in ctx.captured_queries
+                  if q["sql"].startswith('UPDATE "rastreo_guias"') and '"eventos_purgados_en" IS NULL' in q["sql"]]
+        self.assertEqual(len(purgas), 1)
+        self.assertFalse(RastreoGuia.objects.filter(estatus="ENTREGADO").exclude(eventos=[]).exists())
+
+    def test_sin_datos_durante_pausa_intervalo_o_tope_responde_el_error(self):
+        """Contrato: 503/502 solo cuando no hay nada guardado. Sin datos, la petición que
+        recibe el 429/401 y las siguientes (pausa, intervalo, tope) responden igual."""
+        from wms.models import CuotaRastreo, RastreoGuia
+
+        for estado, http, codigo in ((429, 503, "RASTREO_LIMITE"), (401, 502, "RASTREO_CREDENCIAL")):
+            with self.subTest(estado=estado):
+                CuotaRastreo.objects.all().delete()
+                RastreoGuia.objects.all().delete()
+                with patch(self.GET, side_effect=self._dhl(fallan={"U1"}, estado=estado)) as get:
+                    primera = self.api.get(self._url(self.unica))
+                    self._liberar_intervalo()
+                    segunda = self.api.get(self._url(self.unica))
+                self.assertEqual(get.call_count, 1)
+                for resp in (primera, segunda):
+                    self.assertEqual((resp.status_code, resp.json()["error"]), (http, codigo), resp.content)
+                self.assertIn("en pausa hasta las", segunda.json()["detail"])
+
+        # Intervalo y tope diario, sin nada guardado: 503 RASTREO_LIMITE.
+        CuotaRastreo.objects.all().delete()
+        RastreoGuia.objects.all().delete()
+        with patch(self.GET, side_effect=self._dhl()):
+            self.assertEqual(self.api.get(self._url(self.unica)).status_code, 200)
+        resp = self.api.get(self._url(self.tres))  # < 5 s después
+        self.assertEqual((resp.status_code, resp.json()["error"]), (503, "RASTREO_LIMITE"))
+        self.assertIn("hace unos segundos", resp.json()["detail"])
+        self._liberar_intervalo()
+        CuotaRastreo.objects.update(llamadas=250)
+        resp = self.api.get(self._url(self.tres))
+        self.assertEqual((resp.status_code, resp.json()["error"]), (503, "RASTREO_LIMITE"))
+
+    def test_con_datos_parciales_durante_la_pausa_responde_200(self):
+        from django.utils import timezone
+        from wms.models import CuotaRastreo
+
+        self._snapshot(self.tres, "G1", hace=timedelta(hours=2))
+        CuotaRastreo.objects.create(paqueteria="DHL", fecha=timezone.now().date(), pausa_codigo="RASTREO_CREDENCIAL",
+                                    pausado_hasta=timezone.now() + timedelta(minutes=30), pausa_motivo="Credencial.")
+        with patch(self.GET) as get:
+            resp = self.api.get(self._url(self.tres))
+        get.assert_not_called()
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertIn("en pausa hasta las", resp.json()["mensaje"])
+        self.assertTrue(resp.json()["guias"][0]["vencido"])
+
+
+class ReservaRastreoConcurrenteEC1120Tests(TransactionTestCase):
+    """EC-1120: dos peticiones a la vez no pasan las dos el freno de ``CuotaRastreo``."""
+
+    # Igual que ``LecturasRFIDOrdenDeConfirmacionTests``: sin ``serialized_rollback`` el
+    # flush recrea los content types con otros ids y la siguiente clase serializada del
+    # mismo worker choca al recargarlos.
+    serialized_rollback = True
+
+    def _fixture_teardown(self):
+        super()._fixture_teardown()
+        for alias in self._databases_names(include_mirrors=False):
+            contenido = getattr(connections[alias], "_test_serialized_contents", None)
+            if contenido:
+                connections[alias].creation.deserialize_db_from_string(contenido)
+
+    def _en_paralelo(self, cliente, ahora):
+        import threading
+
+        from django.db import connection
+        from wms.services.rastreo.service import reservar_llamada
+
+        barrera, resultados = threading.Barrier(2), []
+
+        def reservar():
+            try:
+                barrera.wait()
+                resultados.append(reservar_llamada(cliente, ahora))
+            finally:
+                connection.close()
+
+        hilos = [threading.Thread(target=reservar) for _ in range(2)]
+        for hilo in hilos:
+            hilo.start()
+        for hilo in hilos:
+            hilo.join()
+        return resultados
+
+    def test_intervalo_y_tope_diario_atomicos(self):
+        from types import SimpleNamespace
+
+        from django.utils import timezone
+        from wms.models import CuotaRastreo
+
+        ahora = timezone.now()
+        cliente = SimpleNamespace(paqueteria="DHL", limite_diario=250, intervalo_segundos=5)
+        resultados = self._en_paralelo(cliente, ahora)
+        self.assertEqual(sorted(r is None for r in resultados), [False, True], resultados)
+        self.assertEqual(CuotaRastreo.objects.get().llamadas, 1)
+
+        # Tope diario: con una llamada disponible y sin intervalo, solo una pasa.
+        CuotaRastreo.objects.update(llamadas=249, ultima_llamada=None)
+        sin_intervalo = SimpleNamespace(paqueteria="DHL", limite_diario=250, intervalo_segundos=0)
+        resultados = self._en_paralelo(sin_intervalo, ahora + timedelta(minutes=1))
+        self.assertEqual(sorted(r is None for r in resultados), [False, True], resultados)
+        self.assertEqual(CuotaRastreo.objects.get().llamadas, 250)
+
+
+class EstatusRastreoDhlEC1120Tests(SimpleTestCase):
+    def test_mapeo_de_status_code(self):
+        from wms.services.rastreo.dhl import estatus_de
+
+        esperado = {
+            "pre-transit": "PREPARACION", "transit": "EN_TRANSITO", "delivered": "ENTREGADO",
+            "failure": "INCIDENCIA", "unknown": "DESCONOCIDO",
+            # La spec avisa que el enum puede crecer: lo nuevo es no definido.
+            "returned": "DESCONOCIDO", "": "DESCONOCIDO", None: "DESCONOCIDO",
+        }
+        for codigo, estatus in esperado.items():
+            with self.subTest(codigo=codigo):
+                self.assertEqual(estatus_de(codigo), estatus)
+
+    def test_fechas_de_la_spec(self):
+        from wms.services.rastreo.dhl import parse_fecha
+
+        self.assertEqual(parse_fecha("2017-06-21T14:07:17+2:00").utcoffset(), timedelta(hours=2))
+        self.assertEqual(parse_fecha("2017-06-21T14:07:00Z").utcoffset(), timedelta(0))
+        self.assertIsNotNone(parse_fecha("2017-06-21T14:07:17").tzinfo)
+        self.assertEqual(parse_fecha("2017-06-21").hour, 0)
+        self.assertIsNone(parse_fecha("no es fecha"))
+        self.assertIsNone(parse_fecha(""))
+
+    def _cliente(self):
+        from wms.services.rastreo.dhl import ClienteDHL
+
+        with override_settings(DHL_API_KEY="clave-falsa-de-prueba", DHL_PAIS_ORIGEN="MX"):
+            return ClienteDHL()
+
+    def _elegir(self, envios, guia="ABC123"):
+        return self._cliente()._respuesta(_RespuestaDHL(200), guia, {"shipments": envios})
+
+    def test_descripcion_cae_a_status_y_prefiere_el_id_exacto(self):
+        data = {"shipments": [
+            {"id": "OTRA", "status": {"statusCode": "failure", "timestamp": "2026-01-01"}},
+            {"id": "ABC", "service": "express",
+             "status": {"statusCode": "transit", "status": "PROCESSED", "timestamp": "2026-01-02"}},
+        ]}
+        resultado = self._cliente()._respuesta(_RespuestaDHL(200), "ABC", data)
+        self.assertEqual((resultado.estatus, resultado.descripcion), ("EN_TRANSITO", "PROCESSED"))
+
+    def test_coincidencia_estricta_por_id_pieza_o_referencia_de_mexico(self):
+        from wms.services.rastreo.exceptions import GuiaNoEncontrada
+
+        ajeno = {"id": "X1", "service": "freight", "status": {"statusCode": "failure"}}
+        mx = {"origin": {"address": {"countryCode": "mx"}}}
+        # Sin espacios ni mayúsculas; id exacto sin país de origen en la respuesta: se acepta.
+        por_id = {"id": " abc123 ", "service": "express", "status": {"statusCode": "pre-transit"}}
+        por_id_mx = {**por_id, **mx, "status": {"statusCode": "failure"}}
+        por_id_ajeno = {**por_id, "origin": {"address": {"countryCode": "TH"}}}
+        por_pieza = {"id": "Z3", "status": {"statusCode": "transit"}, "details": {"pieceIds": ["P-1", "abc123"]}, **mx}
+        pieza_ajena = {**por_pieza, "origin": {"address": {"countryCode": "TH"}}}
+        ref_mx = {"id": "Y2", "status": {"statusCode": "delivered"},
+                  "origin": {"address": {"addressLocality": "MONTERREY", "countryCode": "mx"}},
+                  "details": {"references": [{"number": "OTRA"}, {"number": "ABC123", "type": "shipper-reference"}]}}
+        ref_ajena = {**ref_mx, "id": "Y9", "status": {"statusCode": "failure"},
+                     "origin": {"address": {"countryCode": "TH"}}}
+        casos = {
+            "id sin país": ([ajeno, por_id], "PREPARACION"),
+            "id de México": ([ajeno, por_id_mx], "INCIDENCIA"),
+            "pieza": ([ajeno, por_pieza], "EN_TRANSITO"),
+            "referencia MX": ([ajeno, ref_mx], "ENTREGADO"),
+            # Preferencia: id, luego pieza, luego referencia de México.
+            "id antes que pieza y referencia": ([ref_mx, por_pieza, por_id], "PREPARACION"),
+            "pieza antes que referencia": ([ref_mx, ajeno, por_pieza], "EN_TRANSITO"),
+            "referencia MX antes que la ajena": ([ref_ajena, ref_mx], "ENTREGADO"),
+        }
+        for caso, (envios, estatus) in casos.items():
+            with self.subTest(caso=caso):
+                self.assertEqual(self._elegir(envios).estatus, estatus)
+
+        rechazos = {
+            "referencia de otro país": [ref_ajena],
+            "id de otro país": [por_id_ajeno],
+            # La excepción del id sin origen es solo de Express: los demás servicios
+            # numeran por separado y el id puede ser de otro cliente.
+            "id sin origen de ecommerce": [{**por_id, "service": "ecommerce-apac"}],
+            "id sin origen de freight": [{**por_id, "service": "freight"}],
+            "id sin origen de dgf": [{**por_id, "service": "dgf"}],
+            "id sin origen sin servicio": [{"id": "ABC123", "status": {"statusCode": "transit"}}],
+            "pieza de otro país (despacho 98)": [pieza_ajena, ref_ajena],
+            "pieza sin origen": [{**por_pieza, "origin": None}],
+            "referencia sin origen": [{**ref_mx, "origin": None}],
+            "nada coincide (antes se tomaba el primero)": [ajeno, {"id": "Q", "status": {"statusCode": "transit"}}],
+        }
+        for caso, envios in rechazos.items():
+            with self.subTest(caso=caso), self.assertRaises(GuiaNoEncontrada):
+                self._elegir(envios)
+
+    @override_settings(DHL_PAIS_ORIGEN="")
+    def test_sin_pais_de_origen_solo_el_id_exacto_sin_origen(self):
+        from wms.services.rastreo.dhl import ClienteDHL
+        from wms.services.rastreo.exceptions import GuiaNoEncontrada
+
+        mx = {"origin": {"address": {"countryCode": "MX"}}}
+        rechazos = {
+            "referencia": {"id": "Y2", **mx, "details": {"references": [{"number": "ABC123"}]}},
+            "pieza": {"id": "Z3", **mx, "details": {"pieceIds": ["ABC123"]}},
+            "id con país": {"id": "ABC123", **mx},
+        }
+        for caso, envio in rechazos.items():
+            with self.subTest(caso=caso), self.assertRaises(GuiaNoEncontrada):
+                ClienteDHL()._respuesta(_RespuestaDHL(200), "ABC123", {"shipments": [envio]})
+        sin_origen = {"id": "ABC123", "service": "express", "status": {"statusCode": "transit"}}
+        resultado = ClienteDHL()._respuesta(_RespuestaDHL(200), "ABC123", {"shipments": [sin_origen]})
+        self.assertEqual(resultado.estatus, "EN_TRANSITO")
+
+    def test_ubicacion_del_estatus_como_codigo_usa_la_del_ultimo_evento(self):
+        """Forma real (servicio dgf): el estatus trae ``SGSIN`` y el evento "Singapore"."""
+        from wms.services.rastreo.dhl import normalizar_envio
+
+        envio = {
+            "id": "7000000001", "service": "dgf",
+            "status": {"timestamp": "2026-07-21T17:33:00+08:00",
+                       "location": {"address": {"addressLocality": "SGSIN"}},
+                       "statusCode": "delivered", "description": "Shipment Delivered"},
+            "events": [
+                {"timestamp": "2026-07-20T08:00:00+08:00",
+                 "location": {"address": {"addressLocality": "Hong Kong", "countryCode": "HK"}},
+                 "statusCode": "transit", "description": "Departed"},
+                {"timestamp": "2026-07-21T17:33:00+08:00",
+                 "location": {"address": {"addressLocality": "Singapore", "countryCode": "SG"}},
+                 "statusCode": "delivered", "description": "Shipment Delivered"},
+            ],
+        }
+        resultado = normalizar_envio(envio)
+        self.assertEqual(resultado.ubicacion, "Singapore, SG")
+        self.assertEqual(resultado.eventos[0].ubicacion, "Hong Kong, HK")
+
+        sin_ubicacion = {**envio, "status": {**envio["status"], "location": None}}
+        self.assertEqual(normalizar_envio(sin_ubicacion).ubicacion, "Singapore, SG")
+        # Una ubicación legible del estatus se respeta.
+        legible = {**envio, "status": {**envio["status"],
+                                       "location": {"address": {"addressLocality": "Changi"}}}}
+        self.assertEqual(normalizar_envio(legible).ubicacion, "Changi")
+        # Sin eventos legibles queda el código.
+        solo_codigo = {**envio, "events": []}
+        self.assertEqual(normalizar_envio(solo_codigo).ubicacion, "SGSIN")
+
+    def test_ubicacion_sin_pais_repetido(self):
+        from wms.services.rastreo.dhl import _ubicacion
+
+        casos = {
+            ("CUAUHTEMOC - DF - MEXICO", "MX"): "CUAUHTEMOC - DF - MEXICO",
+            ("Ciudad de México", "MX"): "Ciudad de México",
+            ("MONTERREY MX", "MX"): "MONTERREY MX",
+            ("MONTERREY", "MX"): "MONTERREY, MX",
+            ("Singapore", "SG"): "Singapore, SG",
+        }
+        for (localidad, pais), esperado in casos.items():
+            with self.subTest(localidad=localidad):
+                self.assertEqual(_ubicacion({"address": {"addressLocality": localidad, "countryCode": pais}}), esperado)
+
+    def test_guia_express_real_sin_origen_se_acepta(self):
+        """Forma real de las guías de Lazzar (despacho 104): Express, ``id`` igual a la
+        guía, sin ``origin.address.countryCode``, la guía no está en ``pieceIds``."""
+        envio = {
+            "id": "5000000001", "service": "express",
+            "origin": {"address": {"addressLocality": "QUERETARO - QT - MEXICO"}},
+            "destination": {"address": {"addressLocality": "CUAUHTEMOC - DF - MEXICO"}},
+            "status": {"timestamp": "2026-12-09T10:41:00-06:00",
+                       "location": {"address": {"addressLocality": "CUAUHTEMOC - DF - MEXICO", "countryCode": "MX"}},
+                       "statusCode": "delivered", "description": "Envío entregado"},
+            "details": {"totalNumberOfPieces": 1, "pieceIds": ["JD000000000000000001"]},
+            "events": [],
+        }
+        resultado = self._cliente()._respuesta(_RespuestaDHL(200), "5000000001", {"shipments": [envio]})
+        self.assertEqual((resultado.estatus, resultado.ubicacion), ("ENTREGADO", "CUAUHTEMOC - DF - MEXICO"))

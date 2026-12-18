@@ -19,6 +19,7 @@ from rest_framework import serializers as drf_serializers
 from rest_framework import status, viewsets, permissions
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.filters import OrderingFilter
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.renderers import BaseRenderer, JSONRenderer
 from rest_framework.response import Response
@@ -43,7 +44,7 @@ from ventas.models import Pedido
 from nucleo.kpis import entero_param
 from nucleo.selectores import q_param
 from nucleo.listados import (
-    BusquedaSoloListadoFilter, PaginacionOpcionalLimitOffset, respuesta_listado_paginable,
+    BusquedaSoloListadoFilter, ListadoEstrictoMixin, PaginacionOpcionalLimitOffset, respuesta_listado_paginable,
 )
 from . import auxiliar as auxiliar_mod
 from . import movimientos_listado
@@ -144,12 +145,14 @@ class AlmacenViewSet(viewsets.ModelViewSet):
         *ubicaciones_listado.PARAMETROS_LISTADO_OPENAPI, *ubicaciones_listado.PARAMETROS_FILTRO_OPENAPI,
     ]),
 )
-class UbicacionViewSet(viewsets.ModelViewSet):
+class UbicacionViewSet(ListadoEstrictoMixin, viewsets.ModelViewSet):
     """Ubicaciones. Listado en modo servidor (EC-1038, ``ubicaciones_listado``): sin
     ``limit``, el arreglo de siempre (los formularios lo piden con
     ``?almacen=X&estatus=ACTIVO``); con ``limit``/``offset``, la página
     ``{count, next, previous, results}`` (tope 500). ``?vista=lista``, filtros,
     ``?search=`` y ``?ordering=``; inválidos → 400. ``filtros/`` con los mismos filtros.
+    Un parámetro que el listado y ``filtros/`` no admiten → 400 ``{"parametros": [...]}``
+    (#1708); el detalle y las escrituras no cambian.
 
     Lectura con ``R-CONFIGURACION`` (``LecturaPorCodigo``); las escrituras siguen con
     ``IsAuthenticatedAndScoped``."""
@@ -166,6 +169,8 @@ class UbicacionViewSet(viewsets.ModelViewSet):
     filter_backends = [BusquedaSoloListadoFilter, ubicaciones_listado.OrdenamientoUbicacionesFilter]
     search_fields = list(ubicaciones_listado.CAMPOS_BUSQUEDA)
     ordering_fields = list(ubicaciones_listado.CAMPOS_ORDEN)
+    # #1708: el ``list`` (``ListadoEstrictoMixin``) y ``filtros/`` (``validar_parametros_ignorados``).
+    parametros_listado = ubicaciones_listado.PARAMETROS_LISTADO
 
     @property
     def pagination_class(self):
@@ -306,6 +311,22 @@ class ReporteExistenciasPeriodoPagination(PageNumberPagination):
     page_size_query_param = "page_size"
 
 
+class OrdenamientoExistenciasFilter(OrderingFilter):
+    """El ``OrderingFilter`` de siempre del listado clásico, salvo ``stock`` (#1820): ordena
+    por las piezas de ``cantidad`` (``existencias_por_almacen.PIEZAS``), lo mismo que
+    responde ``ExistenciaSerializer``, no por la columna espejo. La anotación va sólo
+    cuando el orden la pide."""
+
+    def filter_queryset(self, request, queryset, view):
+        ordering = self.get_ordering(request, queryset, view)
+        if not ordering:
+            return queryset
+        if any(campo.lstrip("-") == "stock" for campo in ordering):
+            queryset = por_almacen_mod.con_piezas(queryset)
+            ordering = [{"stock": "piezas", "-stock": "-piezas"}.get(campo, campo) for campo in ordering]
+        return queryset.order_by(*ordering)
+
+
 class ExistenciaViewSet(ExportacionArchivoMixin, viewsets.ModelViewSet):
     queryset = Existencia.objects.all().select_related(
         "producto",
@@ -322,6 +343,11 @@ class ExistenciaViewSet(ExportacionArchivoMixin, viewsets.ModelViewSet):
     )
     serializer_class = ExistenciaSerializer
     permission_classes = [IsAuthenticatedAndScoped]
+    # Los backends de siempre; ``?ordering=stock`` por las piezas de ``cantidad`` (#1820).
+    filter_backends = [
+        OrdenamientoExistenciasFilter if issubclass(b, OrderingFilter) else b
+        for b in api_settings.DEFAULT_FILTER_BACKENDS
+    ]
 
     def _almacenes_en_alcance(self):
         # ``Existencia`` no tiene ``empresa`` propia: la hereda del almacén. El superusuario
@@ -1519,15 +1545,17 @@ MOVIMIENTO_NO_ENCONTRADO = {"movimiento": "Movimiento no encontrado."}
         ),
     ),
 )
-class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModelViewSet):
+class MovimientoOperacionViewSet(ListadoEstrictoMixin, ExportacionArchivoMixin, viewsets.ReadOnlyModelViewSet):
     """Movimientos de inventario del ledger (``MovimientoInventario``, EC-1038).
 
     Listado en modo servidor (``movimientos_listado``): sin ``limit``, el arreglo de
     todos los movimientos visibles; con ``limit``/``offset``, la página
     ``{count, next, previous, results}`` (tope 500). ``?vista=lista``, filtros,
     ``?search=`` y ``?ordering=``; inválidos → 400. ``resumen/`` (tarjetas) y
-    ``filtros/`` (catálogos) con los mismos filtros. ``{id}/``, ``{id}/detalles/`` y
-    ``formal/{id}/detalles/`` dan el mismo detalle de un movimiento del ledger.
+    ``filtros/`` (catálogos) con los mismos filtros. Un parámetro que el listado,
+    ``resumen/`` y ``filtros/`` no admiten → 400 ``{"parametros": [...]}`` (#1708).
+    ``{id}/``, ``{id}/detalles/`` y ``formal/{id}/detalles/`` dan el mismo detalle de
+    un movimiento del ledger.
 
     Lectura con código (``LecturaPorCodigo``): listado, resumen y filtros,
     ``R-CONFIGURACION``; el detalle, además, los del pedido, la OC y la bitácora de
@@ -1550,6 +1578,9 @@ class MovimientoOperacionViewSet(ExportacionArchivoMixin, viewsets.ReadOnlyModel
     ]
     search_fields = list(movimientos_listado.CAMPOS_BUSQUEDA)
     ordering_fields = list(movimientos_listado.CAMPOS_ORDEN)
+    # #1708: el ``list`` (``ListadoEstrictoMixin``), ``resumen/`` y ``filtros/``
+    # (``validar_parametros_ignorados``); el detalle, los reportes y ``auxiliar/``, no.
+    parametros_listado = movimientos_listado.PARAMETROS_LISTADO
 
     @property
     def pagination_class(self):

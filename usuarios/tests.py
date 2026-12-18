@@ -6,7 +6,7 @@ from auth_kit.mfa.models import MFAMethod
 from django.conf import settings
 from django.contrib.admin.sites import site
 from django.db import connection, transaction
-from django.test import RequestFactory, TestCase
+from django.test import RequestFactory, SimpleTestCase, TestCase
 from django.test.utils import CaptureQueriesContext
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.test import APIClient
@@ -1027,11 +1027,11 @@ class EsMesaControlTests(_DosEmpresasMixin, TestCase):
 
 
 class BorrarUsuarioConHistorialTests(_DosEmpresasMixin, TestCase):
-    """EC-1040: las FK ``usuario`` en CASCADE de ``Recepcion`` y ``MovimientoInventario``
-    alcanzan la ENTRADA de una inspección de calidad, protegida por
-    ``CalidadInspeccion.movimiento_inventario``. Borrar al usuario que registró una
-    recepción inspeccionada se rechaza (400 en la API, aviso en el Web Core) sin
-    tocar nada; un usuario sin ese historial se borra como antes."""
+    """#1711: las FK ``usuario`` de los documentos operativos (``Recepcion``,
+    ``MovimientoInventario``, OC, OP, WMS…) son ``PROTECT``. Borrar al usuario que los
+    registró se rechaza (409 en la API, aviso en el Web Core) sin tocar nada, haya o no
+    inspección de calidad de por medio (antes solo esa la frenaba, EC-1040); un usuario
+    sin historial se borra como antes."""
 
     URL = "/api/v1/usuarios/"
 
@@ -1091,7 +1091,8 @@ class BorrarUsuarioConHistorialTests(_DosEmpresasMixin, TestCase):
         self.assertTrue(CalidadInspeccion.objects.filter(
             pk=self.inspeccion.pk, movimiento_inventario=self.movimiento).exists())
 
-    MENSAJE_INSPECCION = "No se puede eliminar porque tiene registros ligados: inspecciones de calidad."
+    # Lo bloquean sus propios documentos (#1711), ya no la inspección que el CASCADE alcanzaba.
+    MENSAJE_HISTORIAL = "No se puede eliminar porque tiene registros ligados: movimientos inventario, recepciones."
 
     def test_api_rechaza_con_409_y_no_borra_nada(self):
         """Mismo 409 ``{"detail": ...}`` que finanzas (``nucleo.borrado``, #1714)."""
@@ -1101,8 +1102,24 @@ class BorrarUsuarioConHistorialTests(_DosEmpresasMixin, TestCase):
                 client.force_authenticate(user=quien)
                 resp = client.delete(f"{self.URL}{self.con_historial.pk}/")
                 self.assertEqual(resp.status_code, 409, resp.content[:300])
-                self.assertEqual(resp.json(), {"detail": self.MENSAJE_INSPECCION})
+                self.assertEqual(resp.json(), {"detail": self.MENSAJE_HISTORIAL})
                 self._intacto()
+
+    def test_sin_inspeccion_tampoco_borra_su_recepcion_ni_su_movimiento(self):
+        """#1711: sin inspección de por medio, el CASCADE se llevaba la recepción y su
+        movimiento (kardex descuadrado) y el usuario se borraba con 204."""
+        from compras.models import Recepcion
+        from inventarios.models import MovimientoInventario
+
+        self.inspeccion.delete()
+        client = APIClient()
+        client.force_authenticate(user=self.admin)
+        resp = client.delete(f"{self.URL}{self.con_historial.pk}/")
+        self.assertEqual(resp.status_code, 409, resp.content[:300])
+        self.assertEqual(resp.json(), {"detail": self.MENSAJE_HISTORIAL})
+        self.assertTrue(Usuario.objects.filter(pk=self.con_historial.pk).exists())
+        self.assertTrue(Recepcion.objects.filter(pk=self.recepcion.pk, usuario=self.con_historial).exists())
+        self.assertTrue(MovimientoInventario.objects.filter(pk=self.movimiento.pk, usuario=self.con_historial).exists())
 
     def test_el_mensaje_dice_lo_que_bloquea(self):
         """Bloqueado por otra FK ``PROTECT`` (póliza que creó), no por inventario."""
@@ -1143,7 +1160,7 @@ class BorrarUsuarioConHistorialTests(_DosEmpresasMixin, TestCase):
         web.force_login(self.root)
         resp = web.post(reverse("usuarios:usuario_delete", kwargs={"pk": self.con_historial.pk}))
         self.assertRedirects(resp, reverse("usuarios:usuario_list"), fetch_redirect_response=False)
-        self.assertEqual([str(m) for m in get_messages(resp.wsgi_request)], [self.MENSAJE_INSPECCION])
+        self.assertEqual([str(m) for m in get_messages(resp.wsgi_request)], [self.MENSAJE_HISTORIAL])
         self._intacto()
         self.assertFalse(AuditoriaEvento.objects.filter(accion="DELETE", tabla="usuarios").exists())
 
@@ -1168,6 +1185,32 @@ class BorrarUsuarioConHistorialTests(_DosEmpresasMixin, TestCase):
             (evento.id_registro, evento.empresa_id, evento.usuario_id, evento.modulo),
             (str(pk), self.empresa.pk, self.root.pk, "usuarios"),
         )
+
+
+class FkUsuarioSinCascadaTests(SimpleTestCase):
+    """#1711: borrar un usuario solo arrastra sus datos personales y de sesión. Una FK
+    nueva al usuario en CASCADE (p. ej. el autor de un documento) tiene que decidirse:
+    ``PROTECT`` para conservar el historial operativo, o agregarse aquí si es personal."""
+
+    PERSONALES = {
+        ("account", "EmailAddress"), ("admin", "LogEntry"), ("authtoken", "Token"),
+        ("authtoken", "TokenProxy"), ("finanzas", "ClaveIdempotencia"), ("ia", "CloudIntegration"),
+        ("mfa", "MFAMethod"), ("notificaciones", "Notificacion"), ("seguridad", "UsuarioPermiso"),
+        ("seguridad", "UsuarioRol"),
+    }
+
+    def test_solo_datos_personales_se_borran_en_cascada(self):
+        from django.apps import apps
+        from django.db import models
+
+        en_cascada = {
+            (m._meta.app_label, m.__name__, f.name)
+            for m in apps.get_models()
+            for f in m._meta.get_fields()
+            if isinstance(f, models.ForeignKey) and f.remote_field.model is Usuario
+            and f.remote_field.on_delete is models.CASCADE
+        }
+        self.assertEqual({(app, modelo) for app, modelo, _ in en_cascada} - self.PERSONALES, set(), en_cascada)
 
 
 class CatalogoYLecturaUsuariosTests(_DosEmpresasMixin, TestCase):
@@ -1289,3 +1332,166 @@ class CatalogoYLecturaUsuariosTests(_DosEmpresasMixin, TestCase):
         resp = self._api(self.lector).get(url)
         self.assertEqual(resp.status_code, 200, resp.content)
         self.assertEqual(resp.json()["id"], self.ana.pk)
+
+
+class UsuarioSelectorTests(_DosEmpresasMixin, TestCase):
+    """``GET /api/v1/usuarios/selector/`` (EC-1141): contrato de los ``selector/``
+    (EC-886) sobre los usuarios de la empresa activa, abierto como ``catalogo/``, y
+    ``es_vendedor`` con cotizaciones y clientes de la empresa activa."""
+
+    URL = "/api/v1/usuarios/selector/"
+
+    @classmethod
+    def setUpTestData(cls):
+        from nucleo.models import Moneda
+        from terceros.models import Cliente
+        from ventas.models import Cotizacion
+
+        cls._crear_empresas()
+
+        def usuario(nombre, empresa=None, sucursal=None, **extra):
+            empresa = empresa or cls.empresa
+            return Usuario.objects.create(
+                username=nombre, email=f"{nombre}@{empresa.codigo}.test", empresa=empresa,
+                sucursal_default=sucursal or cls.sucursal, **extra,
+            )
+
+        cls.ana = usuario("ana", first_name="Ana", last_name="Pérez")
+        cls.beto = usuario("beto", first_name="Beto", last_name="Ruiz")
+        cls.carla = usuario("carla", first_name="Carla", last_name="Soto")
+        cls.dani = usuario("dani", first_name="Dani")
+        cls.baja = usuario("baja", first_name="Baja", estatus=Usuario.Estatus.BLOQUEADO)
+        cls.ajeno = usuario("ajeno", cls.ajena, cls.sucursal_ajena, first_name="Ajeno")
+
+        moneda = Moneda.objects.create(codigo_iso="MXN", nombre="Peso")
+        cliente = Cliente.objects.create(empresa=cls.empresa, nombre="Cliente A")
+        cliente_ajeno = Cliente.objects.create(empresa=cls.ajena, nombre="Cliente B")
+
+        def cotizacion(vendedor, empresa, sucursal, cliente):
+            Cotizacion.objects.create(
+                empresa=empresa, sucursal=sucursal, cliente=cliente, moneda=moneda, vendedor=vendedor,
+            )
+
+        # Ana: dos cotizaciones y un cliente (sale una vez). Beto: sólo un cliente.
+        cotizacion(cls.ana, cls.empresa, cls.sucursal, cliente)
+        cotizacion(cls.ana, cls.empresa, cls.sucursal, cliente)
+        cliente.vendedores.add(cls.ana, cls.beto, cls.ajeno)
+        cotizacion(cls.baja, cls.empresa, cls.sucursal, cliente)
+        # Dani y Ajeno: relaciones sólo en la otra empresa (no cuentan en la activa).
+        cotizacion(cls.dani, cls.ajena, cls.sucursal_ajena, cliente_ajeno)
+        cliente_ajeno.vendedores.add(cls.dani)
+        cotizacion(cls.ajeno, cls.empresa, cls.sucursal, cliente)
+
+    def _get(self, user, query=""):
+        api = APIClient()
+        api.force_authenticate(user=user)
+        return api.get(f"{self.URL}{query}")
+
+    def _ids(self, resp):
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return [f["id"] for f in resp.json()["results"]]
+
+    def test_contrato_activos_de_la_empresa_y_fila_ligera(self):
+        resp = self._get(self.carla)
+
+        datos = resp.json()
+        self.assertEqual(set(datos), {"count", "next", "previous", "results"})
+        self.assertEqual(self._ids(resp), [self.ana.pk, self.beto.pk, self.carla.pk, self.dani.pk])
+        self.assertEqual(datos["results"][0], {"id": self.ana.pk, "nombre_completo": "Ana Pérez", "activo": True})
+
+    def test_sin_nombre_se_ordena_por_su_etiqueta(self):
+        zeta = Usuario.objects.create(
+            username="zeta", email="zeta@acme.test", empresa=self.empresa, sucursal_default=self.sucursal,
+        )
+        resp = self._get(self.carla)
+
+        self.assertEqual(self._ids(resp), [self.ana.pk, self.beto.pk, self.carla.pk, self.dani.pk, zeta.pk])
+        self.assertEqual(resp.json()["results"][-1]["nombre_completo"], "zeta@acme.test")
+
+    def test_q_busca_en_nombre_y_apellido_no_en_correo(self):
+        casos = {"ana": [self.ana.pk], "ruiz": [self.beto.pk], "carla@acme": [], "acme.test": [], "ana soto": []}
+        for q, esperado in casos.items():
+            with self.subTest(q=q):
+                self.assertEqual(self._ids(self._get(self.carla, f"?q={q}")), esperado)
+
+    def test_paginacion_limit_offset(self):
+        datos = self._get(self.carla, "?limit=3").json()
+        self.assertEqual(datos["count"], 4)
+        self.assertIn("offset=3", datos["next"])
+        self.assertEqual(self._ids(self._get(self.carla, "?limit=3&offset=3")), [self.dani.pk])
+
+    def test_es_vendedor_solo_con_cotizacion_o_cliente_de_la_empresa_activa(self):
+        self.assertEqual(self._ids(self._get(self.carla, "?es_vendedor=true")), [self.ana.pk, self.beto.pk])
+        self.assertEqual(self._ids(self._get(self.carla, "?es_vendedor=true&q=beto")), [self.beto.pk])
+        self.assertEqual(len(self._ids(self._get(self.carla, "?es_vendedor=false"))), 4)
+        # Desde la otra empresa: Dani es vendedor allá, pero es usuario de ACME.
+        self.assertEqual(self._ids(self._get(self.ajeno, "?es_vendedor=true")), [])
+        self.assertEqual(self._get(self.carla, "?es_vendedor=quiza").status_code, 400)
+
+    def test_activo_todos_o_false_incluye_inactivos_de_la_empresa(self):
+        self.assertEqual(
+            self._ids(self._get(self.carla, "?activo=todos")),
+            [self.ana.pk, self.baja.pk, self.beto.pk, self.carla.pk, self.dani.pk],
+        )
+        self.assertEqual(self._ids(self._get(self.carla, "?activo=false")), [self.baja.pk])
+        self.assertEqual(
+            self._ids(self._get(self.carla, "?activo=todos&es_vendedor=true")),
+            [self.ana.pk, self.baja.pk, self.beto.pk],
+        )
+        self.assertEqual(self._ids(self._get(self.ajeno, "?activo=todos")), [self.ajeno.pk])
+        self.assertEqual(self._ids(self._get(self.ajeno, "?activo=false")), [])
+        for query in ("?activo=si", f"?activo=x&ids={self.ana.pk}"):
+            with self.subTest(query=query):
+                self.assertEqual(self._get(self.carla, query).status_code, 400)
+
+    def test_q_usa_solo_las_primeras_10_palabras(self):
+        diez = "ana" + " a" * 9
+        self.assertEqual(self._ids(self._get(self.carla, f"?q={diez}")), [self.ana.pk])
+        self.assertEqual(self._ids(self._get(self.carla, f"?q={diez} zzz")), [self.ana.pk])
+
+        def sql(query):
+            self._get(self.carla, query)
+            with CaptureQueriesContext(connection) as ctx:
+                self._get(self.carla, query)
+            return len(ctx), max(len(c["sql"]) for c in ctx.captured_queries)
+
+        self.assertEqual(sql(f"?q={diez}" + " zzz" * 1000), sql(f"?q={diez}"))
+
+    def test_ids_resuelve_inactivos_sin_q_ni_es_vendedor(self):
+        resp = self._get(self.carla, f"?ids={self.baja.pk},{self.carla.pk}&q=zzz&es_vendedor=true")
+
+        self.assertEqual(self._ids(resp), [self.baja.pk, self.carla.pk])
+        self.assertFalse(resp.json()["results"][0]["activo"])
+
+    def test_aislamiento_por_empresa(self):
+        self.assertEqual(self._ids(self._get(self.carla, f"?ids={self.ajeno.pk}")), [])
+        self.assertEqual(self._ids(self._get(self.carla, "?q=ajeno")), [])
+        self.assertEqual(self._ids(self._get(self.ajeno, f"?ids={self.ana.pk},{self.baja.pk}")), [])
+        self.assertEqual(self._ids(self._get(self.ajeno)), [self.ajeno.pk])
+        sin_empresa = Usuario.objects.create(username="nadie", email="nadie@x.test")
+        self.assertEqual(self._ids(self._get(sin_empresa, f"?ids={self.ana.pk}")), [])
+        # Superusuario: también sólo su empresa activa.
+        su = Usuario.objects.create(username="su", email="su@x.test", empresa=self.ajena, is_superuser=True)
+        self.assertEqual(self._ids(self._get(su, f"?ids={self.ana.pk}")), [])
+
+    def test_sin_sesion_401(self):
+        self.assertEqual(APIClient().get(self.URL).status_code, 401)
+
+    def test_consultas_constantes(self):
+        def consultas():
+            self._get(self.carla, "?es_vendedor=true&limit=500")
+            with CaptureQueriesContext(connection) as ctx:
+                resp = self._get(self.carla, "?es_vendedor=true&limit=500")
+            return len(resp.json()["results"]), len(ctx)
+
+        filas_antes, antes = consultas()
+        from terceros.models import Cliente
+
+        cliente = Cliente.objects.create(empresa=self.empresa, nombre="Otro")
+        for i in range(8):
+            cliente.vendedores.add(Usuario.objects.create(
+                username=f"v{i}", email=f"v{i}@acme.test", empresa=self.empresa, sucursal_default=self.sucursal,
+            ))
+        filas_despues, despues = consultas()
+        self.assertEqual((filas_antes, filas_despues), (2, 10))
+        self.assertEqual(antes, despues)

@@ -32,25 +32,52 @@ TRANSICIONES = {
 # Estatus que obligan a explicar por qué (queda en auditoría).
 REQUIEREN_MOTIVO = frozenset({E.DETENIDO, E.CANCELADO})
 
+# Campos de la ruta crítica que el cliente captura en las etapas 2 a 5 (telas &
+# avíos, trazo, corte y producción). Capturar alguno saca a la OP de Pendiente
+# (EC-1130). No cuentan desarrollo de producto (``fecha_liberacion_paquete_tecnico``,
+# ``estatus_paquete_tecnico``: fuera del flujo) ni las fechas que sella el servidor.
+CAPTURE_FIELDS = (
+    "existencia_tela", "sin_existencia_tela", "existencia_avios", "sin_existencia_avios",
+    "fecha_real_surtido_telas", "fecha_real_surtido_avios", "corte_externo",
+    "comentarios_telas_avios", "kit_completo", "fecha_embarque_materia_prima",
+    "fecha_llegada_centro_confeccion",
+    "fecha_trazo",
+    "fecha_real_corte", "cantidad_real_corte",
+    "corte_recibido",
+)
+
+
+def _has_value(value):
+    """Un campo capturado no está vacío: un boolean en ``True``, un texto con algo
+    más que espacios, y cualquier fecha o cantidad (``0`` es un valor)."""
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return bool(value.strip())
+    return True
+
+
+def captured_fields(before, ruta):
+    """Campos de ``CAPTURE_FIELDS`` que terminaron con valor y distinto del de
+    ``before`` (``{campo: valor previo}``). Limpiar o reenviar lo mismo no captura."""
+    return [
+        campo for campo in CAPTURE_FIELDS
+        if _has_value(getattr(ruta, campo)) and getattr(ruta, campo) != before[campo]
+    ]
+
 
 def bloqueos_de_ruta_critica(destino, ruta):
     """Requisitos de la ruta crítica que faltan para entrar a ``destino``.
 
-    Hoy solo "En producción" exige algo: desarrollo de producto liberado (con
-    fecha de liberación del paquete técnico y sin estar en espera de muestra)
-    y telas & avíos con el kit completo. ``ruta`` puede ser ``None`` (OP sin
-    ruta capturada: no cumple nada).
+    Hoy solo "En producción" exige algo: telas & avíos con el kit completo.
+    Desarrollo de producto (paquete técnico) ya no es requisito (EC-1130).
+    ``ruta`` puede ser ``None`` (OP sin ruta capturada: no cumple nada).
     """
     if destino != E.BORDANDO:
         return []
     faltan = []
-    liberado = (
-        ruta is not None
-        and ruta.fecha_liberacion_paquete_tecnico is not None
-        and ruta.estatus_paquete_tecnico != OrdenProduccionRutaCritica.EstatusPaqueteTecnico.ESPERA_MUESTRA
-    )
-    if not liberado:
-        faltan.append("Desarrollo de producto: falta liberar el paquete técnico.")
     if ruta is None or not ruta.kit_completo:
         faltan.append("Telas y avíos: falta marcar el kit completo.")
     return faltan
@@ -162,28 +189,63 @@ def cambiar_estatus(op_id, visibles, user, destino, motivo="", forzar=False, req
                     descripcion=f"OP {op.folio_op}: {motivo}"[:500],
                 )
 
-        ip = user_agent = None
-        if request is not None:
-            ip = ip_auditoria(request)
-            user_agent = request.META.get("HTTP_USER_AGENT")
-        AuditoriaEvento.objects.create(
-            empresa_id=op.empresa_id,
-            usuario=user if getattr(user, "pk", None) else None,
-            modulo="produccion",
-            accion="CAMBIO_ESTATUS",
-            tabla="ordenes_produccion",
-            id_registro=str(op.op_id),
-            antes_json={"estatus_op": int(origen), "estatus": origen.label, "folio_op": op.folio_op},
-            despues_json={
-                "estatus_op": int(destino),
-                "estatus": destino.label,
-                "folio_op": op.folio_op,
-                "motivo": motivo or None,
-                "forzado": forzado,
-                "bloqueos_omitidos": bloqueos if forzado else [],
-                **({"material_devuelto": devuelto} if destino == E.CANCELADO else {}),
-            },
-            ip=ip,
-            user_agent=user_agent,
-        )
+        _record_status_change(op, origen, destino, user, request, {
+            "motivo": motivo or None,
+            "forzado": forzado,
+            "bloqueos_omitidos": bloqueos if forzado else [],
+            **({"material_devuelto": devuelto} if destino == E.CANCELADO else {}),
+        })
     return op
+
+
+def _record_status_change(op, origen, destino, user, request, extra):
+    """El ``AuditoriaEvento`` de ``CAMBIO_ESTATUS``: el mismo para el cambio en un
+    clic y para el automático de la ruta crítica."""
+    ip = user_agent = None
+    if request is not None:
+        ip = ip_auditoria(request)
+        user_agent = request.META.get("HTTP_USER_AGENT")
+    AuditoriaEvento.objects.create(
+        empresa_id=op.empresa_id,
+        usuario=user if getattr(user, "pk", None) else None,
+        modulo="produccion",
+        accion="CAMBIO_ESTATUS",
+        tabla="ordenes_produccion",
+        id_registro=str(op.op_id),
+        antes_json={"estatus_op": int(origen), "estatus": origen.label, "folio_op": op.folio_op},
+        despues_json={
+            "estatus_op": int(destino),
+            "estatus": destino.label,
+            "folio_op": op.folio_op,
+            **extra,
+        },
+        ip=ip,
+        user_agent=user_agent,
+    )
+
+
+def move_to_preparation_on_capture(op, ruta, user, campos, request=None):
+    """Pendiente -> Preparación al capturar la ruta crítica (EC-1130).
+
+    ``op`` ya viene bloqueada (``select_for_update``) y con su estatus leído
+    después del candado; ``campos`` son los de ``captured_fields``. Solo sale de
+    Pendiente y por ``TRANSICIONES``: cualquier otro estatus (Detenido,
+    Preparación y siguientes) no se toca. Mismo ``op.save()`` (la bitácora) y el
+    mismo evento de auditoría que ``cambiar_estatus``, con ``origen``.
+    Devuelve si cambió."""
+    origen = E(op.estatus_op)
+    destino = E.PREPARACION
+    if not campos or origen != E.PENDIENTE or destino not in TRANSICIONES[origen]:
+        return False
+    if bloqueos_de_ruta_critica(destino, ruta):
+        return False
+    op.estatus_op = int(destino)
+    op.save(update_fields=["estatus_op"])
+    _record_status_change(op, origen, destino, user, request, {
+        "motivo": None,
+        "forzado": False,
+        "bloqueos_omitidos": [],
+        "origen": "ruta_critica",
+        "campos_capturados": list(campos),
+    })
+    return True

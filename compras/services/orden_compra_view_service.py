@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from django.db.models import Count, OuterRef, Q, Subquery, Value
+from django.db.models.functions import Coalesce
+
+from compras.models import OrdenCompra, OrdenCompraDetalle
 from nucleo.importes import Importes, quitar_importes, sin_importes, tiene_claves_de_importes
 from seguridad.role_identity import CLAVES_CONTABILIDAD_COMPRAS
 
@@ -11,6 +15,50 @@ CAMPOS_CONTABILIDAD_OC = [
 CAMPOS_CONTABILIDAD_OC_DETALLE = ["precio", "descuento", "importe"]
 CAMPOS_CONTABILIDAD_OC_RECEPCION = []
 CAMPOS_CONTABILIDAD_OC_RECEPCION_DETALLE = []
+
+
+#: Estatus desde los que ``aceptar/`` autoriza una OC (``OrdenCompraViewSet.ESTATUS_ACEPTABLES``).
+ESTATUS_AUTORIZABLES_OC = frozenset({
+    OrdenCompra.EstatusOrdenCompra.BORRADOR,
+    OrdenCompra.EstatusOrdenCompra.POR_AUTORIZAR,
+})
+
+
+def faltantes_para_autorizar(oc, renglones, sin_precio):
+    """Lo que ``aceptar/`` le pediría hoy a ``oc`` (#1882), en el orden en que lo revisa
+    (#1853): ``renglones`` (no tiene), ``proveedor``, ``precio`` (algún renglón en 0 o
+    menos), ``almacen`` y ``tipo_cambio`` (moneda distinta de MXN sin él). ``[]``: se
+    puede autorizar; ``None``: su estatus ya no se autoriza. ``renglones`` y
+    ``sin_precio`` son conteos que el llamador ya tiene (prefetch o anotación) y
+    ``oc.moneda`` debe venir en su ``select_related``: aquí no se consulta nada."""
+    if oc.estatus not in ESTATUS_AUTORIZABLES_OC:
+        return None
+    codigo = (oc.moneda.codigo_iso if oc.moneda_id else None) or "MXN"
+    faltan = []
+    if not renglones:
+        faltan.append("renglones")
+    if not oc.proveedor_id:
+        faltan.append("proveedor")
+    if sin_precio:
+        faltan.append("precio")
+    if not oc.almacen_id:
+        faltan.append("almacen")
+    if codigo.upper() != "MXN" and not oc.tipo_cambio:
+        faltan.append("tipo_cambio")
+    return faltan
+
+
+def con_renglones_para_autorizar(qs):
+    """Anota ``renglones_total`` y ``renglones_sin_precio`` (los conteos de
+    ``faltantes_para_autorizar``) con dos subconsultas por ``orden_compra_id`` (FK
+    indexada): van en la misma consulta de la OC, sin otro viaje a la BD."""
+    renglones = OrdenCompraDetalle.objects.filter(orden_compra=OuterRef("pk")).order_by().values("orden_compra")
+    return qs.annotate(
+        renglones_total=Coalesce(Subquery(renglones.annotate(n=Count("id")).values("n")[:1]), Value(0)),
+        renglones_sin_precio=Coalesce(
+            Subquery(renglones.annotate(n=Count("id", filter=Q(precio__lte=0))).values("n")[:1]), Value(0),
+        ),
+    )
 
 
 def puede_ver_contabilidad(user) -> bool:

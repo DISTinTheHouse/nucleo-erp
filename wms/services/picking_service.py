@@ -8,9 +8,12 @@ from rest_framework.exceptions import ValidationError
 from nucleo.kpis import error_de_parametro
 
 from auditoria.models import AuditoriaEvento
+from catalogo.codigos import sku_base_variante
+from catalogo.tallas import ordenar_tallas
 from ventas.models import Pedido, PedidoDetalleTalla
 from ventas.services.retencion_service import exigir_no_retenido
 from ventas.services.sku_produccion_service import es_muestra
+from ventas.api.selector_pedidos import nombre_cliente_pedido
 from wms.models import Estado as PackingEstado, Picking, PickingDetalle, Transferencia
 from wms.services.existencia_service import ExistenciaService
 from wms.services.transferencia_service import TransferenciaService
@@ -143,9 +146,14 @@ class PickingService:
         limite_pedidos=None,
         vista_detalle=False,
         programacion_destino=None,
+        vista_catalogos=False,
     ):
         """``vista_detalle`` (``?vista=detalle``, EC-987) con ``pedido_id``: sólo el
         paso 2, sin los catálogos del paso 1. Sin pedido no cambia nada.
+
+        ``vista_catalogos`` (``?vista=catalogos``, EC-1097): el paso 1 sin ``pedidos`` ni
+        ``pedidos_truncado`` (los pide ``onboarding/pedidos/``); lo demás igual. Con
+        ``pedido_id`` es 400: no hay pedidos que acotar.
 
         ``programacion_destino`` BORDADO/REFLEJANTE/CORTE_MANGA: ``picking_detalle``
         trae sólo las tallas que llevan ese servicio; EMBARQUE/APARTADO, todas."""
@@ -154,14 +162,19 @@ class PickingService:
             raise error_de_parametro("programacion_destino", "Destino inexistente.")
         pedido_id = parse_pk_estricto(pedido_id, "pedido")
         solo_detalle = vista_detalle and pedido_id is not None
-        limite_pedidos = min(
+        if vista_catalogos and pedido_id is not None:
+            raise error_de_parametro(
+                "vista", "`catalogos` no trae pedidos: no se combina con `pedido` (usa `vista=detalle`).",
+            )
+        # Sin lista (``vista=catalogos``) ``pedidos_limit`` no tiene efecto: no se valida.
+        limite_pedidos = LIMITE_PEDIDOS if vista_catalogos else min(
             parse_pk_estricto(limite_pedidos, "pedidos_limit") or LIMITE_PEDIDOS, LIMITE_PEDIDOS_MAX
         )
         almacen_origen_id = parse_pk_estricto(almacen_origen_id, "almacen_origen")
         almacen_destino_id = parse_pk_estricto(almacen_destino_id, "almacen_destino")
         empresa = getattr(user, "empresa", None)
         if empresa is None:
-            return armar_payload_vacio(con_catalogos=not solo_detalle)
+            return armar_payload_vacio(con_catalogos=not solo_detalle, con_pedidos=not vista_catalogos)
 
         es_staff = getattr(user, "is_superuser", False) or getattr(
             user, "is_admin_empresa", False
@@ -174,7 +187,8 @@ class PickingService:
             catalogos, almacenes_por_sucursal = {}, {}
         else:
             catalogos, almacenes_por_sucursal = cargar_catalogos(
-                user, empresa, es_staff, sucursal_ids, pedido_qs, almacenes_qs, limite_pedidos
+                user, empresa, es_staff, sucursal_ids, pedido_qs, almacenes_qs, limite_pedidos,
+                con_pedidos=not vista_catalogos,
             )
 
         almacen_origen = (
@@ -308,6 +322,12 @@ class PickingService:
                     "producto_variante_sku": getattr(talla.variante, "sku", None),
                     "producto_codigo": getattr(producto, "codigo", None),
                     "producto_cod_proscai": getattr(producto, "cod_proscai", None),
+                    # SKU de modelo/color sin talla de la variante que se surte (EC-1093):
+                    # mismo color que ``producto_variante_sku`` y ``color_nombre``, aunque
+                    # el renglón del pedido diga otro. ``variante__producto``/``__color``
+                    # ya vienen en el ``select_related``: 0 consultas. ``None`` en muestras,
+                    # sin variante o si no se puede armar.
+                    "sku_base": sku_base_variante(talla.variante),
                     # Muestra: se surte por su SKU de muestra (``null`` si aún no tiene).
                     "es_muestra": es_muestra(talla.pedido_detalle),
                     "variante_produccion": getattr(muestra, "pk", None),
@@ -342,11 +362,16 @@ class PickingService:
             "id": pedido.id,
             "folio": pedido.folio,
             "cliente": pedido.cliente_id,
-            "cliente_nombre": getattr(pedido.cliente, "nombre", None),
+            "cliente_nombre": nombre_cliente_pedido(pedido),
             "sucursal": pedido.sucursal_id,
             "sucursal_nombre": getattr(pedido.sucursal, "nombre", None),
             "programaciones": programaciones_de(pedido, almacenes_destino, surtido_por_destino(pedido)),
         }
+        # Tallas de chica a grande dentro de cada línea del pedido (#1828). Solo la salida:
+        # la consulta y ``build_snapshots`` siguen en el orden de ``id``.
+        detalle_payload = ordenar_tallas(
+            detalle_payload, talla=lambda fila: fila["talla_nombre"], grupo=lambda fila: fila["pedido_detalle"],
+        )
         payload["picking_detalle"] = detalle_payload
         return payload
 

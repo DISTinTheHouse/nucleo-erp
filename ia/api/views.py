@@ -4,17 +4,25 @@ from django.http import HttpResponseRedirect
 from django.urls import reverse
 from django.utils.text import slugify
 from django.db import transaction
-from rest_framework import permissions, status
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework import permissions, serializers, status
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from dataclasses import dataclass
+from typing import Callable
 import json
 import secrets
 import urllib.error
 import urllib.request
 
-from nucleo.kpis import error_de_parametro
+from compras.models import OrdenCompra
+from finanzas.api.views import _aplicar_scope_empresa as _aplicar_scope_empresa_finanzas
+from finanzas.models import Factura
+from finanzas.scope import por_sucursal as por_sucursal_finanzas
+from nucleo.kpis import ENTERO_MAXIMO, error_de_parametro
 from nucleo.models import Empresa
+from nucleo.permisos import CODIGO_CLIENTES_CREAR, CODIGOS_COTIZACIONES, exigir_codigo
+from nucleo.scope import empresa_ids_lectura
 from nucleo.api.serializers import EmpresaSerializer
 from seguridad.models import Rol
 from terceros import facturama
@@ -22,6 +30,7 @@ from terceros.api.serializers import ClienteSerializer
 from usuarios.api.serializers import UsuarioSerializer
 from usuarios.models import Usuario
 from ventas.models import Cotizacion, Pedido
+from ventas.scope import cotizaciones_base, cotizaciones_visibles
 from terceros.models import Cliente
 from django.db.models import Q
 from django.utils import timezone
@@ -670,6 +679,10 @@ class AIAssistantAPIView(APIView):
         empresa = getattr(user, "empresa", None)
         if not empresa:  # también el superusuario: sin empresa el cliente queda huérfano (#686)
             return {"ok": False, "error": "No tienes empresa activa para crear clientes."}
+        try:  # #1896: el mismo código que ``POST /terceros/clientes/``
+            exigir_codigo(request, CODIGO_CLIENTES_CREAR)
+        except PermissionDenied as exc:
+            return {"ok": False, "error": str(exc.detail)}
 
         payload = dict(args or {})
         serializer = ClienteSerializer(data=payload, context={"request": request})
@@ -895,36 +908,52 @@ def _instante_param(request, nombre):
     return instante
 
 
-def _error_de_google(exc, *, rechazo, reconectar, caida):
+def _marcar_reconexion(integration):
+    """#1796: Google rechazó el acceso (``invalid_grant`` al refrescar o 401/403 de su
+    API). Queda en ``metadata["reconnect_required"]`` para que ``oauth/status`` lo diga
+    hasta que el callback de OAuth reconecte; antes solo lo decía la llamada que falló.
+    Sin migración; no escribe si ya estaba marcada."""
+    metadata = integration.metadata or {}
+    if metadata.get("reconnect_required"):
+        return
+    integration.metadata = {**metadata, "reconnect_required": True}
+    integration.save(update_fields=["metadata", "updated_at"])
+
+
+def _error_de_google(exc, *, integration, rechazo, reconectar, caida):
     """#1717: el código del ``HTTPError`` de Google decide la respuesta: su 400 es un
     error de la petición (``rechazo``), 401/403 piden reconectar (``reconectar``, como la
-    integración sin permisos) y el resto (5xx, 429…) es un 502 (``caida``). Lo comparten
-    Calendar y Gmail (#1790)."""
+    integración sin permisos, y marcan la integración, #1796) y el resto (5xx, 429…) es un
+    502 (``caida``). Lo comparten Calendar y Gmail (#1790)."""
     if exc.code == 400:
         return Response({"ok": False, "error": rechazo}, status=status.HTTP_400_BAD_REQUEST)
     if exc.code in (401, 403):
+        _marcar_reconexion(integration)
         return Response(reconectar, status=status.HTTP_400_BAD_REQUEST)
     return Response(caida, status=status.HTTP_502_BAD_GATEWAY)
 
 
 def _token_de_google(integration, *, reconectar, caida):
     """``(access_token, None)``, o ``(None, Response)`` si Google no refresca el token.
-    Su 400 es ``invalid_grant`` (refresh token revocado o vencido) y pide reconectar;
-    otro ``HTTPError``, sin red o sin respuesta a tiempo, 502. Antes la excepción salía
-    como un 500 sin manejar (#1717 en Calendar, #1790 en Gmail)."""
+    Su 400 es ``invalid_grant`` (refresh token revocado o vencido): pide reconectar y
+    marca la integración (#1796); otro ``HTTPError``, sin red o sin respuesta a tiempo,
+    502. Antes la excepción salía como un 500 sin manejar (#1717 en Calendar, #1790 en
+    Gmail)."""
     try:
         return _google_drive_refresh_token(integration), None
     except urllib.error.HTTPError as e:
         if e.code == 400:
+            _marcar_reconexion(integration)
             return None, Response(reconectar, status=status.HTTP_400_BAD_REQUEST)
         return None, Response(caida, status=status.HTTP_502_BAD_GATEWAY)
     except (urllib.error.URLError, TimeoutError):  # sin red o sin respuesta a tiempo
         return None, Response(caida, status=status.HTTP_502_BAD_GATEWAY)
 
 
-def _error_de_google_calendar(exc):
+def _error_de_google_calendar(exc, integration):
     return _error_de_google(
         exc,
+        integration=integration,
         rechazo="Google Calendar rechazó los parámetros de la consulta.",
         reconectar=CALENDARIO_RECONECTAR,
         caida=CALENDARIO_SIN_RESPUESTA,
@@ -1012,7 +1041,7 @@ class GoogleCalendarEventsAPIView(APIView):
                 },
             )
         except urllib.error.HTTPError as e:
-            return _error_de_google_calendar(e)
+            return _error_de_google_calendar(e, integration)
         except Exception:
             return Response(
                 {"ok": False, "error": "Error inesperado al cargar eventos."},
@@ -1344,6 +1373,8 @@ class GoogleOAuthCallbackAPIView(APIView):
             "scope": token_data.get("scope", "") or integration.metadata.get("scope", ""),
             "token_type": token_data.get("token_type", ""),
         }
+        # #1796: reconectar con éxito quita la marca de acceso rechazado.
+        integration.metadata.pop("reconnect_required", None)
         integration.save()
 
         return _final_redirect(next_url, {"ok": "1", "provider": CloudIntegration.PROVIDER_GOOGLE_DRIVE})
@@ -1357,7 +1388,10 @@ class GoogleOAuthStatusAPIView(APIView):
             user=request.user, provider=CloudIntegration.PROVIDER_GOOGLE_DRIVE
         ).first()
         if not integration:
-            return Response({"ok": True, "connected": False, "provider": CloudIntegration.PROVIDER_GOOGLE_DRIVE})
+            return Response({
+                "ok": True, "connected": False, "provider": CloudIntegration.PROVIDER_GOOGLE_DRIVE,
+                "reconnect_required": False,
+            })
 
         scopes = integration.metadata.get("scope", "") if integration.metadata else ""
         return Response(
@@ -1369,6 +1403,9 @@ class GoogleOAuthStatusAPIView(APIView):
                 "token_expires_at": integration.token_expires_at,
                 "has_refresh_token": bool((integration.refresh_token or "").strip()),
                 "scope": scopes,
+                # #1796: Google rechazó el acceso (``_marcar_reconexion``) y aún no se
+                # reconecta. ``connected`` no cambia: solo dice que hay un token guardado.
+                "reconnect_required": bool((integration.metadata or {}).get("reconnect_required")),
             }
         )
 
@@ -1417,9 +1454,10 @@ def _token_de_gmail(integration, sin_respuesta):
     )
 
 
-def _error_de_gmail(exc, *, rechazo, sin_respuesta):
+def _error_de_gmail(exc, *, integration, rechazo, sin_respuesta):
     return _error_de_google(
-        exc, rechazo=rechazo, reconectar=GMAIL_RECONECTAR, caida={"ok": False, "error": sin_respuesta}
+        exc, integration=integration, rechazo=rechazo, reconectar=GMAIL_RECONECTAR,
+        caida={"ok": False, "error": sin_respuesta},
     )
 
 
@@ -1540,7 +1578,8 @@ class GoogleGmailMessagesAPIView(APIView):
             )
         except urllib.error.HTTPError as e:
             return _error_de_gmail(
-                e, rechazo="Gmail rechazó los parámetros de la consulta.", sin_respuesta=sin_respuesta
+                e, integration=integration, rechazo="Gmail rechazó los parámetros de la consulta.",
+                sin_respuesta=sin_respuesta,
             )
         except Exception:
             return Response({"ok": False, "error": "Error inesperado al consultar Gmail."}, status=status.HTTP_502_BAD_GATEWAY)
@@ -1581,7 +1620,8 @@ class GoogleGmailMessageDetailAPIView(APIView):
             )
         except urllib.error.HTTPError as e:
             return _error_de_gmail(
-                e, rechazo="Gmail rechazó el identificador del correo.", sin_respuesta=sin_respuesta
+                e, integration=integration, rechazo="Gmail rechazó el identificador del correo.",
+                sin_respuesta=sin_respuesta,
             )
         except Exception:
             return Response({"ok": False, "error": "Error inesperado al cargar el correo."}, status=status.HTTP_502_BAD_GATEWAY)
@@ -1690,10 +1730,101 @@ def _parse_gmail_attachments(raw_attachments):
     return parsed, None
 
 
+# #1901: documento del ERP que manda el correo (``documento_tipo`` + ``documento_id``,
+# opcionales: los dos o ninguno). Sin documento es la redacción libre, sin códigos.
+
+
+@dataclass(frozen=True)
+class _DocumentoDeCorreo:
+    #: Tuplas de códigos: basta uno de cada tupla y se exigen todas (``exigir_codigo``).
+    codigos: tuple
+    #: ``user -> queryset``: el alcance del detalle de su módulo.
+    visibles: Callable
+    no_encontrado: str
+
+
+def _facturas_visibles(user):
+    """El alcance de ``GET /finanzas/facturas/{id}/``: empresa activa y, salvo superusuario
+    y admin de empresa, sólo sus sucursales (#753)."""
+    return por_sucursal_finanzas(_aplicar_scope_empresa_finanzas(Factura.objects.all(), user), user, "sucursal")
+
+
+def _ordenes_compra_visibles(user):
+    """El alcance de ``OrdenCompraViewSet``: las activas de la empresa activa, superusuario
+    incluido, sin acotar por sucursal."""
+    return OrdenCompra.objects.filter(activo=True, empresa_id__in=empresa_ids_lectura(user))
+
+
+#: Por tipo: los códigos con que el front ofrece «Enviar correo» de ese documento (mismos
+#: que sus pantallas en ``routePermissions.ts``), su alcance y el mensaje del 404.
+DOCUMENTOS_DE_CORREO = {
+    # ``canSendInvoiceEmail``: leer Facturación (su código o ``R-CONTABILIDAD``, como
+    # ``PermisoFinanzas``) y ``E-FIN-FACTURAS``, el permiso de «Enviar CFDI» (EC-1106).
+    "factura": _DocumentoDeCorreo(
+        codigos=(("R-CONTABILIDAD-FACTURACION", "R-CONTABILIDAD"), ("E-FIN-FACTURAS",)),
+        visibles=_facturas_visibles,
+        no_encontrado="Factura no encontrada.",
+    ),
+    # El menú de ``/sales/quotes`` lo ofrece a quien ve la cotización: sus códigos de lectura.
+    "cotizacion": _DocumentoDeCorreo(
+        codigos=(CODIGOS_COTIZACIONES,),
+        visibles=lambda user: cotizaciones_visibles(cotizaciones_base(), user),
+        no_encontrado="Cotización no encontrada.",
+    ),
+    # El listado de ``/procurement/purchase-orders`` (``R-COMPRAS-OC``) lo ofrece a quien ve la OC.
+    "orden_compra": _DocumentoDeCorreo(
+        codigos=(("R-COMPRAS-OC",),),
+        visibles=_ordenes_compra_visibles,
+        no_encontrado="Orden de compra no encontrada.",
+    ),
+}
+
+
+class DocumentoDeCorreoSerializer(serializers.Serializer):
+    """``documento_tipo`` y ``documento_id`` de ``gmail/send/`` (#1901). ``null`` cuenta
+    como ausente; si llega uno solo, el 400 va en el que falta."""
+
+    documento_tipo = serializers.ChoiceField(
+        choices=tuple(DOCUMENTOS_DE_CORREO), required=False, allow_null=True,
+        error_messages={"invalid_choice": (
+            "Tipo de documento inválido: \"{input}\". Valores permitidos: " + ", ".join(DOCUMENTOS_DE_CORREO) + "."
+        )},
+    )
+    documento_id = serializers.IntegerField(min_value=1, max_value=ENTERO_MAXIMO, required=False, allow_null=True)
+
+    def validate(self, attrs):
+        tipo, documento_id = attrs.get("documento_tipo"), attrs.get("documento_id")
+        if tipo is not None and documento_id is None:
+            raise serializers.ValidationError({"documento_id": ["Requerido cuando se envía `documento_tipo`."]})
+        if documento_id is not None and tipo is None:
+            raise serializers.ValidationError({"documento_tipo": ["Requerido cuando se envía `documento_id`."]})
+        return attrs
+
+
+def _exigir_documento_de_correo(request):
+    """#1901: con documento, 400 si ``documento_tipo``/``documento_id`` no vienen bien, 403
+    sin los códigos de su tipo y 404 si no existe o no está en el alcance del usuario (la
+    misma respuesta: no revela cuál). El permiso va antes que el alcance. Sin documento no
+    hace nada ni consulta la BD."""
+    datos = DocumentoDeCorreoSerializer(data=request.data)
+    datos.is_valid(raise_exception=True)
+    tipo = datos.validated_data.get("documento_tipo")
+    if tipo is None:
+        return
+    documento = DOCUMENTOS_DE_CORREO[tipo]
+    for codigos in documento.codigos:
+        exigir_codigo(request, *codigos)
+    if not documento.visibles(request.user).filter(pk=datos.validated_data["documento_id"]).exists():
+        raise NotFound(documento.no_encontrado)
+
+
 class GoogleGmailSendAPIView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
+        # #1901: el documento que se envía, antes que todo lo demás y sin tocar Google.
+        _exigir_documento_de_correo(request)
+
         integration, error = _gmail_integration_or_error(request.user)
         if error:
             return Response(error, status=status.HTTP_400_BAD_REQUEST)
@@ -1743,7 +1874,8 @@ class GoogleGmailSendAPIView(APIView):
             )
         except urllib.error.HTTPError as e:
             return _error_de_gmail(
-                e, rechazo="Gmail rechazó el correo. Revisa el destinatario y el contenido.",
+                e, integration=integration,
+                rechazo="Gmail rechazó el correo. Revisa el destinatario y el contenido.",
                 sin_respuesta=sin_respuesta,
             )
         except Exception:

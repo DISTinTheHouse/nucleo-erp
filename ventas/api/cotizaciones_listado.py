@@ -32,7 +32,7 @@ from nucleo.listados import (
 )
 from nucleo.models import Moneda
 from nucleo.opciones_filtros import clave_orden
-from nucleo.selectores import q_param
+from nucleo.selectores import id_de_busqueda, q_param
 from terceros.models import Cliente
 from usuarios.models import Usuario
 from ventas.models import Cotizacion, CotizacionDetalleTalla
@@ -75,7 +75,8 @@ CENTAVOS = Decimal("0.01")
 # ``CotizacionParametrosFiltroTests`` falla.
 PARAMETROS_FILTRO_OPENAPI = (
     OpenApiParameter("q", OpenApiTypes.STR, description=(
-        "Contiene, en OC y nombre, razón social o RFC del cliente; si son dígitos, también el id exacto."
+        "Contiene, en OC y nombre, razón social o RFC del cliente; si son dígitos ASCII, con o "
+        "sin `#` delante y con o sin ceros a la izquierda, también el id exacto."
     )),
     OpenApiParameter("estatus", OpenApiTypes.STR, description="Uno o varios estatus (1-5) separados por coma."),
     OpenApiParameter("cliente", OpenApiTypes.STR, description=(
@@ -220,7 +221,8 @@ def filtrar(request, qs):
       Como rango aware (``>=`` medianoche de ``desde``, ``<`` medianoche del día
       siguiente a ``hasta``) y no ``created_at__date``: el cast a fecha local
       descarta el índice de ``created_at``.
-    - ``q``: OC, razón social, nombre o RFC del cliente; si es numérico, también el id.
+    - ``q``: OC, razón social, nombre o RFC del cliente; si es un id ("123", "#123",
+      ``id_de_busqueda``), también esa cotización.
     - ``moneda``: código (``MONEDA_CODIGO``: recortado; agrupa la moneda global y la
       de la empresa con ese código) o ``sin_moneda`` para las cotizaciones sin moneda
       o con código vacío (EC-1072).
@@ -264,10 +266,10 @@ def filtrar(request, qs):
             | Q(cliente__nombre__icontains=q)
             | Q(cliente__rfc__icontains=q)
         )
-        # Sólo dígitos ASCII: ``str.isdigit`` también acepta "²" o "①", que ``int()``
-        # rechaza (500).
-        if q.isascii() and q.isdigit():
-            q_filter = q_filter | Q(id=int(q))
+        # ``id_de_busqueda`` (#1864): dígitos ASCII con o sin "#"; "²", "①" o miles de
+        # dígitos no son id (``int()`` los rechazaba con 500).
+        if (pk := id_de_busqueda(q)) is not None:
+            q_filter = q_filter | Q(id=pk)
         qs = qs.filter(q_filter)
 
     moneda = moneda_param(request)
@@ -411,10 +413,12 @@ IMPORTE_SIN_IVA = Case(
     default=F("gran_total"),
     output_field=DecimalField(max_digits=14, decimal_places=2),
 )
-# Código de la moneda; vacío cuenta como sin moneda (``moneda_codigo || null`` del
-# front). Collation ``C``: el front compara con ``<`` de JavaScript (unidades de
-# código), no con el orden lingüístico de la base.
-MONEDA_ORDEN = Collate(NullIf(F("moneda__codigo_iso"), Value("")), "C")
+# Código de moneda por el que ordenan ``importe_sin_iva`` (el grupo) y ``moneda_codigo``:
+# ``MONEDA_CODIGO`` (recortado; vacío o en blanco = sin moneda), el mismo que filtra
+# ``?moneda=`` y que lista ``opciones/`` (#1817). Collation ``C``: por bytes ("USD"
+# antes que "aaa"), sin depender de la collation de la base. Desde EC-1073 el front
+# ordena en el servidor: ya no hay un orden en memoria que imitar.
+MONEDA_ORDEN = Collate(MONEDA_CODIGO, "C")
 
 
 # EC-1081: las columnas Piezas, Vendedor y Moneda, con el nombre del campo de la fila.
@@ -433,29 +437,26 @@ CAMPO_ORDEN_MONEDA = "moneda_codigo"
 # - Vendedor: la etiqueta de la fila y del catálogo de ``opciones/`` (nombre completo
 #   o, si queda vacío, el correo: ``nombre_para_mostrar_sql``), con la collation de la
 #   base, como ``vendedor_nombre`` en pedidos.
-# - Moneda: el código de ``MONEDA_CODIGO`` (recortado, vacío = sin moneda), el mismo
-#   que filtra y que lista ``opciones/``; collation ``C``, como el grupo de moneda de
-#   ``importe_sin_iva``.
+# - Moneda: ``MONEDA_ORDEN``, la misma expresión del grupo de ``importe_sin_iva``.
 ORDEN_CON_ALIAS = {
     CAMPO_ORDEN_VENDEDOR: ("orden_vendedor_nombre", nombre_para_mostrar_sql("vendedor")),
-    CAMPO_ORDEN_MONEDA: ("orden_moneda_codigo", Collate(MONEDA_CODIGO, "C")),
+    CAMPO_ORDEN_MONEDA: ("orden_moneda_codigo", MONEDA_ORDEN),
 }
 
 
 def _orden(campo):
     """Expresiones de ``order_by`` de un término de ``?ordering=``.
 
-    ``importe_sin_iva`` reproduce ``compareQuoteAmounts`` + TanStack Table del front
-    (``quoteAmountSorting.ts``): primero la moneda (código ascendente, sin moneda al
-    final) y dentro de ella el importe. En descendente TanStack invierte la
-    comparación completa: códigos al revés, sin moneda PRIMERO e importe de mayor a
-    menor. ``vendedor_nombre`` y ``moneda_codigo``: los vacíos al final en los dos
-    sentidos (``ORDEN_CON_ALIAS``). ``piezas`` es la columna anotada del listado (nunca
-    nula: 0 sin tallas). El desempate por ``id`` lo agrega ``OrdenamientoEstableFilter``."""
+    ``importe_sin_iva``: primero la moneda (``MONEDA_ORDEN``) y dentro de ella el
+    importe; en descendente se invierten los códigos y el importe. Sin moneda va AL
+    FINAL en los dos sentidos (#1817), como los vacíos de ``vendedor_nombre`` y
+    ``moneda_codigo`` (``ORDEN_CON_ALIAS``). ``piezas`` es la columna anotada del
+    listado (nunca nula: 0 sin tallas). El desempate por ``id`` lo agrega
+    ``OrdenamientoEstableFilter``."""
     nombre, descendente = campo.lstrip("-"), campo.startswith("-")
     if nombre == CAMPO_ORDEN_IMPORTE:
         if descendente:
-            return [F("orden_moneda").desc(nulls_first=True), F("orden_importe_sin_iva").desc()]
+            return [F("orden_moneda").desc(nulls_last=True), F("orden_importe_sin_iva").desc()]
         return [F("orden_moneda").asc(nulls_last=True), F("orden_importe_sin_iva").asc()]
     if nombre in ORDEN_CON_ALIAS:
         alias = F(ORDEN_CON_ALIAS[nombre][0])
@@ -499,8 +500,10 @@ class OrdenamientoCotizacionesFilter(OrdenamientoEstableFilter):
                     f"Uno o varios campos separados por coma, `-` para descendente{valores}. "
                     "Otro valor se ignora (queda el orden por defecto: más reciente primero). "
                     "Siempre desempata por `id` en la dirección del primer campo. "
-                    "`importe_sin_iva` agrupa por código de moneda (sin moneda al final; en "
-                    "descendente todo se invierte y sin moneda va primero). `piezas`: la columna "
+                    "`importe_sin_iva` agrupa por código de moneda (recortado, como `?moneda=`) "
+                    "y dentro de cada moneda ordena por el importe; en descendente se invierten "
+                    "los códigos y el importe; sin moneda o código vacío al final en los dos "
+                    "sentidos. `piezas`: la columna "
                     "`piezas` (0 sin tallas). `vendedor_nombre`: nombre completo o correo, como la "
                     "columna; sin vendedor al final en los dos sentidos. `moneda_codigo`: el código "
                     "recortado, como `?moneda=`; sin moneda o código vacío al final en los dos sentidos."

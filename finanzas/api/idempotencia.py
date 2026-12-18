@@ -7,7 +7,11 @@ captura), el reintento devuelve el documento ya creado en lugar de crear otro.
 Lo usan ``CobroViewSet`` y ``PagoViewSet`` (las bases compartidas de finanzas no lo
 llevan) y, desde el hotfix de WMS, las altas de surtido (picking), embarque (packing) y
 traspaso (TR manual): un timeout del front duplicaba el PICK y su TR. Esas vistas no
-crean con ``super().create`` y llaman ``alta_idempotente`` con su propia alta.
+crean con ``super().create`` y llaman ``alta_idempotente`` con su propia alta. Desde la
+verificación de Compras (11 dic 2026) también las facturas de proveedor y, con
+``AltaIdempotenteBase`` (sin ``create``), las altas de OC y de recepción de Compras.
+Desde #1850, además, acciones que no son altas: la inspección de calidad, eliminar OC,
+autorizar cotización, ``trasladar/`` del surtido y el alta de despacho.
 """
 
 import hashlib
@@ -56,8 +60,9 @@ def mensaje(plantilla, documento, femenino=False):
 ENCABEZADO_CODIGO_ERROR = "X-Error-Code"
 CODIGO_CLAVE_INVALIDA = "idempotency_key_invalid"  # 400: la clave no es un UUID
 CODIGO_OTRO_BODY = "idempotency_mismatch"  # 400: la clave ya se usó con otro body
-# 409: ``ConcurrentOperationConflict`` (reintentable) y ``DocumentoIdempotenteYaNoExiste``.
-CODIGOS_409 = ("operacion_concurrente", "idempotency_conflict")
+# 409: ``ConcurrentOperationConflict`` (reintentable), ``DocumentoIdempotenteYaNoExiste`` y
+# ``RegistroDuplicadoConflict`` (índice único: recargar antes de reintentar).
+CODIGOS_409 = ("operacion_concurrente", "idempotency_conflict", "registro_duplicado")
 
 PARAMETRO_IDEMPOTENCY_KEY = OpenApiParameter(
     ENCABEZADO, OpenApiTypes.UUID, OpenApiParameter.HEADER, required=False,
@@ -68,8 +73,12 @@ PARAMETRO_IDEMPOTENCY_KEY = OpenApiParameter(
         "(mismos campos y mismos valores, con el mismo formato: `40`, `40.0` y `\"40.00\"` son "
         "distintos, igual que un campo en `null` frente a uno omitido). Cualquier diferencia "
         "cuenta como otros datos: 400 `{\"idempotency_key\": [...]}` y no se crea nada.\n"
-        "- La repetición responde 201 con el **estado actual** del documento, que puede haber "
-        "cambiado desde el alta: editado, aplicado o incluso `estatus: Cancelado`.\n"
+        "- La repetición responde el status de la petición original (201 en las altas) con el "
+        "**estado actual** del documento, que puede haber cambiado desde el alta: editado, "
+        "aplicado o incluso `estatus: Cancelado`. Una baja (`DELETE`) repetida responde 204.\n"
+        "- #1850: en las acciones sobre un documento (`{id}/autorizar/`, `{id}/trasladar/`, "
+        "`DELETE {id}/`) la clave queda ligada a ese documento: la misma clave sobre otro "
+        "cuenta como otros datos (400).\n"
         "- Si el usuario ya no ve el documento (p. ej. perdió su sucursal), 404 como "
         "`GET {id}/`. Si el documento se eliminó, 409.\n"
         "- #1639: cada error trae su código estable en el encabezado `X-Error-Code` (el "
@@ -79,6 +88,14 @@ PARAMETRO_IDEMPOTENCY_KEY = OpenApiParameter(
         "(400: la clave ya se usó con otro body)."
     ),
 )
+
+
+class _AltaNoAplicada(Exception):
+    """Revierte la reserva de la clave cuando el alta responde un error sin lanzarlo."""
+
+    def __init__(self, response):
+        super().__init__(response.status_code)
+        self.response = response
 
 
 class DocumentoIdempotenteYaNoExiste(APIException):
@@ -137,10 +154,10 @@ class CodigoDeErrorEnEncabezadoMixin:
         return response
 
 
-class AltaIdempotenteMixin:
-    """``create`` con ``Idempotency-Key`` opcional.
+class AltaIdempotenteBase:
+    """``alta_idempotente(request, alta)``: un alta con ``Idempotency-Key`` opcional.
 
-    - Sin encabezado: el ``create`` de siempre.
+    - Sin encabezado: el alta de siempre.
     - Primera vez: reserva la clave y crea el documento en la misma transacción; si
       el alta falla, la reserva se revierte con ella y la clave queda libre.
     - Misma clave y mismo body: no crea nada y responde el documento ya creado, con
@@ -163,6 +180,9 @@ class AltaIdempotenteMixin:
     idempotencia_endpoint = None
     idempotencia_documento = "documento"  # para los mensajes: "cobro", "pago"
     idempotencia_femenino = False  # "factura": "la", "esta", "registrada"
+    # Ruta a la empresa del documento, para distinguir el que el usuario ya no ve (404)
+    # del eliminado (409): el despacho cuelga de su packing, la inspección de su recepción.
+    idempotencia_campo_empresa = "empresa_id"
     lock_timeout_reserva_ms = LOCK_TIMEOUT_RESERVA_MS
 
     @staticmethod
@@ -182,9 +202,30 @@ class AltaIdempotenteMixin:
         sobrescriben las vistas cuyo alta responde con un serializer de lectura."""
         return self.get_serializer(instancia).data
 
-    def create(self, request, *args, **kwargs):
-        crear = super().create
-        return self.alta_idempotente(request, lambda: crear(request, *args, **kwargs))
+    def objeto_id_de_respuesta(self, response):
+        """``id`` del documento creado en la respuesta del alta. Lo sobrescriben las altas
+        que lo anidan (``{"recepcion": {...}, "detalle": [...]}``)."""
+        return response.data["id"]
+
+    def datos_de_la_huella(self, request):
+        """Lo que identifica el envío: el body y, en las acciones de detalle
+        (``{id}/autorizar/``, ``DELETE {id}/``), también el documento de la URL. Así la
+        misma clave sobre otro documento es otro envío (400), no la repetición del primero.
+        En las altas sobre la colección es solo el body, como siempre."""
+        lookup = getattr(self, "lookup_url_kwarg", None) or getattr(self, "lookup_field", "pk")
+        documento = (getattr(self, "kwargs", None) or {}).get(lookup)
+        if documento is None:
+            return request.data
+        datos = request.data
+        if hasattr(datos, "lists"):  # QueryDict (form o multipart), como en ``huella_del_body``
+            datos = {k: v for k, v in datos.lists()}
+        return {"documento": str(documento), "body": datos}
+
+    def repeticion_sin_documento(self, registro):
+        """Respuesta de la repetición que no relee el documento (``None``: lo relee). La
+        sobrescribe una baja (``DELETE``): el documento ya no está y el reintento responde
+        lo mismo que la baja (204)."""
+        return None
 
     def alta_idempotente(self, request, alta):
         """El cuerpo de ``create``. ``alta``: función sin argumentos que crea el
@@ -195,26 +236,33 @@ class AltaIdempotenteMixin:
             # Sin empresa el alta responde su 400 de siempre: no hay nada que reservar.
             return alta()
 
-        huella = huella_del_body(request.data)
+        huella = huella_del_body(self.datos_de_la_huella(request))
         filtro = {
             "empresa_id": empresa_id,
             "usuario_id": request.user.pk,
             "endpoint": self.idempotencia_endpoint,
             "clave": clave,
         }
-        with transaction.atomic():
-            try:
-                with transaction.atomic():
-                    self._limitar_espera(f"'{int(self.lock_timeout_reserva_ms)}ms'")
-                    registro = ClaveIdempotencia.objects.create(huella=huella, **filtro)
-                    self._limitar_espera("DEFAULT")
-            except IntegrityError:
-                # El ROLLBACK TO SAVEPOINT ya devolvió ``lock_timeout`` a su valor.
-                return self._repetir_alta(ClaveIdempotencia.objects.get(**filtro), huella)
-            response = alta()
-            registro.objeto_id = response.data["id"]
-            registro.status_code = response.status_code
-            registro.save(update_fields=["objeto_id", "status_code"])
+        try:
+            with transaction.atomic():
+                try:
+                    with transaction.atomic():
+                        self._limitar_espera(f"'{int(self.lock_timeout_reserva_ms)}ms'")
+                        registro = ClaveIdempotencia.objects.create(huella=huella, **filtro)
+                        self._limitar_espera("DEFAULT")
+                except IntegrityError:
+                    # El ROLLBACK TO SAVEPOINT ya devolvió ``lock_timeout`` a su valor.
+                    return self._repetir_alta(ClaveIdempotencia.objects.get(**filtro), huella)
+                response = alta()
+                if response.status_code >= 400:
+                    # Un alta que responde su error sin lanzarlo (p. ej. un 404 armado a mano)
+                    # tampoco aparta la clave: se revierte como la que lanza el 400.
+                    raise _AltaNoAplicada(response)
+                registro.objeto_id = self.objeto_id_de_respuesta(response)
+                registro.status_code = response.status_code
+                registro.save(update_fields=["objeto_id", "status_code"])
+        except _AltaNoAplicada as rechazo:
+            return rechazo.response
         return response
 
     def _repetir_alta(self, registro, huella):
@@ -223,12 +271,17 @@ class AltaIdempotenteMixin:
                 {CAMPO_ERROR: [mensaje(MENSAJE_OTRO_BODY, self.idempotencia_documento, self.idempotencia_femenino)]},
                 code=CODIGO_OTRO_BODY,
             )
+        directa = self.repeticion_sin_documento(registro)
+        if directa is not None:
+            return directa
         # El mismo alcance que ``GET {id}/``: si el usuario ya no ve el documento
         # (p. ej. perdió la sucursal, #753), 404 como ese detalle, sin revelar que existe.
         instancia = self.visibles_para_repetir().filter(pk=registro.objeto_id).first()
         if instancia is None:
             modelo = self.visibles_para_repetir().model
-            existe = modelo._default_manager.filter(pk=registro.objeto_id, empresa_id=registro.empresa_id)
+            existe = modelo._default_manager.filter(
+                pk=registro.objeto_id, **{self.idempotencia_campo_empresa: registro.empresa_id}
+            )
             if any(campo.name == "activo" for campo in modelo._meta.get_fields()):
                 existe = existe.filter(activo=True)  # borrado lógico (cobros, pagos)
             if existe.exists():
@@ -239,3 +292,13 @@ class AltaIdempotenteMixin:
         data = self.respuesta_repetida(instancia)
         encabezados = self.get_success_headers(data) if hasattr(self, "get_success_headers") else None
         return Response(data, status=registro.status_code, headers=encabezados)
+
+
+class AltaIdempotenteMixin(AltaIdempotenteBase):
+    """``create`` con ``Idempotency-Key`` opcional (ver ``AltaIdempotenteBase``). Solo en
+    vistas con ``create``: el router publica ``POST`` a la colección de toda vista que lo
+    tenga, así que una de solo lectura usa la base y llama ``alta_idempotente``."""
+
+    def create(self, request, *args, **kwargs):
+        crear = super().create
+        return self.alta_idempotente(request, lambda: crear(request, *args, **kwargs))

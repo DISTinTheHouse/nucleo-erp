@@ -5,6 +5,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.db.models import Sum
 
+from catalogo.tallas import ordenar_tallas
 from finanzas.exceptions import ErrorDeNegocio
 from finanzas.models import Factura, FacturaDetalle
 from finanzas.services.facturama.cfdi_payload import facturas_del_pedido, pedido_de_la_factura, receptor_fiscal
@@ -67,7 +68,8 @@ class FacturaService:
         """
         tallas = list(
             PedidoDetalleTalla.objects.filter(pedido_detalle__pedido=pedido)
-            .select_related('pedido_detalle__producto', 'talla')
+            # ``pedido_detalle__color``: ``color_nombre`` del onboarding de piezas (EC-1093).
+            .select_related('pedido_detalle__producto', 'pedido_detalle__color', 'talla')
             .order_by('pedido_detalle_id', 'id')
         )
 
@@ -290,6 +292,8 @@ class FacturaService:
             concepto['cantidad'] = int(concepto['cantidad'])
             for campo in ('subtotal', 'descuento', 'impuesto', 'total'):
                 concepto[campo] = _texto(concepto[campo])
+            # Tallas de chica a grande; lo facturado sin talla (legado), al final (#1828).
+            concepto['tallas'] = ordenar_tallas(concepto['tallas'], talla=lambda t: t['talla_nombre'])
 
         receptor, datos_pago = FacturaService.datos_fiscales(factura, pedido)
 

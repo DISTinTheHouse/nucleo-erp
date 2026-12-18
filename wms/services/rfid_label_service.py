@@ -109,7 +109,8 @@ class RFIDLabelService:
             secondary = " / ".join(
                 value for value in [color.upper(), talla.upper()] if value
             )
-            meta_raw = producto_base.codigo or producto_base.cod_proscai
+            # ``codigo`` y, sin él, ``cod_proscai`` (``Producto.identificador``, #1689).
+            meta_raw = producto_base.identificador
             return {
                 "header": (
                     f"SKU {variante.sku} · {producto_base.nombre}"
@@ -124,7 +125,7 @@ class RFIDLabelService:
             }
 
         if producto is not None:
-            codigo_impresion = producto.codigo or producto.cod_proscai or str(producto.pk)
+            codigo_impresion = producto.identificador or str(producto.pk)
             meta_line = ""
             if producto.cod_proscai and producto.cod_proscai != producto.codigo:
                 meta_line = f"PROSCAI: {producto.cod_proscai}"
@@ -210,7 +211,7 @@ class RFIDLabelService:
             color = getattr(variante.color, "nombre", "") or ""
             talla = getattr(variante.talla, "nombre", "") or ""
             secondary = " / ".join(v.upper() for v in [color, talla] if v)
-            codigo = (prod.codigo or prod.cod_proscai or "").upper()
+            codigo = prod.identificador.upper()
 
             lines.append(f"^FO40,85^A0N,32,32^FD{nombre}^FS")
             lines.append(f"^FO40,130^A0N,28,28^FDSKU: {sku}^FS")
@@ -225,9 +226,7 @@ class RFIDLabelService:
 
         if producto is not None:
             nombre = truncatechars((producto.nombre or "").upper(), 32)
-            codigo_impresion = (
-                producto.codigo or producto.cod_proscai or f"PROD-{producto.pk}"
-            ).upper()
+            codigo_impresion = (producto.identificador or f"PROD-{producto.pk}").upper()
             auxiliar = (producto.cod_proscai or "").upper()
 
             lines.append(f"^FO40,85^A0N,32,32^FD{nombre}^FS")

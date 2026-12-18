@@ -22,11 +22,20 @@ def _payload(cliente):
         "CfdiUse": getattr(cliente.sat_uso_cfdi, "codigo", ""),
         "TaxZipCode": (cliente.codigo_postal or "").strip(),
     }
+    municipio = (cliente.delegacion or "").strip()
+    ciudad = (cliente.ciudad or "").strip()
     domicilio = {
         "Street": (cliente.direccion_fiscal or "").strip(),
+        "ExteriorNumber": (cliente.numero_exterior or "").strip(),  # #1899
+        "InteriorNumber": (cliente.numero_interior or "").strip(),  # #1899
         "Neighborhood": (cliente.colonia or "").strip(),
         "ZipCode": (cliente.codigo_postal or "").strip(),
-        "Municipality": (cliente.ciudad or "").strip(),
+        # La localidad es ``ciudad`` (de la CSF) solo si el municipio va aparte en
+        # ``delegacion`` y es otro: sin delegación, ``ciudad`` ya es el municipio (#1899).
+        "Locality": ciudad if municipio and ciudad.upper() != municipio.upper() else "",
+        # El municipio vive en ``delegacion``; los clientes ya sincronizados lo tienen vacío y
+        # siguen mandando ``ciudad`` como antes (EC-1114).
+        "Municipality": municipio or ciudad,
         "State": (cliente.estado or "").strip(),
         "Country": "MEXICO",
     }
