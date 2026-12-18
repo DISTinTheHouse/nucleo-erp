@@ -90,6 +90,7 @@ def devolver_consumo_op(op, user, motivo, request=None):
         .values(
             "movimiento_inventario__tipo_movimiento", "producto_id", "producto_variante_id",
             "variante_produccion_id", "almacen_id", "ubicacion_origen_id", "ubicacion_destino_id",
+            "ubicacion_origen__almacen_id", "ubicacion_destino__almacen_id",
             "cantidad", "costo_unitario",
         )
     )
@@ -97,7 +98,9 @@ def devolver_consumo_op(op, user, motivo, request=None):
     for d in detalles:
         salida = d["movimiento_inventario__tipo_movimiento"] == TipoMovimiento.SALIDA
         ubic = d["ubicacion_origen_id"] if salida else d["ubicacion_destino_id"]
-        llave = (d["producto_id"], d["producto_variante_id"], d["variante_produccion_id"], d["almacen_id"], ubic)
+        # Los movimientos anteriores a EC-821 no traen almacén: es el de su ubicación.
+        almacen = d["almacen_id"] or d["ubicacion_origen__almacen_id" if salida else "ubicacion_destino__almacen_id"]
+        llave = (d["producto_id"], d["producto_variante_id"], d["variante_produccion_id"], almacen, ubic)
         cant = Decimal(str(d["cantidad"] or 0))
         fila = neto[llave]
         if salida:

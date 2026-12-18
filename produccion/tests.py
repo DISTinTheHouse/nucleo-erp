@@ -16297,3 +16297,18 @@ class MateriaPrimaPorColorTests(TestCase):
         varias, n_varias = consultas(self.pt2, "10", "4", "3", "2", "1")
         self.assertEqual((n_una, n_varias), (1, 4))
         self.assertEqual(varias - una, n_varias - n_una)
+
+    def test_cancelar_op_sin_almacen_en_el_movimiento_devuelve_el_material(self):
+        """OP anterior a EC-821: antes se cancelaba sin regresar nada."""
+        self._repartir("3")
+        ubicacion = Ubicacion.objects.create(almacen=self.almacen, pasillo="LEGC")
+        Existencia.objects.create(producto=self.shifon, almacen=self.almacen, ubicacion=ubicacion, cantidad=Decimal("50"))
+        inicial = self._foto()
+        op = self._crear_op(self._bom(self.pt, (None, "1")), "10")
+        self._quitar_almacen(op)
+        self._recalcular(op, 15)  # este movimiento sí trae almacén: es la misma existencia
+        devuelto = self._cancelar(op)
+        self.assertEqual([(d["almacen_id"], d["ubicacion_id"], d["delta"]) for d in devuelto],
+                         [(self.almacen.pk, ubicacion.pk, "15.00000000")])
+        self.assertEqual(self._foto(), inicial)
+        self.assertEqual(self._resumen_actual(op), {None: Decimal("0")})
