@@ -28,6 +28,10 @@ on:
         description: "Empresa de cargar_materia_prima / diagnosticar_duplicados (código, nombre comercial o razón social)"
         required: false
         default: "LAZZAR"
+      ids:
+        description: "IDs aprobados para dar_de_baja_duplicados_aplicar (separados por coma)"
+        required: false
+        default: ""
 
 # Producción (push a main y mantenimiento) en una sola cola; cada PR en la suya (#1594).
 # Con un solo grupo, el ``ci`` de un PR esperaba detrás de producción y, como GitHub deja
@@ -214,6 +218,7 @@ jobs:
           USE_REMOTE_DB: "true"
           SUPABASE_DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
           EMPRESA_CARGA: ${{ github.event.inputs.empresa }}
+          IDS_APROBADOS: ${{ github.event.inputs.ids }}
         run: |
           if [ "${{ github.event.inputs.task }}" = "fake_migration" ]; then
             echo "Aplicando --fake a ${{ github.event.inputs.app }} ${{ github.event.inputs.migration }}"
@@ -241,7 +246,8 @@ jobs:
             python manage.py diagnosticar_duplicados --empresa "$EMPRESA_CARGA" --dar-de-baja
           elif [ "${{ github.event.inputs.task }}" = "dar_de_baja_duplicados_aplicar" ]; then
             echo "Baja de duplicados sin uso (activo=False; nunca borra renglones)..."
-            python manage.py diagnosticar_duplicados --empresa "$EMPRESA_CARGA" --dar-de-baja --aplicar
+            python manage.py diagnosticar_duplicados --empresa "$EMPRESA_CARGA" --dar-de-baja --aplicar \
+              --solo-ids "$IDS_APROBADOS"
           else
             echo "Tarea de mantenimiento no soportada: ${{ github.event.inputs.task }}"
             exit 1

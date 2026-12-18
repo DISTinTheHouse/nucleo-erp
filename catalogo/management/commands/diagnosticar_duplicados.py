@@ -45,12 +45,25 @@ class Command(BaseCommand):
         parser.add_argument("--empresa", required=True, help="Código, nombre comercial o razón social de la empresa.")
         parser.add_argument("--dar-de-baja", action="store_true", help="Da de baja los sobrantes sin uso (simula sin --aplicar).")
         parser.add_argument("--aplicar", action="store_true", help="Con --dar-de-baja, guarda la baja.")
+        parser.add_argument(
+            "--solo-ids",
+            help="Con --dar-de-baja: ids aprobados, separados por coma. Si la baja calculada no es exactamente "
+            "esa lista, no se guarda nada.",
+        )
 
     def handle(self, *args, **options):
         empresa, como = resolver_empresa(options["empresa"])
         if options["aplicar"] and not options["dar_de_baja"]:
             raise CommandError("--aplicar sólo va con --dar-de-baja.")
         self.empresa = empresa
+        self.esperados = None
+        if options.get("solo_ids") is not None:
+            try:
+                self.esperados = {int(x) for x in options["solo_ids"].replace(" ", "").split(",") if x}
+            except ValueError as exc:
+                raise CommandError(f"--solo-ids inválido: {options['solo_ids']!r}") from exc
+            if not self.esperados:
+                raise CommandError("--solo-ids vacío: hay que dar la lista de ids aprobados.")
         # Las características de la transacción sólo se fijan si la abre este comando (dentro
         # de otra, p. ej. en pruebas, no le toca cambiarlas).
         propia = not connection.in_atomic_block
@@ -91,6 +104,11 @@ class Command(BaseCommand):
         grupos = [g for g in diag.grupos_productos if g.estado == "baja propuesta" and g.bajas]
         ids = sorted(p.pk for g in grupos for p in g.bajas)
         conserva = sorted(g.conserva.pk for g in grupos)
+        if self.esperados is not None and set(ids) != self.esperados:
+            return {
+                "ids": ids, "conserva": conserva, "antes": {}, "despues": {}, "esperado": {},
+                "fallas": [f"la baja calculada {ids} no es la aprobada {sorted(self.esperados)}"],
+            }
         antes = _conteos(empresa)
         cambiados = Producto.objects.filter(pk__in=ids, empresa=empresa, activo=True).update(
             activo=False, updated_at=timezone.now()

@@ -113,6 +113,23 @@ class DuplicadosTests(TestCase):
         call_command("diagnosticar_duplicados", "--empresa", "dup-lazzar", "--dar-de-baja", "--aplicar", stdout=salida)
         self.assertIn("BAJA APLICADA Y VERIFICADA: 0 productos", salida.getvalue())
 
+    def test_solo_ids_exige_exactamente_la_lista_aprobada(self):
+        with self.assertRaises(CommandError):
+            call_command(
+                "diagnosticar_duplicados", "--empresa", "dup-lazzar", "--dar-de-baja", "--aplicar",
+                "--solo-ids", str(self.a2.pk), stdout=StringIO(),
+            )
+        self.assertTrue(Producto.objects.get(pk=self.a2.pk).activo)
+        with self.assertRaises(CommandError):
+            call_command("diagnosticar_duplicados", "--empresa", "dup-lazzar", "--dar-de-baja", "--aplicar", "--solo-ids", "", stdout=StringIO())
+        salida = StringIO()
+        call_command(
+            "diagnosticar_duplicados", "--empresa", "dup-lazzar", "--dar-de-baja", "--aplicar",
+            "--solo-ids", f"{self.b2.pk}, {self.a2.pk}", stdout=salida,
+        )
+        self.assertIn("BAJA APLICADA Y VERIFICADA: 2 productos", salida.getvalue())
+        self.assertFalse(Producto.objects.filter(pk__in=[self.a2.pk, self.b2.pk], activo=True).exists())
+
     def test_aplicar_sin_dar_de_baja_se_rechaza(self):
         with self.assertRaises(CommandError):
             call_command("diagnosticar_duplicados", "--empresa", "dup-lazzar", "--aplicar", stdout=StringIO())
