@@ -24,6 +24,10 @@ on:
         description: "Nombre/numero de migración (ej. 0005)"
         required: true
         default: "0005"
+      empresa:
+        description: "Empresa de cargar_materia_prima (código, nombre comercial o razón social)"
+        required: false
+        default: "LAZZAR"
 
 # Producción (push a main y mantenimiento) en una sola cola; cada PR en la suya (#1594).
 # Con un solo grupo, el ``ci`` de un PR esperaba detrás de producción y, como GitHub deja
@@ -209,6 +213,7 @@ jobs:
           ENVIRONMENT: "production"
           USE_REMOTE_DB: "true"
           SUPABASE_DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
+          EMPRESA_CARGA: ${{ github.event.inputs.empresa }}
         run: |
           if [ "${{ github.event.inputs.task }}" = "fake_migration" ]; then
             echo "Aplicando --fake a ${{ github.event.inputs.app }} ${{ github.event.inputs.migration }}"
@@ -220,7 +225,24 @@ jobs:
           elif [ "${{ github.event.inputs.task }}" = "ligar_transferencias_picking" ]; then
             echo "Ligando TR con su picking (EC-916; p. ej. tras un rollback)..."
             python manage.py ligar_transferencias_picking
+          elif [ "${{ github.event.inputs.task }}" = "cargar_materia_prima" ]; then
+            echo "Simulación de la carga de materia prima (se revierte; no guarda nada)..."
+            python manage.py cargar_materia_prima DOCS/datos/PLANTILLA-PRODUCTOS-MP_Lazzar_2.xlsx \
+              --empresa "$EMPRESA_CARGA" --reporte "$RUNNER_TEMP/reporte_materia_prima.xlsx"
+          elif [ "${{ github.event.inputs.task }}" = "cargar_materia_prima_aplicar" ]; then
+            echo "Carga real de materia prima (una transacción; se revierte si la verificación falla)..."
+            python manage.py cargar_materia_prima DOCS/datos/PLANTILLA-PRODUCTOS-MP_Lazzar_2.xlsx \
+              --empresa "$EMPRESA_CARGA" --reporte "$RUNNER_TEMP/reporte_materia_prima.xlsx" --aplicar
           else
             echo "Tarea de mantenimiento no soportada: ${{ github.event.inputs.task }}"
             exit 1
           fi
+
+      - name: Reporte de la carga de materia prima
+        if: always() && startsWith(github.event.inputs.task, 'cargar_materia_prima')
+        uses: actions/upload-artifact@v4
+        with:
+          name: reporte-materia-prima-${{ github.event.inputs.task }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/reporte_materia_prima.xlsx
+          if-no-files-found: ignore
+          retention-days: 30
