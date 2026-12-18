@@ -16117,3 +16117,183 @@ class MateriaPrimaPorColorTests(TestCase):
                        unidad=self.mtr).full_clean()
         self.assertIn("componente_variante", ctx.exception.message_dict)
         bom.materia_prima_detalle.get().full_clean()
+
+    # ------------------------------------------------------------------ #1940: sobrante en varias existencias
+
+    def _repartir(self, *cantidades):
+        """SHIFON sin variante, una existencia por almacén nuevo, en ese orden."""
+        Existencia.objects.filter(producto=self.shifon).delete()
+        filas = []
+        for i, cantidad in enumerate(cantidades):
+            almacen = Almacen.objects.create(
+                empresa=self.empresa, sucursal=self.sucursal, codigo=f"REP{Almacen.objects.count()}", nombre=f"Reparto {i}")
+            filas.append(Existencia.objects.create(producto=self.shifon, almacen=almacen, cantidad=Decimal(cantidad)))
+        return filas
+
+    def _foto(self):
+        """Existencias de SHIFON por (variante, almacén, ubicación), sin las que están en 0."""
+        return {
+            (e.producto_variante_id, e.almacen_id, e.ubicacion_id): e.cantidad
+            for e in Existencia.objects.filter(producto=self.shifon) if e.cantidad
+        }
+
+    def _recalcular(self, op, piezas):
+        from produccion.services.recalculo_consumo_service import RecalculoConsumoTelaService
+        return RecalculoConsumoTelaService.recalcular(op.pk, self.empresa, piezas, [self.shifon.pk], self.usuario)
+
+    def _cancelar(self, op):
+        from produccion.services.cancelacion_service import devolver_consumo_op
+        return devolver_consumo_op(op, self.usuario, "Prueba de cancelación")
+
+    def _entradas(self, op):
+        return list(MovimientoInventarioDetalle.objects.filter(
+            movimiento_inventario__op=op, movimiento_inventario__tipo_movimiento="ENTRADA",
+        ).order_by("id").values_list("producto_variante_id", "almacen_id", "ubicacion_destino_id", "cantidad"))
+
+    def _quitar_almacen(self, op):
+        """Los movimientos como antes de EC-821: con ubicación y sin almacén."""
+        MovimientoInventarioDetalle.objects.filter(movimiento_inventario__op=op).update(almacen=None)
+
+    def test_recalculo_no_pasa_sobrante_de_un_color_a_otro(self):
+        """#1940: caso del issue. El renglón sin color tomó 3 de NEGRO y 2 de GRIS."""
+        self._existencias(neg="18", gri="2", producto="10")
+        inicial = self._foto()
+        op = self._crear_op(self._bom(self.pt, (self.neg, "1"), (None, "1")), "10")
+        self._recalcular(op, 15)
+        self._recalcular(op, 10)
+        self.assertEqual(self._cantidades(), {self.neg.pk: Decimal("8"), self.gri.pk: Decimal("2"), None: Decimal("0")})
+        self._cancelar(op)
+        self.assertEqual(self._resumen_actual(op), {self.neg.pk: Decimal("0"), None: Decimal("0")})
+        self.assertEqual(self._foto(), inicial)
+
+    def test_recalculo_sin_color_regresa_a_cada_almacen_lo_suyo(self):
+        """#1940: sin color, en cuatro almacenes. Antes las 10 regresaban al primero
+        (que solo puso 6) y al cancelar quedaban 25 en vez de 21."""
+        self._repartir("6", "5", "5", "5")
+        inicial = self._foto()
+        op = self._crear_op(self._bom(self.pt, (None, "1")), "10")
+        tras_alta = self._foto()
+        self._recalcular(op, 20)
+        self._recalcular(op, 10)
+        self.assertEqual(self._foto(), tras_alta)
+        self._cancelar(op)
+        self.assertEqual(self._foto(), inicial)
+        self.assertEqual(self._resumen_actual(op), {None: Decimal("0")})
+
+    def test_recalculo_parcial_regresa_primero_lo_ultimo_que_salio(self):
+        a, b, c = self._repartir("10", "6", "4")
+        op = self._crear_op(self._bom(self.pt, (None, "1")), "10")  # A 10
+        self._recalcular(op, 18)  # B 6, C 2
+        self._recalcular(op, 13)  # sobran 5: C 2 y B 3
+        self.assertEqual(self._entradas(op), [
+            (None, c.almacen_id, None, Decimal("2")), (None, b.almacen_id, None, Decimal("3")),
+        ])
+        self.assertEqual(self._foto(), {
+            (None, b.almacen_id, None): Decimal("3"), (None, c.almacen_id, None): Decimal("4"),
+        })
+        self._recalcular(op, 10)
+        self.assertEqual(self._foto(), {
+            (None, b.almacen_id, None): Decimal("6"), (None, c.almacen_id, None): Decimal("4"),
+        })
+
+    def test_recalculo_ida_y_vuelta_deja_las_existencias_como_en_el_alta(self):
+        """Con y sin color, repartido por variante, almacén y ubicación."""
+        otro = Almacen.objects.create(empresa=self.empresa, sucursal=self.sucursal, codigo="IDA", nombre="Ida")
+        ubicacion = Ubicacion.objects.create(almacen=self.almacen, pasillo="IDA")
+        lugares = ((self.almacen, None), (self.almacen, ubicacion), (otro, None))
+        for caso, pv, renglones in (
+            ("sin color", self.pt, [(None, "1")]),
+            ("con color", self.pt2, [(None, "1"), (self.neg, "1"), (self.gri, "1")]),
+        ):
+            with self.subTest(caso=caso):
+                Existencia.objects.filter(producto=self.shifon).delete()
+                for i, variante in enumerate((None, self.neg, self.gri)):
+                    for j, (almacen, ubic) in enumerate(lugares):
+                        Existencia.objects.create(
+                            producto=self.shifon, producto_variante=variante, almacen=almacen, ubicacion=ubic,
+                            cantidad=Decimal(7 + i + 2 * j))
+                inicial = self._foto()
+                op = self._crear_op(self._bom(pv, *renglones), "10")
+                tras_alta = self._foto()
+                for piezas in (14, 22, 17, 20, 10):
+                    self._recalcular(op, piezas)
+                self.assertEqual(self._foto(), tras_alta)
+                self._cancelar(op)
+                self.assertEqual(self._foto(), inicial)
+                self.assertEqual(set(self._resumen_actual(op).values()), {Decimal("0")})
+
+    def test_recalculo_vuelve_a_crear_la_existencia_borrada(self):
+        """Si la existencia de origen ya no existe se crea de nuevo, como al cancelar;
+        el sobrante no se va a otra."""
+        a, b = self._repartir("12", "8")
+        op = self._crear_op(self._bom(self.pt, (None, "1")), "10")
+        self._recalcular(op, 15)  # la más grande primero: B 5
+        self.assertEqual(self._foto(), {
+            (None, a.almacen_id, None): Decimal("2"), (None, b.almacen_id, None): Decimal("3"),
+        })
+        b.delete()
+        self._recalcular(op, 10)
+        self.assertEqual(self._foto(), {
+            (None, a.almacen_id, None): Decimal("2"), (None, b.almacen_id, None): Decimal("5"),
+        })
+        nueva = Existencia.objects.get(producto=self.shifon, almacen=b.almacen)
+        self.assertEqual((nueva.stock, nueva.producto_variante_id), (5, None))
+
+    def test_recalculo_sin_almacen_en_el_movimiento_usa_el_de_la_ubicacion(self):
+        """OP anterior a EC-821: el renglón solo trae la ubicación."""
+        self._repartir("3")
+        ubicaciones = [Ubicacion.objects.create(almacen=self.almacen, pasillo=f"LEG{i}") for i in range(2)]
+        for ubicacion, cantidad in zip(ubicaciones, ("12", "8")):
+            Existencia.objects.create(
+                producto=self.shifon, almacen=self.almacen, ubicacion=ubicacion, cantidad=Decimal(cantidad))
+        op = self._crear_op(self._bom(self.pt, (None, "1")), "10")
+        tras_alta = self._foto()
+        self._recalcular(op, 15)
+        self._quitar_almacen(op)
+        self._recalcular(op, 10)
+        self.assertEqual(self._foto(), tras_alta)
+        self.assertEqual(self._entradas(op), [(None, self.almacen.pk, ubicaciones[1].pk, Decimal("5"))])
+
+    def test_recalculo_sin_rastro_de_la_salida_es_400(self):
+        """Sin movimiento no se sabe de dónde salió: no se suma a una existencia cualquiera."""
+        self._repartir("20")
+        op = self._crear_op(self._bom(self.pt, (None, "1")), "10")
+        self._recalcular(op, 15)
+        MovimientoInventario.objects.filter(op=op).delete()
+        antes = self._foto()
+        with self.assertRaises(DRFValidationError) as ctx:
+            self._recalcular(op, 10)
+        self.assertIn("donde regresar el sobrante", str(ctx.exception.detail["inventario"]))
+        self.assertEqual(self._foto(), antes)
+
+    def test_recalculo_con_una_sola_existencia_sigue_igual(self):
+        a, = self._repartir("30")
+        op = self._crear_op(self._bom(self.pt, (None, "1")), "10")
+        self._recalcular(op, 15)
+        resultado = self._recalcular(op, 12)
+        self.assertEqual(resultado["cambios"], [{
+            "producto_id": self.shifon.pk, "producto_variante_id": None, "consumido_antes": "15.0000",
+            "consumido_despues": "12.0000", "delta": "-3.0000",
+        }])
+        a.refresh_from_db()
+        self.assertEqual((a.cantidad, a.stock), (Decimal("18"), 18))
+        detalle = MovimientoInventarioDetalle.objects.get(
+            movimiento_inventario__op=op, movimiento_inventario__tipo_movimiento="ENTRADA")
+        self.assertEqual(
+            (detalle.cantidad, detalle.cantidad_antes, detalle.cantidad_despues, detalle.almacen_id),
+            (Decimal("3"), Decimal("15"), Decimal("18"), a.almacen_id))
+
+    def test_consultas_del_sobrante_no_crecen_por_existencia(self):
+        """Por existencia que recibe sobrante, solo su UPDATE."""
+        def consultas(pv, *cantidades):
+            self._repartir(*cantidades)
+            op = self._crear_op(self._bom(pv, (None, "1")), "10")
+            self._recalcular(op, 20)
+            with CaptureQueriesContext(connection) as ctx:
+                self._recalcular(op, 10)
+            return len(ctx), len(self._entradas(op))
+
+        una, n_una = consultas(self.pt, "30")
+        varias, n_varias = consultas(self.pt2, "10", "4", "3", "2", "1")
+        self.assertEqual((n_una, n_varias), (1, 4))
+        self.assertEqual(varias - una, n_varias - n_una)
