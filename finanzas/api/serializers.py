@@ -13,6 +13,7 @@ from nucleo.models import Sucursal
 from terceros.models import Cliente, Proveedor
 from ventas.models import Pedido
 from finanzas.models import (
+    MENSAJE_IMPORTE_COBRO_POSITIVO,
     AlertaMora,
     Banco,
     CentroCosto,
@@ -425,10 +426,23 @@ class CuentaPorCobrarSerializer(serializers.ModelSerializer):
             empresa_id = self.instance.empresa_efectiva_id
             if empresa_id is None or cliente.empresa_id != empresa_id:
                 raise ValidationError({"cliente": "Cliente no pertenece a la empresa."})
+        # Fase 1 CxC (1.1, C-09): el cliente de la CxC es el de su factura. Como ``total``,
+        # solo cuenta un valor distinto del vigente: un PUT que reenvía el actual pasa.
+        if self.instance is not None and cliente is not None and cliente.pk != self.instance.cliente_id:
+            raise ValidationError({"cliente": "El cliente de una CxC es el de su factura; no se puede cambiar."})
         attrs = super().validate(attrs)
         if self.instance is not None and "total" in attrs and attrs["total"] != self.instance.total:
             raise serializers.ValidationError({"total": "El total de una CxC existente no se puede editar."})
         return attrs
+
+    def update(self, instance, validated_data):
+        """Guarda solo las columnas editadas (Fase 1 CxC, 1.1): un ``save()`` completo
+        reescribía ``saldo`` y ``estatus`` con los que se leyeron al inicio de la petición,
+        y un cobro aplicado mientras tanto se perdía."""
+        for campo, valor in validated_data.items():
+            setattr(instance, campo, valor)
+        instance.save(update_fields=[*validated_data, "updated_at"])
+        return instance
 
 
 class CuentaPorCobrarListSerializer(VendedorAnotadoMixin, CuentaPorCobrarSerializer):
@@ -1736,7 +1750,12 @@ class CobroSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin, Crea
         return fields
 
     def validate_cobro_detalles(self, value):
-        return _exigir_lineas_sin_repetir(value, "cxc", "cobro", "CxC", _empresa_del_documento(self), "factura")
+        value = _exigir_lineas_sin_repetir(value, "cxc", "cobro", "CxC", _empresa_del_documento(self), "factura")
+        # Fase 1 CxC (1.9): el 400 de ``aplicar_cobro`` también al guardar un Borrador (la BD lo exige);
+        # una línea sin importe tomaría el 0 del modelo.
+        if any((linea.get("importe_aplicado") or 0) <= 0 for linea in value or ()):
+            raise ValidationError(MENSAJE_IMPORTE_COBRO_POSITIVO)
+        return value
 
     def validate(self, attrs):
         # EC-874: con líneas nuevas (Borrador) la vista recalcula la sucursal y compara
@@ -1876,6 +1895,11 @@ class MovimientoBancarioSerializer(CancelacionSoloLecturaMixin, CanceladoPorNomb
     class Meta:
         model = MovimientoBancario
         fields = "__all__"
+        # Fase 1 CxC (1.2, C-10): el alta manual no fija su estado ni su origen. Con
+        # ``cobro`` o ``pago`` el movimiento no movía el saldo; con ``estatus`` Cancelado
+        # o Conciliado lo movía y quedaba cancelado o conciliado sin serlo; ``activo``
+        # en falso lo escondía. Los ponen el servicio, la conciliación y los cobros/pagos.
+        read_only_fields = ("estatus", "origen", "cobro", "pago", "saldo", "fecha_aplicacion", "activo")
 
     def validate(self, attrs):
         req = self.context.get("request")
@@ -2402,131 +2426,6 @@ def _clean(value):
         return float(value)
     return value
 
-class FacturamaReceiverSerializer(serializers.Serializer):
-    Rfc = serializers.CharField(
-        max_length=13,
-        min_length=12
-    )
-    Name = serializers.CharField(
-        max_length=254
-    )
-    CfdiUse = serializers.CharField()
-    FiscalRegime = serializers.CharField()
-    TaxZipCode = serializers.CharField(
-        max_length=5,
-        min_length=5
-    )
-
-class FacturamaItemSerializer(serializers.Serializer):
-    ProductCode = serializers.CharField()
-    Description = serializers.CharField(
-        max_length=1000
-    )
-    UnitCode = serializers.CharField()
-    Quantity = serializers.DecimalField(
-        max_digits=18,
-        decimal_places=6
-    )
-    UnitPrice = serializers.DecimalField(
-        max_digits=18,
-        decimal_places=6
-    )
-    TaxObject = serializers.CharField()
-
-class FacturamaCfdiCreateSerializer(serializers.Serializer):
-    NameId = serializers.IntegerField(
-        required=False,
-        default=1
-    )
-
-    Date = serializers.DateTimeField()
-
-    Currency = serializers.CharField(
-        max_length=3,
-        min_length=3
-    )
-
-    ExpeditionPlace = serializers.CharField(
-        max_length=5,
-        min_length=5
-    )
-
-    Exportation = serializers.ChoiceField(
-        choices=[
-            ("01", "No aplica"),
-            ("02", "Definitiva con clave A1"),
-            ("03", "Temporal"),
-            ("04", "Definitiva distinta de A1"),
-        ]
-    )
-
-    CfdiType = serializers.ChoiceField(
-        choices=[
-            ("I", "Ingreso"),
-            ("E", "Egreso"),
-            ("T", "Traslado"),
-            ("N", "Nómina"),
-            ("P", "Pago"),
-        ]
-    )
-
-    PaymentForm = serializers.ChoiceField(
-        choices=[
-            ("01", "Efectivo"),
-            ("02", "Cheque nominativo"),
-            ("03", "Transferencia electrónica"),
-            ("04", "Tarjeta de crédito"),
-            ("05", "Monedero electrónico"),
-            ("06", "Dinero electrónico"),
-            ("08", "Vales de despensa"),
-            ("12", "Dación en pago"),
-            ("13", "Pago por subrogación"),
-            ("14", "Pago por consignación"),
-            ("15", "Condonación"),
-            ("17", "Compensación"),
-            ("23", "Novación"),
-            ("24", "Confusión"),
-            ("25", "Remisión de deuda"),
-            ("26", "Prescripción o caducidad"),
-            ("27", "A satisfacción del acreedor"),
-            ("28", "Tarjeta de débito"),
-            ("29", "Tarjeta de servicios"),
-            ("30", "Aplicación de anticipos"),
-            ("31", "Intermediario pagos"),
-            ("99", "Por definir"),
-        ],
-        required=False
-    )
-
-    PaymentMethod = serializers.ChoiceField(
-        choices=[
-            ("PUE", "Pago en una sola exhibición"),
-            ("PPD", "Pago en parcialidades o diferido"),
-        ],
-        required=False
-    )
-
-    Receiver = FacturamaReceiverSerializer()
-
-    Items = FacturamaItemSerializer(
-        many=True,
-        allow_empty=False
-    )
-
-    def validate(self, attrs):
-        payment_method = attrs.get("PaymentMethod")
-        payment_form = attrs.get("PaymentForm")
-
-        if payment_method == "PPD" and payment_form != "99":
-            raise serializers.ValidationError({
-                "PaymentForm": (
-                    "PaymentForm debe ser '99' cuando "
-                    "PaymentMethod es 'PPD'."
-                )
-            })
-
-        return attrs
-
 class FacturamaCfdiFileSerializer(serializers.Serializer):
 
     FORMAT_CHOICES = [
@@ -2535,11 +2434,9 @@ class FacturamaCfdiFileSerializer(serializers.Serializer):
         ("xml", "XML"),
     ]
 
+    # Fase 1 CxC (1.6): solo emitidos; la vista responde 404 a cualquier otro tipo.
     TYPE_CHOICES = [
-        ("payroll", "Payroll"),
-        ("received", "Received"),
         ("issued", "Issued"),
-        ("issuedLite", "Issued Lite"),
     ]
 
     format = serializers.ChoiceField(
@@ -2561,10 +2458,9 @@ class FacturamaAcuseSerializer(serializers.Serializer):
         ("html", "HTML"),
     ]
 
+    # Fase 1 CxC (1.6): solo emitidos; la vista responde 404 a cualquier otro tipo.
     TYPE_CHOICES = [
-        ("payroll", "Payroll"),
         ("issued", "Issued"),
-        ("issuedLite", "Issued Lite"),
     ]
 
     format = serializers.ChoiceField(

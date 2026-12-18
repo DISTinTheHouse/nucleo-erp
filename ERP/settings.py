@@ -216,6 +216,10 @@ FACTURAMA_BASE_URL = config('FACTURAMA_BASE_URL', default='https://apisandbox.fa
 FACTURAMA_USERNAME = config('FACTURAMA_USERNAME', default=config('FACTURAMA_USER', default=''))
 FACTURAMA_PASSWORD = config('FACTURAMA_PASSWORD', default='')
 FACTURAMA_TIMEOUT = config('FACTURAMA_TIMEOUT', default=30)
+# Fase 1 CxC (1.5): en el servidor de producción el cliente se niega a llamar a otro host que no
+# sea api.facturama.mx (``facturama/client.py``, ``estado_configuracion``). ``True`` solo para
+# usar el sandbox a propósito, sabiendo que sus CFDI no tienen validez fiscal.
+FACTURAMA_PERMITIR_SANDBOX = config('FACTURAMA_PERMITIR_SANDBOX', default=False, cast=bool)
 # Empresa.codigo dueña de la cuenta de Facturama. Vacío = sólo superusuario la usa
 # (ver finanzas/services/facturama/acceso.py).
 FACTURAMA_EMPRESA_CODIGO = config('FACTURAMA_EMPRESA_CODIGO', default='')
