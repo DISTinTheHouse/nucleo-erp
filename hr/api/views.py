@@ -1,5 +1,5 @@
 from django.db import IntegrityError, transaction
-from django.db.models import Sum, Count, Q, F, Value, DecimalField
+from django.db.models import Sum, Count, Model, Q, F, Value, DecimalField
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 from datetime import datetime, timedelta
@@ -19,7 +19,7 @@ from nucleo.selectores import (
     PARAM_ACTIVO, PARAM_Q, PaginacionSelectorPadron, filtro_activo, ids_filtro, ids_param, q_param,
     respuesta_selector,
 )
-from nucleo.permisos import permisos_efectivos
+from nucleo.permisos import permisos_de_la_peticion, permisos_efectivos
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.viewsets import GenericViewSet
@@ -113,6 +113,101 @@ MENSAJE_SALIDA_YA_REGISTRADA = (
 )
 
 
+ACCIONES_EDICION = ('update', 'partial_update')
+
+
+class PermisoRH(BasePermission):
+    """Todo ``/api/v1/hr/`` (EC-1150; antes sólo nóminas, #401): R-RH consulta (también
+    selectores y dashboard), E-RH crea, edita y ejecuta las demás acciones, D-RH borra.
+    En las vistas con ``EdicionConDRHMixin`` editar pasa con E-RH o D-RH, y el mixin
+    decide cuál pide cada cambio. Superusuario y admin de empresa pasan siempre."""
+
+    def has_permission(self, request, view):
+        accion = getattr(view, 'action', None)
+        if request.method in SAFE_METHODS:
+            claves = ('R-RH',)
+        elif accion == 'destroy':
+            claves = ('D-RH',)
+        elif accion in ACCIONES_EDICION and isinstance(view, EdicionConDRHMixin):
+            claves = ('E-RH', 'D-RH')
+        else:
+            claves = ('E-RH',)
+        return permisos_de_la_peticion(request).alguno(claves)
+
+
+def _exigir_d_rh(request, accion):
+    """403 sin D-RH, para un cambio que el PATCH/PUT mezcla con la edición normal
+    (E-RH) y que el frontend sólo ofrece con D-RH."""
+    if 'D-RH' not in permisos_de_la_peticion(request):
+        raise PermissionDenied(f'{accion} requiere el permiso D-RH.')
+
+
+def _campos_que_cambian(obj, datos):
+    """Campos de ``datos`` (``validated_data``) con un valor distinto al guardado en
+    ``obj``. Una FK se compara por id, sin leerla; lo que no es columna del modelo
+    (``detalles`` de la nómina) siempre cuenta como cambio."""
+    cambian = set()
+    for campo, valor in datos.items():
+        columna = getattr(obj._meta.get_field(campo), 'attname', None)
+        nuevo = valor.pk if isinstance(valor, Model) else valor
+        if columna is None or getattr(obj, columna) != nuevo:
+            cambian.add(campo)
+    return cambian
+
+
+class EdicionConDRHMixin:
+    """Edición (PUT/PATCH) con cambios que el frontend sólo ofrece con D-RH.
+
+    ``cambios_d_rh`` los declara por vista. Los que son sólo una transición (dar de
+    baja, justificar...) bastan con D-RH; cambiar cualquier otro campo pide E-RH, y los
+    dos si vienen juntos. Se valida, se compara y se guarda sobre la fila bloqueada: con
+    una lectura sin bloqueo, otra petición podía cambiar el estado antes del ``save()``,
+    que reescribe todas las columnas."""
+
+    def filter_queryset(self, queryset):
+        queryset = super().filter_queryset(queryset)
+        if self.action in ACCIONES_EDICION:
+            # ``of=("self",)``: sólo la fila editada, no las del ``select_related``.
+            queryset = queryset.select_for_update(of=('self',))
+        return queryset
+
+    def update(self, request, *args, **kwargs):
+        with transaction.atomic():
+            return super().update(request, *args, **kwargs)
+
+    def cambios_d_rh(self, actual, datos):
+        """``[(acción para el mensaje, campos de la transición)]``; ``actual`` es la fila
+        guardada. Sin campos, el cambio pide además E-RH."""
+        return []
+
+    def perform_update(self, serializer):
+        actual, datos = serializer.instance, serializer.validated_data
+        transicion = set()
+        for accion, campos in self.cambios_d_rh(actual, datos):
+            _exigir_d_rh(self.request, accion)
+            transicion.update(campos)
+        if 'E-RH' not in permisos_de_la_peticion(self.request) and _campos_que_cambian(actual, datos) - transicion:
+            raise PermissionDenied('Editar otros datos del registro requiere el permiso E-RH.')
+        serializer.save()
+
+
+class BajaPorEdicionMixin(EdicionConDRHMixin):
+    """Dar de baja con un PATCH/PUT de ``activo`` es lo mismo que el ``DELETE``: también
+    D-RH. Reactivar lo pide sólo donde el frontend lo ofrece, con D-RH
+    (``reactivar_exige_d_rh``); en los demás sigue siendo una edición (E-RH)."""
+
+    registro = None  # "un empleado", para el mensaje
+    reactivar_exige_d_rh = False
+
+    def cambios_d_rh(self, actual, datos):
+        despues = datos.get('activo', actual.activo)
+        if actual.activo and not despues:
+            return [(f'Dar de baja {self.registro}', ('activo',))]
+        if despues and not actual.activo and self.reactivar_exige_d_rh:
+            return [(f'Reactivar {self.registro}', ('activo',))]
+        return []
+
+
 class SoftDeleteDestroyMixin:
     """
     Siempre soft-delete. Orden de prioridad:
@@ -196,6 +291,7 @@ def _buscar_empleado(q):
 
 
 class PuestoViewSet(
+    BajaPorEdicionMixin,
     SoftDeleteDestroyMixin,
     mixins.ListModelMixin,
     mixins.RetrieveModelMixin,
@@ -206,6 +302,8 @@ class PuestoViewSet(
 ):
     queryset = Puesto.objects.all()
     serializer_class = PuestoSerializer
+    permission_classes = [IsAuthenticated, PermisoRH]
+    registro = 'un puesto'
     filter_backends = FILTER_BACKENDS
     filterset_fields = ['area', 'activo', 'empresa']
     search_fields = ['nombre', 'descripcion']
@@ -244,6 +342,7 @@ class PuestoViewSet(
 
 
 class EmpleadoViewSet(
+    BajaPorEdicionMixin,
     SoftDeleteDestroyMixin,
     mixins.ListModelMixin,
     mixins.RetrieveModelMixin,
@@ -254,6 +353,9 @@ class EmpleadoViewSet(
 ):
     queryset = Empleado.objects.all()
     serializer_class = EmpleadoSerializer
+    permission_classes = [IsAuthenticated, PermisoRH]
+    registro = 'un empleado'
+    reactivar_exige_d_rh = True
     filter_backends = FILTER_BACKENDS
     filterset_fields = ['sucursal', 'departamento', 'puesto', 'turno', 'activo', 'sexo', 'estado_civil']
     search_fields = ['nombre', 'apellido_paterno', 'apellido_materno', 'numero_empleado', 'curp', 'rfc', 'email', 'telefono', 'nss']
@@ -269,6 +371,18 @@ class EmpleadoViewSet(
         if not empresa:
             return qs.none()
         return qs.filter(empresa=empresa)
+
+    def cambios_d_rh(self, actual, datos):
+        cambios = super().cambios_d_rh(actual, datos)
+        fecha_baja = datos.get('fecha_baja')
+        # Una ``fecha_baja`` ya cumplida saca al empleado de ``generar_periodo`` aunque siga
+        # activo: es una baja de hecho. Una futura es una baja programada (E-RH).
+        if (
+            actual.activo and fecha_baja and fecha_baja != actual.fecha_baja
+            and fecha_baja <= timezone.localdate()
+        ):
+            cambios.append(('Poner una fecha de baja de hoy o anterior a un empleado activo', ()))
+        return cambios
 
     @extend_schema(
         summary="Empleados para selectores (ligero y paginado)",
@@ -297,6 +411,7 @@ class EmpleadoViewSet(
 
 
 class AreaViewSet(
+    BajaPorEdicionMixin,
     SoftDeleteDestroyMixin,
     mixins.ListModelMixin,
     mixins.RetrieveModelMixin,
@@ -307,6 +422,8 @@ class AreaViewSet(
 ):
     queryset = Area.objects.all()
     serializer_class = AreaSerializer
+    permission_classes = [IsAuthenticated, PermisoRH]
+    registro = 'un área'
     filter_backends = FILTER_BACKENDS
     filterset_fields = ['departamento', 'activo', 'responsable']
     search_fields = ['nombre', 'codigo', 'descripcion']
@@ -325,6 +442,7 @@ class AreaViewSet(
 
 
 class ContratoViewSet(
+    BajaPorEdicionMixin,
     SoftDeleteDestroyMixin,
     mixins.ListModelMixin,
     mixins.RetrieveModelMixin,
@@ -335,6 +453,8 @@ class ContratoViewSet(
 ):
     queryset = Contrato.objects.all()
     serializer_class = ContratoSerializer
+    permission_classes = [IsAuthenticated, PermisoRH]
+    registro = 'un contrato'
     filter_backends = FILTER_BACKENDS
     filterset_fields = {
         'empleado': ['exact'],
@@ -361,6 +481,7 @@ class ContratoViewSet(
 
 
 class TurnoViewSet(
+    BajaPorEdicionMixin,
     SoftDeleteDestroyMixin,
     mixins.ListModelMixin,
     mixins.RetrieveModelMixin,
@@ -371,6 +492,8 @@ class TurnoViewSet(
 ):
     queryset = Turno.objects.all()
     serializer_class = TurnoSerializer
+    permission_classes = [IsAuthenticated, PermisoRH]
+    registro = 'un turno'
     filter_backends = FILTER_BACKENDS
     filterset_fields = ['activo', 'empresa', 'dias_laborales']
     search_fields = ['nombre', 'descripcion']
@@ -397,6 +520,7 @@ class CalendarioViewSet(
 ):
     queryset = Calendario.objects.all()
     serializer_class = CalendarioSerializer
+    permission_classes = [IsAuthenticated, PermisoRH]
     filter_backends = FILTER_BACKENDS
     filterset_fields = {
         'turno': ['exact'],
@@ -425,6 +549,7 @@ def _asistencias_para_checar():
 
 
 class AsistenciaViewSet(
+    EdicionConDRHMixin,
     SoftDeleteDestroyMixin,
     mixins.ListModelMixin,
     mixins.RetrieveModelMixin,
@@ -435,6 +560,7 @@ class AsistenciaViewSet(
 ):
     queryset = Asistencia.objects.all()
     serializer_class = AsistenciaSerializer
+    permission_classes = [IsAuthenticated, PermisoRH]
     filter_backends = FILTER_BACKENDS
     filterset_fields = {
         'empleado': ['exact'],
@@ -455,6 +581,22 @@ class AsistenciaViewSet(
         if not empresa:
             return qs.none()
         return qs.filter(empleado__empresa=empresa)
+
+    def perform_create(self, serializer):
+        if serializer.validated_data.get('estado') == 'justificada':
+            _exigir_d_rh(self.request, 'Justificar una asistencia')
+        serializer.save()
+
+    def cambios_d_rh(self, actual, datos):
+        despues = datos.get('estado', actual.estado)
+        if actual.estado != 'justificada':
+            return [('Justificar una asistencia', ('estado',))] if despues == 'justificada' else []
+        cambios = []
+        if despues != 'justificada':
+            cambios.append(('Quitar la justificación de una asistencia', ('estado',)))
+        if _campos_que_cambian(actual, datos) & {'empleado', 'fecha'}:
+            cambios.append(('Cambiar el empleado o la fecha de una asistencia justificada', ()))
+        return cambios
 
     def _resolver_checada(self, request):
         """Empleado, fecha y hora de una checada; los errores se lanzan como excepciones DRF.
@@ -612,6 +754,7 @@ class ControlHorasViewSet(
 ):
     queryset = ControlHoras.objects.all()
     serializer_class = ControlHorasSerializer
+    permission_classes = [IsAuthenticated, PermisoRH]
     filter_backends = FILTER_BACKENDS
     filterset_fields = {
         'empleado': ['exact'],
@@ -717,6 +860,7 @@ class VacacionesViewSet(
 ):
     queryset = Vacaciones.objects.all()
     serializer_class = VacacionesSerializer
+    permission_classes = [IsAuthenticated, PermisoRH]
     filter_backends = FILTER_BACKENDS
     filterset_fields = {
         'empleado': ['exact'],
@@ -809,6 +953,7 @@ class PermisoAusenciaViewSet(
 ):
     queryset = PermisoAusencia.objects.all()
     serializer_class = PermisoAusenciaSerializer
+    permission_classes = [IsAuthenticated, PermisoRH]
     filter_backends = FILTER_BACKENDS
     filterset_fields = {
         'empleado': ['exact'],
@@ -890,6 +1035,7 @@ class PermisoAusenciaViewSet(
 
 
 class IncidenciaViewSet(
+    BajaPorEdicionMixin,
     SoftDeleteDestroyMixin,
     mixins.ListModelMixin,
     mixins.RetrieveModelMixin,
@@ -900,6 +1046,9 @@ class IncidenciaViewSet(
 ):
     queryset = Incidencia.objects.all()
     serializer_class = IncidenciaSerializer
+    permission_classes = [IsAuthenticated, PermisoRH]
+    registro = 'una incidencia'
+    reactivar_exige_d_rh = True
     filter_backends = FILTER_BACKENDS
     filterset_fields = {
         'empleado': ['exact'],
@@ -938,6 +1087,7 @@ class EvaluacionViewSet(
 ):
     queryset = Evaluacion.objects.all()
     serializer_class = EvaluacionSerializer
+    permission_classes = [IsAuthenticated, PermisoRH]
     filter_backends = FILTER_BACKENDS
     filterset_fields = {
         'empleado': ['exact'],
@@ -974,6 +1124,7 @@ class CapacitacionViewSet(
 ):
     queryset = Capacitacion.objects.all()
     serializer_class = CapacitacionSerializer
+    permission_classes = [IsAuthenticated, PermisoRH]
     filter_backends = FILTER_BACKENDS
     filterset_fields = {
         'empleado': ['exact'],
@@ -1004,20 +1155,6 @@ def _fecha_param(nombre, valor):
         raise drf_serializers.ValidationError({nombre: exc.detail})
 
 
-class PermisoNomina(BasePermission):
-    """R-RH consulta; E-RH crea, edita y genera; D-RH borra (y paga/cancela, ver
-    ``perform_update``). Superusuario y admin de empresa pasan siempre."""
-
-    def has_permission(self, request, view):
-        if request.method in SAFE_METHODS:
-            clave = 'R-RH'
-        elif getattr(view, 'action', None) == 'destroy':
-            clave = 'D-RH'
-        else:
-            clave = 'E-RH'
-        return clave in permisos_efectivos(request.user)
-
-
 def _contrato_del_periodo(empleado, inicio, fin):
     """Contrato activo cuyas fechas cubren algún día de ``[inicio, fin]``."""
     return (
@@ -1029,6 +1166,7 @@ def _contrato_del_periodo(empleado, inicio, fin):
 
 
 class NominaViewSet(
+    EdicionConDRHMixin,
     SoftDeleteDestroyMixin,
     mixins.ListModelMixin,
     mixins.RetrieveModelMixin,
@@ -1039,7 +1177,7 @@ class NominaViewSet(
 ):
     queryset = Nomina.objects.all()
     serializer_class = NominaSerializer
-    permission_classes = [IsAuthenticated, PermisoNomina]
+    permission_classes = [IsAuthenticated, PermisoRH]
     filter_backends = FILTER_BACKENDS
     filterset_fields = {
         'empleado': ['exact'],
@@ -1063,12 +1201,12 @@ class NominaViewSet(
             return qs.none()
         return qs.filter(empresa=empresa)
 
-    def perform_update(self, serializer):
-        nuevo = serializer.validated_data.get('estado')
-        if nuevo in ('pagada', 'cancelada') and nuevo != serializer.instance.estado:
-            if 'D-RH' not in permisos_efectivos(self.request.user):
-                raise PermissionDenied('Pagar o cancelar una nómina requiere el permiso D-RH.')
-        serializer.save()
+    def cambios_d_rh(self, actual, datos):
+        nuevo = datos.get('estado')
+        if nuevo in ('pagada', 'cancelada') and nuevo != actual.estado:
+            # ``fecha_pago`` es parte de pagar: el front las manda juntas.
+            return [('Pagar o cancelar una nómina', ('estado', 'fecha_pago') if nuevo == 'pagada' else ('estado',))]
+        return []
 
     def perform_destroy(self, instance):
         if instance.estado != 'pendiente':
@@ -1217,6 +1355,7 @@ class NominaViewSet(
 
 
 class ProductividadViewSet(
+    EdicionConDRHMixin,
     SoftDeleteDestroyMixin,
     mixins.ListModelMixin,
     mixins.RetrieveModelMixin,
@@ -1227,6 +1366,7 @@ class ProductividadViewSet(
 ):
     queryset = Productividad.objects.all()
     serializer_class = ProductividadSerializer
+    permission_classes = [IsAuthenticated, PermisoRH]
     filter_backends = FILTER_BACKENDS
     filterset_fields = {
         'empleado': ['exact'],
@@ -1254,9 +1394,17 @@ class ProductividadViewSet(
     def perform_create(self, serializer):
         serializer.save(creado_por=self.request.user)
 
+    def cambios_d_rh(self, actual, datos):
+        if actual.estado != 'confirmado':
+            return []
+        if datos.get('estado') == 'borrador':
+            return [('Devolver a borrador un registro de productividad', ('estado',))]
+        # El front trata al confirmado como de sólo lectura; corregirlo es de D-RH.
+        return [('Editar un registro de productividad confirmado', ())]
+
 
 class DashboardRH(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, PermisoRH]
 
     def get(self, request):
         user = request.user
