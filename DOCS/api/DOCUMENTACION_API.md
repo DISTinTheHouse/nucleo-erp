@@ -3166,7 +3166,7 @@ Respuesta (`GET` lista/detalle, y `orden_compra` de onboarding/PUT/aceptar) aña
 
 ### Necesidades de compra agrupadas
 
-`GET /api/v1/compras/necesidades/agrupadas/` → las necesidades pendientes de la empresa activa, una fila por material (y variante) y sucursal: `material`, `variante`, `sku`, `material_nombre`, `material_codigo` (`cod_proscai` del material y, sin él, `codigo`; ver «Qué código se muestra» en Productos, #1689), `unidad`, `sucursal`, `total_requerido`, `pedidos`, `fecha_mas_urgente`, `existencia`, `en_transito`, `proveedor_habitual` (`{id, nombre}` o `null`), `ultimo_costo` y `ultimo_costo_moneda` (precio y moneda del renglón de la última OC del material, sin convertir, EC-1093), `puede_ver_importes` y `necesidades[]`. Sin empresa → `[]`.
+`GET /api/v1/compras/necesidades/agrupadas/` → las necesidades pendientes de la empresa activa, una fila por material (y variante) y sucursal: `material`, `variante` (el SKU de resurtido o, en materiales de BOM, el color de la materia prima, MP fase 1: con color, `material_codigo` y `material_nombre` son los de la variante, y `existencia` y `en_transito` los de ese color), `sku`, `material_nombre`, `material_codigo` (`cod_proscai` del material y, sin él, `codigo`; ver «Qué código se muestra» en Productos, #1689), `unidad`, `sucursal`, `total_requerido`, `pedidos`, `fecha_mas_urgente`, `existencia`, `en_transito`, `proveedor_habitual` (`{id, nombre}` o `null`), `ultimo_costo` y `ultimo_costo_moneda` (precio y moneda del renglón de la última OC del material, sin convertir, EC-1093), `puede_ver_importes` y `necesidades[]`. Sin empresa → `[]`.
 
 - **Importes (#1849):** `ultimo_costo` es el precio de un renglón de OC, así que sigue la regla de la OC (`puede_ver_contabilidad`, la misma de `ordenes/`). Sin ella, `ultimo_costo` y `ultimo_costo_moneda` llegan `null` y cada fila trae `"puede_ver_importes": false`: úsalo para distinguir "sin permiso" de "sin compras previas" (también `null`). Cantidades, existencias y proveedor no cambian. Una consulta más por petición (los roles del usuario), ninguna por fila; superusuario y admin, ninguna.
 
@@ -5341,6 +5341,14 @@ Siguen siendo baja lógica (`activo=false`), pensadas para errores de captura. A
 - `producto_variante` y `variante_produccion` deben ser de la empresa del usuario: un id de otra empresa responde `400` en ese campo, con el mismo mensaje que un id inexistente.
 - Lo mismo aplica a `componente` y `variante_produccion` de cada renglón de `materia_prima_detalle`, también en `/api/v1/produccion/bom-detalle/` (`400` en `materia_prima_detalle[i].componente` o en `componente`, según el endpoint).
 - `cantidad` de cada renglón: 0 o más. Un negativo responde `400` en `cantidad` (`"Asegúrese de que este valor es mayor o igual a 0."`), aquí, en `/api/v1/produccion/bom-detalle/` y en `variante-onboarding`: restaba en la pre-orden y en la habilitación de la OP. Los renglones que ya estén guardados en negativo no cambian.
+- **Color de la materia prima (`componente_variante`, MP fase 1)**: cada renglón (aquí, en `bom-detalle/` y en `bulk/`) acepta `componente_variante` opcional: una variante (`ProductoVariante`) del `componente`, de la empresa del usuario. Una variante de otro material, sin `componente` o de otra empresa → `400` en `componente_variante` (`materia_prima_detalle[i].componente_variante` aquí). Sale con `componente_variante_sku` y `componente_variante_color` (`null` sin color), sin consultas por renglón (una consulta más en `lista-material/` y `bom-detalle/` solo si algún renglón tiene color).
+  - **Con color, la OP descuenta solo de esa variante**: si no alcanza responde `400 {"inventario": "Existencia insuficiente para SHIFON (1SF00-NEG). Requerido: …, disponible: …."}` aunque haya existencia de otro color. Sin color, como siempre: el producto o cualquiera de sus variantes. Los renglones con color descuentan primero y los sin color toman de lo que quede; sin colores en el BOM nada cambia.
+  - Dos colores del mismo material son materiales distintos (no `Material repetido`); el mismo color dos veces sí. El alta sobre un BOM existente fusiona por material y color.
+  - Con color, el material se muestra con el código de artículo de la variante (`cod_proscai` y, sin él, `sku`) y el nombre "Material - Color" (`SHIFON - NEGRO`). Sin color no cambia nada.
+  - **Detalle de la OP** (`orden-produccion/onboarding/?op_id=`): `productos[].habilitacion[]` y `habilitacion_con_desperdicio[]` traen `variante` (el color; `null` sin color) y un renglón por material y color. `consumos[].detalles[]` y `consumos_resumen[]` traen `producto_variante` y `producto_variante_sku`. `consumo/` trae `producto_variante` en cada detalle.
+  - **`recalcular-consumos/`**: el body no cambia (`productos` = ids de las telas); cada color de una tela elegida se recalcula con el mismo factor contra la existencia de ese color, y `cambios[]` trae `producto_variante_id`.
+  - **Pre-orden**: `materiales[]` trae `producto_variante_id` (un renglón por material y color, con su existencia y tránsito); las necesidades de compra nacen con esa variante. `compras/necesidades/` y `agrupadas/` la publican en `variante`, y `desde-necesidades/` crea el renglón de la OC con la variante y la descripción "Material - Color".
+  - **Planeación** (capacidad y necesidades): `componente_variante_id` y `componente_variante_sku` en cada material; `limitante` trae `componente_variante_id`.
 
 ### 5) Orden de Producción (Onboarding)
 
@@ -6590,12 +6598,14 @@ Para que producción vea qué pedidos traen muestras/renglones sin SKU de catál
     {"id": 904, "talla_nombre": "7XG", "cantidad": 2, "sku_produccion": null, "op_folios": [], "editable": false}
   ],
   "materia_prima_detalle": [
-    {"componente": 55, "componente_nombre": "Tela", "unidad": 3, "unidad_clave": "MTR", "desperdicio": "10.00",
+    {"componente": 55, "componente_variante": null, "componente_variante_sku": null, "componente_variante_color": null,
+     "componente_nombre": "Tela", "unidad": 3, "unidad_clave": "MTR", "desperdicio": "10.00",
      "cantidad_por_talla": {"901": "1.00", "903": "1.75"}}
   ]
 }
 ```
 
+  - `materia_prima_detalle`: una fila por material y color (`componente_variante`, MP fase 1; `null` sin color). En el `PATCH`, `componente_variante` (opcional, `null` por omisión) elige la fila del material con ese color.
   - `tallas`: todas las de la línea, de chica a grande (el orden canónico de EC-1080; antes por id, #1828). `cantidad_por_talla` es un objeto por `id` de talla: para mostrarlo en ese orden, recorre `tallas`.
     - `op_folios`: las OP no canceladas ni dadas de baja en las que ya está la talla, por su SKU de producción o, si se dio de alta en catálogo, por su BOM.
     - `editable`: la talla tiene SKU con BOM activo y no está en ninguna OP.
@@ -9942,7 +9952,7 @@ Desglose del BOM de esa variante:
 - Responde `404` si la variante no es de la empresa.
 - Sin BOM, devuelve `tiene_bom: false` y `materiales: []`.
 
-Cada renglón de `materiales` trae: `componente_id`, `componente_nombre`, `unidad_bom`, `unidad_inventario`, `unidad_inconsistente`, `obligatorio`, `por_pieza`, `existencia`, `alcanza_para`, `requerido`, `faltante`.
+Cada renglón de `materiales` trae: `componente_id`, `componente_variante_id` y `componente_variante_sku` (el color de la materia prima, `null` sin color; con color, `componente_nombre` es "Material - Color" y `existencia` la de esa variante), `componente_nombre`, `unidad_bom`, `unidad_inventario`, `unidad_inconsistente`, `obligatorio`, `por_pieza`, `existencia`, `alcanza_para`, `requerido`, `faltante`.
 
 `cantidad` sin `variante` responde `400`.
 

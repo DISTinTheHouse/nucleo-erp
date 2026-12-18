@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 
 from django.db import transaction
-from django.db.models import Exists, OuterRef, Sum
+from django.db.models import Exists, OuterRef, Sum, prefetch_related_objects
 from django.utils import timezone
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
@@ -31,6 +31,7 @@ from produccion.models import (
     OrdenesCorteManga,
     OrdenCorteMangaDetalle,
     CorteMangaAvances,
+    error_componente_variante,
 )
 
 from catalogo.api.serializers import ProductoVarianteSerializer
@@ -270,6 +271,10 @@ UNIDADES_NO_CONSUMO = {"%"}
 class BomDetalleSerializer(serializers.ModelSerializer):
     componente_nombre = serializers.SerializerMethodField()
     unidad_clave = serializers.SerializerMethodField()
+    # Color de la materia prima (``componente_variante``): su código de artículo y su
+    # color; ``null`` sin variante. Los listados los traen con ``prefetch_related``.
+    componente_variante_sku = serializers.SerializerMethodField()
+    componente_variante_color = serializers.SerializerMethodField()
 
     def get_componente_nombre(self, obj):
         return obj.componente.nombre if obj.componente else None
@@ -277,12 +282,26 @@ class BomDetalleSerializer(serializers.ModelSerializer):
     def get_unidad_clave(self, obj):
         return obj.unidad.clave if obj.unidad else None
 
+    def get_componente_variante_sku(self, obj):
+        variante = obj.componente_variante if obj.componente_variante_id else None
+        return variante.sku if variante else None
+
+    def get_componente_variante_color(self, obj):
+        variante = obj.componente_variante if obj.componente_variante_id else None
+        return variante.color.nombre if variante else None
+
     def validate(self, attrs):
         """La unidad sale del material (``Producto.unidad_medida``): si llega otra,
         error por campo. Si el material aún no tiene unidad, se exige en el
         payload y se le queda al material (las siguientes veces ya no se pide)."""
         attrs = super().validate(attrs)
         componente = attrs.get("componente", getattr(self.instance, "componente", None))
+        # El color debe ser una variante del material (también si solo cambia el material).
+        error = error_componente_variante(
+            componente, attrs.get("componente_variante", getattr(self.instance, "componente_variante", None))
+        )
+        if error:
+            raise serializers.ValidationError({"componente_variante": error})
         unidad = attrs.get("unidad")
         # #1140: ``%`` (desperdicio/rendimiento) no es unidad de consumo; el
         # desperdicio va en ``desperdicio``.
@@ -309,6 +328,9 @@ class BomDetalleSerializer(serializers.ModelSerializer):
     def validate_componente(self, componente):
         return _fk_de_la_empresa_del_usuario(self, 'componente', componente)
 
+    def validate_componente_variante(self, variante):
+        return _fk_de_la_empresa_del_usuario(self, 'componente_variante', variante)
+
     def validate_variante_produccion(self, variante_produccion):
         return _fk_de_la_empresa_del_usuario(self, 'variante_produccion', variante_produccion)
 
@@ -320,13 +342,18 @@ class BomDetalleSerializer(serializers.ModelSerializer):
         extra_kwargs = {'unidad': {'required': False}, 'cantidad': {'min_value': 0}}
 
 
+def _pk(valor):
+    return getattr(valor, "pk", valor)
+
+
 def validar_sin_duplicados(detalles):
-    """Un material una sola vez por BOM (y variante): error por renglón, con la forma de
-    DRF 3.18 (``{"<i>": {"componente": [...]}}``, #1589)."""
+    """Un material (con su color, ``componente_variante``) una sola vez por BOM (y
+    variante): error por renglón, con la forma de DRF 3.18
+    (``{"<i>": {"componente": [...]}}``, #1589). Dos colores del mismo material son
+    materiales distintos."""
     vistos, errores = {}, [{} for _ in detalles]
     for i, d in enumerate(detalles):
-        comp = d.get("componente")
-        clave = (getattr(comp, "pk", comp), getattr(d.get("variante_produccion"), "pk", None))
+        clave = (_pk(d.get("componente")), _pk(d.get("componente_variante")), _pk(d.get("variante_produccion")))
         if clave[0] is None:
             continue
         if clave in vistos:
@@ -345,11 +372,26 @@ class BomBulkItemSerializer(serializers.Serializer):
     def validate_detalles(self, value):
         return validar_sin_duplicados(value)
 
+#: Lo que leen los renglones de ``BomDetalleSerializer`` (``componente_nombre``,
+#: ``unidad_clave`` y el color): para la respuesta de alta/edición de un BOM.
+RENGLONES_BOM = (
+    'materia_prima_detalle__componente', 'materia_prima_detalle__unidad',
+    'materia_prima_detalle__componente_variante__color',
+)
+
+
 class ListaMaterialBomSerializer(serializers.ModelSerializer):
     materia_prima_detalle = BomDetalleSerializer(many=True)
 
     def validate_materia_prima_detalle(self, value):
         return validar_sin_duplicados(value)
+
+    def to_representation(self, instance):
+        # Un solo BOM (respuesta de alta/edición): sus renglones en consultas fijas.
+        # En el listado y el detalle ya vienen del ``prefetch_related`` de la vista.
+        if self.parent is None:
+            prefetch_related_objects([instance], *RENGLONES_BOM)
+        return super().to_representation(instance)
 
     class Meta:
         model = ListaMaterialBom
@@ -389,13 +431,14 @@ class ListaMaterialBomSerializer(serializers.ModelSerializer):
                     ]
                     BomDetalle.objects.bulk_create(detalles)
                 else:
-                    # Ya existe BOM -> fusionar detalles por (bom, componente).
+                    # Ya existe BOM -> fusionar detalles por (bom, componente, color).
                     for detalle in detalles_data:
                         existente = bom.materia_prima_detalle.filter(
-                            componente=detalle.get('componente')
+                            componente=detalle.get('componente'),
+                            componente_variante=detalle.get('componente_variante'),
                         ).first()
                         if existente is not None:
-                            # Mismo (bom, componente): acumular la cantidad y
+                            # Mismo (bom, componente, color): acumular la cantidad y
                             # refrescar unidad, desperdicio y obligatorio con
                             # los valores del detalle entrante.
                             existente.cantidad = existente.cantidad + detalle['cantidad']
@@ -1032,6 +1075,8 @@ class ConsumoProduccionSerializer(serializers.ModelSerializer):
                 'id': detalle.consumo_detalle_id,
                 'producto': detalle.producto_id,
                 'producto_nombre': getattr(detalle.producto, 'nombre', None),
+                # Color de la materia prima que pidió el BOM; ``None`` sin color.
+                'producto_variante': detalle.producto_variante_id,
                 'cantidad': str(detalle.cantidad),
             }
             # ``.all()`` usa el prefetch ``detalles__producto`` de la vista; un
@@ -3525,6 +3570,8 @@ class ConsumoPorTallaRenglonSerializer(serializers.Serializer):
     """Renglón del ``PATCH`` de ``consumo-por-talla``: un material que ya está en el
     BOM de la línea y la cantidad de las tallas que cambian."""
     componente = serializers.IntegerField(min_value=1)
+    # El color del material (``componente_variante`` del BOM); sin él, el renglón sin color.
+    componente_variante = serializers.IntegerField(min_value=1, required=False, allow_null=True)
     cantidad_por_talla = _CantidadPorTallaField()
 
     def validate_cantidad_por_talla(self, value):
@@ -3557,6 +3604,11 @@ class ConsumoPorTallaTallaSerializer(serializers.Serializer):
 
 class ConsumoPorTallaMaterialSerializer(serializers.Serializer):
     componente = serializers.IntegerField()
+    componente_variante = serializers.IntegerField(
+        allow_null=True, help_text="Color del material (`ProductoVariante`); `null` = sin color.",
+    )
+    componente_variante_sku = serializers.CharField(allow_null=True)
+    componente_variante_color = serializers.CharField(allow_null=True)
     componente_nombre = serializers.CharField()
     unidad = serializers.IntegerField()
     unidad_clave = serializers.CharField(allow_null=True)

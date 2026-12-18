@@ -303,6 +303,19 @@ class ProductoVariante(models.Model):
             partes.append(self.talla.nombre)
         return " - ".join(partes)
 
+    @staticmethod
+    def clave_material_de(sku, cod_proscai):
+        """Clave de la variante cuando es el color de una materia prima (BOM, consumo,
+        pre-orden, necesidades): ``cod_proscai`` y, si está vacío, ``sku``. Es el código
+        de artículo de Proscai, el mismo criterio que ``Producto.clave_material_de``."""
+        return (cod_proscai or "").strip() or (sku or "").strip()
+
+    @staticmethod
+    def nombre_material_de(producto_nombre, color_nombre):
+        """El material con su color (``"SHIFON - NEGRO"``), como ``nombre_completo``
+        sin talla. Para filas de ``values()``."""
+        return " - ".join(p for p in (producto_nombre, color_nombre) if p)
+
     def save(self, *args, **kwargs):
         self.nombre = self.nombre_completo
         super().save(*args, **kwargs)

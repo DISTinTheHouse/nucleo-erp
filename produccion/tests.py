@@ -6799,6 +6799,8 @@ class BomDetalleTenantTests(_BomTenantBase, TestCase):
     CAMPOS_DETALLE = {
         "bom_detalle_id", "bom", "variante_produccion", "componente", "cantidad", "unidad",
         "desperdicio", "obligatorio", "observaciones", "activo", "componente_nombre", "unidad_clave",
+        # Color de la materia prima (fase 1 MP).
+        "componente_variante", "componente_variante_sku", "componente_variante_color",
     }
 
     @classmethod
@@ -9229,19 +9231,22 @@ class ConsumosResumenDetalleOpTests(_DetallesOrdenesEC880Base):
         self._consumo((self.tela, "-4"), (self.boton, "3"))
         self._consumo()  # vacío al final: tampoco cuenta
         data = self._detalle_op()
+        sin_color = {"producto_variante": None, "producto_variante_sku": None}
         self.assertEqual(data["consumos_resumen"], [
-            {"producto": self.tela.pk, "producto_nombre": "Tela", "unidad": "MTR",
+            {"producto": self.tela.pk, "producto_nombre": "Tela", **sin_color, "unidad": "MTR",
              "planeado": "120.0000", "ajustes": "6.0000", "actual": "126.0000"},
-            {"producto": self.hilo.pk, "producto_nombre": "Hilo", "unidad": None,
+            {"producto": self.hilo.pk, "producto_nombre": "Hilo", **sin_color, "unidad": None,
              "planeado": "9.0000", "ajustes": "0.0000", "actual": "9.0000"},
-            {"producto": self.boton.pk, "producto_nombre": "Boton", "unidad": None,
+            {"producto": self.boton.pk, "producto_nombre": "Boton", **sin_color, "unidad": None,
              "planeado": "0.0000", "ajustes": "3.0000", "actual": "3.0000"},
         ])
-        # ``consumos`` (historial) conserva su forma: un elemento por encabezado.
+        # ``consumos`` (historial) conserva su forma: un elemento por encabezado
+        # (y, por renglón, el color de la materia prima: fase 1 MP).
         self.assertEqual(len(data["consumos"]), 4)
         self.assertEqual(set(data["consumos"][0]), {"consumo_produccion_id", "detalles"})
         self.assertEqual(
-            set(data["consumos"][0]["detalles"][0]), {"producto", "producto_nombre", "cantidad"})
+            set(data["consumos"][0]["detalles"][0]),
+            {"producto", "producto_nombre", "producto_variante", "producto_variante_sku", "cantidad"})
 
     def test_resumen_no_crece_en_consultas_con_los_renglones(self):
         self._consumo((self.tela, "120"), (self.hilo, "9"))
@@ -9369,9 +9374,11 @@ class HabilitacionConDesperdicioTests(_OpRealEC880Base):
     def test_habilitacion_original_sin_cambios(self):
         producto = self._detalle_op(self.op_real)["productos"][0]
         tela = next(h for h in producto["habilitacion"] if h["descripcion"] == "Tela")
-        self.assertEqual(tela, {"codigo": "TEL-1", "descripcion": "Tela", "unidad": "MTR", "total": 25.84})
+        self.assertEqual(
+            tela, {"codigo": "TEL-1", "descripcion": "Tela", "unidad": "MTR", "total": 25.84, "variante": None})
         tela_d = next(h for h in producto["habilitacion_con_desperdicio"] if h["descripcion"] == "Tela")
-        self.assertEqual(tela_d, {"codigo": "TEL-1", "descripcion": "Tela", "unidad": "MTR", "total": "27.7781"})
+        self.assertEqual(
+            tela_d, {"codigo": "TEL-1", "descripcion": "Tela", "unidad": "MTR", "total": "27.7781", "variante": None})
 
     def test_codigo_del_material_es_la_clave_de_proscai(self):
         """#1689: el ``codigo`` de la habilitación es ``Producto.clave_material``:
@@ -11616,14 +11623,19 @@ class ResurtidoMuestraConCatalogoTests(TestCase):
         pv = ProductoVariante.objects.select_related("producto__tipo").get(pk=self.pv.pk)
         self.assertEqual(clasificar_variantes(self.empresa.pk, [pv]), {self.pv.pk: "fabricado"})
 
+    @property
+    def TELA(self):
+        # Llave del material en ``requeridos``: (producto, color del BOM); sin color, ``None``.
+        return (self.tela.pk, None)
+
     def test_requeridos_trae_los_materiales_de_la_muestra_en_ambos_renglones(self):
         from produccion.services.pre_orden_service import requeridos
         req = requeridos([self.resurtido.pk, self.de_pedido.pk, self.de_pedido_sin_catalogo.pk], self.empresa.pk)
-        self.assertEqual(req[self.resurtido.pk][self.tela.pk]["requerido"], Decimal("6"))   # 3 pzs x 2 m
-        self.assertEqual(req[self.de_pedido.pk][self.tela.pk]["requerido"], Decimal("2"))   # mismo BOM, renglón de muestra
-        self.assertEqual(req[self.de_pedido_sin_catalogo.pk][self.tela.pk]["requerido"], Decimal("5"))
+        self.assertEqual(req[self.resurtido.pk][self.TELA]["requerido"], Decimal("6"))   # 3 pzs x 2 m
+        self.assertEqual(req[self.de_pedido.pk][self.TELA]["requerido"], Decimal("2"))   # mismo BOM, renglón de muestra
+        self.assertEqual(req[self.de_pedido_sin_catalogo.pk][self.TELA]["requerido"], Decimal("5"))
         # Por separado, lo mismo: un renglón no depende de que el otro venga en la llamada.
-        self.assertEqual(requeridos([self.resurtido.pk], self.empresa.pk)[self.resurtido.pk][self.tela.pk]["requerido"],
+        self.assertEqual(requeridos([self.resurtido.pk], self.empresa.pk)[self.resurtido.pk][self.TELA]["requerido"],
                          Decimal("6"))
         self.assertEqual(requeridos([self.resurtido.pk], self.ajena.pk), {self.resurtido.pk: {}})
 
@@ -11639,11 +11651,11 @@ class ResurtidoMuestraConCatalogoTests(TestCase):
         PreOrdenProduccionDetalle.objects.create(
             pre_orden=pre, tipo_linea="fabricado", producto_variante=self.pv, cantidad=Decimal("3"))
         req = requeridos([pre.pk], self.empresa.pk)[pre.pk]
-        self.assertEqual(list(req), [self.tela.pk])
-        self.assertEqual(req[self.tela.pk]["requerido"], Decimal("8"))  # (1 + 3) pzs x 2 m
+        self.assertEqual(list(req), [self.TELA])
+        self.assertEqual(req[self.TELA]["requerido"], Decimal("8"))  # (1 + 3) pzs x 2 m
         # Con las otras pre-órdenes en la misma llamada, el total de esta no cambia.
         juntas = requeridos([pre.pk, self.resurtido.pk, self.de_pedido.pk], self.empresa.pk)
-        self.assertEqual(juntas[pre.pk][self.tela.pk]["requerido"], Decimal("8"))
+        self.assertEqual(juntas[pre.pk][self.TELA]["requerido"], Decimal("8"))
 
     def test_catalogo_resurtido_la_ofrece_como_fabricada(self):
         client = APIClient()
@@ -15072,6 +15084,8 @@ class ConsumoPorTallaEdicionTests(_ConsumoPorTallaBase):
             unidad=self.pza, pedido_detalle=self.linea, **sku,
         )
 
+    SIN_COLOR = {"componente_variante": None, "componente_variante_sku": None, "componente_variante_color": None}
+
     def test_get_matriz_material_por_talla(self):
         # 7XG llegó después del alta (editar-mesa-control): sin SKU, fuera de los mapas.
         siete = PedidoDetalleTalla.objects.create(
@@ -15093,11 +15107,11 @@ class ConsumoPorTallaEdicionTests(_ConsumoPorTallaBase):
                  "op_folios": [], "editable": False},
             ],
             "materia_prima_detalle": [
-                {"componente": self.tela.pk, "componente_nombre": "Tela", "unidad": self.mtr.pk, "unidad_clave": "mtr",
-                 "desperdicio": "10.00",
+                {"componente": self.tela.pk, **self.SIN_COLOR, "componente_nombre": "Tela", "unidad": self.mtr.pk,
+                 "unidad_clave": "mtr", "desperdicio": "10.00",
                  "cantidad_por_talla": {ids["2XCH"]: "1.00", ids["XG"]: "1.20", ids["6XG"]: "1.75"}},
-                {"componente": self.refuerzo.pk, "componente_nombre": "Refuerzo", "unidad": self.pza.pk,
-                 "unidad_clave": "pza", "desperdicio": "0.00",
+                {"componente": self.refuerzo.pk, **self.SIN_COLOR, "componente_nombre": "Refuerzo",
+                 "unidad": self.pza.pk, "unidad_clave": "pza", "desperdicio": "0.00",
                  "cantidad_por_talla": {ids["2XCH"]: "0.00", ids["XG"]: "0.00", ids["6XG"]: "0.30"}},
             ],
         })
@@ -15654,3 +15668,344 @@ class EscriturasOpSinCodigoDeLecturaTests(TestCase):
         self.op.refresh_from_db()
         self.assertEqual(self.op.estatus_op, self.E.PENDIENTE)
         self.assertFalse(OrdenProduccionRutaCritica.objects.filter(op=self.op).exists())
+
+
+class MateriaPrimaPorColorTests(TestCase):
+    """Fase 1 MP: el renglón del BOM puede pedir un color de la materia prima
+    (``componente_variante``). La OP, el recálculo, la pre-orden, las necesidades de
+    compra y la planeación toman SOLO de esa variante; sin color, todo sigue igual."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="mpcolor", razon_social="MP Color SA")
+        cls.ajena = Empresa.objects.create(codigo="mpcolor-b", razon_social="Otra MP Color SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="MPC", nombre="Matriz MPC")
+        cls.almacen = Almacen.objects.create(empresa=cls.empresa, sucursal=cls.sucursal, codigo="AMPC", nombre="A")
+        cls.usuario = Usuario.objects.create(
+            username="mpcolor@acme.test", email="mpcolor@acme.test", empresa=cls.empresa,
+            sucursal_default=cls.sucursal, is_admin_empresa=True,
+        )
+        cls.mtr = UnidadMedida.objects.create(clave="mtc", nombre="Metro MPC")
+        tipo = _tipo_producto()
+        cls.negro = Color.objects.create(nombre="NEGRO", codigo="NEG", codigo_hex="#000000")
+        cls.gris = Color.objects.create(nombre="GRIS", codigo="GRI", codigo_hex="#808080")
+        # Materia prima raíz con dos colores (como Proscai: ``1SF00-`` + artículos).
+        cls.shifon = Producto.objects.create(
+            tipo=tipo, empresa=cls.empresa, nombre="SHIFON", cod_proscai="1SF00-", unidad_medida=cls.mtr)
+        cls.neg = ProductoVariante.objects.create(
+            producto=cls.shifon, empresa=cls.empresa, color=cls.negro, sku="1SF00-NEG", cod_proscai="1SF00-NEG",
+            precio_base="1")
+        cls.gri = ProductoVariante.objects.create(
+            producto=cls.shifon, empresa=cls.empresa, color=cls.gris, sku="1SF00-GRI", cod_proscai="1SF00-GRI",
+            precio_base="1")
+        cls.otra_mp = Producto.objects.create(tipo=tipo, empresa=cls.empresa, nombre="HILO", unidad_medida=cls.mtr)
+        cls.hilo_neg = ProductoVariante.objects.create(
+            producto=cls.otra_mp, empresa=cls.empresa, color=cls.negro, sku="HIL-NEG", precio_base="1")
+        mp_ajena = Producto.objects.create(tipo=tipo, empresa=cls.ajena, nombre="SHIFON AJENO", unidad_medida=cls.mtr)
+        cls.var_ajena = ProductoVariante.objects.create(
+            producto=mp_ajena, empresa=cls.ajena, color=cls.negro, sku="AJ-NEG", precio_base="1")
+        playera = Producto.objects.create(tipo=tipo, empresa=cls.empresa, nombre="PLAYERA MPC")
+        cls.pt = ProductoVariante.objects.create(
+            producto=playera, empresa=cls.empresa, color=cls.negro, sku="PL-MPC-1", precio_base="1")
+        cls.pt2 = ProductoVariante.objects.create(
+            producto=playera, empresa=cls.empresa, color=cls.gris, sku="PL-MPC-2", precio_base="1")
+        SerieFolio.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, tipo_documento="ORDEN_PRODUCCION", serie="OPC")
+
+    def setUp(self):
+        self.client = APIClient()
+        self.client.force_authenticate(self.usuario)
+
+    # ------------------------------------------------------------------ apoyo
+
+    def _bom(self, pv, *renglones):
+        """BOM de ``pv`` con renglones ``(variante o None, cantidad por pieza)`` de SHIFON."""
+        bom = ListaMaterialBom.objects.create(empresa=self.empresa, producto_variante=pv)
+        for variante, cantidad in renglones:
+            BomDetalle.objects.create(
+                bom=bom, componente=self.shifon, componente_variante=variante, cantidad=Decimal(cantidad),
+                unidad=self.mtr)
+        return bom
+
+    def _existencias(self, neg="0", gri="0", producto="0"):
+        for variante, cantidad in ((self.neg, neg), (self.gri, gri), (None, producto)):
+            Existencia.objects.update_or_create(
+                producto=self.shifon, producto_variante=variante, almacen=self.almacen, ubicacion=None,
+                defaults={"cantidad": Decimal(cantidad)})
+
+    def _cantidades(self):
+        return {
+            e.producto_variante_id: e.cantidad
+            for e in Existencia.objects.filter(producto=self.shifon, almacen=self.almacen)
+        }
+
+    def _crear_op(self, bom, piezas):
+        return OrdenProduccionService.save_orden_produccion(
+            {
+                "empresa": self.empresa, "sucursal": self.sucursal,
+                "orden_produccion_detalle": [
+                    {"producto_variante": bom.producto_variante, "bom": bom, "cantidad": Decimal(piezas),
+                     "unidad": self.mtr},
+                ],
+            },
+            self.usuario,
+        )["op"]
+
+    def _renglon_api(self, **extra):
+        return {"componente": self.shifon.pk, "cantidad": "2.00", "unidad": self.mtr.pk, **extra}
+
+    # ------------------------------------------------------------------ BOM
+
+    def test_modelo_valida_que_el_color_sea_del_material(self):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        bom = ListaMaterialBom.objects.create(empresa=self.empresa, producto_variante=self.pt)
+        malo = BomDetalle(bom=bom, componente=self.shifon, componente_variante=self.hilo_neg, cantidad=1, unidad=self.mtr)
+        with self.assertRaises(DjangoValidationError) as ctx:
+            malo.full_clean()
+        self.assertIn("componente_variante", ctx.exception.message_dict)
+        BomDetalle(bom=bom, componente=self.shifon, componente_variante=self.neg, cantidad=1, unidad=self.mtr).full_clean()
+
+    def test_api_rechaza_color_de_otro_material_de_otra_empresa_o_sin_material(self):
+        casos = {
+            "de otro material": self._renglon_api(componente_variante=self.hilo_neg.pk),
+            "de otra empresa": self._renglon_api(componente_variante=self.var_ajena.pk),
+            "sin material": {"componente_variante": self.neg.pk, "cantidad": "2.00", "unidad": self.mtr.pk},
+        }
+        for caso, renglon in casos.items():
+            with self.subTest(caso=caso):
+                resp = self.client.post("/api/v1/produccion/lista-material/", {
+                    "producto_variante": self.pt.pk, "materia_prima_detalle": [renglon],
+                }, format="json")
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIn("componente_variante", resp.data["materia_prima_detalle"][0])
+        self.assertFalse(ListaMaterialBom.objects.filter(producto_variante=self.pt).exists())
+        # bom-detalle: cambiar solo el material deja el color de otro material -> 400.
+        bom = self._bom(self.pt, (self.neg, "1"))
+        detalle = bom.materia_prima_detalle.get()
+        resp = self.client.patch(
+            f"/api/v1/produccion/bom-detalle/{detalle.pk}/", {"componente": self.otra_mp.pk}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("componente_variante", resp.json())
+
+    def test_dos_colores_del_mismo_material_no_son_repetidos(self):
+        resp = self.client.post("/api/v1/produccion/lista-material/", {
+            "producto_variante": self.pt.pk,
+            "materia_prima_detalle": [
+                self._renglon_api(componente_variante=self.neg.pk),
+                self._renglon_api(componente_variante=self.gri.pk, cantidad="1.00"),
+                self._renglon_api(cantidad="0.50"),  # el mismo material sin color, también distinto
+            ],
+        }, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        renglones = sorted(
+            (d["componente_variante"] or 0, d["componente_variante_sku"], d["componente_variante_color"], d["cantidad"])
+            for d in resp.json()["materia_prima_detalle"]
+        )
+        self.assertEqual(renglones, sorted([
+            (self.neg.pk, "1SF00-NEG", "NEGRO", "2.00"), (self.gri.pk, "1SF00-GRI", "GRIS", "1.00"),
+            (0, None, None, "0.50"),
+        ]))
+        repetido = self.client.post("/api/v1/produccion/lista-material/", {
+            "producto_variante": self.pt2.pk,
+            "materia_prima_detalle": [
+                self._renglon_api(componente_variante=self.neg.pk), self._renglon_api(componente_variante=self.neg.pk),
+            ],
+        }, format="json")
+        self.assertEqual(repetido.status_code, 400, repetido.content)
+        self.assertIn("Material repetido", str(repetido.json()))
+
+    def test_alta_sobre_bom_existente_fusiona_por_material_y_color(self):
+        url = "/api/v1/produccion/lista-material/"
+        primero = self.client.post(url, {
+            "producto_variante": self.pt.pk, "materia_prima_detalle": [self._renglon_api(componente_variante=self.neg.pk)],
+        }, format="json")
+        self.assertEqual(primero.status_code, 201, primero.content)
+        segundo = self.client.post(url, {
+            "producto_variante": self.pt.pk,
+            "materia_prima_detalle": [
+                self._renglon_api(componente_variante=self.neg.pk, cantidad="1.00"),
+                self._renglon_api(componente_variante=self.gri.pk, cantidad="3.00"),
+            ],
+        }, format="json")
+        self.assertEqual(segundo.status_code, 201, segundo.content)
+        self.assertEqual(
+            dict(BomDetalle.objects.filter(bom__producto_variante=self.pt).values_list("componente_variante", "cantidad")),
+            {self.neg.pk: Decimal("3.00"), self.gri.pk: Decimal("3.00")},
+        )
+
+    def test_listados_del_bom_traen_el_color_sin_consultas_por_renglon(self):
+        self._bom(self.pt, (self.neg, "1"), (None, "2"))
+        urls = ("/api/v1/produccion/lista-material/", "/api/v1/produccion/bom-detalle/")
+        with CaptureQueriesContext(connection) as uno:
+            for url in urls:
+                self.assertEqual(self.client.get(url).status_code, 200)
+        self._bom(self.pt2, (self.gri, "1"), (self.neg, "2"), (None, "3"))
+        with CaptureQueriesContext(connection) as varios:
+            datos = [self.client.get(url).json() for url in urls]
+        self.assertEqual(len(varios), len(uno))
+        detalles = [d for bom in datos[0] for d in bom["materia_prima_detalle"]] + list(datos[1])
+        self.assertEqual(
+            {(d["componente_variante_sku"], d["componente_variante_color"]) for d in detalles},
+            {("1SF00-NEG", "NEGRO"), ("1SF00-GRI", "GRIS"), (None, None)},
+        )
+        bulk = self.client.get(
+            "/api/v1/produccion/lista-material/bulk/", {"producto_variante_ids": f"{self.pt.pk},{self.pt2.pk}"})
+        self.assertEqual(
+            {d["componente_variante_sku"] for item in bulk.json() for d in item["detalles"]},
+            {"1SF00-NEG", "1SF00-GRI", None},
+        )
+
+    # ------------------------------------------------------------------ OP
+
+    def test_op_consume_solo_del_color_del_bom(self):
+        self._existencias(neg="10", gri="100", producto="50")
+        bom = self._bom(self.pt, (self.neg, "2"))
+        op = self._crear_op(bom, "3")
+        self.assertEqual(self._cantidades(), {
+            self.neg.pk: Decimal("4"), self.gri.pk: Decimal("100"), None: Decimal("50"),
+        })
+        consumo = ConsumoProduccionDetalle.objects.get(consumo_produccion__op=op)
+        self.assertEqual((consumo.producto_id, consumo.producto_variante_id, consumo.cantidad),
+                         (self.shifon.pk, self.neg.pk, Decimal("6")))
+        movimiento = MovimientoInventarioDetalle.objects.get(movimiento_inventario__op=op)
+        self.assertEqual((movimiento.producto_variante_id, movimiento.cantidad), (self.neg.pk, Decimal("6")))
+
+    def test_op_falla_si_no_alcanza_el_color_aunque_haya_otro(self):
+        self._existencias(neg="10", gri="100", producto="50")
+        bom = self._bom(self.pt, (self.neg, "2"))
+        with self.assertRaises(DRFValidationError) as ctx:
+            self._crear_op(bom, "6")  # pide 12 de NEGRO
+        self.assertIn("SHIFON (1SF00-NEG)", str(ctx.exception.detail["inventario"]))
+        self.assertIn("disponible: 10", str(ctx.exception.detail["inventario"]))
+        self.assertEqual(self._cantidades(), {
+            self.neg.pk: Decimal("10"), self.gri.pk: Decimal("100"), None: Decimal("50"),
+        })
+        self.assertFalse(OrdenProduccion.objects.filter(empresa=self.empresa).exists())
+
+    def test_sin_color_toma_despues_de_los_renglones_con_color(self):
+        """El renglón sin color va primero en el BOM, pero descuenta después: si tomara
+        primero (de la existencia mayor, NEGRO) el renglón NEGRO ya no alcanzaría."""
+        self._existencias(neg="10", gri="5")
+        bom = self._bom(self.pt, (None, "4"), (self.neg, "3"))
+        op = self._crear_op(bom, "2")  # sin color: 8; NEGRO: 6
+        self.assertEqual(self._cantidades(), {self.neg.pk: Decimal("1"), self.gri.pk: Decimal("0"), None: Decimal("0")})
+        self.assertEqual(
+            dict(ConsumoProduccionDetalle.objects.filter(consumo_produccion__op=op)
+                 .values_list("producto_variante_id", "cantidad")),
+            {self.neg.pk: Decimal("6"), None: Decimal("8")},
+        )
+
+    def test_sin_color_se_comporta_como_antes(self):
+        self._existencias(neg="10", gri="100", producto="50")
+        bom = self._bom(self.pt, (None, "2"))
+        op = self._crear_op(bom, "3")
+        # De la existencia mayor (GRIS), como siempre.
+        self.assertEqual(self._cantidades(), {
+            self.neg.pk: Decimal("10"), self.gri.pk: Decimal("94"), None: Decimal("50"),
+        })
+        consumo = ConsumoProduccionDetalle.objects.get(consumo_produccion__op=op)
+        self.assertEqual((consumo.producto_variante_id, consumo.cantidad), (None, Decimal("6")))
+
+    def test_detalle_de_la_op_distingue_el_color(self):
+        self._existencias(neg="100", gri="100")
+        bom = self._bom(self.pt, (self.neg, "2"), (self.gri, "1"))
+        op = self._crear_op(bom, "3")
+        data = self.client.get("/api/v1/produccion/orden-produccion/onboarding/", {"op_id": op.pk}).json()
+        habilitacion = {h["codigo"]: h for h in data["productos"][0]["habilitacion"]}
+        self.assertEqual(habilitacion["1SF00-NEG"], {
+            "codigo": "1SF00-NEG", "descripcion": "SHIFON - NEGRO", "unidad": "MTC", "total": 6, "variante": self.neg.pk,
+        })
+        self.assertEqual(habilitacion["1SF00-GRI"]["variante"], self.gri.pk)
+        resumen = {r["producto_variante"]: r for r in data["consumos_resumen"]}
+        self.assertEqual(resumen[self.neg.pk], {
+            "producto": self.shifon.pk, "producto_nombre": "SHIFON - NEGRO", "producto_variante": self.neg.pk,
+            "producto_variante_sku": "1SF00-NEG", "unidad": "MTC", "planeado": "6.0000", "ajustes": "0.0000",
+            "actual": "6.0000",
+        })
+        self.assertEqual(resumen[self.gri.pk]["planeado"], "3.0000")
+        self.assertEqual(
+            {d["producto_variante_sku"] for d in data["consumos"][0]["detalles"]}, {"1SF00-NEG", "1SF00-GRI"})
+
+    def test_recalculo_escala_cada_color_contra_su_existencia(self):
+        from produccion.services.recalculo_consumo_service import RecalculoConsumoTelaService
+        self._existencias(neg="100", gri="100", producto="100")
+        bom = self._bom(self.pt, (self.neg, "2"), (self.gri, "1"))
+        op = self._crear_op(bom, "10")  # NEGRO 20, GRIS 10
+        resultado = RecalculoConsumoTelaService.recalcular(op.pk, self.empresa, 12, [self.shifon.pk], self.usuario)
+        self.assertEqual(
+            {(c["producto_variante_id"], c["delta"]) for c in resultado["cambios"]},
+            {(self.neg.pk, "4.0000"), (self.gri.pk, "2.0000")},
+        )
+        self.assertEqual(self._cantidades(), {
+            self.neg.pk: Decimal("76"), self.gri.pk: Decimal("88"), None: Decimal("100"),
+        })
+        self.assertEqual(
+            dict(resultado["consumo_produccion"].detalles.values_list("producto_variante_id", "cantidad")),
+            {self.neg.pk: Decimal("4"), self.gri.pk: Decimal("2")},
+        )
+
+    # ------------------------------------------------------------------ pre-orden y compras
+
+    def _pre_orden(self, piezas):
+        from produccion.models import PreOrdenProduccion, PreOrdenProduccionDetalle
+        pre = PreOrdenProduccion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, origen="resurtido",
+            estatus=PreOrdenProduccion.Estatus.FALTAN_MATERIALES)
+        PreOrdenProduccionDetalle.objects.create(
+            pre_orden=pre, tipo_linea="fabricado", producto_variante=self.pt, cantidad=Decimal(piezas))
+        return pre
+
+    def test_pre_orden_necesidades_y_oc_por_color(self):
+        from compras.api.necesidades import crear_oc_desde_necesidades
+        from compras.models import NecesidadCompra, OrdenCompraDetalle
+        from produccion.services.pre_orden_service import _ajustar_necesidades, materiales
+        from terceros.models import Proveedor
+        self._existencias(neg="4", gri="100", producto="50")
+        self._bom(self.pt, (self.neg, "2"), (None, "1"))
+        pre = self._pre_orden("5")  # NEGRO 10, sin color 5
+        mats = {m["producto_variante_id"]: m for m in materiales(pre)}
+        self.assertEqual(
+            (mats[self.neg.pk]["codigo"], mats[self.neg.pk]["nombre"], mats[self.neg.pk]["existencia"],
+             mats[self.neg.pk]["faltante"]),
+            ("1SF00-NEG", "SHIFON - NEGRO", Decimal("4"), Decimal("6")),
+        )
+        # Sin color: todo el producto (154) menos lo que el NEGRO toma de su variante (4).
+        self.assertEqual((mats[None]["existencia"], mats[None]["faltante"]), (Decimal("150"), Decimal("0")))
+
+        creadas = _ajustar_necesidades(pre, list(mats.values()), self.usuario)
+        self.assertEqual([(n.producto_id, n.producto_variante_id, n.cantidad) for n in creadas],
+                         [(self.shifon.pk, self.neg.pk, Decimal("6"))])
+
+        agrupadas = self.client.get("/api/v1/compras/necesidades/agrupadas/").json()
+        self.assertEqual(
+            [(f["material"], f["variante"], f["material_codigo"], f["material_nombre"], f["existencia"]) for f in agrupadas],
+            [(self.shifon.pk, self.neg.pk, "1SF00-NEG", "SHIFON - NEGRO", 4.0)],
+        )
+        proveedor = Proveedor.objects.create(
+            empresa=self.empresa, codigo="MPC1", nombre="Telas MPC",
+            moneda=Moneda.objects.create(codigo_iso="MXN", nombre="Peso"),
+            sat_regimen_fiscal=SatRegimenFiscal.objects.get_or_create(
+                codigo="601", defaults={"descripcion": "General de Ley"})[0],
+            sat_forma_pago=SatFormaPago.objects.get_or_create(codigo="03", defaults={"descripcion": "Transf"})[0],
+            sat_metodo_pago=SatMetodoPago.objects.get_or_create(codigo="PUE", defaults={"descripcion": "PUE"})[0],
+        )
+        oc = crear_oc_desde_necesidades(self.usuario, proveedor.pk, [creadas[0].pk])
+        det = OrdenCompraDetalle.objects.get(orden_compra=oc)
+        self.assertEqual((det.producto_id, det.producto_variante_id, det.descripcion),
+                         (self.shifon.pk, self.neg.pk, "SHIFON - NEGRO"))
+        self.assertEqual(NecesidadCompra.objects.get(pk=creadas[0].pk).orden_compra_detalle_id, det.pk)
+
+    def test_planeacion_usa_la_existencia_del_color(self):
+        from planeacion.services import capacidad
+        self._existencias(neg="7", gri="100", producto="50")
+        self._bom(self.pt, (self.neg, "2"), (None, "1"))
+        materiales = capacidad.materiales(self.empresa, [self.pt.pk])[self.pt.pk]["materiales"]
+        por_color = {m["componente_variante_id"]: m for m in materiales}
+        self.assertEqual((por_color[self.neg.pk]["existencia"], por_color[self.neg.pk]["alcanza_para"],
+                          por_color[self.neg.pk]["componente_nombre"]), (Decimal("7"), 3, "SHIFON - NEGRO"))
+        self.assertEqual(por_color[None]["existencia"], Decimal("157"))
+        self.assertEqual(capacidad.resumen_variante({"materiales": materiales})["limitante"]["componente_variante_id"],
+                         self.neg.pk)
+        componentes, _ = capacidad.necesidades({self.pt.pk: {"materiales": materiales}}, {self.pt.pk: 5})
+        self.assertEqual({(c["componente_variante_id"], c["requerido"], c["faltante"]) for c in componentes},
+                         {(self.neg.pk, Decimal("10.0000"), Decimal("3.0000")), (None, Decimal("5.0000"), Decimal("0"))})
