@@ -2,6 +2,7 @@ from django.contrib import admin
 from django.core.exceptions import ValidationError
 from django.forms.models import BaseInlineFormSet
 
+from finanzas.services import cancelacion_auditoria as canc
 from finanzas.services.factura_proveedor_montos import completar_linea, recalcular_encabezado
 from finanzas.models import (
     AlertaMora,
@@ -256,7 +257,37 @@ class CobroDetalleFormSet(BaseInlineFormSet):
                 form.add_error("cxc", CuentaPorCobrar.mensaje_otra_empresa(cxc.pk))
 
 
-class CobroDetalleInline(admin.TabularInline):
+class AuditaCambiosAdminMixin:
+    """Fase 1 CxC (1.3, N-06): cada edición desde el admin deja su ``AuditoriaEvento`` con
+    los campos que cambiaron, antes y después. Antes se liberaba un REP sin rastro."""
+
+    def save_model(self, request, obj, form, change):
+        campos = [f.attname for f in obj._meta.concrete_fields if f.name in form.changed_data] if change else []
+        antes = type(obj).objects.filter(pk=obj.pk).values(*campos).first() if campos else None
+        super().save_model(request, obj, form, change)
+        if antes:
+            canc.auditar_cambio(obj, request, antes, {campo: getattr(obj, campo) for campo in campos})
+
+
+class LineasSoloEnBorradorInlineMixin:
+    """Fase 1 CxC (1.3): las líneas de un cobro o una nota que ya no está en Borrador
+    (ya movió saldos, banco y póliza) se ven pero no se agregan, editan ni borran."""
+
+    @staticmethod
+    def _en_borrador(obj):
+        return obj is None or obj.estatus == "Borrador"
+
+    def has_add_permission(self, request, obj=None):
+        return self._en_borrador(obj) and super().has_add_permission(request, obj)
+
+    def has_change_permission(self, request, obj=None):
+        return self._en_borrador(obj) and super().has_change_permission(request, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        return self._en_borrador(obj) and super().has_delete_permission(request, obj)
+
+
+class CobroDetalleInline(LineasSoloEnBorradorInlineMixin, admin.TabularInline):
     model = CobroDetalle
     formset = CobroDetalleFormSet
     extra = 0
@@ -270,8 +301,26 @@ class CobroDetalleInline(admin.TabularInline):
         return super().formfield_for_foreignkey(db_field, request, **kwargs)
 
 
+#: Fase 1 CxC (1.3, C-05, N-06): estatus, cancelación y cancelación del REP los ponen los
+#: servicios (aplicar, cancelar, timbrar o cancelar el REP), como en ``FacturaAdmin``.
+COBRO_SIEMPRE_SOLO_LECTURA = (
+    "estatus", "motivo_cancelacion", "fecha_cancelacion", "cancelado_por",
+    "rep_cancelacion_solicitada", "rep_cancelacion_motivo", "rep_cancelacion_en_curso_desde",
+    "rep_cancelado_uuid", "rep_fecha_cancelacion",
+)
+#: Lo que un cobro aplicado o cancelado ya usó: su saldo, su movimiento, su póliza y su REP
+#: (receptor, fecha y forma de pago, número de operación, importe y moneda).
+COBRO_NO_BORRADOR_SOLO_LECTURA = (
+    "folio", "empresa", "cliente", "cuenta_bancaria", "sucursal", "fecha_cobro", "metodo_pago",
+    "referencia", "referencia_operacion", "total_cobrado", "moneda", "tipo_cambio", "activo",
+)
+#: Un REP sin confirmar (``rep_pendiente`` sin UUID) lo libera un administrador después de
+#: revisar Facturama (``PENDIENTE_REP``): solo en ese caso se editan, y queda auditado.
+COBRO_REP_LIBERABLE = ("rep_pendiente", "rep_uuid", "rep_facturama_id", "rep_fecha_timbrado")
+
+
 @admin.register(Cobro)
-class CobroAdmin(admin.ModelAdmin):
+class CobroAdmin(AuditaCambiosAdminMixin, admin.ModelAdmin):
     list_display = ("id", "empresa", "cliente", "cuenta_bancaria", "fecha_cobro", "metodo_pago", "total_cobrado", "estatus", "activo")
     list_filter = ("empresa", "metodo_pago", "estatus", "activo")
     search_fields = ("cliente__rfc", "cliente__razon_social", "cliente__nombre", "referencia_operacion")
@@ -280,6 +329,22 @@ class CobroAdmin(admin.ModelAdmin):
     autocomplete_fields = ("empresa", "cliente", "cuenta_bancaria")
     list_select_related = ("empresa", "cliente", "cuenta_bancaria")
     inlines = (CobroDetalleInline,)
+
+    def get_readonly_fields(self, request, obj=None):
+        campos = list(COBRO_SIEMPRE_SOLO_LECTURA)
+        if obj is not None and obj.estatus != Cobro.Estatus.BORRADOR:
+            campos += COBRO_NO_BORRADOR_SOLO_LECTURA
+        if obj is None or not (obj.rep_pendiente and not obj.rep_uuid):
+            campos += COBRO_REP_LIBERABLE
+        return campos
+
+    def save_model(self, request, obj, form, change):
+        # El estatus es de solo lectura y el del modelo por omisión es Aplicado: un alta
+        # desde aquí quedaba «Aplicada» sin mover saldos, banco ni póliza. Nace en Borrador
+        # y se aplica por la API.
+        if not change:
+            obj.estatus = Cobro.Estatus.BORRADOR
+        super().save_model(request, obj, form, change)
 
 
 class PagoDetalleFormSet(BaseInlineFormSet):
@@ -353,14 +418,25 @@ class ConciliacionBancariaAdmin(admin.ModelAdmin):
     inlines = (ConciliacionDetalleInline,)
 
 
-class NotaCreditoDetalleInline(admin.TabularInline):
+class NotaCreditoDetalleInline(LineasSoloEnBorradorInlineMixin, admin.TabularInline):
     model = NotaCreditoDetalle
     extra = 0
     autocomplete_fields = ("factura_detalle",)
 
 
+#: Fase 1 CxC (1.3, N-06): como en ``FacturaAdmin`` y en la API (``NotaCreditoSerializer``):
+#: estatus, CFDI y cancelación los ponen emitir, timbrar, ``conciliar-cfdi/`` y cancelar.
+NOTA_SIEMPRE_SOLO_LECTURA = (
+    "estatus", "cfdi_uuid", "facturama_id", "cfdi_fecha_timbrado", "cfdi_pendiente", "cfdi_pendiente_desde",
+    "cfdi_cancelado", "cfdi_cancelacion_solicitada", "cfdi_cancelacion_motivo", "cfdi_cancelacion_en_curso_desde",
+    "motivo_cancelacion", "fecha_cancelacion", "cancelado_por",
+)
+#: Una nota emitida o cancelada ya rebajó su CxC y generó su póliza con estos datos.
+NOTA_NO_BORRADOR_SOLO_LECTURA = ("folio", "factura", "cliente", "motivo", "subtotal", "impuestos", "total")
+
+
 @admin.register(NotaCredito)
-class NotaCreditoAdmin(admin.ModelAdmin):
+class NotaCreditoAdmin(AuditaCambiosAdminMixin, admin.ModelAdmin):
     list_display = ("id", "folio", "factura", "cliente", "motivo", "total", "estatus", "fecha_emision")
     list_filter = ("estatus",)
     search_fields = ("folio", "motivo", "cliente__rfc", "cliente__razon_social", "cliente__nombre", "factura__folio")
@@ -369,6 +445,12 @@ class NotaCreditoAdmin(admin.ModelAdmin):
     autocomplete_fields = ("factura", "cliente")
     list_select_related = ("factura", "cliente")
     inlines = (NotaCreditoDetalleInline,)
+
+    def get_readonly_fields(self, request, obj=None):
+        campos = list(NOTA_SIEMPRE_SOLO_LECTURA)
+        if obj is not None and obj.estatus != NotaCredito.Estatus.BORRADOR:
+            campos += NOTA_NO_BORRADOR_SOLO_LECTURA
+        return campos
 
 
 @admin.register(AlertaMora)

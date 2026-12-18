@@ -15,7 +15,8 @@ from django.http import HttpResponse
 from django.utils import timezone
 from django.http import QueryDict
 from rest_framework.filters import OrderingFilter
-from rest_framework import status, viewsets
+from rest_framework import serializers, status, viewsets
+from rest_framework.views import APIView
 from rest_framework.decorators import action
 from rest_framework.exceptions import APIException, MethodNotAllowed, NotFound, PermissionDenied, ValidationError
 from rest_framework.fields import get_error_detail
@@ -27,6 +28,7 @@ from finanzas.api.idempotencia import AltaIdempotenteMixin, CodigoDeErrorEnEncab
 from finanzas.api.permisos import permisos_de_la_peticion
 from finanzas.services import cancelacion_auditoria as canc
 from finanzas.services.facturama.acceso import empresa_usa_facturama, puede_consultar_cfdis, puede_usar_facturama
+from finanzas.services.facturama.client import estado_configuracion
 from finanzas.services.facturama.service import FacturamaService
 from finanzas.services.facturama.cfdi_payload import metodo_pago_de_la_factura_en_consulta, q_factura_ppd
 from finanzas.services.facturama.exceptions import FacturamaAPIException
@@ -35,7 +37,7 @@ from finanzas.services.factura_proveedor_montos import completar_linea, recalcul
 from finanzas.services.factura_proveedor_recepcion import validar_alta_contra_recepcion
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import (
-    OpenApiParameter, extend_schema, extend_schema_view,
+    OpenApiParameter, extend_schema, extend_schema_view, inline_serializer,
 )
 from finanzas.services.syncfy.client import SyncfyClient
 from finanzas.services.syncfy.exceptions import SyncfyAPIException
@@ -122,7 +124,6 @@ from finanzas.api.serializers import (
     PolizaLigeraSerializer,
     PolizaSerializer,
     FacturamaProductSerializer,
-    FacturamaCfdiCreateSerializer,
     FacturamaCfdiFileSerializer,
     FacturamaAcuseSerializer,
 )
@@ -146,6 +147,7 @@ from finanzas.services.factura_proveedor_responsable import filtrar_por_responsa
 from finanzas.services.factura_vendedor import anotar_vendedor, filtrar_por_vendedor
 from finanzas.services.factura_poliza_service import FacturaPolizaService
 from finanzas.services.factura_proveedor_poliza_service import FacturaProveedorPolizaService
+from finanzas.services.poliza_origen_service import folios_de_origen
 from finanzas.services.poliza_service import PolizaService
 from finanzas.services.reporte_contable_service import LIMITE_OMISION, ReporteContableService
 from finanzas.scope import (
@@ -738,6 +740,33 @@ class ClienteViewSetContabilidad(ListadoPaginableMixin, FinanzasBaseViewSet):
 ClienteViewSet = ClienteViewSetContabilidad
 
 
+#: Lo que se puede editar de una CxC y queda en su ``AuditoriaEvento`` (Fase 1 CxC, 1.1).
+#: ``cliente`` y ``total`` no cambian (``CuentaPorCobrarSerializer.validate``).
+CXC_CAMPOS_AUDITADOS = ("fecha_vencimiento", "referencia", "observaciones")
+
+
+def sincronizar_vencimiento_cxc(factura, request):
+    """El vencimiento de la factura pasa a su CxC (Fase 1 CxC, 1.1): al emitirla la CxC ya
+    nace con el de la factura; después, un PATCH de la factura dejaba a las dos con fechas
+    distintas, y la mora y el tablero leen la de la CxC. Con la fila bloqueada y auditado.
+    Una CxC cancelada no cambia."""
+    cxc = (
+        CuentaPorCobrar.objects.select_for_update(of=("self",))
+        .filter(factura_id=factura.pk)
+        .exclude(estatus=CuentaPorCobrar.EstatusCxC.CANCELADA)
+        .first()
+    )
+    if cxc is None or cxc.fecha_vencimiento == factura.fecha_vencimiento:
+        return
+    antes = cxc.fecha_vencimiento
+    cxc.fecha_vencimiento = factura.fecha_vencimiento
+    cxc.save(update_fields=["fecha_vencimiento", "updated_at"])
+    canc.auditar_cambio(
+        cxc, request, {"fecha_vencimiento": antes},
+        {"fecha_vencimiento": cxc.fecha_vencimiento, "origen": f"factura {factura.folio or factura.pk}"},
+    )
+
+
 @extend_schema_view(list=extend_schema(parameters=[
     *_params_fecha("fecha_emision"),
     _param_filtro_id("cliente", "Cliente de la cuenta."),
@@ -767,6 +796,24 @@ class CuentaPorCobrarViewSet(ListadoPaginableMixin, FinanzasBaseViewSet):
         if self.action == 'list':
             return CuentaPorCobrarListSerializer
         return CuentaPorCobrarSerializer
+
+    @transaction.atomic
+    def perform_update(self, serializer):
+        """Fase 1 CxC (1.1, C-09): cada cambio de vencimiento, referencia u observaciones
+        deja un ``AuditoriaEvento`` con el valor de antes y el de después. El de antes se lee
+        con la fila bloqueada: un cobro o una nota que la mueven a la vez esperan."""
+        antes = (
+            CuentaPorCobrar.objects.select_for_update(of=("self",))
+            .values(*CXC_CAMPOS_AUDITADOS).get(pk=serializer.instance.pk)
+        )
+        cxc = serializer.save()
+        cambios = [campo for campo in CXC_CAMPOS_AUDITADOS if antes[campo] != getattr(cxc, campo)]
+        if cambios:
+            canc.auditar_cambio(
+                cxc, self.request,
+                {campo: antes[campo] for campo in cambios},
+                {campo: getattr(cxc, campo) for campo in cambios},
+            )
 
     def get_queryset(self):
         user = self.request.user
@@ -1052,6 +1099,14 @@ class FacturaViewSet(ListadoPaginableMixin, AltaIdempotenteMixin, FinanzasBaseVi
         if not kwargs.get('partial', False):
             raise MethodNotAllowed('PUT', detail='Usa PATCH /facturas/{id}/.')
         return super().update(request, *args, **kwargs)
+
+    @transaction.atomic
+    def perform_update(self, serializer):
+        vencimiento_antes = serializer.instance.fecha_vencimiento
+        factura = serializer.save()
+        # Fase 1 CxC (1.1): el vencimiento que se edita en la factura pasa a su CxC.
+        if "fecha_vencimiento" in serializer.validated_data and factura.fecha_vencimiento != vencimiento_antes:
+            sincronizar_vencimiento_cxc(factura, self.request)
 
     def perform_destroy(self, instance):
         # Una Emitida ya tiene CxC y póliza: borrarla las dejaba vivas (#339).
@@ -1828,6 +1883,32 @@ def _param_ligero(sustituto, lineas):
         "cambia. Por omisión, `false`. Otro valor → 400."))
 
 
+#: Cómo se nombra el documento de una póliza automática en el 400 de ``cancelar/``.
+_DOCUMENTO_DE_ORIGEN = {
+    "Factura": "la factura", "NotaCredito": "la nota de crédito", "Cobro": "el cobro", "Pago": "el pago",
+    "FacturaProveedor": "la factura de proveedor", "MovimientoBancario": "el movimiento bancario",
+}
+
+
+def _exigir_poliza_manual(poliza):
+    """Fase 1 CxC (1.8, N-17): la póliza automática y su contrapóliza se cancelan con su
+    documento, que además revierte saldos y banco. Cancelada aquí, el documento seguía
+    vigente sin póliza y el motor no la regeneraba (``uq_poliza_empresa_origen``). La
+    póliza manual (sin ``origen_tipo``) se sigue cancelando aquí. ``400 estatus``, la llave
+    con que el front ya trata un documento que no se puede cancelar."""
+    if not poliza.origen_tipo:
+        return
+    folio = folios_de_origen([poliza]).get((poliza.empresa_id, poliza.origen_tipo, poliza.origen_id))
+    documento = _DOCUMENTO_DE_ORIGEN.get(poliza.origen_tipo, poliza.origen_tipo)
+    documento = f"{documento} {folio}" if folio else f"{documento} #{poliza.origen_id}"
+    if poliza.poliza_reversa_de_id:
+        mensaje = f"Esta contrapóliza la generó la cancelación de {documento}: no se cancela."
+    else:
+        mensaje = (f"Esta póliza la generó {documento}: se cancela cancelando ese documento, "
+                   "que genera su contrapóliza.")
+    raise ValidationError({"estatus": mensaje})
+
+
 @extend_schema_view(list=extend_schema(
     parameters=[
         OpenApiParameter(
@@ -2019,6 +2100,7 @@ class PolizaViewSet(ListadoLigeroMixin, ListadoPaginableMixin, LecturaConDatosPd
         poliza = self.get_object()
         canc.exigir_permiso(request.user, canc.PERMISO_POLIZAS)
         canc.exigir_no_cancelado(poliza)
+        _exigir_poliza_manual(poliza)
         motivo = canc.motivo_requerido(request)
         with transaction.atomic():
             # #1560: estatus de la fila bloqueada. Una cancelación simultánea ya
@@ -2827,6 +2909,20 @@ class CobroViewSet(ListadoLigeroMixin, ListadoPaginableMixin, AltaIdempotenteMix
 
     def visibles_para_repetir(self):  # EC-1031
         return self._cobros_visibles()
+
+    def create(self, request, *args, **kwargs):
+        response = super().create(request, *args, **kwargs)
+        # Fase 1 CxC (1.10, N-18): aviso, nunca bloqueo. También en la repetición con la
+        # misma ``Idempotency-Key``. Una consulta; sin referencia de operación, ninguna.
+        if 200 <= response.status_code < 300 and isinstance(response.data, dict) and "id" in response.data:
+            response.data["posibles_duplicados"] = CobroService.posibles_duplicados(
+                self._cobros_visibles(),
+                cobro_id=response.data["id"],
+                cuenta_bancaria_id=response.data.get("cuenta_bancaria"),
+                referencia_operacion=response.data.get("referencia_operacion"),
+                total_cobrado=response.data.get("total_cobrado"),
+            )
+        return response
 
     def get_queryset(self):
         # Cliente, cuenta (con su moneda, EC-746) y líneas en bloque: antes eran tres
@@ -4186,15 +4282,37 @@ class FacturamaProductsViewSet(ErroresDeNegocioComo400Mixin, viewsets.ViewSet):
         except FacturamaAPIException as exc:
             return self.handle_facturama_error(exc)
 
-def _cfdi_es_de_la_empresa(user, cfdi_id):
-    """``True`` si el id de Facturama es de una factura, nota de crédito o REP del
-    alcance de la empresa del usuario (superusuario: cualquiera)."""
-    consultas = (
-        _aplicar_scope_empresa(Factura.objects.filter(facturama_id=cfdi_id), user),
-        _aplicar_scope_empresa(NotaCredito.objects.filter(facturama_id=cfdi_id), user, "factura__empresa"),
-        _aplicar_scope_empresa(Cobro.objects.filter(rep_facturama_id=cfdi_id), user),
+def _cfdis_visibles(user, cfdi_ids):
+    """De ``cfdi_ids`` (ids de Facturama), los de una factura, nota de crédito o REP que el
+    usuario ve: su empresa activa (superusuario incluido, EC-798) y, desde la Fase 1 CxC
+    (1.6, N-04), también sus sucursales (#753), las mismas reglas que ``GET /facturas/``,
+    ``/notas-credito/`` y ``/cobros/``. 3 consultas, sin importar cuántos ids."""
+    ids = {str(i) for i in cfdi_ids if i not in (None, "")}
+    if not ids:
+        return set()
+    facturas = por_sucursal(
+        _aplicar_scope_empresa(Factura.objects.filter(facturama_id__in=ids), user), user, "sucursal")
+    notas = por_sucursal(
+        _aplicar_scope_empresa(NotaCredito.objects.filter(facturama_id__in=ids), user, "factura__empresa"),
+        user, "factura__sucursal")
+    cobros = cobros_por_sucursal(
+        _aplicar_scope_empresa(Cobro.objects.filter(rep_facturama_id__in=ids), user), user)
+    return (
+        set(facturas.values_list("facturama_id", flat=True))
+        | set(notas.values_list("facturama_id", flat=True))
+        | set(cobros.values_list("rep_facturama_id", flat=True))
     )
-    return any(qs.exists() for qs in consultas)
+
+
+def _cfdi_es_de_la_empresa(user, cfdi_id):
+    """``True`` si el id de Facturama es de una factura, nota de crédito o REP que el
+    usuario ve (``_cfdis_visibles``)."""
+    return str(cfdi_id) in _cfdis_visibles(user, [cfdi_id])
+
+
+#: Fase 1 CxC (1.6, N-04): solo CFDI emitidos. Recibidos y nómina no son de cobranza;
+#: el front solo baja ``issued`` (notas de crédito y REP).
+TIPO_CFDI_DESCARGABLE = "issued"
 
 
 class PuedeConsultarCfdis(BasePermission):
@@ -4208,10 +4326,15 @@ CFDI_FILTROS = ("keyword", "status", "rfc", "taxEntityName", "folioStart", "foli
 
 
 class FacturamaCfdiEmisionViewSet(ErroresDeNegocioComo400Mixin, viewsets.ViewSet):
-    """Timbrar (``create``) exige ``PuedeUsarFacturama``. Descargar archivo/acuse
-    sólo pide sesión: el id debe ser de un CFDI de la empresa del usuario (404 si
-    no), así contabilidad descarga sin ``R-FIN-FACTURAMA`` y nadie baja nómina,
-    recibidos ni CFDIs ajenos."""
+    """Consulta y descarga de CFDI emitidos. Descargar archivo/acuse sólo pide sesión: el
+    id debe ser de un CFDI que el usuario ve (``_cfdis_visibles``; 404 si no), así
+    contabilidad descarga sin ``R-FIN-FACTURAMA`` y nadie baja nómina, recibidos ni CFDIs
+    ajenos o de otra sucursal.
+
+    Fase 1 CxC (1.6, N-04): ya no timbra. ``POST`` daba 500 y, arreglado, habría timbrado
+    un CFDI que ningún documento del ERP registra; se timbra con ``facturas/{id}/timbrar/``,
+    ``notas-credito/{id}/timbrar/`` y el REP del cobro. El listado y el detalle se acotan
+    a los CFDI visibles, como la descarga."""
 
     permission_classes = [IsAuthenticated, PuedeUsarFacturama]
     service_class = FacturamaService
@@ -4243,25 +4366,21 @@ class FacturamaCfdiEmisionViewSet(ErroresDeNegocioComo400Mixin, viewsets.ViewSet
     def list(self, request):
         params = {k: v for k, v in request.query_params.items() if k in CFDI_FILTROS}
         try:
-            return Response(self.get_service().list_cfdis(**params))
+            cfdis = self.get_service().list_cfdis(**params)
         except FacturamaAPIException as exc:
             return self.handle_facturama_error(exc)
+        # Fase 1 CxC (1.6): la cuenta es de toda la empresa emisora; cada quien ve solo los
+        # CFDI de sus documentos. Una respuesta que no es lista no se puede acotar: vacía.
+        if not isinstance(cfdis, list):
+            return Response([])
+        visibles = _cfdis_visibles(request.user, [c.get("Id") for c in cfdis if isinstance(c, dict)])
+        return Response([c for c in cfdis if isinstance(c, dict) and str(c.get("Id")) in visibles])
 
     def retrieve(self, request, pk=None):
+        if not _cfdi_es_de_la_empresa(request.user, pk):  # Fase 1 CxC (1.6)
+            raise NotFound("CFDI no encontrado.")
         try:
             return Response(self.get_service().get_cfdi(pk))
-        except FacturamaAPIException as exc:
-            return self.handle_facturama_error(exc)
-
-    def create(self, request):
-        serializer = FacturamaCfdiCreateSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-
-        try:
-            service = self.get_service()
-            response = service.create_cfdi_emision(serializer.validated_data)
-            return Response(response, status=status.HTTP_201_CREATED)
-
         except FacturamaAPIException as exc:
             return self.handle_facturama_error(exc)
 
@@ -4277,6 +4396,8 @@ class FacturamaCfdiEmisionViewSet(ErroresDeNegocioComo400Mixin, viewsets.ViewSet
         cfdi_type=None,
         cfdi_id=None
     ):
+        if cfdi_type != TIPO_CFDI_DESCARGABLE:  # Fase 1 CxC (1.6): como un id sin registro
+            raise NotFound("CFDI no encontrado.")
         serializer = FacturamaCfdiFileSerializer(
             data={
                 "format": file_format,
@@ -4313,6 +4434,8 @@ class FacturamaCfdiEmisionViewSet(ErroresDeNegocioComo400Mixin, viewsets.ViewSet
         cfdi_type=None,
         cfdi_id=None
     ):
+        if cfdi_type != TIPO_CFDI_DESCARGABLE:  # Fase 1 CxC (1.6)
+            raise NotFound("CFDI no encontrado.")
         serializer = FacturamaAcuseSerializer(
             data={
                 "format": file_format,
@@ -4334,6 +4457,27 @@ class FacturamaCfdiEmisionViewSet(ErroresDeNegocioComo400Mixin, viewsets.ViewSet
             return Response(response)
         except FacturamaAPIException as exc:
             return self.handle_facturama_error(exc)
+
+
+class FacturamaEstadoView(APIView):
+    """``GET /facturama/estado/`` (Fase 1 CxC, 1.5, N-05): si el ERP está listo para timbrar
+    y contra qué ambiente de Facturama (``estado_configuracion``), sin secretos y sin llamar
+    a Facturama. El mismo candado que el passthrough (``PuedeUsarFacturama``)."""
+
+    permission_classes = [IsAuthenticated, PuedeUsarFacturama]
+
+    @extend_schema(responses=inline_serializer("FacturamaEstado", fields={
+        "ambiente": serializers.ChoiceField(choices=["produccion", "sandbox", "otro"]),
+        "host": serializers.CharField(),
+        "servidor_produccion": serializers.BooleanField(),
+        "credenciales": serializers.BooleanField(),
+        "listo": serializers.BooleanField(),
+        "motivo": serializers.CharField(allow_null=True),
+        "bloquea": serializers.BooleanField(),
+    }))
+    def get(self, request):
+        return Response(estado_configuracion())
+
 
 class SyncfySessionViewSet(ErroresDeNegocioComo400Mixin, viewsets.ViewSet):
     # Abrir sesión de vinculación bancaria es escritura de finanzas (#856).

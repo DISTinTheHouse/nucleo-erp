@@ -25,6 +25,7 @@ from finanzas.models import Cobro, Factura, MotivoCancelacionSat, NotaCredito
 from finanzas.services.nota_credito_service import NotaCreditoService
 from finanzas.services.facturama.acceso import empresa_usa_facturama
 from finanzas.services.facturama.cfdi_payload import _receptor, construir_payload_cfdi, construir_payload_nota_credito, construir_payload_rep
+from finanzas.services.facturama.client import CODIGO_CONFIGURACION
 from finanzas.services.facturama.exceptions import FacturamaAPIException
 from finanzas.services.facturama.service import FacturamaService
 
@@ -45,7 +46,10 @@ def _mensaje(exc):
 
 def _es_rechazo(exc):
     """Facturama contestó un 4xx (salvo 408): rechazo definitivo. Timeout, red, 408 o 5xx: no
-    se sabe qué pasó del otro lado."""
+    se sabe qué pasó del otro lado. Configuración inválida (Fase 1 CxC, 1.5): no se llamó, así
+    que tampoco hay CFDI y la reserva se libera."""
+    if exc.code == CODIGO_CONFIGURACION:
+        return True
     return bool(exc.status_code and 400 <= exc.status_code < 500 and exc.status_code != 408)
 
 

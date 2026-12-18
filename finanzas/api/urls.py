@@ -23,6 +23,7 @@ from .views import (
     PolizaViewSet,
     FacturamaProductsViewSet,
     FacturamaCfdiEmisionViewSet,
+    FacturamaEstadoView,
     SyncfySessionViewSet,
 )
 from finanzas.webhooks.views import SyncfyWebhookView
@@ -54,5 +55,6 @@ router.register(r'syncfy/sessions', SyncfySessionViewSet, basename='syncfy-sessi
 
 urlpatterns = [
     path('syncfy/webhook', SyncfyWebhookView.as_view(), name='syncfy-webhook'),
+    path('facturama/estado/', FacturamaEstadoView.as_view(), name='facturama-estado'),
     path('', include(router.urls)),
 ]

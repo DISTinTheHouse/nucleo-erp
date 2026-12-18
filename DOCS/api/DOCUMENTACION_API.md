@@ -4910,6 +4910,35 @@ Desde EC-1014 el listado trae además los campos de su factura: ver "Campos de r
 
 ---
 
+## 🧾 Finanzas - Fase 1 CxC: blindaje de integridad (dic 2026)
+
+Auditoría de CxC, Fase 1 (puntos 1.1 a 1.10). Solo backend: lo que el front ya hace sigue igual. Unos casos que antes pasaban ahora responden `400` con su mensaje, y el alta de cobros trae un aviso. Pruebas en `finanzas/tests_fase1_cxc.py`.
+
+**CxC (`PATCH /cuentas-por-cobrar/{id}/`, 1.1).**
+- El `cliente` es el de su factura: uno distinto → `400 {"cliente": ["El cliente de una CxC es el de su factura; no se puede cambiar."]}`. Reenviar el actual pasa, como `total`.
+- `fecha_vencimiento`, `referencia` y `observaciones` se siguen editando. Cada cambio deja un `AuditoriaEvento` (`UPDATE`, módulo `finanzas`) con el antes y el después de lo que cambió; sin cambios no hay evento.
+- Solo se escriben las columnas editadas: un cobro aplicado al mismo tiempo ya no pierde el saldo ni el estatus que dejó.
+- `PATCH /facturas/{id}/` con otra `fecha_vencimiento` la pasa a su CxC (si no está cancelada), auditado con `"origen": "factura F-1"`. Quién puede cambiar un vencimiento sigue pendiente (D-13).
+
+**Movimientos bancarios (`POST /movimientos-bancarios/`, 1.2).** `estatus`, `origen`, `cobro`, `pago`, `saldo`, `fecha_aplicacion` y `activo` son de solo lectura: si llegan se ignoran, y el alta nace `Pendiente`, `Manual`, activa y sin cobro ni pago. El movimiento guarda en `saldo` el de la cuenta después de él; antes quedaba en 0.
+
+**Cobros (1.7, 1.9 y 1.10).**
+- Aplicar (alta con `estatus: "Aplicado"` o `PATCH` de un Borrador) con `fecha_cobro` posterior a hoy → `400 {"fecha_cobro": ["La fecha del cobro no puede ser posterior a hoy."]}`. Dentro del periodo de una conciliación **cerrada** de la cuenta → `400 {"fecha_cobro": ["La fecha 2026-03-15 cae en la conciliación cerrada #12 (del 2026-03-01 al 2026-03-31) de la cuenta bancaria: usa una fecha posterior o cancela primero la conciliación."]}`. No se aplica nada. Un Borrador se guarda con cualquier fecha.
+- `importe_aplicado` mayor a 0 en cada línea, también al guardar un Borrador: `400 {"cobro_detalles": ["Cada importe aplicado debe ser mayor a 0."]}`. El front ya lo exige.
+- El alta (`201`) trae `posibles_duplicados`: hasta 5 cobros no cancelados, que el usuario ve, con la misma cuenta bancaria, `referencia_operacion` (sin distinguir mayúsculas) y `total_cobrado`: `[{"id", "folio", "fecha_cobro", "estatus"}]`, o `[]`. **Solo avisa**: el cobro ya quedó registrado. Sin `referencia_operacion`, siempre `[]`. Una consulta.
+
+**Pólizas (`POST /polizas/{id}/cancelar/`, 1.8).** Solo cancela pólizas manuales. La de un documento → `400 {"estatus": "Esta póliza la generó la factura F-77: se cancela cancelando ese documento, que genera su contrapóliza."}`; una contrapóliza → `400 {"estatus": "Esta contrapóliza la generó la cancelación de la factura F-77: no se cancela."}`. Es la llave de «El documento ya está cancelado.».
+
+**Base de datos (1.9, migración `finanzas.0064`).** CHECK `0 ≤ saldo ≤ total` en la CxC, `importe_aplicado > 0` y una sola línea por CxC en cada cobro. `CuentaPorCobrar.empresa` pasa de `CASCADE` a `PROTECT`. La migración revisa los datos antes: si alguna fila no cumple, se detiene con la lista y no cambia nada (correr antes `diagnosticar_finanzas`).
+
+**Admin de Django (1.3).** Cobros y notas de crédito: estatus, CFDI/REP y cancelación de solo lectura; fuera de Borrador, también lo que ya movió saldos (importes, fechas, cuenta, cliente, folio). Las líneas solo se editan en Borrador y un cobro nuevo nace en Borrador. Liberar un REP pendiente sin UUID se puede y queda auditado.
+
+**Facturama (1.5 y 1.6).** En «Finanzas - Facturama (CFDI)»: `GET /facturama/estado/`, la configuración que falla cerrada en producción, el retiro de `POST /facturama/cfdi/` y las descargas solo `issued` de documentos visibles.
+
+**Diagnóstico (1.4).** `python manage.py diagnosticar_finanzas` (solo lectura) suma: facturas emitidas sin timbrar (empresa de Facturama), borradores timbrados, cobros PPD sin REP con su antigüedad, REP desalineados, CxC con un cliente distinto al de su factura, saldo bancario contra movimientos, líneas contra `total_cobrado` y lo que impediría las restricciones de 1.9.
+
+---
+
 ## 🧾 Finanzas - Facturama (CFDI)
 
 **Base URL**: `/api/v1/finanzas/facturama/`
@@ -4917,6 +4946,8 @@ Desde EC-1014 el listado trae además los campos de su factura: ver "Campos de r
 Estos endpoints hablan **directo** con Facturama: no leen ni escriben tablas del ERP. Hay **una sola cuenta** de Facturama (un emisor), con credenciales en variables de entorno.
 
 > ⚠️ Si `FACTURAMA_BASE_URL` apunta a producción, cada timbrado genera un CFDI fiscal real.
+
+> **Falla cerrada en producción (Fase 1 CxC, 1.5).** En el servidor de producción (`VERCEL_ENV=production` o `ENVIRONMENT=production`) no se llama a Facturama si `FACTURAMA_BASE_URL` no es `https://api.facturama.mx` (salvo `FACTURAMA_PERMITIR_SANDBOX=true`, p. ej. un piloto) o si faltan `FACTURAMA_USERNAME`/`FACTURAMA_PASSWORD`. Ver `GET /facturama/estado/` abajo y el checklist de salida a producción en `DOCS/integraciones/facturama.md`.
 
 ### Quién puede usarlos
 
@@ -4943,9 +4974,13 @@ Estos endpoints hablan **directo** con Facturama: no leen ni escriben tablas del
 | `POST` | `/facturama/productos/` | Alta de producto (ver detalle 1). |
 | `PUT` | `/facturama/productos/{id}/` | Reemplaza un producto: exige el body **completo**. `PATCH` no existe (`405`). |
 | `DELETE` | `/facturama/productos/{id}/` | Borra el producto en Facturama. |
-| `POST` | `/facturama/cfdi/` | Emite (timbra) un CFDI 4.0 (ver detalle 1). |
-| `GET` | `/facturama/cfdi/{formato}/{tipo}/{id}/` | Descarga el CFDI. `formato`: `pdf`, `html`, `xml`. `tipo`: `issued`, `issuedLite`, `received`, `payroll`. |
-| `GET` | `/facturama/cfdi/acuse/{formato}/{tipo}/{id}/` | Acuse de cancelación. `formato`: `pdf`, `html`. `tipo`: `issued`, `issuedLite`, `payroll`. |
+| `GET` | `/facturama/cfdi/` | CFDI emitidos de la cuenta, **solo los de facturas, notas de crédito y REP que el usuario ve** (empresa y sucursal, como `GET /facturas/`). Acceso: superusuario, o usuario de la empresa dueña con `R-CONTABILIDAD-FACTURACION`. |
+| `GET` | `/facturama/cfdi/{id}/` | Detalle de un CFDI. Uno que no es de un documento que el usuario ve → `404`. |
+| `GET` | `/facturama/cfdi/{formato}/{tipo}/{id}/` | Descarga el CFDI. `formato`: `pdf`, `html`, `xml`. `tipo`: solo `issued`; otro tipo, o un CFDI de un documento que el usuario no ve → `404`. Basta estar autenticado. |
+| `GET` | `/facturama/cfdi/acuse/{formato}/{tipo}/{id}/` | Acuse de cancelación. `formato`: `pdf`, `html`. Mismas reglas que la descarga. |
+| `GET` | `/facturama/estado/` | Configuración en uso, sin secretos (ver abajo). |
+
+`POST /facturama/cfdi/` ya no existe (`405`, Fase 1 CxC 1.6): timbraba sin ligar el CFDI a ningún documento del ERP. Las facturas se timbran con `POST /facturas/{id}/timbrar/`; las notas de crédito y los REP, con sus endpoints.
 
 **Errores de Facturama** se devuelven con este formato. Si Facturama responde `4xx` se respeta su código; si responde `5xx` o no contesta, el ERP devuelve `502`:
 
@@ -4959,38 +4994,18 @@ Estos endpoints hablan **directo** con Facturama: no leen ni escriben tablas del
 
 Otros `error` posibles: `FACTURAMA_TIMEOUT`, `FACTURAMA_CONNECTION_ERROR`, `FACTURAMA_REQUEST_ERROR`.
 
-### Body mínimo para emitir un CFDI
+### Estado de la configuración (`GET /facturama/estado/`)
+
+Fase 1 CxC (1.5). Lo que usa el cliente de Facturama, sin usuario ni contraseña. Mismo acceso que productos:
 
 ```json
-{
-  "Date": "2026-10-06T10:00:00",
-  "Currency": "MXN",
-  "ExpeditionPlace": "64000",
-  "Exportation": "01",
-  "CfdiType": "I",
-  "PaymentForm": "03",
-  "PaymentMethod": "PUE",
-  "Receiver": {
-    "Rfc": "XAXX010101000",
-    "Name": "PUBLICO EN GENERAL",
-    "CfdiUse": "S01",
-    "FiscalRegime": "616",
-    "TaxZipCode": "64000"
-  },
-  "Items": [
-    {
-      "ProductCode": "01010101",
-      "Description": "Producto de prueba",
-      "UnitCode": "H87",
-      "Quantity": 1,
-      "UnitPrice": 100.0,
-      "TaxObject": "02"
-    }
-  ]
-}
+{"ambiente": "produccion", "host": "api.facturama.mx", "servidor_produccion": true,
+ "credenciales": true, "listo": true, "motivo": null, "bloquea": false}
 ```
 
-Regla validada en el backend: con `PaymentMethod = "PPD"`, `PaymentForm` debe ser `"99"`.
+- `ambiente`: `produccion` (`api.facturama.mx`), `sandbox` (`apisandbox.facturama.mx`) u `otro`.
+- `listo: false` con su `motivo` si faltan las credenciales, o si en el servidor de producción el host no es el de producción (salvo `FACTURAMA_PERMITIR_SANDBOX=true`).
+- `bloquea: true` solo en el servidor de producción: **no se llama a Facturama**. Timbrar responde `400` («Facturama rechazó el CFDI: <motivo>») y libera la reserva, sin dejar `cfdi_pendiente`; cancelar y `conciliar-cfdi/` responden `400` con el motivo sin tocar el documento; el passthrough, `502 {"error": "FACTURAMA_CONFIGURACION", "message": "<motivo>"}`. Fuera de producción solo informa.
 
 ### Timbrar una factura del ERP (`POST /facturas/{id}/timbrar/`)
 
@@ -5066,9 +5081,9 @@ Errores (`400`, cada clave trae una **lista** de mensajes):
 
 Encontrados en la revisión de seguridad de octubre 2026. El acceso ya se cerró; lo demás sigue abierto en el passthrough `/facturama/`; para facturas del ERP usa `timbrar/`.
 
-1. **Emitir CFDI y crear/editar productos truena con `500`.** El backend manda `validated_data` tal cual a `requests`, que no sabe serializar `Decimal` (`Price`, `Quantity`, `UnitPrice`) ni `datetime` (`Date`). Falla antes de llegar a Facturama, así que **nunca se ha timbrado un CFDI por este endpoint**. `FacturamaProductSerializer` ya trae `to_facturama_payload()`, que convierte los `Decimal`, pero la vista no lo usa.
-2. **El CFDI timbrado por este passthrough no queda ligado a la factura del ERP.** Para facturas del ERP usa `POST /facturas/{id}/timbrar/`, que sí guarda el UUID.
-3. **La descarga acepta `received` y `payroll`.** Con permiso de Facturama se pueden bajar CFDIs recibidos y de nómina de toda la cuenta, no solo los emitidos por el ERP.
+1. **Crear/editar productos truena con `500`.** El backend manda `validated_data` tal cual a `requests`, que no sabe serializar `Decimal` (`Price`). Falla antes de llegar a Facturama. `FacturamaProductSerializer` ya trae `to_facturama_payload()`, que convierte los `Decimal`, pero la vista no lo usa. (La emisión de CFDI por el passthrough tenía el mismo error y nunca timbró; se retiró en la Fase 1 CxC.)
+2. **Resuelto (Fase 1 CxC, 1.6):** el CFDI timbrado por el passthrough no quedaba ligado a ningún documento del ERP. `POST /facturama/cfdi/` ya no existe.
+3. **Resuelto (Fase 1 CxC, 1.6):** la descarga aceptaba `received` y `payroll` de toda la cuenta. Ahora solo `issued`, y solo de facturas, notas de crédito y REP que el usuario ve; lo mismo el listado y el detalle.
 4. **`details` reenvía la respuesta cruda de Facturama**, y los mensajes `message` están en inglés.
 5. **El alta de cliente en Facturama es silenciosa.** Cualquier error (red, RFC inválido, credenciales) se ignora sin log, y no se guarda el id de Facturama, así que no hay forma de saber si el cliente se subió ni de evitar duplicados.
 6. **El passthrough no cancela CFDIs**, solo descarga el acuse. La cancelación del CFDI va por `POST /facturas/{id}/cancelar/`.

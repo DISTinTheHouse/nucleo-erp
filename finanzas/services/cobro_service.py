@@ -10,6 +10,7 @@ from finanzas.services.cuentas_en_mensajes import ids_repetidos, mensaje_cuentas
 from finanzas.scope import exigir_sucursal_unica
 from finanzas.utils.folios import generate_cobro_folio
 from finanzas.models import (
+    MENSAJE_IMPORTE_COBRO_POSITIVO,
     Cobro,
     CobroDetalle,
     CuentaBancaria,
@@ -27,9 +28,40 @@ def _mensaje_no_cobrable(motivo, nombre):
 
 class CobroService:
     @staticmethod
+    def posibles_duplicados(visibles, *, cobro_id, cuenta_bancaria_id, referencia_operacion, total_cobrado):
+        """Fase 1 CxC (1.10, N-18): otros cobros no cancelados de ``visibles`` (el alcance
+        del usuario) con la misma cuenta bancaria, referencia de operación (sin distinguir
+        mayúsculas) e importe: la misma transferencia capturada dos veces. Solo es un aviso:
+        nadie se bloquea. Sin referencia o sin cuenta no hay con qué comparar. 1 consulta."""
+        referencia = (referencia_operacion or "").strip()
+        if not referencia or not cuenta_bancaria_id or total_cobrado in (None, ""):
+            return []
+        return [
+            {**fila, "fecha_cobro": fila["fecha_cobro"].isoformat() if fila["fecha_cobro"] else None}
+            for fila in visibles.filter(
+                cuenta_bancaria_id=cuenta_bancaria_id,
+                referencia_operacion__iexact=referencia,
+                total_cobrado=Decimal(str(total_cobrado)),
+            )
+            .exclude(pk=cobro_id)
+            .exclude(estatus=Cobro.Estatus.CANCELADO)
+            .order_by("fecha_cobro", "id")
+            .values("id", "folio", "fecha_cobro", "estatus")[:5]
+        ]
+
+    @staticmethod
     @transaction.atomic
     def aplicar_cobro(cobro: Cobro, usuario=None):
         Cobro.objects.select_for_update().get(pk=cobro.pk)  # #575
+        # Fase 1 CxC (1.7, C-13): la fecha del cobro es la del depósito y la del movimiento
+        # bancario. Una futura adelantaba el saldo; una dentro de una conciliación cerrada
+        # descuadraba ese periodo. Cancelar ya lo revisaba (#1417); aplicar no.
+        if cobro.fecha_cobro and cobro.fecha_cobro > timezone.localdate():
+            raise ErrorDeNegocio({"fecha_cobro": "La fecha del cobro no puede ser posterior a hoy."})
+        if cobro.fecha_cobro and cobro.cuenta_bancaria_id:
+            ConciliacionService.exigir_fecha_fuera_de_cerrada(
+                cobro.cuenta_bancaria_id, cobro.fecha_cobro, campo="fecha_cobro",
+            )
         detalles = list(
             CobroDetalle.objects.select_for_update()
             .select_related("cxc")
@@ -95,9 +127,7 @@ class CobroService:
                 )
             importe = Decimal(str(det.importe_aplicado or 0))
             if importe <= 0:
-                raise ErrorDeNegocio(
-                    {"cobro_detalles": "Cada importe aplicado debe ser mayor a 0."}
-                )
+                raise ErrorDeNegocio({"cobro_detalles": MENSAJE_IMPORTE_COBRO_POSITIVO})
             saldo_actual = Decimal(str(cxc.saldo or 0))
             if importe > saldo_actual + Decimal("0.0001"):
                 raise ErrorDeNegocio(

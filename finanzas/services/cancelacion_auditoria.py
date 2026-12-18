@@ -4,6 +4,8 @@ quién y cuándo en el documento y ``AuditoriaEvento``.
 Los servicios de cada documento siguen haciendo la reversa contable/bancaria; esto
 se llama en la misma transacción, después del servicio.
 """
+from decimal import Decimal
+
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
 
@@ -84,6 +86,27 @@ def auditar_evento(doc, request, accion, despues):
         tabla=doc._meta.db_table, id_registro=str(doc.pk),
         antes_json={"folio": getattr(doc, "folio", None)},
         despues_json={"folio": getattr(doc, "folio", None), **despues},
+        ip=ip_auditoria(request), user_agent=request.META.get("HTTP_USER_AGENT"),
+    )
+
+
+def _valor_json(valor):
+    """Fechas como ISO y ``Decimal`` como texto: ``antes_json``/``despues_json`` no los serializan."""
+    if hasattr(valor, "isoformat"):
+        return valor.isoformat()
+    if isinstance(valor, Decimal):
+        return str(valor)
+    return valor
+
+
+def auditar_cambio(doc, request, antes, despues, accion="UPDATE"):
+    """Edición de un documento (Fase 1 CxC): solo los campos que cambiaron, con su valor
+    antes y después. ``despues`` puede llevar además de dónde vino el cambio (``origen``)."""
+    AuditoriaEvento.objects.create(
+        empresa_id=empresa_de(doc), usuario=_usuario(request.user), modulo="finanzas", accion=accion,
+        tabla=doc._meta.db_table, id_registro=str(doc.pk),
+        antes_json={campo: _valor_json(valor) for campo, valor in antes.items()},
+        despues_json={campo: _valor_json(valor) for campo, valor in despues.items()},
         ip=ip_auditoria(request), user_agent=request.META.get("HTTP_USER_AGENT"),
     )
 
