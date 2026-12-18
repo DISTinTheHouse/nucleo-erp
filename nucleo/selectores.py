@@ -156,11 +156,15 @@ class PaginacionSelectorPadron(PaginacionSelector):
     (#1670): ``?limit=all`` (sin distinguir mayúsculas) regresa todas las filas que
     cumplen los filtros (la empresa activa, ``q``, ``ids``, ``activo``...) en una sola
     página y UNA consulta, sin el ``COUNT``: ``{count, next: null, previous: null,
-    results}`` con ``count`` = filas. Con ``offset`` mayor a 0 es 400: no hay más
+    results}`` con ``count`` = filas; más de ``TOPE_TODOS`` es 400 en ``limit``. Con ``offset`` mayor a 0 es 400: no hay más
     páginas. Un ``limit`` numérico, como ``PaginacionSelector`` (50 por defecto, máx.
     500; ``0`` o ``todo`` son 400). Los demás selectores no lo aceptan."""
 
     TODOS = "all"
+    # Tope de seguridad de ``limit=all`` (#1933), muy por encima del padrón (1,201
+    # empleados al 2026-12): nunca se recorta en silencio, al pasarse es 400 en
+    # ``limit``. Se detecta leyendo como máximo TOPE_TODOS + 1 filas, sin ``COUNT``.
+    TOPE_TODOS = 5000
 
     def paginate_queryset(self, queryset, request, view=None):
         if (request.query_params.get(self.limit_query_param) or "").strip().lower() != self.TODOS:
@@ -168,7 +172,12 @@ class PaginacionSelectorPadron(PaginacionSelector):
         if self.get_offset(request):
             raise error_de_parametro(self.offset_query_param, "No aplica con limit=all.")
         self.request = request
-        filas = list(queryset)
+        filas = list(queryset[:self.TOPE_TODOS + 1])
+        if len(filas) > self.TOPE_TODOS:
+            raise error_de_parametro(self.limit_query_param, (
+                f"Hay más de {self.TOPE_TODOS:,} filas: acota con q, activo o sucursal, "
+                "o pagina con un limit numérico y offset."
+            ))
         # Una sola página: ``get_paginated_response`` deja ``next`` y ``previous`` en ``null``.
         self.count = self.limit = len(filas)
         self.offset = 0
@@ -183,7 +192,8 @@ class PaginacionSelectorPadron(PaginacionSelector):
                 ]}
                 parametro["description"] = (
                     "Filas por página (50 por defecto, máx. 500) o `all`: todas las que cumplen "
-                    "los filtros en una sola página, sin tope (con `all`, `offset` no aplica)."
+                    f"los filtros en una sola página (con `all`, `offset` no aplica). Con más de "
+                    f"{self.TOPE_TODOS:,} filas, `all` es 400 en `limit` (nunca recorta)."
                 )
         return parametros
 

@@ -2173,6 +2173,8 @@ class EmpleadoSelectorTests(_ConsultasMixin, HrBase):
         cls.en_gdl = cls._empleado(cls.a, "E-003")
         Empleado.objects.filter(pk=cls.en_gdl.pk).update(nombre="Luis", apellido_paterno="Zamora", sucursal=cls.otra_sucursal)
         cls.de_b = cls._empleado(cls.b, "B-001")
+        # #1932: el filtro ``sucursal`` solo acepta las sucursales del usuario.
+        cls.a["usuario"].sucursales.add(cls.a["sucursal"], cls.otra_sucursal)
 
     def test_solo_la_empresa_activa_y_paginado(self):
         resp = self._client().get(EMPLEADOS_SELECTOR_URL)
@@ -2245,9 +2247,6 @@ class EmpleadoSelectorTests(_ConsultasMixin, HrBase):
                 self.empleado.pk, self.inactivo.pk, self.en_gdl.pk,
             ],
             f"sucursal={self.a['sucursal'].pk}&sucursal={self.otra_sucursal.pk}": [self.empleado.pk, self.en_gdl.pk],
-            # La sucursal de otra empresa no amplía nada: el queryset ya es de la empresa activa.
-            f"sucursal={self.b['sucursal'].pk},{self.otra_sucursal.pk}": [self.en_gdl.pk],
-            f"sucursal={self.b['sucursal'].pk}": [],
         }
         for params, esperados in casos.items():
             with self.subTest(params=params):
@@ -2271,6 +2270,44 @@ class EmpleadoSelectorTests(_ConsultasMixin, HrBase):
         _, una = self._consultas(f"{EMPLEADOS_SELECTOR_URL}?sucursal={self.a['sucursal'].pk}")
         _, varias = self._consultas(f"{EMPLEADOS_SELECTOR_URL}?sucursal={self.a['sucursal'].pk},{self.otra_sucursal.pk}")
         self.assertEqual(una, varias)
+
+    def test_sucursal_ajena_al_usuario_es_400(self):
+        """#1932: quien no es superusuario ni admin de empresa solo filtra por sus
+        sucursales (M2M y ``sucursal_default``) de la empresa activa; otra, aunque sea
+        de su empresa, es 400 en ``sucursal``, como stock digital. Sin el parámetro
+        sigue siendo toda la empresa. Admin y superusuario no cambian: una sucursal de
+        otra empresa no amplía nada."""
+        self.a["usuario"].sucursales.remove(self.otra_sucursal)
+        error = (400, {"sucursal": ["No es una sucursal de tu empresa a la que tengas acceso."]})
+        for valor in (
+            self.otra_sucursal.pk, self.b["sucursal"].pk, f"{self.a['sucursal'].pk},{self.otra_sucursal.pk}",
+        ):
+            for extra in ({}, {"ids": self.empleado.pk}, {"limit": "all"}):
+                with self.subTest(sucursal=valor, **extra):
+                    resp = self._client().get(EMPLEADOS_SELECTOR_URL, {"sucursal": valor, **extra})
+                    self.assertEqual((resp.status_code, resp.json()), error)
+        # La ``sucursal_default`` cuenta aunque no esté en el M2M.
+        self.a["usuario"].sucursales.clear()
+        resp = self._client().get(EMPLEADOS_SELECTOR_URL, {"sucursal": self.a["sucursal"].pk})
+        self.assertEqual([f["id"] for f in _filas(resp)], [self.empleado.pk])
+        resp = self._client().get(EMPLEADOS_SELECTOR_URL)
+        self.assertEqual({f["id"] for f in _filas(resp)}, {self.empleado.pk, self.en_gdl.pk})
+
+        admin = Usuario.objects.create(
+            username="admin-1932@x.test", email="admin-1932@x.test", empresa=self.a["empresa"], is_admin_empresa=True,
+        )
+        superusuario = Usuario.objects.create(
+            username="super-1932@x.test", email="super-1932@x.test", empresa=self.a["empresa"], is_superuser=True,
+        )
+        for user in (admin, superusuario):
+            for valor, esperados in (
+                (self.otra_sucursal.pk, [self.en_gdl.pk]),
+                (f"{self.b['sucursal'].pk},{self.otra_sucursal.pk}", [self.en_gdl.pk]),
+                (self.b["sucursal"].pk, []),
+            ):
+                with self.subTest(user=user.username, sucursal=valor):
+                    resp = self._client(user).get(EMPLEADOS_SELECTOR_URL, {"sucursal": valor})
+                    self.assertEqual([f["id"] for f in _filas(resp)], esperados)
 
     def test_esquema_de_sucursal(self):
         esquema = SchemaGenerator().get_schema(request=None, public=True)
@@ -2398,6 +2435,7 @@ class SelectorPadronCompletoTests(_ConsultasMixin, HrBase):
         ])
         cls._empleado(cls.b, "B-001")
         Puesto.objects.create(empresa=cls.b["empresa"], nombre="Puesto de globex")
+        a["usuario"].sucursales.add(a["sucursal"], cls.gdl)  # #1932
 
     def _ids(self, url, params, user=None):
         resp = self._client(user).get(url, params)
@@ -2448,6 +2486,31 @@ class SelectorPadronCompletoTests(_ConsultasMixin, HrBase):
         )
         sin_empresa = Usuario.objects.create(username="nadie@x.test", email="nadie@x.test", is_superuser=True)
         self.assertEqual(self._ids(EMPLEADOS_SELECTOR_URL, {"limit": "all"}, sin_empresa), [])
+
+    def test_limit_all_tiene_tope_y_no_recorta_en_silencio(self):
+        """#1933: con más de ``TOPE_TODOS`` filas, ``limit=all`` es 400 en ``limit`` (nunca
+        una lista incompleta); hasta el tope, igual que antes y en una consulta."""
+        from unittest import mock
+
+        from nucleo.selectores import PaginacionSelectorPadron
+
+        self.assertEqual(PaginacionSelectorPadron.TOPE_TODOS, 5000)
+        with mock.patch.object(PaginacionSelectorPadron, "TOPE_TODOS", 601):
+            self.assertEqual(len(self._ids(EMPLEADOS_SELECTOR_URL, {"limit": "all", "activo": "todos"})), 601)
+            _, consultas = self._consultas(f"{EMPLEADOS_SELECTOR_URL}?limit=all&activo=todos")
+        with mock.patch.object(PaginacionSelectorPadron, "TOPE_TODOS", 600):
+            for url in (EMPLEADOS_SELECTOR_URL, PUESTOS_SELECTOR_URL):
+                with self.subTest(url=url):
+                    resp = self._client().get(url, {"limit": "all", "activo": "todos"})
+                    self.assertEqual((resp.status_code, resp.json()), (400, {"limit": [
+                        "Hay más de 600 filas: acota con q, activo o sucursal, o pagina con un limit numérico y offset.",
+                    ]}))
+            client = self._client()
+            client.get(EMPLEADOS_SELECTOR_URL, {"limit": "all", "activo": "todos"})
+            with CaptureQueriesContext(connection) as al_pasarse:
+                client.get(EMPLEADOS_SELECTOR_URL, {"limit": "all", "activo": "todos"})
+            self.assertEqual(len(al_pasarse), consultas)  # antes del siguiente GET, que vacía el registro
+            self.assertEqual(len(self._ids(EMPLEADOS_SELECTOR_URL, {"limit": "all"})), 541)
 
     def test_limit_all_con_offset_o_valores_invalidos_es_400(self):
         for url in (EMPLEADOS_SELECTOR_URL, PUESTOS_SELECTOR_URL):
