@@ -8798,6 +8798,24 @@ Cuando Mesa de Control **autoriza** (`POST /api/v1/ventas/cotizaciones/{id}/auto
 | `cotizacion_autorizada` | Cotización autorizada | Tu cotización #123 fue autorizada y generó el pedido P-000045. | `{cotizacion_id, pedido_id, pedido_folio}` |
 | `cotizacion_rechazada` | Cotización rechazada | Tu cotización #123 fue rechazada: <motivo> | `{cotizacion_id, motivo}` |
 
+### Recordatorios del CRM (EC-1133)
+
+Al llegar la fecha, el **dueño de la oportunidad** (`Oportunidad.vendedor`; sin vendedor, el autor del seguimiento) recibe una `Notificacion` en su campana, con `modulo: "ventas"`:
+
+- por cada **seguimiento** pendiente cuya `fecha_recordatorio` ya llegó (`ventas/oportunidad-seguimientos/`), y
+- por el **`proximo_contacto`** de cada oportunidad.
+
+No avisan: seguimientos completados, oportunidades Perdidas o dadas de baja, y las de otra empresa que no sea la activa. Cada fecha se avisa **una sola vez**. Si el vendedor cambia la fecha, se vuelve a avisar cuando llegue la nueva. Lo vencido (fecha pasada sin avisar) llega una vez, marcado `vencido: true`.
+
+| `tipo` | `titulo` (ejemplo) | `mensaje` (ejemplo) | `data` |
+| --- | --- | --- | --- |
+| `crm_recordatorio` | Recordatorio: Llamada · Uniformes | Para hoy. Llamar por la muestra | `{origen: "seguimiento", oportunidad_id, seguimiento_id, tipo_seguimiento, fecha, vencido}` |
+| `crm_recordatorio` | Próximo contacto · Uniformes | Vencido desde el 15/12/2026. Contacta a Uniformes (Laura). | `{origen: "oportunidad", oportunidad_id, seguimiento_id: null, tipo_seguimiento: null, fecha, vencido}` |
+| `crm_recordatorios` | Tienes 14 recordatorios del CRM | 2 para hoy y 12 vencidos. Revísalos en tu agenda. | `{origen: "resumen", total, vencidos, seguimiento_ids, oportunidad_ids}` |
+
+- Si en una misma revisión hay más de 10 avisos (p. ej. lo vencido del primer día), llega uno solo de resumen (`crm_recordatorios`).
+- **Sin cron.** Se generan cuando el usuario consulta la campana (`sin-leer/count/` o la lista), a lo más una vez por minuto por usuario. Sin nada pendiente, eso cuesta una consulta (dos `EXISTS` con índice); el resto del minuto, ninguna. El front no necesita llamar nada nuevo: el sondeo de 60 s del contador ya los trae.
+
 Sugerencia para el frontend: navegar con `data.pedido_id` / `data.cotizacion_id`.
 
 ---

@@ -55,6 +55,9 @@ class Oportunidad(StatusLifecycleModel):
     etapa = models.CharField(max_length=20, choices=Etapa.choices, default=Etapa.NUEVA)
     motivo_perdida = models.CharField(max_length=255, blank=True, default="")
     proximo_contacto = models.DateField(null=True, blank=True)
+    # ``proximo_contacto`` que ya se avisó al vendedor como notificación (EC-1133). Si
+    # cambia la fecha, deja de coincidir y se vuelve a avisar cuando llegue.
+    proximo_contacto_notificado = models.DateField(null=True, blank=True)
     notas = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True, null=True)
     updated_at = models.DateTimeField(auto_now=True, null=True)
@@ -82,7 +85,8 @@ class Oportunidad(StatusLifecycleModel):
 class OportunidadSeguimiento(models.Model):
     """Una nota, llamada, correo, visita o tarea de una oportunidad, con recordatorio opcional.
 
-    Las fechas las pone quien captura: el sistema no avisa solo, el frontend consulta los pendientes.
+    Las fechas las pone quien captura. Al llegar la fecha, el dueño de la oportunidad
+    recibe una notificación (``ventas.services.recordatorios_crm``, EC-1133).
     """
 
     class Tipo(models.TextChoices):
@@ -97,6 +101,9 @@ class OportunidadSeguimiento(models.Model):
     tipo = models.CharField(max_length=20, choices=Tipo.choices, default=Tipo.NOTA)
     detalle = models.TextField()
     fecha_recordatorio = models.DateField(null=True, blank=True)
+    # ``fecha_recordatorio`` que ya se avisó como notificación (EC-1133). Si cambia la
+    # fecha, deja de coincidir y se vuelve a avisar cuando llegue.
+    recordatorio_notificado = models.DateField(null=True, blank=True)
     completado = models.BooleanField(default=False)
     completado_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
