@@ -491,15 +491,20 @@ class OpAbiertaBomSerializer(serializers.Serializer):
 
 class ListaMaterialBomConOpsSerializer(ListaMaterialBomSerializer):
     """BOM con sus OP abiertas (EC-1159): solo ``lista-material/?producto_variante_id=``.
-    Lee ``renglones_op_abiertas``, precargado y ordenado por folio en la vista."""
+    Lee ``renglones_op_abiertas``, precargado y ordenado por folio en la vista. Las OP
+    que el usuario no puede ver (otra sucursal) solo se cuentan, sin id ni folio."""
 
     ops_abiertas = serializers.SerializerMethodField()
+    ops_abiertas_otras_sucursales = serializers.SerializerMethodField()
 
     @extend_schema_field(OpAbiertaBomSerializer(many=True))
     def get_ops_abiertas(self, bom):
         # Una OP puede llevar varios renglones del mismo BOM: sale una vez.
-        folios = {renglon.op_id: renglon.op.folio_op for renglon in bom.renglones_op_abiertas}
+        folios = {r.op_id: r.op.folio_op for r in bom.renglones_op_abiertas if r.op_visible}
         return [{"op_id": op_id, "folio_op": folio} for op_id, folio in folios.items()]
+
+    def get_ops_abiertas_otras_sucursales(self, bom) -> int:
+        return len({r.op_id for r in bom.renglones_op_abiertas if not r.op_visible})
 
 
 def _linea_ot(d):

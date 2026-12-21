@@ -724,15 +724,18 @@ class _EscrituraConCodigoMixin:
         return super().destroy(request, *args, **kwargs)
 
 
-def _renglones_op_abiertas(empresa):
-    """Renglones activos de OP abiertas de ``empresa``, por folio, para ``ops_abiertas``
+def _renglones_op_abiertas(user):
+    """Renglones activos de OP abiertas de la empresa de ``user``, por folio, para ``ops_abiertas``
     del BOM (EC-1159). Se llega por ``bom`` y no por variante: una OP de muestra guarda
-    ``variante_produccion`` aunque su BOM ya esté ligado a la variante de catálogo."""
+    ``variante_produccion`` aunque su BOM ya esté ligado a la variante de catálogo.
+    ``op_visible``: si la OP sale en el listado de OP de ``user`` (su sucursal)."""
+    visibles = ordenes_produccion_visibles(OrdenProduccion.objects.filter(pk=OuterRef('op_id')), user)
     return (
         OrdenProduccionDetalle.objects.filter(
-            activo=True, op__activo=True, op__empresa=empresa,
+            activo=True, op__activo=True, op__empresa=user.empresa,
             op__estatus_op__in=estatus_op_service.ABIERTOS,
         )
+        .annotate(op_visible=Exists(visibles))
         .select_related('op').only('bom_id', 'op__folio_op').order_by('op__folio_op')
     )
 
@@ -775,7 +778,7 @@ class ListaMaterialBomViewSet(viewsets.ModelViewSet):
             queryset = queryset.filter(producto_variante_id=producto_variante_id)
         if self._con_ops_abiertas():
             queryset = queryset.prefetch_related(Prefetch(
-                'ordenproducciondetalle_set', queryset=_renglones_op_abiertas(empresa),
+                'ordenproducciondetalle_set', queryset=_renglones_op_abiertas(user),
                 to_attr='renglones_op_abiertas',
             ))
 

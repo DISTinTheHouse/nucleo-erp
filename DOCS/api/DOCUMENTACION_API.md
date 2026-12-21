@@ -5321,15 +5321,18 @@ Siguen siendo baja lógica (`activo=false`), pensadas para errores de captura. A
 - **Endpoint**: `GET /api/v1/produccion/lista-material/`
 - **Query Params (opcionales)**:
   - `producto_variante_id`
-- **`ops_abiertas` (EC-1159)**: solo con `producto_variante_id`, cada BOM trae las OP abiertas que lo usan, para avisar antes de cambiar el color (`componente_variante`) de un renglón. Sin el filtro (o vacío), en el detalle, en `bulk/` y en las escrituras el campo no sale.
+- **`ops_abiertas` y `ops_abiertas_otras_sucursales` (EC-1159)**: solo con `producto_variante_id`, cada BOM trae las OP abiertas que lo usan, para avisar antes de cambiar el color (`componente_variante`) de un renglón. Sin el filtro (o vacío), en el detalle, en `bulk/` y en las escrituras los campos no salen.
 
 ```json
-"ops_abiertas": [{ "op_id": 46, "folio_op": "2026-OP-00046" }]
+"ops_abiertas": [{ "op_id": 46, "folio_op": "2026-OP-00046" }],
+"ops_abiertas_otras_sucursales": 1
 ```
 
   - Abierta = `activo`, con al menos un renglón activo de ese BOM y en estatus Pendiente (1), Preparación (2), En producción (3), Revisión (4) o Detenido (6). No salen Completado (5) ni Cancelado (7).
   - Se busca por el BOM del renglón de la OP, no por la variante: incluye las OP de muestra, que guardan la variante de producción.
-  - Ordenadas por folio, cada OP una vez; `[]` si no hay. Solo OP de la empresa activa, de todas sus sucursales (el BOM es de toda la empresa). Mismo permiso que el listado. Cuesta una consulta más, fija.
+  - Ordenadas por folio, cada OP una vez; `[]` si no hay. Solo las OP de la empresa activa que el usuario puede ver, con el alcance del listado de OP (sus sucursales; superusuario y admin de empresa, todas).
+  - `ops_abiertas_otras_sucursales`: cuántas OP abiertas de ese BOM hay en sucursales que el usuario no puede ver, sin id ni folio (el BOM es de toda la empresa y el cambio también las afecta). `0` si no hay, y siempre `0` para superusuario y admin de empresa. Nunca cuenta OP de otra empresa.
+  - Mismo permiso que el listado. Cuesta una consulta más, fija.
 
 ### 2) Consulta masiva de BOM
 

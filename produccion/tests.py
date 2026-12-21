@@ -6800,17 +6800,26 @@ class ListaMaterialOpsAbiertasTests(_BomTenantBase, TestCase):
     @classmethod
     def setUpTestData(cls):
         super().setUpTestData()
+        cls.sucursal_b = Sucursal.objects.create(empresa=cls.empresa, codigo="CDMX", nombre="Sucursal B")
+        cls.admin = Usuario.objects.create(
+            username="ti-admin", email="ti-admin@acme-ti.test", empresa=cls.empresa,
+            sucursal_default=cls.sucursal, is_admin_empresa=True,
+        )
+        cls.superusuario = Usuario.objects.create(
+            username="ti-super", email="ti-super@acme-ti.test", empresa=cls.empresa, is_superuser=True,
+        )
         # BOM de una muestra dada de alta en catálogo: ligado a las dos variantes.
         cls.bom = ListaMaterialBom.objects.create(
             empresa=cls.empresa, producto_variante=cls.variante, variante_produccion=cls.variante_produccion,
         )
         BomDetalle.objects.create(bom=cls.bom, componente=cls.componente, cantidad=1, unidad=cls.unidad)
 
-    def _op(self, folio, *, bom=None, estatus=None, activo=True, muestra=False, empresa=None, renglones=(True,)):
+    def _op(self, folio, *, bom=None, estatus=None, activo=True, muestra=False, empresa=None, sucursal=None,
+            renglones=(True,)):
         """OP con un renglón por cada valor de ``renglones`` (su ``activo``)."""
         op = OrdenProduccion.objects.create(
             empresa=empresa or self.empresa,
-            sucursal=self.otra_sucursal if empresa == self.otra_empresa else self.sucursal,
+            sucursal=sucursal or (self.otra_sucursal if empresa == self.otra_empresa else self.sucursal),
             folio_op=folio, estatus_op=estatus or self.E.PENDIENTE, activo=activo,
         )
         origen = {"variante_produccion": self.variante_produccion} if muestra else {"producto_variante": self.variante}
@@ -6862,18 +6871,44 @@ class ListaMaterialOpsAbiertasTests(_BomTenantBase, TestCase):
         # La OP es de otro BOM.
         self._op("OP-OTRO-BOM", bom=self._bom(variante=self.variante_2))
 
-        self.assertEqual(self._folios(), [])
+        [bom] = self._boms()
+        self.assertEqual((bom["ops_abiertas"], bom["ops_abiertas_otras_sucursales"]), ([], 0))
+
+    def test_op_de_otra_sucursal_se_cuenta_sin_exponerla(self):
+        propia = self._op("OP-A")
+        # Dos renglones: la OP se cuenta una vez. Cerradas e inactivas no cuentan.
+        ajena = self._op("OP-B", sucursal=self.sucursal_b, renglones=(True, True))
+        self._op("OP-B-CERRADA", sucursal=self.sucursal_b, estatus=self.E.COMPLETADO)
+        self._op("OP-B-INACTIVA", sucursal=self.sucursal_b, activo=False)
+
+        [bom] = self._boms()
+
+        self.assertEqual(bom["ops_abiertas"], [{"op_id": propia.pk, "folio_op": "OP-A"}])
+        self.assertEqual(bom["ops_abiertas_otras_sucursales"], 1)
+        # Mismo alcance que el listado de OP.
+        _conceder_permisos(self.usuario, self.empresa, ["R-PRODUCCION-OP"])
+        self.assertEqual(self._client().get(f"/api/v1/produccion/orden-produccion/{ajena.pk}/").status_code, 404)
+
+    def test_admin_y_superusuario_ven_las_op_de_todas_las_sucursales(self):
+        self._op("OP-A")
+        self._op("OP-B", sucursal=self.sucursal_b)
+
+        for usuario in (self.admin, self.superusuario):
+            with self.subTest(usuario=usuario.username):
+                [bom] = self._boms(usuario=usuario)
+                self.assertEqual([op["folio_op"] for op in bom["ops_abiertas"]], ["OP-A", "OP-B"])
+                self.assertEqual(bom["ops_abiertas_otras_sucursales"], 0)
 
     def test_nunca_salen_op_de_otra_empresa(self):
         # Renglón inconsistente a propósito: una OP ajena que apunta al BOM propio.
         self._op("OP-AJENA", empresa=self.otra_empresa)
         self._op("OP-PROPIA")
-        superusuario = Usuario.objects.create(
-            username="ti-super", email="ti-super@acme-ti.test", empresa=self.empresa, is_superuser=True,
-        )
 
-        self.assertEqual(self._folios(), ["OP-PROPIA"])
-        self.assertEqual(self._folios(usuario=superusuario), ["OP-PROPIA"])
+        for usuario in (self.usuario, self.admin, self.superusuario):
+            with self.subTest(usuario=usuario.username):
+                [bom] = self._boms(usuario=usuario)
+                self.assertEqual([op["folio_op"] for op in bom["ops_abiertas"]], ["OP-PROPIA"])
+                self.assertEqual(bom["ops_abiertas_otras_sucursales"], 0)
         self._bom_ajeno()
         self.assertEqual(self._boms(variante=self.variante_ajena), [])
 
@@ -6904,6 +6939,7 @@ class ListaMaterialOpsAbiertasTests(_BomTenantBase, TestCase):
         sin_op = consultas()
         for n in range(5):
             self._op(f"OP-{n}", muestra=bool(n % 2), renglones=(True, True))
+            self._op(f"OP-B-{n}", sucursal=self.sucursal_b)
 
         self.assertEqual(sin_op, (len(sin_filtro) + 1, 1))
         self.assertEqual(consultas(), sin_op)
