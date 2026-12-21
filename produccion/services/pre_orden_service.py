@@ -450,20 +450,61 @@ def _necesidades_activas(pre):
     return N.objects.filter(pre_orden=pre, pre_orden_detalle__isnull=True, estatus__in=[N.Estatus.PENDIENTE, N.Estatus.EN_OC])
 
 
+def _en_calidad(pre):
+    """``{necesidad: cantidad}``: lo recibido de cada necesidad de la pre-orden (en OC o
+    recibida) que sigue en Calidad (esperando inspección o en cuarentena): llegó, pero
+    todavía no es existencia (EC-1155). De un
+    renglón compartido, lo aprobado cubre primero a las necesidades más urgentes, el orden
+    de ``repartir_recepcion_oc``. 1 consulta si no hay en OC ni recibidas; 6 si algo está
+    en Calidad."""
+    from compras.api.views import RecepcionViewSet
+    from compras.models import NecesidadCompra as N
+    from compras.services.calidad import pendiente_de_calidad
+    renglones = set(N.objects.filter(
+        pre_orden=pre, pre_orden_detalle__isnull=True, estatus__in=[N.Estatus.EN_OC, N.Estatus.RECIBIDA],
+        orden_compra_detalle__isnull=False,
+    ).values_list("orden_compra_detalle_id", flat=True))
+    en_calidad = pendiente_de_calidad(renglones) if renglones else {}
+    if not en_calidad:
+        return {}
+    recibido = RecepcionViewSet()._recibido_por_detalle("orden_compra_detalle_id", list(en_calidad))
+    out, repartido = {}, defaultdict(lambda: CERO)
+    for n in N.objects.filter(
+        orden_compra_detalle_id__in=list(en_calidad),
+        estatus__in=[N.Estatus.EN_OC, N.Estatus.RECIBIDA, N.Estatus.HUERFANA],
+    ).order_by(models.F("fecha_requerida").asc(nulls_last=True), "id"):
+        det = n.orden_compra_detalle_id
+        inicio = repartido[det]
+        repartido[det] = fin = inicio + n.cantidad_recibida
+        pendiente = fin - max(inicio, recibido[det] - en_calidad[det])
+        if pendiente > EPS and n.pre_orden_id == pre.pk and n.pre_orden_detalle_id is None:
+            out[n] = pendiente
+    return out
+
+
 def _ajustar_necesidades(pre, mats, usuario=None):
     """Iguala las necesidades activas de la pre-orden a sus faltantes: crea las
     que faltan (o la diferencia), reduce las pendientes que sobran y, si ya
     están en una OC, deja el excedente en ``sobrante`` sin tocar la OC.
+    Una necesidad en OC cuenta por lo que falta recibir más lo que sigue en Calidad:
+    lo aprobado ya es existencia y no es ``sobrante`` (EC-1155).
     Devuelve las necesidades creadas."""
     from compras.models import NecesidadCompra as N
     # Por material: producto + el color que pide el BOM (``producto_variante``).
     pendiente_por_prod = defaultdict(list)
     activo_por_prod = defaultdict(lambda: CERO)
+    en_calidad = _en_calidad(pre)
+    netos = {}
     for n in _necesidades_activas(pre).order_by("-id"):
-        neto = n.cantidad - n.sobrante
+        aprobado = n.cantidad_recibida - en_calidad.get(n, CERO)
+        netos[n.pk] = max(n.cantidad - n.sobrante - aprobado, CERO)
         llave = (n.producto_id, n.producto_variante_id)
-        activo_por_prod[llave] += neto
+        activo_por_prod[llave] += netos[n.pk]
         pendiente_por_prod[llave].append(n)
+    # Una ya recibida que sigue en Calidad está comprada: no se vuelve a pedir (EC-1155).
+    for n, cantidad in en_calidad.items():
+        if n.estatus == N.Estatus.RECIBIDA:
+            activo_por_prod[(n.producto_id, n.producto_variante_id)] += cantidad
     fecha_req = compromiso(pre)
     creadas = []
     faltante = {(m["producto_id"], m.get("producto_variante_id")): m for m in mats}
@@ -484,8 +525,7 @@ def _ajustar_necesidades(pre, mats, usuario=None):
             for n in pendiente_por_prod[prod]:  # primero las más nuevas
                 if sobra <= EPS:
                     break
-                neto = n.cantidad - n.sobrante
-                quita = min(neto, sobra)
+                quita = min(netos[n.pk], sobra)
                 if n.estatus == N.Estatus.PENDIENTE:
                     n.cantidad -= quita
                     if n.cantidad <= EPS:
@@ -506,7 +546,8 @@ def _ajustar_necesidades(pre, mats, usuario=None):
 def _estatus_segun(pre, mats):
     if not _faltan(mats):
         return E.LISTA
-    return E.EN_COMPRA if (_necesidades_activas(pre).exists() or _oc_flujo_anterior(pre)) else E.FALTAN_MATERIALES
+    en_compra = _necesidades_activas(pre).exists() or _oc_flujo_anterior(pre) or _en_calidad(pre)
+    return E.EN_COMPRA if en_compra else E.FALTAN_MATERIALES
 
 
 def _oc_flujo_anterior(pre):
@@ -678,10 +719,13 @@ def recalcular_listas(empresa_id, sucursal_id, op=None, motivo=None):
 
 
 def repartir_recepcion_oc(oc_id):
-    """Tras recibir una OC: lo recibido de cada renglón se reparte entre sus
-    necesidades por ``fecha_requerida`` (la más urgente primero) y se
-    recalculan las pre-órdenes afectadas."""
-    from compras.models import NecesidadCompra as N, OrdenCompra, Recepcion, RecepcionDetalle
+    """Tras recibir una OC: lo recibido de cada renglón, menos lo que Calidad rechazó
+    (sin la cuarentena, que sigue pendiente de Calidad; la regla del estatus de la OC), se reparte entre sus necesidades por
+    ``fecha_requerida`` (la más urgente primero) y se recalculan las pre-órdenes con
+    algo recibido. Corre al recibir y otra vez al inspeccionar Calidad, que es cuando
+    entra la existencia."""
+    from compras.api.views import RecepcionViewSet
+    from compras.models import NecesidadCompra as N, OrdenCompra
     necs = list(
         N.objects.filter(orden_compra_id=oc_id, estatus__in=[N.Estatus.EN_OC, N.Estatus.RECIBIDA, N.Estatus.HUERFANA])
         .select_related("pre_orden", "producto", "producto_variante__color")
@@ -690,13 +734,8 @@ def repartir_recepcion_oc(oc_id):
     oc = OrdenCompra.objects.filter(pk=oc_id).values("folio", "pre_orden_id").first() or {}
     afectadas = set()
     if necs:
-        recibido = {
-            d: Decimal(str(t or 0))
-            for d, t in RecepcionDetalle.objects.filter(
-                orden_compra_detalle_id__in={n.orden_compra_detalle_id for n in necs}, recepcion__activo=True,
-            ).exclude(recepcion__estatus=Recepcion.EstatusRecepcion.CANCELADA)
-            .values("orden_compra_detalle_id").annotate(t=Sum("cantidad_recibida")).values_list("orden_compra_detalle_id", "t")
-        }
+        recibido = RecepcionViewSet()._recibido_por_detalle(
+            "orden_compra_detalle_id", {n.orden_compra_detalle_id for n in necs} - {None})
         por_renglon = defaultdict(list)
         for n in necs:
             por_renglon[n.orden_compra_detalle_id].append(n)
@@ -707,7 +746,14 @@ def repartir_recepcion_oc(oc_id):
                 resto -= asignado
                 nuevo_est = n.estatus
                 if n.estatus != N.Estatus.HUERFANA:
-                    nuevo_est = N.Estatus.RECIBIDA if asignado >= n.cantidad - EPS else N.Estatus.EN_OC
+                    if asignado >= n.cantidad - EPS:
+                        nuevo_est = N.Estatus.RECIBIDA
+                    elif n.pre_orden.estatus == E.CANCELADA:
+                        # ``cancelar`` no toca las ya recibidas: al rechazarlas Calidad (o
+                        # cancelar la recepción) nadie espera la reposición (EC-1155).
+                        nuevo_est = N.Estatus.HUERFANA
+                    else:
+                        nuevo_est = N.Estatus.EN_OC
                 if asignado != n.cantidad_recibida or nuevo_est != n.estatus:
                     nuevo_recibido = asignado - n.cantidad_recibida
                     n.cantidad_recibida, n.estatus = asignado, nuevo_est
@@ -715,7 +761,11 @@ def repartir_recepcion_oc(oc_id):
                     if nuevo_recibido > EPS and n.estatus != N.Estatus.HUERFANA:
                         evento(n.pre_orden, EV.MATERIAL_RECIBIDO, None,
                                f"{nombre_necesidad(n)}: {nuevo_recibido.normalize():f} (OC {oc.get('folio') or oc_id}).")
-                        afectadas.add(n.pre_orden_id)
+                # Aunque el reparto no cambie: la recepción marca lo recibido, pero la
+                # existencia entra después, al aprobar Calidad, que vuelve a llamar aquí.
+                # Sin esto la pre-orden no quedaba Lista hasta abrir su detalle (EC-1155).
+                if n.cantidad_recibida > EPS and n.estatus != N.Estatus.HUERFANA:
+                    afectadas.add(n.pre_orden_id)
     if oc.get("pre_orden_id"):  # OC de la versión anterior (una por pre-orden)
         afectadas.add(oc["pre_orden_id"])
     recalcular_ids(afectadas)
@@ -1058,8 +1108,9 @@ def _pedidos_cubiertos(empresa_id, sucursal_id):
     ).values("pedido_id")
 
 
-def liberar_necesidades_oc(oc_id):
-    """Al cancelar o eliminar una OC: sus necesidades vuelven a Pendiente (se
+def liberar_necesidades_oc(oc_id, renglones=None):
+    """Al cancelar o eliminar una OC, o al quitarle ``renglones`` (ids; solo las
+    necesidades de esos, EC-1155): sus necesidades vuelven a Pendiente (se
     pueden consolidar en otra OC) si su pre-orden sigue abierta, por lo que aún
     hace falta (``cantidad - sobrante``, con ``sobrante`` en 0); si ya no hace
     falta nada, si la pre-orden ya se cerró o si la necesidad estaba huérfana,
@@ -1068,6 +1119,8 @@ def liberar_necesidades_oc(oc_id):
     from compras.models import NecesidadCompra as N
     ahora = timezone.now()
     base = N.objects.filter(orden_compra_id=oc_id)
+    if renglones is not None:
+        base = base.filter(orden_compra_detalle_id__in=renglones)
     vivas = base.filter(estatus__in=[N.Estatus.EN_OC, N.Estatus.HUERFANA])
     pre_ids = sorted(set(vivas.values_list("pre_orden_id", flat=True)))
     # EC-1143: el estatus de la pre-orden se lee con su fila bloqueada (por pk, como

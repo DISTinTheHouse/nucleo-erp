@@ -31,7 +31,8 @@ from django.db.models.functions import Coalesce
 from rest_framework.exceptions import ValidationError
 
 from catalogo.tallas import ordenar_tallas
-from compras.models import CalidadInspeccion, CalidadInspeccionDetalle, Recepcion, RecepcionDetalle
+from compras.models import Recepcion, RecepcionDetalle
+from compras.services.calidad import rechazo_definitivo
 from finanzas.models import FacturaProveedor, FacturaProveedorDetalle
 from finanzas.services.factura_proveedor_montos import totales_desde_lineas
 from nucleo.models import Moneda
@@ -127,20 +128,14 @@ def op_por_recibir():
         RecepcionDetalle.objects.filter(orden_produccion_detalle=OuterRef("pk"), recepcion__activo=True)
         .exclude(recepcion__estatus=Recepcion.EstatusRecepcion.CANCELADA)
     )
-    rechazado = (
-        CalidadInspeccionDetalle.objects.filter(
-            recepcion_detalle__orden_produccion_detalle=OuterRef("pk"), recepcion_detalle__recepcion__activo=True,
-        )
-        .exclude(recepcion_detalle__recepcion__estatus=Recepcion.EstatusRecepcion.CANCELADA)
-        .exclude(calidad_inspeccion__estado=CalidadInspeccion.ESTADO_ANULADA)
-    )
+    rechazado = rechazo_definitivo().filter(recepcion_detalle__orden_produccion_detalle=OuterRef("pk"))
     con_sm = _enviado_por_sm(op_detalle=OuterRef("pk")).filter(total__gt=F("recibido"))
     return Exists(
         OrdenProduccionDetalle.objects.filter(op=OuterRef("pk"), activo=True)
         .alias(
             total_recibido=suma(recibido, "cantidad_recibida", "orden_produccion_detalle"),
             total_rechazado=suma(
-                rechazado, "cantidad_rechazada", "recepcion_detalle__orden_produccion_detalle"),
+                rechazado, "cantidad_definitiva", "recepcion_detalle__orden_produccion_detalle"),
         )
         .filter(Q(cantidad__gt=F("total_recibido") - F("total_rechazado")) | Exists(con_sm))
     )
@@ -162,18 +157,12 @@ def oc_por_recibir():
         RecepcionDetalle.objects.filter(orden_compra_detalle=OuterRef("pk"), recepcion__activo=True)
         .exclude(recepcion__estatus=Recepcion.EstatusRecepcion.CANCELADA)
     )
-    rechazado = (
-        CalidadInspeccionDetalle.objects.filter(
-            recepcion_detalle__orden_compra_detalle=OuterRef("pk"), recepcion_detalle__recepcion__activo=True,
-        )
-        .exclude(recepcion_detalle__recepcion__estatus=Recepcion.EstatusRecepcion.CANCELADA)
-        .exclude(calidad_inspeccion__estado=CalidadInspeccion.ESTADO_ANULADA)
-    )
+    rechazado = rechazo_definitivo().filter(recepcion_detalle__orden_compra_detalle=OuterRef("pk"))
     return Exists(
         OrdenCompraDetalle.objects.filter(orden_compra=OuterRef("pk"))
         .alias(
             total_recibido=suma(recibido, "cantidad_recibida", "orden_compra_detalle"),
-            total_rechazado=suma(rechazado, "cantidad_rechazada", "recepcion_detalle__orden_compra_detalle"),
+            total_rechazado=suma(rechazado, "cantidad_definitiva", "recepcion_detalle__orden_compra_detalle"),
         )
         .filter(cantidad__gt=F("total_recibido") - F("total_rechazado"))
     )

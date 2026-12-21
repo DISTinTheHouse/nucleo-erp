@@ -12255,3 +12255,1066 @@ class CalidadAuditoriaExternaTests(TestCase):
         with CaptureQueriesContext(connection) as capturado_auditoria:
             self.assertEqual(self._auditoria(auditoria).status_code, 200)
         self.assertLessEqual(len(capturado_auditoria), len(capturado_manual))
+
+
+class OrdenCompraRenglonesConColorTests(TestCase):
+    """EC-1155: la OC de materia prima que nace de necesidades con color se puede
+    preciar y autorizar (de un renglón con variante se editan precio y cantidad, no la
+    variante), y editar una OC no suelta las necesidades de sus renglones."""
+
+    @classmethod
+    def setUpTestData(cls):
+        from nucleo.models import UnidadMedida
+        from produccion.models import PreOrdenProduccion
+
+        cls.empresa = Empresa.objects.create(codigo="acme-col", razon_social="ACME Color SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="COL", nombre="COL")
+        cls.almacen = Almacen.objects.create(empresa=cls.empresa, sucursal=cls.sucursal, codigo="MP", nombre="MP")
+        for tipo, serie in (
+            ("ORDEN_COMPRA", "OC"), ("ORDEN_COMPRA_PT", "O"), ("RECEPCION", "RC"), ("ORDEN_PRODUCCION", "OP"),
+        ):
+            SerieFolio.objects.create(empresa=cls.empresa, sucursal=cls.sucursal, tipo_documento=tipo, serie=serie)
+        cls.proveedor = Proveedor.objects.create(
+            empresa=cls.empresa, nombre="Telas", codigo="P1", razon_social="Telas SA",
+            moneda=Moneda.objects.create(codigo_iso="MXN", nombre="Peso"),
+            sat_regimen_fiscal=SatRegimenFiscal.objects.create(codigo="601", descripcion="General"),
+            sat_forma_pago=SatFormaPago.objects.create(codigo="03", descripcion="Transferencia"),
+            sat_metodo_pago=SatMetodoPago.objects.create(codigo="PUE", descripcion="Una exhibición"),
+        )
+        cls.metro = UnidadMedida.objects.create(clave="mtr", nombre="Metro")
+        UnidadMedida.objects.create(clave="pz", nombre="Pieza")
+        mp = TipoProducto.objects.get_or_create(codigo="MP", defaults={"nombre": "Materia prima"})[0]
+        cls.negro, cls.gris = [
+            Color.objects.create(nombre=nombre, codigo=nombre[:3], codigo_hex="#000000") for nombre in ("NEGRO", "GRIS")
+        ]
+        cls.tela = Producto.objects.create(tipo=mp, empresa=cls.empresa, nombre="SHIFON", unidad_medida=cls.metro)
+        cls.hilo = Producto.objects.create(tipo=mp, empresa=cls.empresa, nombre="HILO", unidad_medida=cls.metro)
+        cls.tela_negra, cls.tela_gris = [
+            ProductoVariante.objects.create(
+                producto=cls.tela, empresa=cls.empresa, color=color, sku=f"SHI-{color.codigo}", precio_base="1",
+            )
+            for color in (cls.negro, cls.gris)
+        ]
+        cls.playera = ProductoVariante.objects.create(
+            producto=Producto.objects.create(tipo=_tipo_producto(), empresa=cls.empresa, nombre="PLAYERA"),
+            empresa=cls.empresa, color=cls.negro, sku="PLA-NEG", precio_base="1",
+        )
+        cls.usuario = Usuario.objects.create(
+            username="col", email="col@acme.test", empresa=cls.empresa, sucursal_default=cls.sucursal,
+            is_admin_empresa=True,
+        )
+        cls.pre = PreOrdenProduccion.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, origen="resurtido",
+            estatus=PreOrdenProduccion.Estatus.EN_COMPRA,
+        )
+
+    def setUp(self):
+        self.api = APIClient()
+        self.api.force_authenticate(user=self.usuario)
+
+    def _desde_necesidades(self, *materiales, cantidad="5"):
+        """OC de necesidades de ``materiales`` (una variante o, sin color, el producto)."""
+        from compras.models import NecesidadCompra
+
+        ids = [
+            NecesidadCompra.objects.create(
+                empresa=self.empresa, sucursal=self.sucursal, pre_orden=self.pre, cantidad=Decimal(cantidad),
+                producto=getattr(m, "producto", m), producto_variante=m if isinstance(m, ProductoVariante) else None,
+            ).pk
+            for m in materiales
+        ]
+        resp = self.api.post(
+            f"{ORDENES_URL}desde-necesidades/", {"proveedor": self.proveedor.pk, "necesidades": ids}, format="json",
+        )
+        self.assertEqual(resp.status_code, 201, resp.content)
+        return resp.json()["orden_compra"]["id"]
+
+    def _linea(self, material, cantidad=5, precio="45.50", **extra):
+        """Un renglón como lo manda el frontend: ``producto_variante`` o ``producto``, sin id."""
+        llave = "producto_variante" if isinstance(material, ProductoVariante) else "producto"
+        return {llave: material.pk, "cantidad": cantidad, "precio": precio, "descripcion": "Tela", **extra}
+
+    def _editar(self, oc_id, *lineas, via="put", header=None):
+        header = {"almacen": self.almacen.pk, **(header or {})}
+        if via == "put":  # encabezado plano y ``detalles``: el cuerpo del frontend
+            return self.api.put(f"{ORDENES_URL}{oc_id}/", {**header, "detalles": list(lineas)}, format="json")
+        return self.api.post(
+            f"{ORDENES_URL}onboarding/",
+            {"orden_compra_id": oc_id, "orden_compra": header, "detalle": list(lineas)}, format="json",
+        )
+
+    def _renglones(self, oc_id):
+        return list(
+            OrdenCompraDetalle.objects.filter(orden_compra_id=oc_id).order_by("id")
+            .values_list("producto_id", "producto_variante_id", "cantidad", "precio")
+        )
+
+    # --- variante en una OC de materia prima -------------------------------------------
+
+    def test_oc_de_necesidades_con_color_se_precia_y_autoriza(self):
+        for via in ("put", "onboarding"):
+            with self.subTest(via=via):
+                oc_id = self._desde_necesidades(self.tela_negra)
+                resp = self._editar(oc_id, self._linea(self.tela_negra, 8), via=via)
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertEqual(resp.json()["orden_compra"]["faltantes_autorizar"], [])
+                self.assertEqual(
+                    self._renglones(oc_id), [(self.tela.pk, self.tela_negra.pk, 8, Decimal("45.50"))],
+                )
+                resp = self.api.post(f"{ORDENES_URL}{oc_id}/aceptar/", {}, format="json")
+                self.assertEqual(resp.status_code, 200, resp.content)
+
+    def test_cambiar_la_variante_de_un_renglon_es_400(self):
+        solo_negra = (self.tela_negra,)
+        casos = {
+            "a otra variante": (solo_negra, [self._linea(self.tela_gris)], "El renglón #1 trae SKU"),
+            "quitarla": (solo_negra, [self._linea(self.tela)], "El renglón #1 cambia la variante"),
+            "a otra de la orden": (
+                (self.tela_negra, self.tela_gris), [self._linea(self.tela_negra), self._linea(self.tela_negra)],
+                "El renglón #2 cambia la variante",
+            ),
+            "ponerla en el renglón sin color": (
+                (self.tela_negra, self.tela), [self._linea(self.tela_negra), self._linea(self.tela_negra)],
+                "El renglón #2 cambia la variante",
+            ),
+        }
+        for caso, (materiales, lineas, mensaje) in casos.items():
+            oc_id = self._desde_necesidades(*materiales)
+            antes = self._renglones(oc_id)
+            for via in ("put", "onboarding"):
+                with self.subTest(caso=caso, via=via):
+                    resp = self._editar(oc_id, *lineas, via=via)
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertIn(mensaje, resp.json()["detalle"])
+                    self.assertEqual(self._renglones(oc_id), antes)
+
+    def test_agregar_variante_nueva_a_oc_de_mp_es_400(self):
+        oc_id = self._desde_necesidades(self.tela_negra)
+        resp = self._editar(oc_id, self._linea(self.tela_negra), self._linea(self.tela_gris))
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"detalle": (
+            "El renglón #2 trae SKU: en una OC de materia prima los renglones van por producto.")})
+
+    def test_oc_manual_de_mp_con_variante_sigue_en_400(self):
+        resp = self.api.post(f"{ORDENES_URL}onboarding/", {
+            "orden_compra": {"proveedor": self.proveedor.pk, "tipo_compra": "MP"},
+            "detalle": [self._linea(self.tela_negra)],
+        }, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"detalle": (
+            "El renglón #1 trae SKU: en una OC de materia prima los renglones van por producto.")})
+        self.assertFalse(OrdenCompra.objects.exists())
+
+    def test_pasar_de_pt_a_mp_reenviando_los_sku_sigue_en_400(self):
+        """La excepción es de una OC que ya era de materia prima."""
+        resp = self.api.post(f"{ORDENES_URL}onboarding/", {
+            "orden_compra": {"proveedor": self.proveedor.pk, "tipo_compra": "PT"},
+            "detalle": [self._linea(self.playera)],
+        }, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        oc_id = resp.json()["orden_compra"]["id"]
+        resp = self._editar(oc_id, self._linea(self.playera), header={"tipo_compra": "MP"})
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("trae SKU", resp.json()["detalle"])
+
+    # --- la edición conserva los renglones y sus necesidades --------------------------------
+
+    def _ligas(self, oc_id):
+        """``{(producto, variante) de la necesidad: id de su renglón}``."""
+        from compras.models import NecesidadCompra
+
+        return {
+            (n.producto_id, n.producto_variante_id): n.orden_compra_detalle_id
+            for n in NecesidadCompra.objects.filter(orden_compra_id=oc_id)
+        }
+
+    def _recibir_todo(self, oc_id):
+        lineas = OrdenCompraDetalle.objects.filter(orden_compra_id=oc_id).order_by("id")
+        with self.captureOnCommitCallbacks(execute=True):
+            resp = self.api.post(RECEPCION_ONBOARDING_URL, {
+                "recepcion": {"orden_compra": oc_id, "almacen": self.almacen.pk, "serie_codigo": "RC"},
+                "detalle": [{"orden_compra_detalle": d.pk, "cantidad_recibida": str(d.cantidad)} for d in lineas],
+            }, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return Recepcion.objects.get(orden_compra_id=oc_id)
+
+    def test_editar_conserva_las_necesidades_y_se_marcan_recibidas(self):
+        """Precio, cantidad, un renglón de más y otro de menos; con y sin color."""
+        from compras.models import NecesidadCompra
+
+        for via in ("put", "onboarding"):
+            with self.subTest(via=via):
+                oc_id = self._desde_necesidades(self.tela_negra, self.tela_gris, self.hilo)
+                ligas = self._ligas(oc_id)
+                self.assertNotIn(None, ligas.values())
+                # En otro orden, con precio y cantidad nuevos, y uno agregado sin color.
+                resp = self._editar(
+                    oc_id, self._linea(self.hilo, 7), self._linea(self.tela_gris, 6), self._linea(self.tela_negra, 9),
+                    self._linea(self.tela, 2), via=via,
+                )
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertEqual(self._ligas(oc_id), ligas)
+                self.assertEqual({d["id"] for d in resp.json()["detalle"]} & set(ligas.values()), set(ligas.values()))
+                # Quitar el agregado y repetir los demás tampoco las suelta.
+                resp = self._editar(
+                    oc_id, self._linea(self.tela_negra, 9), self._linea(self.tela_gris, 6), self._linea(self.hilo, 7),
+                    via=via,
+                )
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertEqual(self._ligas(oc_id), ligas)
+                self.assertEqual(len(self._renglones(oc_id)), 3)
+                self.assertEqual(self.api.post(f"{ORDENES_URL}{oc_id}/aceptar/", {}, format="json").status_code, 200)
+                self._recibir_todo(oc_id)
+                self.assertEqual(
+                    set(NecesidadCompra.objects.filter(orden_compra_id=oc_id).values_list("estatus", "cantidad_recibida")),
+                    {("recibida", Decimal("5"))},
+                )
+
+    def test_quitar_un_renglon_regresa_su_necesidad_a_pendiente(self):
+        """Como al cancelar la OC: sin OC ni renglón, se puede pedir en otra. Las de los
+        demás renglones siguen ligadas."""
+        for via in ("put", "onboarding"):
+            with self.subTest(via=via):
+                oc_id = self._desde_necesidades(self.tela_negra, self.hilo)
+                ligas = self._ligas(oc_id)
+                quitada = self.pre.necesidades.get(orden_compra_id=oc_id, producto=self.tela)
+                # Lo que ya no hacía falta no se vuelve a pedir.
+                self.pre.necesidades.filter(pk=quitada.pk).update(sobrante=2)
+
+                with mock.patch("produccion.services.pre_orden_service.recalcular_ids") as recalcular, \
+                        self.captureOnCommitCallbacks(execute=True):
+                    resp = self._editar(oc_id, self._linea(self.hilo, 9), via=via)
+                self.assertEqual(resp.status_code, 200, resp.content)
+                recalcular.assert_called_once_with([self.pre.pk])
+
+                quitada.refresh_from_db()
+                self.assertEqual(
+                    (quitada.estatus, quitada.orden_compra_id, quitada.orden_compra_detalle_id, quitada.cantidad,
+                     quitada.sobrante),
+                    ("pendiente", None, None, Decimal("3"), Decimal("0")),
+                )
+                self.assertEqual(self._ligas(oc_id), {(self.hilo.pk, None): ligas[(self.hilo.pk, None)]})
+                self.assertEqual(
+                    self.pre.necesidades.get(orden_compra_id=oc_id).estatus, "en_oc",
+                )
+                # Otra vez en necesidades de compra, y se pide en otra OC.
+                agrupadas = self.api.get("/api/v1/compras/necesidades/agrupadas/").json()
+                self.assertEqual(
+                    [(f["variante"], [n["id"] for n in f["necesidades"]]) for f in agrupadas],
+                    [(self.tela_negra.pk, [quitada.pk])],
+                )
+                resp = self.api.post(f"{ORDENES_URL}desde-necesidades/", {
+                    "proveedor": self.proveedor.pk, "necesidades": [quitada.pk]}, format="json")
+                self.assertEqual(resp.status_code, 201, resp.content)
+
+    def test_quitar_un_renglon_con_pre_orden_cerrada_cancela_su_necesidad(self):
+        from produccion.models import PreOrdenProduccion
+
+        oc_id = self._desde_necesidades(self.tela_negra, self.hilo)
+        quitada = self.pre.necesidades.get(producto=self.tela)
+        PreOrdenProduccion.objects.filter(pk=self.pre.pk).update(estatus=PreOrdenProduccion.Estatus.CONVERTIDA)
+        self.assertEqual(self._editar(oc_id, self._linea(self.hilo)).status_code, 200)
+        quitada.refresh_from_db()
+        self.assertEqual(quitada.estatus, "cancelada")
+        self.assertEqual(self.pre.necesidades.get(producto=self.hilo).estatus, "en_oc")
+
+    def test_quitar_un_renglon_sin_necesidad_no_toca_ninguna(self):
+        oc_id = self._desde_necesidades(self.tela_negra)
+        self._editar(oc_id, self._linea(self.tela_negra), self._linea(self.hilo, 4))
+        antes = list(self.pre.necesidades.values())
+        with mock.patch("produccion.services.pre_orden_service.recalcular_ids") as recalcular, \
+                self.captureOnCommitCallbacks(execute=True):
+            resp = self._editar(oc_id, self._linea(self.tela_negra))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        recalcular.assert_not_called()
+        self.assertEqual(self._renglones(oc_id), [(self.tela.pk, self.tela_negra.pk, 5, Decimal("45.50"))])
+        self.assertEqual(list(self.pre.necesidades.values()), antes)
+
+    def test_renglones_repetidos_se_casan_por_id_o_por_su_necesidad(self):
+        oc_id = self._desde_necesidades(self.hilo)
+        ligado = self._ligas(oc_id)[(self.hilo.pk, None)]
+        libre = OrdenCompraDetalle.objects.create(
+            orden_compra_id=oc_id, producto=self.hilo, sucursal=self.sucursal, cantidad=1, precio=1,
+        ).pk
+
+        def cantidades():
+            return dict(OrdenCompraDetalle.objects.filter(orden_compra_id=oc_id).values_list("id", "cantidad"))
+
+        # Con ``id``, cada uno el suyo aunque cambien de orden; sin él, en el orden guardado.
+        self._editar(oc_id, self._linea(self.hilo, 20, id=libre), self._linea(self.hilo, 10, id=ligado))
+        self.assertEqual(cantidades(), {ligado: 10, libre: 20})
+        self._editar(oc_id, self._linea(self.hilo, 11), self._linea(self.hilo, 21))
+        self.assertEqual(cantidades(), {ligado: 11, libre: 21})
+        # Un ``id`` que no es de la orden se ignora.
+        self.assertEqual(self._editar(oc_id, self._linea(self.hilo, 12, id=0), self._linea(self.hilo, 22)).status_code, 200)
+        self.assertEqual(cantidades(), {ligado: 12, libre: 22})
+        # Queda uno: el que tiene la necesidad, aunque se haya creado después.
+        nuevo = OrdenCompraDetalle.objects.create(
+            orden_compra_id=oc_id, producto=self.hilo, sucursal=self.sucursal, cantidad=3, precio=1,
+        ).pk
+        self.pre.necesidades.filter(orden_compra_id=oc_id).update(orden_compra_detalle=nuevo)
+        self._editar(oc_id, self._linea(self.hilo, 30))
+        self.assertEqual(cantidades(), {nuevo: 30})
+        self.assertEqual(self._ligas(oc_id), {(self.hilo.pk, None): nuevo})
+
+    def test_historial_solo_de_los_renglones_que_cambian(self):
+        oc_id = self._desde_necesidades(self.tela_negra, self.hilo)
+        self._editar(oc_id, self._linea(self.tela_negra), self._linea(self.hilo))
+
+        def historial():
+            return list(OrdenCompraDetalle.history.filter(orden_compra_id=oc_id).order_by("history_id")
+                        .values_list("producto_id", "history_type"))
+
+        antes = historial()
+        self._editar(oc_id, self._linea(self.tela_negra, 6), self._linea(self.hilo))
+        self.assertEqual(historial(), antes + [(self.tela.pk, "~")])
+
+    def test_oc_de_pt_editada_conserva_sus_renglones(self):
+        resp = self.api.post(f"{ORDENES_URL}onboarding/", {
+            "orden_compra": {"proveedor": self.proveedor.pk, "tipo_compra": "PT"},
+            "detalle": [self._linea(self.playera)],
+        }, format="json")
+        oc_id, renglon = resp.json()["orden_compra"]["id"], resp.json()["detalle"][0]["id"]
+        resp = self._editar(oc_id, self._linea(self.playera, 9, "7.00"))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual([(d["id"], d["cantidad"], d["precio"]) for d in resp.json()["detalle"]], [(renglon, 9, "7.00")])
+        self.assertEqual(resp.json()["orden_compra"]["subtotal"], "63.00")
+
+    def test_consultas_de_la_edicion_no_crecen_con_los_renglones(self):
+        def consultas(n):
+            resp = self.api.post(f"{ORDENES_URL}onboarding/", {
+                "orden_compra": {"proveedor": self.proveedor.pk}, "detalle": [self._linea(self.hilo)] * n,
+            }, format="json")
+            oc_id = resp.json()["orden_compra"]["id"]
+            # Todos cambian, uno se quita y otro se agrega.
+            lineas = [self._linea(self.hilo, 8)] * (n - 1) + [self._linea(self.tela)]
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(self._editar(oc_id, *lineas).status_code, 200)
+            return len(ctx)
+
+        self.assertEqual(consultas(3), consultas(20))
+
+    # --- cadena completa ----------------------------------------------------------------
+
+    def test_cadena_del_bom_con_color_a_la_op(self):
+        # Tela sin color de sobra: no cubre el color ni la consume la OP.
+        sin_color = Existencia.objects.create(producto=self.tela, almacen=self.almacen, cantidad=1000, stock=1000)
+        self._cadena(self.tela_negra)
+        sin_color.refresh_from_db()
+        self.assertEqual(sin_color.cantidad, Decimal("1000"))
+
+    def test_cadena_del_bom_sin_color_a_la_op(self):
+        self._cadena(None)
+
+    def _cadena(self, variante):
+        """BOM -> pre-orden -> necesidad -> OC -> precio -> autorizar -> recibir -> Calidad
+        -> existencia -> la pre-orden queda Lista sola -> la OP la consume."""
+        from compras.models import NecesidadCompra
+        from produccion.models import (
+            BomDetalle, ConsumoProduccionDetalle, ListaMaterialBom, PreOrdenProduccion, PreOrdenProduccionDetalle,
+        )
+
+        bom = ListaMaterialBom.objects.create(empresa=self.empresa, producto_variante=self.playera)
+        BomDetalle.objects.create(
+            bom=bom, componente=self.tela, componente_variante=variante, cantidad=2, unidad=self.metro,
+        )
+        pre = PreOrdenProduccion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, origen="resurtido",
+            estatus=PreOrdenProduccion.Estatus.FALTAN_MATERIALES,
+        )
+        PreOrdenProduccionDetalle.objects.create(
+            pre_orden=pre, tipo_linea="fabricado", producto_variante=self.playera, cantidad=5,
+        )
+        pre_url = f"/api/v1/produccion/pre-ordenes/{pre.pk}/"
+        resp = self.api.post(f"{pre_url}confirmar-existencias/", {}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        necesidad = NecesidadCompra.objects.get(pre_orden=pre)
+        self.assertEqual((necesidad.producto_variante, necesidad.cantidad), (variante, Decimal("10")))
+
+        resp = self.api.post(f"{ORDENES_URL}desde-necesidades/", {
+            "proveedor": self.proveedor.pk, "necesidades": [necesidad.pk]}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        oc_id = resp.json()["orden_compra"]["id"]
+        self.assertEqual(self._editar(oc_id, self._linea(variante or self.tela, 10)).status_code, 200)
+        self.assertEqual(self.api.post(f"{ORDENES_URL}{oc_id}/aceptar/", {}, format="json").status_code, 200)
+
+        recepcion = self._recibir_todo(oc_id)
+        departamento = Departamento.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, codigo="CAL", nombre="Calidad")
+        inspector = Empleado.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, departamento=departamento, numero_empleado="1",
+            puesto=Puesto.objects.create(empresa=self.empresa, nombre="Inspector"), nombre="Ana",
+            apellido_paterno="Lopez", fecha_ingreso=timezone.localdate(),
+        )
+        with self.captureOnCommitCallbacks(execute=True):
+            resp = self.api.post("/api/v1/compras/calidad-inspecciones/onboarding/", {
+                "recepcion": recepcion.pk, "inspector": inspector.pk, "auditoria_externa": True}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+
+        existencia = Existencia.objects.get(producto=self.tela, producto_variante=variante)
+        self.assertEqual(existencia.cantidad, Decimal("10"))
+        necesidad.refresh_from_db()
+        self.assertEqual((necesidad.estatus, necesidad.cantidad_recibida), ("recibida", Decimal("10")))
+        # Sola, sin que nadie abra su detalle.
+        pre.refresh_from_db()
+        self.assertEqual(pre.estatus, PreOrdenProduccion.Estatus.LISTA)
+
+        resp = self.api.post(f"{pre_url}crear-op/", {}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        existencia.refresh_from_db()
+        self.assertEqual(existencia.cantidad, Decimal("0"))
+        consumo = ConsumoProduccionDetalle.objects.get(consumo_produccion__op_id=resp.json()["op_id"])
+        self.assertEqual((consumo.producto_variante, consumo.cantidad), (variante, Decimal("10")))
+
+    # --- material en Calidad --------------------------------------------------------------
+
+    def _pre_con_material(self, piezas=5):
+        """Pre-orden de ``piezas`` que piden 2 de tela negra cada una, ya confirmada:
+        ``(pre-orden, OC autorizada de su necesidad)``."""
+        from produccion.models import BomDetalle, ListaMaterialBom, PreOrdenProduccion, PreOrdenProduccionDetalle
+
+        bom, creado = ListaMaterialBom.objects.get_or_create(empresa=self.empresa, producto_variante=self.playera)
+        if creado:
+            BomDetalle.objects.create(
+                bom=bom, componente=self.tela, componente_variante=self.tela_negra, cantidad=2, unidad=self.metro,
+            )
+        pre = PreOrdenProduccion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, origen="resurtido",
+            estatus=PreOrdenProduccion.Estatus.FALTAN_MATERIALES,
+        )
+        PreOrdenProduccionDetalle.objects.create(
+            pre_orden=pre, tipo_linea="fabricado", producto_variante=self.playera, cantidad=piezas,
+        )
+        self._confirmar(pre)
+        return pre
+
+    def _confirmar(self, pre):
+        with self.captureOnCommitCallbacks(execute=True):
+            resp = self.api.post(f"/api/v1/produccion/pre-ordenes/{pre.pk}/confirmar-existencias/", {}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        pre.refresh_from_db()
+
+    def _oc_autorizada(self, *pres):
+        """OC de las necesidades pendientes de ``pres``, con precio y autorizada."""
+        from compras.models import NecesidadCompra
+
+        necesidades = NecesidadCompra.objects.filter(pre_orden__in=pres, estatus="pendiente")
+        cantidad = int(sum(n.cantidad for n in necesidades))
+        resp = self.api.post(f"{ORDENES_URL}desde-necesidades/", {
+            "proveedor": self.proveedor.pk, "necesidades": [n.pk for n in necesidades]}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        oc_id = resp.json()["orden_compra"]["id"]
+        self.assertEqual(self._editar(oc_id, self._linea(self.tela_negra, cantidad)).status_code, 200)
+        self.assertEqual(self.api.post(f"{ORDENES_URL}{oc_id}/aceptar/", {}, format="json").status_code, 200)
+        return oc_id
+
+    def _recibir(self, oc_id, cantidad):
+        linea = OrdenCompraDetalle.objects.get(orden_compra_id=oc_id)
+        with self.captureOnCommitCallbacks(execute=True):
+            resp = self.api.post(RECEPCION_ONBOARDING_URL, {
+                "recepcion": {"orden_compra": oc_id, "almacen": self.almacen.pk, "serie_codigo": "RC"},
+                "detalle": [{"orden_compra_detalle": linea.pk, "cantidad_recibida": str(cantidad)}],
+            }, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return RecepcionDetalle.objects.filter(orden_compra_detalle=linea).latest("pk")
+
+    def _inspeccionar(self, renglon, aprobada, rechazada=0, resultado=None):
+        departamento, _ = Departamento.objects.get_or_create(
+            empresa=self.empresa, sucursal=self.sucursal, codigo="CAL", defaults={"nombre": "Calidad"})
+        puesto, _ = Puesto.objects.get_or_create(empresa=self.empresa, nombre="Inspector")
+        inspector, _ = Empleado.objects.get_or_create(
+            empresa=self.empresa, sucursal=self.sucursal, departamento=departamento, puesto=puesto, numero_empleado="1",
+            defaults={"nombre": "Ana", "apellido_paterno": "Lopez", "fecha_ingreso": timezone.localdate()},
+        )
+        with self.captureOnCommitCallbacks(execute=True):
+            resp = self.api.post("/api/v1/compras/calidad-inspecciones/onboarding/", {
+                "recepcion": renglon.recepcion_id, "inspector": inspector.pk, "detalle": [{
+                    "recepcion_detalle": renglon.pk, "cantidad_aprobada": str(aprobada),
+                    "cantidad_rechazada": str(rechazada),
+                    "resultado": resultado or ("rechazo" if rechazada else "liberado"),
+                    "motivo_rechazo": "Manchada" if rechazada else "",
+                }]}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+
+    def _necesidades(self, pre):
+        return list(pre.necesidades.order_by("id").values_list("estatus", "cantidad", "cantidad_recibida"))
+
+    def test_material_en_calidad_no_se_vuelve_a_pedir(self):
+        pre = self._pre_con_material()
+        renglon = self._recibir(self._oc_autorizada(pre), 10)
+        recibida = [("recibida", Decimal("10"), Decimal("10"))]
+        pre.refresh_from_db()
+        self.assertEqual((pre.estatus, self._necesidades(pre)), ("en_compra", recibida))
+
+        self._confirmar(pre)
+        self.assertEqual((pre.estatus, self._necesidades(pre)), ("en_compra", recibida))
+
+        self._inspeccionar(renglon, 10)
+        pre.refresh_from_db()
+        self.assertEqual((pre.estatus, self._necesidades(pre)), ("lista", recibida))
+
+    def test_en_calidad_solo_cubre_a_la_necesidad_que_sigue_ahi(self):
+        """Un renglón de dos pre-órdenes: lo aprobado es de la primera, lo que está en
+        Calidad de la segunda. Si se consume lo aprobado, solo la primera vuelve a pedir."""
+        from produccion.services.pre_orden_service import _en_calidad
+
+        primera = self._pre_con_material()
+        segunda = self._pre_con_material()
+        oc_id = self._oc_autorizada(primera, segunda)
+        self._inspeccionar(self._recibir(oc_id, 10), 10)
+        self._recibir(oc_id, 10)
+        self.assertEqual(
+            (_en_calidad(primera), _en_calidad(segunda)), ({}, {segunda.necesidades.get(): Decimal("10")}))
+
+        Existencia.objects.filter(producto_variante=self.tela_negra).update(cantidad=0, stock=0)
+        self._confirmar(primera)
+        self._confirmar(segunda)
+        self.assertEqual([n[0] for n in self._necesidades(primera)], ["recibida", "pendiente"])
+        self.assertEqual([n[0] for n in self._necesidades(segunda)], ["recibida"])
+
+    # --- SKU de producto terminado en una OC de necesidades ----------------------------------
+
+    def test_oc_mp_anterior_con_sku_de_pt_se_precia_solo_como_pt(self):
+        """Una OC de antes de que los SKU de PT nacieran en una OC PT."""
+        oc_id = self._desde_necesidades(self.playera)
+        OrdenCompra.objects.filter(pk=oc_id).update(tipo_compra="MP")
+        antes = self._renglones(oc_id)
+        for via in ("put", "onboarding"):
+            with self.subTest(via=via):
+                resp = self._editar(oc_id, self._linea(self.playera), via=via)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(resp.json(), {"detalle": (
+                    "El renglón #1 trae SKU: en una OC de materia prima los renglones van por producto.")})
+                self.assertEqual(self._renglones(oc_id), antes)
+        ligas = self._ligas(oc_id)
+        resp = self._editar(oc_id, self._linea(self.playera), header={"tipo_compra": "PT"})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(self._ligas(oc_id), ligas)
+        self.assertEqual(self.api.post(f"{ORDENES_URL}{oc_id}/aceptar/", {}, format="json").status_code, 200)
+        # EC-1123: fuera de ALM-00 no se recibe.
+        renglon = OrdenCompraDetalle.objects.get(orden_compra_id=oc_id)
+        resp = self.api.post(RECEPCION_ONBOARDING_URL, {
+            "recepcion": {"orden_compra": oc_id, "almacen": self.almacen.pk, "serie_codigo": "RC"},
+            "detalle": [{"orden_compra_detalle": renglon.pk, "cantidad_recibida": "5"}],
+        }, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("almacen", resp.json())
+
+    def test_oc_con_color_y_sku_de_pt_solo_rechaza_el_sku(self):
+        oc_id = self._desde_necesidades(self.tela_negra)
+        OrdenCompraDetalle.objects.create(
+            orden_compra_id=oc_id, producto=self.playera.producto, producto_variante=self.playera,
+            sucursal=self.sucursal, cantidad=5,
+        )
+        resp = self._editar(oc_id, self._linea(self.tela_negra), self._linea(self.playera))
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("El renglón #2 trae SKU", resp.json()["detalle"])
+        self.assertEqual(self._editar(oc_id, self._linea(self.tela_negra)).status_code, 200)
+
+    # --- rechazo de Calidad ---------------------------------------------------------------
+
+    def _estatus_oc(self, oc_id):
+        return OrdenCompra.objects.get(pk=oc_id).estatus
+
+    def test_rechazo_total_regresa_la_necesidad_a_la_oc(self):
+        pre = self._pre_con_material()
+        oc_id = self._oc_autorizada(pre)
+        self._inspeccionar(self._recibir(oc_id, 10), 0, 10)
+        en_oc = [("en_oc", Decimal("10"), Decimal("0"))]
+        self.assertEqual(self._estatus_oc(oc_id), Estatus.AUTORIZADA)
+        self._confirmar(pre)
+        self.assertEqual((pre.estatus, self._necesidades(pre)), ("en_compra", en_oc))
+        # La reposición la completa.
+        reposicion = self._recibir(oc_id, 10)
+        self._confirmar(pre)
+        self.assertEqual((pre.estatus, len(self._necesidades(pre))), ("en_compra", 1))
+        self._inspeccionar(reposicion, 10)
+        pre.refresh_from_db()
+        self.assertEqual(
+            (pre.estatus, self._necesidades(pre)), ("lista", [("recibida", Decimal("10"), Decimal("10"))]))
+
+    def test_rechazo_parcial_resta_solo_lo_rechazado(self):
+        pre = self._pre_con_material()
+        oc_id = self._oc_autorizada(pre)
+        self._inspeccionar(self._recibir(oc_id, 10), 6, 4)
+        self.assertEqual(self._estatus_oc(oc_id), Estatus.PARCIALMENTE_RECIBIDA)
+        self.assertEqual(self._necesidades(pre), [("en_oc", Decimal("10"), Decimal("6"))])
+        self._confirmar(pre)
+        self.assertEqual((pre.estatus, len(self._necesidades(pre))), ("en_compra", 1))
+        # Llega la reposición: en Calidad sigue cubierta y al aprobarla queda Lista.
+        reposicion = self._recibir(oc_id, 4)
+        self._confirmar(pre)
+        self.assertEqual(
+            (pre.estatus, self._necesidades(pre)), ("en_compra", [("recibida", Decimal("10"), Decimal("10"))]))
+        self._inspeccionar(reposicion, 4)
+        pre.refresh_from_db()
+        self.assertEqual((pre.estatus, len(self._necesidades(pre))), ("lista", 1))
+
+    # --- cambio de sucursal ---------------------------------------------------------------
+
+    def test_cambiar_de_sucursal_con_necesidades_ligadas_es_400(self):
+        otra = Sucursal.objects.create(empresa=self.empresa, codigo="OTR", nombre="Otra")
+        almacen = Almacen.objects.create(empresa=self.empresa, sucursal=otra, codigo="MP2", nombre="MP2")
+        self.usuario.sucursales.set([self.sucursal, otra])
+        a_otra = {"sucursal": otra.pk, "almacen": almacen.pk}
+        for via in ("put", "onboarding"):
+            with self.subTest(via=via):
+                oc_id = self._desde_necesidades(self.tela_negra, self.hilo)
+                lineas = [self._linea(self.tela_negra), self._linea(self.hilo)]
+                ligas = self._ligas(oc_id)
+                resp = self._editar(oc_id, *lineas, via=via, header=a_otra)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(list(resp.json()), ["sucursal"])
+                self.assertIn("necesidades de compra de la sucursal COL", resp.json()["sucursal"])
+                self.assertEqual(OrdenCompra.objects.get(pk=oc_id).sucursal_id, self.sucursal.pk)
+                self.assertEqual(self._ligas(oc_id), ligas)
+                # Reenviar la misma sucursal, como hace el frontend, no es un cambio.
+                resp = self._editar(oc_id, *lineas, via=via, header={"sucursal": self.sucursal.pk})
+                self.assertEqual(resp.status_code, 200, resp.content)
+
+                resp = self.api.post(f"{ORDENES_URL}onboarding/", {
+                    "orden_compra": {"proveedor": self.proveedor.pk}, "detalle": [self._linea(self.hilo)],
+                }, format="json")
+                sin_necesidades = resp.json()["orden_compra"]["id"]
+                resp = self._editar(sin_necesidades, self._linea(self.hilo), via=via, header=a_otra)
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertEqual(OrdenCompra.objects.get(pk=sin_necesidades).sucursal_id, otra.pk)
+
+    # --- tipo de compra de las OC de necesidades -------------------------------------------
+
+    def _crear_ocs(self, *materiales, clave=None):
+        """``(respuesta, {material: id de su necesidad}, reintento)`` de ``desde-necesidades/``."""
+        from compras.models import NecesidadCompra
+
+        ids = {
+            m: NecesidadCompra.objects.create(
+                empresa=self.empresa, sucursal=self.sucursal, pre_orden=self.pre, cantidad=Decimal("5"),
+                producto=getattr(m, "producto", m), producto_variante=m if isinstance(m, ProductoVariante) else None,
+            ).pk
+            for m in materiales
+        }
+        encabezados = {"HTTP_IDEMPOTENCY_KEY": clave} if clave else {}
+
+        def enviar():
+            resp = self.api.post(f"{ORDENES_URL}desde-necesidades/", {
+                "proveedor": self.proveedor.pk, "necesidades": list(ids.values())}, format="json", **encabezados)
+            self.assertEqual(resp.status_code, 201, resp.content)
+            return resp.json()
+
+        return enviar(), ids, enviar
+
+    def _oc_por_necesidad(self, ids):
+        from compras.models import NecesidadCompra
+
+        por_id = dict(NecesidadCompra.objects.filter(pk__in=ids.values()).values_list("pk", "orden_compra_id"))
+        return {m: por_id[pk] for m, pk in ids.items()}
+
+    def test_necesidades_de_pt_nacen_en_una_oc_pt_que_se_recibe_en_alm00(self):
+        data, ids, _ = self._crear_ocs(self.playera)
+        oc = data["orden_compra"]
+        self.assertEqual((oc["tipo_compra"], [o["id"] for o in data["ordenes_compra"]]), ("PT", [oc["id"]]))
+        ligas = self._ligas(oc["id"])
+        alm00 = Almacen.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, codigo="ALM-00", nombre="PRODUCTO TERMINADO",
+            tipo_almacen=TipoAlmacen.PRODUCTO_TERMINADO,
+        )
+        # Precio y cantidad, sin tocar el tipo: la necesidad sigue ligada.
+        resp = self._editar(oc["id"], self._linea(self.playera, 6), header={"almacen": alm00.pk, "tipo_compra": "PT"})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(self._ligas(oc["id"]), ligas)
+        self.assertNotIn(None, ligas.values())
+        resp = self.api.post(f"{ORDENES_URL}{oc['id']}/aceptar/", {}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertTrue(resp.json()["orden_compra"]["folio"].startswith("O-"))
+
+        def recibir(almacen):
+            with self.captureOnCommitCallbacks(execute=True):
+                return self.api.post(RECEPCION_ONBOARDING_URL, {
+                    "recepcion": {"orden_compra": oc["id"], "almacen": almacen.pk, "serie_codigo": "RC"},
+                    "detalle": [{"orden_compra_detalle": ligas[(self.playera.producto_id, self.playera.pk)],
+                                 "cantidad_recibida": "6"}],
+                }, format="json")
+
+        self.assertEqual(recibir(self.almacen).status_code, 400)
+        resp = recibir(alm00)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(self.pre.necesidades.get(pk=ids[self.playera]).estatus, "recibida")
+
+    def test_necesidades_de_mp_nacen_en_una_oc_mp(self):
+        """Con color, sin color y un PT sin variante (que una OC de PT no admite)."""
+        data, ids, _ = self._crear_ocs(self.tela_negra, self.hilo, self.playera.producto)
+        self.assertEqual([o["tipo_compra"] for o in data["ordenes_compra"]], ["MP"])
+        self.assertEqual(set(self._oc_por_necesidad(ids).values()), {data["orden_compra"]["id"]})
+        self.assertEqual(len(self._renglones(data["orden_compra"]["id"])), 3)
+
+    def test_lote_mixto_crea_una_oc_por_tipo(self):
+        data, ids, _ = self._crear_ocs(self.playera, self.tela_negra, self.hilo)
+        mp, pt = data["ordenes_compra"]
+        self.assertEqual((mp["tipo_compra"], pt["tipo_compra"], data["orden_compra"]["id"]), ("MP", "PT", mp["id"]))
+        self.assertEqual(
+            self._oc_por_necesidad(ids), {self.playera: pt["id"], self.tela_negra: mp["id"], self.hilo: mp["id"]})
+        self.assertEqual((mp["total_piezas"], pt["total_piezas"]), (10, 5))
+        ligas_mp, ligas_pt = self._ligas(mp["id"]), self._ligas(pt["id"])
+        self.assertNotIn(None, {*ligas_mp.values(), *ligas_pt.values()})
+        # Cada una se precia por su lado y conserva sus necesidades.
+        self.assertEqual(self._editar(mp["id"], self._linea(self.tela_negra), self._linea(self.hilo)).status_code, 200)
+        self.assertEqual(self._editar(pt["id"], self._linea(self.playera, 9)).status_code, 200)
+        self.assertEqual((self._ligas(mp["id"]), self._ligas(pt["id"])), (ligas_mp, ligas_pt))
+        eventos = self.pre.eventos.filter(evento="oc_creada").count()
+        self.assertEqual(eventos, 2)
+
+    def test_reintento_de_un_lote_mixto_responde_las_mismas_oc(self):
+        data, ids, reintentar = self._crear_ocs(self.playera, self.tela_negra, clave=str(uuid.uuid4()))
+        creadas = [o["id"] for o in data["ordenes_compra"]]
+        self.assertEqual([o["id"] for o in reintentar()["ordenes_compra"]], creadas)
+        self.assertEqual(OrdenCompra.objects.count(), 2)
+        # Pedida después en otra OC, la necesidad no la mete en la respuesta del reintento.
+        otra = OrdenCompra.objects.get(pk=creadas[1])
+        OrdenCompra.objects.filter(pk=otra.pk).update(created_at=otra.created_at + timedelta(minutes=5))
+        self.assertEqual([o["id"] for o in reintentar()["ordenes_compra"]], creadas[:1])
+
+    def test_lote_mixto_es_atomico(self):
+        from compras.models import NecesidadCompra
+
+        with mock.patch("produccion.services.pre_orden_service.eventos_oc", side_effect=[None, RuntimeError]):
+            with self.assertRaises(RuntimeError):
+                self._crear_ocs(self.playera, self.tela_negra)
+        self.assertFalse(OrdenCompra.objects.exists())
+        self.assertEqual(set(NecesidadCompra.objects.values_list("estatus", flat=True)), {"pendiente"})
+
+    # --- cerrar saldo ---------------------------------------------------------------------
+
+    def _cerrar_saldo(self, oc_id):
+        with self.captureOnCommitCallbacks(execute=True):
+            return self.api.post(f"{ORDENES_URL}{oc_id}/cerrar-saldo/", {"motivo": "No repone"}, format="json")
+
+    def test_cerrar_saldo_reabre_lo_que_falto_aunque_se_confirme_antes(self):
+        pre = self._pre_con_material()
+        oc_id = self._oc_autorizada(pre)
+        self._inspeccionar(self._recibir(oc_id, 10), 6, 4)
+        self._confirmar(pre)
+        # Lo aprobado ya es existencia: no es sobrante.
+        self.assertEqual(pre.necesidades.get().sobrante, Decimal("0"))
+        self.assertEqual(self._cerrar_saldo(oc_id).status_code, 200)
+        esperadas = [("recibida", Decimal("6"), Decimal("6")), ("pendiente", Decimal("4"), Decimal("0"))]
+        pre.refresh_from_db()
+        self.assertEqual((pre.estatus, self._necesidades(pre)), ("en_compra", esperadas))
+        # Confirmar otra vez no duplica ni quita nada.
+        self._confirmar(pre)
+        self.assertEqual(self._necesidades(pre), esperadas)
+
+    def test_recepcion_parcial_en_calidad_y_aprobada_no_genera_sobrante(self):
+        pre = self._pre_con_material()
+        oc_id = self._oc_autorizada(pre)
+        renglon = self._recibir(oc_id, 6)
+        en_oc = [("en_oc", Decimal("10"), Decimal("6"))]
+        for paso in ("en Calidad", "aprobada"):
+            with self.subTest(paso=paso):
+                self._confirmar(pre)
+                self.assertEqual(self._necesidades(pre), en_oc)
+                self.assertEqual(pre.necesidades.get().sobrante, Decimal("0"))
+            if paso == "en Calidad":
+                self._inspeccionar(renglon, 6)
+
+    def test_cerrar_saldo_con_todo_rechazado_regresa_la_necesidad(self):
+        from compras.models import DevolucionProveedor
+
+        pre = self._pre_con_material()
+        oc_id = self._oc_autorizada(pre)
+        # Autorizada sin recepciones: no se cierra.
+        resp = self._cerrar_saldo(oc_id)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(list(resp.json()), ["estatus"])
+
+        renglon = self._recibir(oc_id, 10)
+        # Nada rechazado todavía: sigue en Calidad.
+        self.assertEqual(self._cerrar_saldo(oc_id).status_code, 400)
+        self._inspeccionar(renglon, 0, 10)
+        inspeccion = CalidadInspeccion.objects.get(recepcion=renglon.recepcion_id)
+        resp = self.api.post("/api/v1/compras/devoluciones-proveedor/", {
+            "calidad_inspeccion": inspeccion.pk, "motivo": "Manchada",
+            "detalles": [{"calidad_detalle": inspeccion.detalles.get().pk, "cantidad": "10"}],
+        }, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+
+        def registros():
+            return (
+                list(Recepcion.objects.filter(orden_compra_id=oc_id).values()),
+                list(RecepcionDetalle.objects.filter(recepcion=renglon.recepcion_id).values()),
+                list(CalidadInspeccion.objects.filter(pk=inspeccion.pk).values()),
+                list(inspeccion.detalles.values()), list(DevolucionProveedor.objects.values()),
+            )
+
+        antes = registros()
+        resp = self._cerrar_saldo(oc_id)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual((resp.json()["estatus"], resp.json()["saldo_cerrado"]), (Estatus.RECIBIDA, True))
+        self.assertEqual(registros(), antes)
+        pendiente = pre.necesidades.get(estatus="pendiente")
+        self.assertEqual((pendiente.cantidad, pendiente.orden_compra_id), (Decimal("10"), None))
+        pre.refresh_from_db()
+        self.assertEqual(pre.estatus, "en_compra")
+        from auditoria.models import BitacoraDocumento
+        self.assertEqual(
+            BitacoraDocumento.objects.get(documento_id=str(oc_id), estatus_codigo="SALDO_CERRADO").estatus_anterior,
+            "Autorizada",
+        )
+        # Confirmar no la duplica.
+        self._confirmar(pre)
+        self.assertEqual(pre.necesidades.filter(estatus="pendiente").count(), 1)
+
+    def test_oc_en_otra_sucursal_puede_regresar_a_la_de_sus_necesidades(self):
+        """Una OC movida a otra sucursal antes de que se rechazara el cambio."""
+        otra = Sucursal.objects.create(empresa=self.empresa, codigo="OTR", nombre="Otra")
+        tercera = Sucursal.objects.create(empresa=self.empresa, codigo="TER", nombre="Tercera")
+        for via in ("put", "onboarding"):
+            with self.subTest(via=via):
+                oc_id = self._desde_necesidades(self.tela_negra)
+                ligas = self._ligas(oc_id)
+                OrdenCompra.objects.filter(pk=oc_id).update(sucursal=otra)
+                linea = self._linea(self.tela_negra)
+                resp = self._editar(oc_id, linea, via=via, header={"sucursal": tercera.pk, "almacen": None})
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIn("de la sucursal COL y solo puede estar en esa", resp.json()["sucursal"])
+                resp = self._editar(oc_id, linea, via=via, header={"sucursal": self.sucursal.pk})
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertEqual(OrdenCompra.objects.get(pk=oc_id).sucursal_id, self.sucursal.pk)
+                self.assertEqual(self._ligas(oc_id), ligas)
+
+    def test_rechazo_deja_huerfana_la_necesidad_de_una_pre_orden_cancelada(self):
+        for aprobada, rechazada in ((0, 10), (6, 4)):
+            with self.subTest(aprobada=aprobada):
+                Existencia.objects.all().delete()
+                pre = self._pre_con_material()
+                renglon = self._recibir(self._oc_autorizada(pre), 10)
+                self.assertEqual(self._necesidades(pre)[0][0], "recibida")
+                resp = self.api.post(f"/api/v1/produccion/pre-ordenes/{pre.pk}/cancelar/", {}, format="json")
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertEqual(self._necesidades(pre)[0][0], "recibida")
+
+                self._inspeccionar(renglon, aprobada, rechazada)
+                self.assertEqual(self._necesidades(pre), [("huerfana", Decimal("10"), Decimal(aprobada))])
+                pre.refresh_from_db()
+                self.assertEqual(pre.estatus, "cancelada")
+
+    # --- cuarentena: pendiente de Calidad, no rechazo ------------------------------------------
+
+    def _revertir_calidad(self, renglon):
+        inspeccion = CalidadInspeccion.objects.exclude(estado="anulada").get(recepcion=renglon.recepcion_id)
+        with self.captureOnCommitCallbacks(execute=True):
+            resp = self.api.post(
+                f"/api/v1/compras/calidad-inspecciones/{inspeccion.pk}/revertir/", {"motivo": "Se decide"}, format="json",
+            )
+        self.assertEqual(resp.status_code, 200, resp.content)
+
+    def _todo_en_cuarentena(self):
+        pre = self._pre_con_material()
+        oc_id = self._oc_autorizada(pre)
+        renglon = self._recibir(oc_id, 10)
+        self._inspeccionar(renglon, 0, 10, "cuarentena")
+        return pre, oc_id, renglon
+
+    def _assert_cerrar_pendiente_de_calidad(self, oc_id):
+        resp = self._cerrar_saldo(oc_id)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(list(resp.json()), ["recepciones"])
+        self.assertIn("pendiente de Calidad", resp.json()["recepciones"])
+
+    def test_cuarentena_sigue_cubierta_y_no_se_cierra(self):
+        pre, oc_id, _ = self._todo_en_cuarentena()
+        recibida = [("recibida", Decimal("10"), Decimal("10"))]
+        pre.refresh_from_db()
+        self.assertEqual((pre.estatus, self._necesidades(pre)), ("en_compra", recibida))
+        self.assertEqual(self._estatus_oc(oc_id), Estatus.RECIBIDA)
+        self._assert_cerrar_pendiente_de_calidad(oc_id)
+        self._confirmar(pre)
+        self.assertEqual((pre.estatus, self._necesidades(pre)), ("en_compra", recibida))
+        # El progreso de la OC y lo que ofrece la recepción siguen la misma regla.
+        self.assertEqual(self.api.get(f"{ORDENES_URL}{oc_id}/").json()["piezas_recibidas"], "10.0000")
+        ofrecidas = self.api.get(RECEPCION_ONBOARDING_URL).json()["busqueda"]["ordenes_compra"]
+        self.assertNotIn(oc_id, [o["id"] for o in ofrecidas])
+
+    def test_cuarentena_liberada_entra_como_una_aprobacion(self):
+        pre, oc_id, renglon = self._todo_en_cuarentena()
+        self._revertir_calidad(renglon)
+        self._inspeccionar(renglon, 10)
+        pre.refresh_from_db()
+        self.assertEqual(
+            (pre.estatus, self._necesidades(pre)), ("lista", [("recibida", Decimal("10"), Decimal("10"))]))
+        self.assertEqual(Existencia.objects.get(producto_variante=self.tela_negra).cantidad, Decimal("10"))
+        self.assertEqual(self._estatus_oc(oc_id), Estatus.RECIBIDA)
+
+    def test_cuarentena_que_termina_en_rechazo_se_cierra(self):
+        pre, oc_id, renglon = self._todo_en_cuarentena()
+        self._revertir_calidad(renglon)
+        self._inspeccionar(renglon, 0, 10)
+        self.assertEqual(self._estatus_oc(oc_id), Estatus.AUTORIZADA)
+        self.assertEqual(self._cerrar_saldo(oc_id).status_code, 200)
+        self.assertEqual(
+            self._necesidades(pre),
+            [("recibida", Decimal("0"), Decimal("0")), ("pendiente", Decimal("10"), Decimal("0"))])
+
+    def test_rechazo_y_cuarentena_solo_resta_lo_rechazado(self):
+        pre = self._pre_con_material()
+        oc_id = self._oc_autorizada(pre)
+        self._inspeccionar(self._recibir(oc_id, 4), 0, 4)
+        apartado = self._recibir(oc_id, 6)
+        self._inspeccionar(apartado, 0, 6, "cuarentena")
+        en_oc = [("en_oc", Decimal("10"), Decimal("6"))]
+        self.assertEqual((self._estatus_oc(oc_id), self._necesidades(pre)), (Estatus.PARCIALMENTE_RECIBIDA, en_oc))
+        self._confirmar(pre)
+        self.assertEqual((pre.estatus, self._necesidades(pre)), ("en_compra", en_oc))
+        self.assertEqual(pre.necesidades.get().sobrante, Decimal("0"))
+        self._assert_cerrar_pendiente_de_calidad(oc_id)
+        # Se liberan 2 de las 6: faltan 8.
+        self._revertir_calidad(apartado)
+        self._inspeccionar(apartado, 2, 4)
+        self.assertEqual(self._cerrar_saldo(oc_id).status_code, 200)
+        self.assertEqual(
+            self._necesidades(pre),
+            [("recibida", Decimal("2"), Decimal("2")), ("pendiente", Decimal("8"), Decimal("0"))])
+
+    def test_stock_digital_cuenta_la_cuarentena_en_calidad(self):
+        from ventas.services.stock_digital import renglones_oc
+
+        _pre, oc_id, _ = self._todo_en_cuarentena()
+        fila = renglones_oc(self.empresa.pk).get(orden_compra_id=oc_id)
+        self.assertEqual((fila.recibido, fila.en_calidad, fila.pendiente), (Decimal("0"), Decimal("10"), Decimal("10")))
+
+    # --- cuarentena devuelta al proveedor: rechazo definitivo ----------------------------------
+
+    DEVOLUCIONES_URL = "/api/v1/compras/devoluciones-proveedor/"
+
+    def _devolver(self, renglon, cantidad):
+        inspeccion = CalidadInspeccion.objects.exclude(estado="anulada").get(recepcion=renglon.recepcion_id)
+        with self.captureOnCommitCallbacks(execute=True):
+            resp = self.api.post(self.DEVOLUCIONES_URL, {
+                "calidad_inspeccion": inspeccion.pk, "motivo": "Tono distinto",
+                "detalles": [{"calidad_detalle": inspeccion.detalles.get().pk, "cantidad": str(cantidad)}],
+            }, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        return resp.json()["id"]
+
+    def _cancelar_devolucion(self, dev_id):
+        with self.captureOnCommitCallbacks(execute=True):
+            return self.api.post(f"{self.DEVOLUCIONES_URL}{dev_id}/cancelar/", {"motivo": "No salió"}, format="json")
+
+    def _assert_oc(self, oc_id, pre, estatus, recibidas, necesidades, por_recibir):
+        """Estatus, progreso, oferta de recepción y necesidades: la misma cuenta."""
+        self.assertEqual(self._estatus_oc(oc_id), estatus)
+        self.assertEqual(self.api.get(f"{ORDENES_URL}{oc_id}/").json()["piezas_recibidas"], recibidas)
+        self.assertEqual(self._necesidades(pre), necesidades)
+        ofrecidas = self.api.get(RECEPCION_ONBOARDING_URL).json()["busqueda"]["ordenes_compra"]
+        pendiente = {o["id"]: Decimal(str(o["detalle"][0]["cantidad_pendiente"])) for o in ofrecidas}.get(oc_id, 0)
+        self.assertEqual(pendiente, por_recibir)
+
+    def test_cuarentena_devuelta_reabre_la_oc_y_admite_reposicion(self):
+        pre, oc_id, renglon = self._todo_en_cuarentena()
+        self._devolver(renglon, 10)
+        en_oc = [("en_oc", Decimal("10"), Decimal("0"))]
+        self._assert_oc(oc_id, pre, Estatus.AUTORIZADA, "0.0000", en_oc, 10)
+        # Sigue ligada a la OC, que la va a reponer: confirmar no la duplica.
+        self._confirmar(pre)
+        self.assertEqual((pre.estatus, self._necesidades(pre)), ("en_compra", en_oc))
+        self._inspeccionar(self._recibir(oc_id, 10), 10)
+        self._assert_oc(oc_id, pre, Estatus.RECIBIDA, "10.0000", [("recibida", Decimal("10"), Decimal("10"))], 0)
+        pre.refresh_from_db()
+        self.assertEqual(pre.estatus, "lista")
+
+    def test_cuarentena_devuelta_permite_cerrar_el_saldo(self):
+        pre, oc_id, renglon = self._todo_en_cuarentena()
+        self._assert_cerrar_pendiente_de_calidad(oc_id)
+        dev_id = self._devolver(renglon, 10)
+        self.assertEqual(self._cerrar_saldo(oc_id).status_code, 200)
+        cerrada = [("recibida", Decimal("0"), Decimal("0")), ("pendiente", Decimal("10"), Decimal("0"))]
+        self._assert_oc(oc_id, pre, Estatus.RECIBIDA, "0.0000", cerrada, 0)
+        # Cerrada ya no se revierte su calidad: esa cuarentena no tendría salida.
+        resp = self._cancelar_devolucion(dev_id)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(list(resp.json()), ["orden_compra"])
+        self._assert_oc(oc_id, pre, Estatus.RECIBIDA, "0.0000", cerrada, 0)
+
+    def test_cancelar_la_devolucion_regresa_a_cuarentena(self):
+        pre, oc_id, renglon = self._todo_en_cuarentena()
+        dev_id = self._devolver(renglon, 10)
+        self.assertEqual(self._estatus_oc(oc_id), Estatus.AUTORIZADA)
+        self.assertEqual(self._cancelar_devolucion(dev_id).status_code, 200)
+        recibida = [("recibida", Decimal("10"), Decimal("10"))]
+        self._assert_oc(oc_id, pre, Estatus.RECIBIDA, "10.0000", recibida, 0)
+        self._confirmar(pre)
+        self.assertEqual((pre.estatus, self._necesidades(pre)), ("en_compra", recibida))
+        self._assert_cerrar_pendiente_de_calidad(oc_id)
+        # Y se puede liberar, como cualquier cuarentena.
+        self._revertir_calidad(renglon)
+        self._inspeccionar(renglon, 10)
+        pre.refresh_from_db()
+        self.assertEqual(pre.estatus, "lista")
+
+    def test_devolucion_parcial_solo_rechaza_lo_devuelto(self):
+        from ventas.services.stock_digital import renglones_oc
+
+        pre, oc_id, renglon = self._todo_en_cuarentena()
+        primera = self._devolver(renglon, 4)
+        parcial = [("en_oc", Decimal("10"), Decimal("6"))]
+        self._assert_oc(oc_id, pre, Estatus.PARCIALMENTE_RECIBIDA, "6.0000", parcial, 4)
+        fila = renglones_oc(self.empresa.pk).get(orden_compra_id=oc_id)
+        self.assertEqual((fila.recibido, fila.en_calidad, fila.pendiente), (Decimal("0"), Decimal("6"), Decimal("10")))
+        self._confirmar(pre)
+        self.assertEqual(self._necesidades(pre), parcial)
+        self.assertEqual(pre.necesidades.get().sobrante, Decimal("0"))
+        self._assert_cerrar_pendiente_de_calidad(oc_id)
+        # Se devuelve el resto y se cancela la primera: ahora son 4 en cuarentena.
+        self._devolver(renglon, 6)
+        self._assert_oc(oc_id, pre, Estatus.AUTORIZADA, "0.0000", [("en_oc", Decimal("10"), Decimal("0"))], 10)
+        self.assertEqual(self._cancelar_devolucion(primera).status_code, 200)
+        self._assert_oc(
+            oc_id, pre, Estatus.PARCIALMENTE_RECIBIDA, "4.0000", [("en_oc", Decimal("10"), Decimal("4"))], 6)
+        self._assert_cerrar_pendiente_de_calidad(oc_id)
+
+    def test_devolver_cuarentena_de_una_oc_ya_cerrada_regresa_la_necesidad(self):
+        """OC cerrada con cuarentena antes de que ``cerrar-saldo/`` lo impidiera."""
+        pre, oc_id, renglon = self._todo_en_cuarentena()
+        OrdenCompra.objects.filter(pk=oc_id).update(saldo_cerrado=True)
+        self._devolver(renglon, 4)
+        self._assert_oc(
+            oc_id, pre, Estatus.RECIBIDA, "6.0000",
+            [("recibida", Decimal("6"), Decimal("6")), ("pendiente", Decimal("4"), Decimal("0"))], 0)
+
+    def test_devolver_un_rechazo_no_recalcula_la_oc(self):
+        pre = self._pre_con_material()
+        oc_id = self._oc_autorizada(pre)
+        renglon = self._recibir(oc_id, 10)
+        self._inspeccionar(renglon, 6, 4)
+        antes = OrdenCompra.objects.filter(pk=oc_id).values().get(), self._necesidades(pre)
+        dev_id = self._devolver(renglon, 4)
+        self.assertEqual((OrdenCompra.objects.filter(pk=oc_id).values().get(), self._necesidades(pre)), antes)
+        self.assertEqual(self._cancelar_devolucion(dev_id).status_code, 200)
+        self.assertEqual((OrdenCompra.objects.filter(pk=oc_id).values().get(), self._necesidades(pre)), antes)
+
+    def test_cuarentena_devuelta_reabre_la_op_completada(self):
+        from produccion.models import ListaMaterialBom, OrdenProduccion, OrdenProduccionDetalle
+
+        E = OrdenProduccion.EstatusOrdenProduccion
+        op = OrdenProduccion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, folio_op="OP-Q", estatus_op=E.REVISION)
+        detalle = OrdenProduccionDetalle.objects.create(
+            op=op, cantidad=10, producto_variante=self.playera, unidad=self.metro,
+            bom=ListaMaterialBom.objects.create(empresa=self.empresa, producto_variante=self.playera),
+        )
+        renglon = RecepcionDetalle.objects.create(
+            recepcion=Recepcion.objects.create(
+                tipo_origen="OP", op=op, empresa=self.empresa, sucursal=self.sucursal, almacen=self.almacen,
+                proveedor=self.proveedor, usuario=self.usuario, folio="RC-Q", fecha_recepcion=timezone.now(),
+                estatus=Recepcion.EstatusRecepcion.EN_CALIDAD,
+            ),
+            producto=self.playera.producto, orden_produccion_detalle=detalle, cantidad_recibida=10,
+        )
+        self._inspeccionar(renglon, 0, 10, "cuarentena")
+        OrdenProduccion.objects.filter(pk=op.pk).update(estatus_op=E.COMPLETADO, fecha_fin=timezone.now())
+        dev_id = self._devolver(renglon, 4)
+        op.refresh_from_db()
+        self.assertEqual((op.estatus_op, op.fecha_fin), (E.REVISION, None))
+        # Cancelarla no la completa: cerrar la OP es decisión del usuario.
+        self.assertEqual(self._cancelar_devolucion(dev_id).status_code, 200)
+        op.refresh_from_db()
+        self.assertEqual(op.estatus_op, E.REVISION)

@@ -6,25 +6,30 @@ formal y costeado (``costeo.costear`` con delta 0 = al promedio vigente) sin
 descontar un stock que nunca entró. El ``total`` del documento es lo que se
 reclama al proveedor: cantidad × costo unitario del renglón de la OC.
 
+Devolver material en cuarentena lo vuelve un rechazo definitivo (EC-1155,
+``compras.services.calidad``): la OC u OP de la recepción se recalcula, también al cancelar.
+
 Consultas fijas por documento, no por renglón.
 """
 from collections import defaultdict
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import Case, DecimalField, F, OuterRef, Q, Subquery, Sum, Value, When
-from django.db.models.functions import Coalesce, Greatest
+from django.db.models import Case, DecimalField, F, Q, Value, When
+from django.db.models.functions import Greatest
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from auditoria.models import AuditoriaEvento
 from compras.models import (
-    CalidadInspeccion, CalidadInspeccionDetalle, DevolucionProveedor, DevolucionProveedorDetalle, OrdenCompraDetalle,
-    Recepcion,
+    CalidadInspeccion, CalidadInspeccionDetalle, DevolucionProveedor, DevolucionProveedorDetalle, OrdenCompra,
+    OrdenCompraDetalle, Recepcion,
 )
+from compras.services.calidad import RESULTADO_CUARENTENA, devuelto_al_proveedor
 from inventarios.models import MovimientoInventario, MovimientoInventarioDetalle
 from inventarios.services import costeo
 from nucleo.models import SerieFolio
+from produccion.models import OrdenProduccion
 
 RESULTADOS_DEVOLVIBLES = ("rechazo", "cuarentena")
 TIPO_DOCUMENTO_FOLIO = "DEVOLUCION_PROVEEDOR"
@@ -97,12 +102,6 @@ def renglones_devolvibles():
     Solo recepciones con proveedor u OC (#1477): lo rechazado de una OP no tiene a
     quién devolverse."""
     decimal = DecimalField(max_digits=18, decimal_places=4)
-    devuelto = (
-        DevolucionProveedorDetalle.objects.filter(
-            calidad_detalle=OuterRef("pk"), devolucion__estatus=DevolucionProveedor.Estatus.APLICADA,
-        )
-        .values("calidad_detalle").annotate(t=Sum("cantidad")).values("t")
-    )
     base = Case(
         When(cantidad_rechazada__gt=0, then=F("cantidad_rechazada")),
         default=F("cantidad_inspeccionada") - F("cantidad_aprobada"),
@@ -114,8 +113,7 @@ def renglones_devolvibles():
                 | Q(calidad_inspeccion__recepcion__orden_compra_id__isnull=False))
         .exclude(calidad_inspeccion__estado=CalidadInspeccion.ESTADO_ANULADA)
         .annotate(cantidad_pendiente=Greatest(
-            base - Coalesce(Subquery(devuelto, output_field=decimal), Value(CERO), output_field=decimal),
-            Value(CERO), output_field=decimal,
+            base - devuelto_al_proveedor(), Value(CERO), output_field=decimal,
         ))
     )
 
@@ -165,6 +163,35 @@ def _movimiento(dev, tipo, renglones, observaciones, user):
     ])
     costeo.costear(dev.empresa_id, [(m, 0, None) for m in detalles], costeo.Origen.OPERACION)
     return mov
+
+
+def _bloquear_origen(recepcion):
+    """``(oc, op)`` de la recepción, con su fila bloqueada: su estatus se recalcula y
+    ``cerrar-saldo/`` no puede correr en medio."""
+    oc = op = None
+    if recepcion.tipo_origen == Recepcion.TipoOrigen.ORDEN_COMPRA and recepcion.orden_compra_id:
+        oc = OrdenCompra.objects.select_for_update().get(pk=recepcion.orden_compra_id)
+    elif recepcion.tipo_origen == Recepcion.TipoOrigen.ORDEN_PRODUCCION and recepcion.op_id:
+        op = OrdenProduccion.objects.select_for_update().get(pk=recepcion.op_id)
+    return oc, op
+
+
+def _recalcular_origen(oc, op):
+    """Estatus de la OC (y sus necesidades, al confirmar) o de la OP, como al inspeccionar."""
+    from compras.api.views import RecepcionViewSet, _liberar_saldo_necesidades
+
+    if oc is not None:
+        RecepcionViewSet()._actualizar_estatus_oc(oc)
+        if oc.saldo_cerrado:
+            # Cerrada con cuarentena antes de que ``cerrar-saldo/`` lo impidiera: no se
+            # reabre, así que lo que deja de estar cubierto vuelve a Pendiente. Después de
+            # repartir, que también corre al confirmar.
+            def liberar():
+                with transaction.atomic():
+                    _liberar_saldo_necesidades(oc)
+            transaction.on_commit(liberar)
+    elif op is not None:
+        RecepcionViewSet()._actualizar_estatus_op(op)
 
 
 @transaction.atomic
@@ -226,6 +253,8 @@ def crear(*, inspeccion, motivo, renglones, user, ip=None, user_agent=None):
                 else f"{_articulo(filas[cd_id])}: sin costo, la orden de compra no tiene tipo de cambio.")})
     unitarios = {cd_id: costos.get(filas[cd_id].recepcion_detalle_id, CERO) for cd_id in pedidos}
     importes = {cd_id: (cantidad * unitarios[cd_id]).quantize(CENT) for cd_id, cantidad in pedidos.items()}
+    de_cuarentena = any(filas[cd_id].resultado == RESULTADO_CUARENTENA for cd_id in pedidos)
+    origen = _bloquear_origen(recepcion) if de_cuarentena else None
     # El total va en el alta: la bitácora toma el ``total`` del INSERT (#1420).
     dev = DevolucionProveedor.objects.create(
         empresa_id=recepcion.empresa_id, sucursal_id=recepcion.sucursal_id,
@@ -245,6 +274,8 @@ def crear(*, inspeccion, motivo, renglones, user, ip=None, user_agent=None):
     DevolucionProveedorDetalle.objects.bulk_create(detalles)
     dev.movimiento_inventario = _movimiento(dev, "SALIDA", detalles, f"Devolución a proveedor {dev.folio}: {motivo}", user)
     dev.save(update_fields=["movimiento_inventario", "updated_at"])
+    if origen:
+        _recalcular_origen(*origen)
     AuditoriaEvento.objects.create(
         empresa_id=dev.empresa_id, usuario=user, modulo="compras", accion="CREAR",
         tabla=DevolucionProveedor._meta.db_table, id_registro=str(dev.pk), ip=ip, user_agent=user_agent,
@@ -262,11 +293,20 @@ def crear(*, inspeccion, motivo, renglones, user, ip=None, user_agent=None):
 
 @transaction.atomic
 def cancelar(*, devolucion, motivo, user, ip=None, user_agent=None):
-    """Cancela la devolución: ENTRADA de delta 0 que revierte la salida, con motivo."""
+    """Cancela la devolución: ENTRADA de delta 0 que revierte la salida, con motivo. Lo que
+    venía de cuarentena vuelve a cuarentena; con el saldo de la OC cerrado no se puede: su
+    calidad ya no se revierte y ese material no tendría cómo resolverse (EC-1155)."""
     dev = DevolucionProveedor.objects.select_for_update().get(pk=devolucion.pk)
     if dev.estatus == DevolucionProveedor.Estatus.CANCELADA:
         raise ValidationError({"estatus": "La devolución ya está cancelada."})
-    detalles = list(dev.detalles.all())
+    detalles = list(dev.detalles.select_related("calidad_detalle"))
+    origen = None
+    if any(d.calidad_detalle.resultado == RESULTADO_CUARENTENA for d in detalles):
+        origen = _bloquear_origen(dev.recepcion)
+        if origen[0] is not None and origen[0].saldo_cerrado:
+            raise ValidationError({"orden_compra": (
+                "La OC ya tiene el saldo cerrado: no se puede cancelar la devolución de material en cuarentena."
+            )})
     mov = _movimiento(dev, "ENTRADA", detalles, f"Cancelación de devolución {dev.folio}: {motivo}", user)
     dev.estatus = DevolucionProveedor.Estatus.CANCELADA
     dev.motivo_cancelacion, dev.fecha_cancelacion, dev.cancelado_por = motivo, timezone.now(), user
@@ -274,6 +314,8 @@ def cancelar(*, devolucion, motivo, user, ip=None, user_agent=None):
     dev.save(update_fields=[
         "estatus", "motivo_cancelacion", "fecha_cancelacion", "cancelado_por", "movimiento_cancelacion", "updated_at",
     ])
+    if origen:
+        _recalcular_origen(*origen)
     AuditoriaEvento.objects.create(
         empresa_id=dev.empresa_id, usuario=user, modulo="compras", accion="CANCELAR",
         tabla=DevolucionProveedor._meta.db_table, id_registro=str(dev.pk), ip=ip, user_agent=user_agent,

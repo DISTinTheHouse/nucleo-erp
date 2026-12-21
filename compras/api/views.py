@@ -1,4 +1,5 @@
 import logging
+from collections import Counter, defaultdict
 from nucleo.motivo import exigir_largo_motivo
 from datetime import timedelta
 from decimal import ROUND_DOWN, Decimal
@@ -25,7 +26,7 @@ from drf_spectacular.utils import (
     OpenApiParameter, OpenApiResponse, PolymorphicProxySerializer, extend_schema, extend_schema_view,
     inline_serializer,
 )
-from simple_history.utils import bulk_create_with_history
+from simple_history.utils import bulk_create_with_history, bulk_update_with_history
 
 from auditoria.models import AuditoriaEvento
 from catalogo.api.views import CODIGO_PRODUCTO_TERMINADO
@@ -35,6 +36,7 @@ from compras.models import (
     CalidadInspeccion,
     CalidadInspeccionDetalle,
     DevolucionProveedor,
+    NecesidadCompra,
     OrdenCompra,
     OrdenCompraDetalle,
     OrdenCompraRutaCritica,
@@ -47,6 +49,7 @@ from compras.models import (
 from finanzas.api.idempotencia import AltaIdempotenteBase, CodigoDeErrorEnEncabezadoMixin, PARAMETRO_IDEMPOTENCY_KEY
 from finanzas.api.views import ConcurrencyConflictsAs409Mixin
 from finanzas.models import FacturaProveedor
+from compras.services.calidad import en_cuarentena, rechazo_definitivo
 from compras.services.kpi_criterios import (
     MONEY,
     AlcanceCompras,
@@ -261,16 +264,11 @@ def anotar_progreso_oc(qs):
         .annotate(oc_ref=F("orden_compra_detalle__orden_compra_id"))
     )
     rechazado = (
-        CalidadInspeccionDetalle.objects.filter(
-            recepcion_detalle__orden_compra_detalle__orden_compra_id=OuterRef("pk"),
-            recepcion_detalle__recepcion__activo=True,
-        )
-        .exclude(recepcion_detalle__recepcion__estatus=Recepcion.EstatusRecepcion.CANCELADA)
-        .exclude(calidad_inspeccion__estado=CalidadInspeccion.ESTADO_ANULADA)
+        rechazo_definitivo().filter(recepcion_detalle__orden_compra_detalle__orden_compra_id=OuterRef("pk"))
         .annotate(oc_ref=F("recepcion_detalle__orden_compra_detalle__orden_compra_id"))
     )
     return qs.annotate(
-        progreso_recibido=_suma_por_oc(recibido, "cantidad_recibida") - _suma_por_oc(rechazado, "cantidad_rechazada"),
+        progreso_recibido=_suma_por_oc(recibido, "cantidad_recibida") - _suma_por_oc(rechazado, "cantidad_definitiva"),
     )
 
 
@@ -399,14 +397,15 @@ def _liberar_saldo_necesidades(oc):
     return nuevas
 
 
-def _liberar_necesidades_de_oc(oc, despues):
-    """Cancelar o eliminar la OC (EC-1143): libera sus necesidades de pre-orden
-    (``liberar_necesidades_oc``), recalcula al confirmar las pre-órdenes afectadas
+def _liberar_necesidades_de_oc(oc, despues, renglones=None):
+    """Cancelar o eliminar la OC (EC-1143), o quitarle ``renglones`` (ids, EC-1155):
+    libera sus necesidades de pre-orden (``liberar_necesidades_oc``; con ``renglones``,
+    solo las de esos), recalcula al confirmar las pre-órdenes afectadas
     (estatus y semáforo) y suma a ``despues`` (la auditoría) cuántas volvieron a
     Pendiente y cuántas se cancelaron, solo si la OC tenía necesidades."""
     from produccion.services.pre_orden_service import liberar_necesidades_oc, recalcular_ids
 
-    pendientes, canceladas, pre_ordenes = liberar_necesidades_oc(oc.pk)
+    pendientes, canceladas, pre_ordenes = liberar_necesidades_oc(oc.pk, renglones)
     if pre_ordenes:
         transaction.on_commit(lambda ids=pre_ordenes: recalcular_ids(ids))
     if pendientes or canceladas:
@@ -593,9 +592,9 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
             # ``producto_nombre`` en cada renglón de ``detalles``.
             # ``order_by("id")`` (igual que el Prefetch de
             # ``recepciondetalle_set``) da un orden estable: el modelo no
-            # define ``Meta.ordering`` y ``update``/``onboarding`` borran y
-            # recrean los renglones, así que sin esto dos GET idénticos
-            # pueden devolverlos en distinto orden.
+            # define ``Meta.ordering`` y ``update``/``onboarding`` actualizan
+            # los renglones, así que sin esto dos GET idénticos pueden
+            # devolverlos en distinto orden.
             Prefetch(
                 'ordencompradetalle_set',
                 queryset=OrdenCompraDetalle.objects.select_related(
@@ -726,10 +725,23 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
         OrdenCompra.TipoCompra.PRODUCTO_TERMINADO: (("ORDEN_COMPRA_PT", "Orden de Compra PT"), "O"),
     }
 
+    @staticmethod
+    def _todo_rechazado(oc):
+        """``True`` si la OC está Autorizada porque Calidad rechazó todo lo que recibió
+        (EC-1155): tiene alguna recepción viva y ningún renglón conserva algo recibido
+        (recibido − rechazado, la regla de su estatus; lo que sigue en Calidad o en
+        cuarentena cuenta como recibido). Sin recepciones es una OC que solo está esperando al proveedor."""
+        if oc.estatus != OrdenCompra.EstatusOrdenCompra.AUTORIZADA:
+            return False
+        renglones = list(OrdenCompraDetalle.objects.filter(orden_compra=oc).values_list("pk", flat=True))
+        # Trae los renglones con recepciones vivas; vacío si no hay ninguna.
+        recibido = RecepcionViewSet()._recibido_por_detalle("orden_compra_detalle_id", renglones)
+        return bool(recibido) and all(cantidad <= 0 for cantidad in recibido.values())
+
     @action(detail=True, methods=["post"], url_path="cerrar-saldo")
     def cerrar_saldo(self, request, pk=None):
-        """Da por terminada una OC parcialmente recibida: el proveedor ya no surtirá
-        el resto. Queda RECIBIDA con ``saldo_cerrado``; lo que faltaba de sus
+        """Da por terminada una OC parcialmente recibida, o Autorizada porque Calidad
+        rechazó todo lo recibido (EC-1155): el proveedor ya no surtirá el resto. Queda RECIBIDA con ``saldo_cerrado``; lo que faltaba de sus
         necesidades de pre-orden vuelve a Pendiente (otra OC puede cubrirlo).
         ``A-COMPRAS-OC`` y ``motivo``. No se reabre."""
         from compras.services.orden_compra_view_service import filtrar_campos_contabilidad_orden_compra
@@ -744,8 +756,19 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
             oc = OrdenCompra.objects.select_for_update().filter(pk=oc.pk, activo=True).first()
             if oc is None:
                 raise NotFound("Orden de compra no encontrada.")
-            if oc.estatus != OrdenCompra.EstatusOrdenCompra.PARCIALMENTE_RECIBIDA:
-                raise ValidationError({"estatus": "Solo se cierra el saldo de una OC parcialmente recibida."})
+            # Primero: con todo en cuarentena la OC está Recibida y su error sería el de abajo.
+            # Cerrada ya no se podría revertir la inspección para liberar ese material (EC-1155).
+            if not oc.saldo_cerrado and en_cuarentena().filter(
+                recepcion_detalle__orden_compra_detalle__orden_compra=oc
+            ).exists():
+                raise ValidationError({"recepciones": (
+                    "La OC tiene material en cuarentena, todavía pendiente de Calidad: revierte la inspección para "
+                    "liberarlo o rechazarlo, o devuélvelo al proveedor, antes de cerrar el saldo."
+                )})
+            if oc.estatus != OrdenCompra.EstatusOrdenCompra.PARCIALMENTE_RECIBIDA and not self._todo_rechazado(oc):
+                raise ValidationError({"estatus": (
+                    "Solo se cierra el saldo de una OC parcialmente recibida o con todo lo recibido rechazado por Calidad."
+                )})
             if Recepcion.objects.filter(
                 orden_compra=oc, activo=True, estatus=Recepcion.EstatusRecepcion.EN_CALIDAD
             ).exists():
@@ -753,6 +776,7 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
                     "La OC tiene recepciones esperando calidad: inspecciónalas o cancélalas antes de cerrar el saldo."
                 )})
             antes = {"estatus": oc.estatus, "saldo_cerrado": False}
+            estatus_anterior = oc.get_estatus_display()
             oc.saldo_cerrado, oc.motivo_cierre = True, motivo
             oc.fecha_cierre = timezone.now()
             oc.cerrada_por = request.user if getattr(request.user, "pk", None) else None
@@ -767,7 +791,7 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
             BitacoraDocumento.objects.create(
                 empresa_id=oc.empresa_id, sucursal_id=oc.sucursal_id, tipo_documento="orden_compra",
                 documento_id=str(oc.pk), folio=(oc.folio or "")[:60], accion=BitacoraDocumento.Accion.ESTATUS,
-                estatus_anterior="Parcialmente recibida", estatus_nuevo="Saldo cerrado",
+                estatus_anterior=estatus_anterior, estatus_nuevo="Saldo cerrado",
                 estatus_codigo="SALDO_CERRADO", total=oc.gran_total, moneda_id=oc.moneda_id,
                 usuario=oc.cerrada_por,
             )
@@ -904,6 +928,25 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
         return str(suc_almacen) != str(sucursal_id)
 
     @staticmethod
+    def _rechazar_cambio_de_sucursal(oc, sucursal_id):
+        """400 si la OC cambia a una sucursal que no es la de sus necesidades de compra
+        ligadas (EC-1155): la recepción las cerraría con material que llegó a otra. Las
+        canceladas ya no esperan nada. Regresarla a la de sus necesidades sí se puede. Sin
+        cambio no consulta."""
+        if not oc.pk or str(sucursal_id) == str(oc.sucursal_id):
+            return
+        ajena = (
+            oc.necesidades.exclude(estatus=NecesidadCompra.Estatus.CANCELADA).exclude(sucursal_id=sucursal_id)
+            .select_related("sucursal").first()
+        )
+        if ajena is not None:
+            raise ValidationError({"sucursal": (
+                f"La orden tiene necesidades de compra de la sucursal {ajena.sucursal.nombre} y solo puede estar "
+                "en esa sucursal mientras las tenga ligadas. Para comprar para otra sucursal, cancélala y crea "
+                "una orden nueva."
+            )})
+
+    @staticmethod
     def _aplicar_tipo_cambio(oc, header):
         """``tipo_cambio`` del encabezado (#809): en MXN no aplica y queda ``null``;
         en otra moneda es obligatorio (400 si falta), porque convierte el precio de la
@@ -1005,11 +1048,26 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
         if not detalle:
             return
         if materia_prima:
+            # Una OC que ya era de materia prima conserva las variantes que tenía (el
+            # color de las necesidades de compra, EC-1155), como PT con sus renglones
+            # legados; ninguna variante nueva. Un SKU de producto terminado (de una OC de
+            # necesidades anterior a ``_tipo_compra``) no: su OC se cambia a PT, que solo se
+            # recibe en ALM-00 (EC-1123).
+            filas = (
+                list(actuales.values_list("producto_id", "producto_variante_id", "producto__tipo__codigo"))
+                if oc is not None and oc.pk and oc.tipo_compra == tipo_compra else []
+            )
+            previos = [(producto, variante) for producto, variante, _tipo in filas]
+            producto_de = {
+                variante: producto for producto, variante, tipo in filas
+                if variante and tipo != CODIGO_PRODUCTO_TERMINADO
+            }
             for idx, it in enumerate(detalle):
-                if it.get("producto_variante"):
+                if it.get("producto_variante") and it["producto_variante"] not in producto_de:
                     raise ValidationError(
                         {"detalle": f"El renglón #{idx + 1} trae SKU: en una OC de materia prima los renglones van por producto."}
                     )
+            self._rechazar_cambio_de_variante(detalle, previos, producto_de)
         elif tipo_compra == OrdenCompra.TipoCompra.PRODUCTO_TERMINADO:
             # PT se compra por SKU (#792). Sin variante solo se conserva un
             # renglón legado: el mismo producto ya iba sin variante en esta OC.
@@ -1055,6 +1113,28 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
                     {"detalle": f"El producto del renglón #{idx + 1} no pertenece a la empresa de la orden."}
                 )
 
+    @staticmethod
+    def _rechazar_cambio_de_variante(detalle, previos, producto_de):
+        """OC de materia prima (EC-1155): de un renglón se editan precio y cantidad, no
+        la variante. Quitarle la variante o pasarlo a otra de la orden se ve como un
+        renglón de menos y otro de más del mismo producto. Solo quitar o solo agregar
+        renglones sigue permitido."""
+        antes = Counter(previos)
+        claves = [
+            (producto_de[it["producto_variante"]], it["producto_variante"]) if it.get("producto_variante")
+            else (it.get("producto"), None)
+            for it in detalle
+        ]
+        ahora = Counter(claves)
+        con_menos = {clave[0] for clave, n in antes.items() if ahora[clave] < n}
+        for idx, clave in enumerate(claves):
+            antes[clave] -= 1
+            if antes[clave] < 0 and clave[0] in con_menos:
+                raise ValidationError({"detalle": (
+                    f"El renglón #{idx + 1} cambia la variante de un renglón de la orden: "
+                    "en una OC de materia prima solo se editan su precio y cantidad."
+                )})
+
     def _armar_renglones(self, oc, detalle):
         """Renglones de la OC (sin guardar) a partir del body, y sus totales."""
         renglones = []
@@ -1063,22 +1143,22 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
             precio = it.get("precio")
             precio = Decimal("0") if precio in (None, "") else Decimal(str(precio))
             descuento = Decimal("0")
-            renglones.append(
-                OrdenCompraDetalle(
-                    orden_compra=oc,
-                    producto_id=it.get("producto"),
-                    producto_variante_id=it.get("producto_variante") or None,
-                    solicitud_compra_detalle=None,
-                    requisicion_detalle=None,
-                    descripcion=(it.get("descripcion") or None),
-                    cantidad=cantidad,
-                    precio=precio,
-                    descuento=descuento,
-                    importe=(Decimal(cantidad) * precio) - descuento,
-                    sucursal_id=oc.sucursal_id,
-                    piezas=cantidad,
-                )
+            renglon = OrdenCompraDetalle(
+                orden_compra=oc,
+                producto_id=it.get("producto"),
+                producto_variante_id=it.get("producto_variante") or None,
+                solicitud_compra_detalle=None,
+                requisicion_detalle=None,
+                descripcion=(it.get("descripcion") or None),
+                cantidad=cantidad,
+                precio=precio,
+                descuento=descuento,
+                importe=(Decimal(cantidad) * precio) - descuento,
+                sucursal_id=oc.sucursal_id,
+                piezas=cantidad,
             )
+            renglon._id_enviado = it.get("id")  # ``_guardar_renglones``
+            renglones.append(renglon)
         return renglones
 
     def _aplicar_totales(self, oc: OrdenCompra, renglones):
@@ -1095,11 +1175,62 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
         oc.total_iva = total_iva
         oc.porcentaje_iva = porcentaje_iva
 
-    def _reemplazar_renglones(self, oc: OrdenCompra, renglones):
-        OrdenCompraDetalle.objects.filter(orden_compra=oc).delete()
-        if renglones:
-            # ``bulk_create_with_history`` conserva el historial por renglón.
-            bulk_create_with_history(renglones, OrdenCompraDetalle)
+    #: Lo que la edición escribe en un renglón que ya existe.
+    CAMPOS_RENGLON = ("descripcion", "cantidad", "precio", "descuento", "importe", "sucursal", "piezas")
+
+    def _guardar_renglones(self, oc: OrdenCompra, renglones):
+        """Deja en la OC los ``renglones`` del body. El que ya estaba (mismo producto y
+        variante) se actualiza en su lugar y conserva su id: borrarlo y recrearlo soltaba
+        sus necesidades de compra (``SET_NULL``), que ya no se marcaban recibidas
+        (EC-1155). Solo se crean los agregados y se borran los quitados, cuyas
+        necesidades se liberan como al cancelar la OC.
+
+        Con el producto y la variante repetidos en varios renglones manda el ``id`` del
+        body, si viene; si no, el orden, y al quitar alguno se conservan primero los que
+        tienen necesidades. Consultas fijas, sin importar cuántos renglones sean."""
+        def clave(renglon):
+            return renglon.producto_id, renglon.producto_variante_id
+
+        libres = defaultdict(list)
+        for actual in OrdenCompraDetalle.objects.filter(orden_compra=oc).order_by("id"):
+            libres[clave(actual)].append(actual)
+        enviados = Counter(clave(r) for r in renglones)
+        if any(0 < enviados[k] < len(filas) for k, filas in libres.items()):
+            con_necesidad = set(oc.necesidades.values_list("orden_compra_detalle_id", flat=True))
+            for filas in libres.values():
+                filas.sort(key=lambda actual: actual.pk not in con_necesidad)
+
+        # Primero los que traen su ``id``, para que otro renglón igual no tome su lugar.
+        pares = {}
+        for i, renglon in enumerate(renglones):
+            filas = libres.get(clave(renglon), ())
+            actual = next((a for a in filas if a.pk == renglon._id_enviado), None)
+            if actual is not None:
+                filas.remove(actual)
+                pares[i] = actual
+        campos = [OrdenCompraDetalle._meta.get_field(c).attname for c in self.CAMPOS_RENGLON]
+        nuevos, cambiados = [], []
+        for i, renglon in enumerate(renglones):
+            filas = libres.get(clave(renglon))
+            actual = pares.get(i) or (filas.pop(0) if filas else None)
+            if actual is None:
+                nuevos.append(renglon)
+                continue
+            if any(getattr(actual, c) != getattr(renglon, c) for c in campos):
+                for c in campos:
+                    setattr(actual, c, getattr(renglon, c))
+                cambiados.append(actual)
+
+        # ``*_with_history`` conserva el historial por renglón.
+        quitados = [actual.pk for filas in libres.values() for actual in filas]
+        if quitados:
+            # Antes del borrado, que las dejaría sin renglón (``SET_NULL``).
+            _liberar_necesidades_de_oc(oc, {}, renglones=quitados)
+            OrdenCompraDetalle.objects.filter(pk__in=quitados).delete()
+        if cambiados:
+            bulk_update_with_history(cambiados, OrdenCompraDetalle, list(self.CAMPOS_RENGLON))
+        if nuevos:
+            bulk_create_with_history(nuevos, OrdenCompraDetalle)
 
     def _validar_pedidos_empresa(self, empresa, header):
         """Ids de pedidos a vincular (``None`` si el body no los toca).
@@ -1306,7 +1437,7 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
 
     def respuesta_repetida(self, instancia):
         if self.action == "desde_necesidades":
-            return self._respuesta_desde_necesidades(instancia).data
+            return self._respuesta_desde_necesidades(self._ocs_del_envio(instancia)).data
         return self._respuesta_oc(instancia).data
 
     def _alta_onboarding(self, request):
@@ -1387,6 +1518,7 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
                 self._sucursales_del_usuario(user, empresa).filter(pk=sucursal_id).exists()
             ):
                 raise ValidationError({"sucursal": "No tienes asignada esta sucursal."})
+            self._rechazar_cambio_de_sucursal(oc, sucursal_id)
             has_almacen = "almacen" in header
             if has_almacen:
                 almacen_id = self._validar_almacen_oc(
@@ -1442,7 +1574,7 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
             if pedidos_ids is not None:
                 oc.pedidos.set(pedidos_ids)
             if renglones is not None:
-                self._reemplazar_renglones(oc, renglones)
+                self._guardar_renglones(oc, renglones)
 
         return self._respuesta_oc(oc)
 
@@ -1451,22 +1583,37 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
     def desde_necesidades(self, request):
         """Una OC consolidada (Borrador) desde necesidades de compra pendientes:
         ``{proveedor, necesidades: [ids]}``. Un renglón por material, redondeado
-        al mínimo/múltiplo de compra del material si lo tiene."""
-        from compras.api.necesidades import crear_oc_desde_necesidades
+        al mínimo/múltiplo de compra del material si lo tiene. Los SKU de producto
+        terminado van en una OC PT; si se mezclan con materia prima salen dos OC
+        (``ordenes_compra``) y ``orden_compra`` es la de MP (EC-1155)."""
+        from compras.api.necesidades import crear_ocs_desde_necesidades
         _exigir_permiso_oc(request, PERMISO_CREAR_OC)
 
         def alta():
-            oc = crear_oc_desde_necesidades(  # atómica
+            ocs = crear_ocs_desde_necesidades(  # atómica
                 request.user, request.data.get("proveedor"), request.data.get("necesidades"),
             )
-            return self._respuesta_desde_necesidades(oc)
+            return self._respuesta_desde_necesidades(ocs)
 
         return self.alta_idempotente(request, alta)
 
-    def _respuesta_desde_necesidades(self, oc):
-        # Nace en Borrador sin precios ni almacén: ``faltantes_autorizar`` lo dice desde ya (#1882).
+    def _ocs_del_envio(self, oc):
+        """Las OC que creó el envío repetido (la clave solo guarda la primera, ``oc``): con
+        ella, la que nació en ese momento con otras de las necesidades del mismo body. Si
+        esa ya se canceló, sus necesidades se liberaron y no sale."""
+        otras = self.get_queryset().filter(
+            pk__in=NecesidadCompra.objects.filter(
+                pk__in=self.request.data["necesidades"], empresa_id=oc.empresa_id,
+            ).values("orden_compra_id"),
+            created_at__range=(oc.created_at, oc.created_at + timedelta(seconds=10)),
+        ).exclude(pk=oc.pk).order_by("pk")
+        return [oc, *otras]
+
+    def _respuesta_desde_necesidades(self, ocs):
+        # Nacen en Borrador sin precios ni almacén: ``faltantes_autorizar`` lo dice desde ya (#1882).
+        ordenes = [self._orden_compra_con_faltantes(self._oc_para_respuesta(oc.pk)) for oc in ocs]
         return Response(
-            {"orden_compra": self._orden_compra_con_faltantes(self._oc_para_respuesta(oc.pk))},
+            {"orden_compra": ordenes[0], "ordenes_compra": ordenes},
             status=status.HTTP_201_CREATED,
         )
 
@@ -1574,8 +1721,8 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
                     {"estatus": "La orden ya tiene recepciones registradas y no puede modificarse."}
                 )
             # Además de lo que diga el estatus (el admin lo puede regresar a <= 3):
-            # reemplazar los renglones borra ``OrdenCompraDetalle`` y en cascada los
-            # ``RecepcionDetalle``/``FacturaProveedorDetalle`` que cuelgan de ellos,
+            # quitar un renglón borra su ``OrdenCompraDetalle`` y en cascada los
+            # ``RecepcionDetalle``/``FacturaProveedorDetalle`` que cuelgan de él,
             # sin importar el estatus de su recepción o factura. Mismo criterio
             # estricto que ``destroy``.
             if Recepcion.objects.filter(orden_compra=oc).exists():
@@ -1607,6 +1754,8 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
                 proveedor_id=proveedor_id if has_proveedor else None,
                 moneda_id=moneda_id if has_moneda else None,
             )
+            if has_sucursal and sucursal_id:
+                self._rechazar_cambio_de_sucursal(oc, sucursal_id)
             has_almacen = "almacen" in header
             if has_almacen:
                 almacen_id = self._validar_almacen_oc(
@@ -1667,7 +1816,7 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
             if pedidos_ids is not None:
                 oc.pedidos.set(pedidos_ids)
             if renglones is not None:
-                self._reemplazar_renglones(oc, renglones)
+                self._guardar_renglones(oc, renglones)
 
         return self._respuesta_oc(oc)
 
@@ -2482,28 +2631,21 @@ class RecepcionViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelViewS
     def _cantidad_rechazada_calidad(self, **filtro_recepcion_detalle):
         # Lo que calidad rechaza deja de contar como "recibido": vuelve a ser
         # pendiente para la OC/OP de origen (ver DOCS/arquitectura/flujo-recepcion-calidad-compras.md).
+        # La cuarentena no es rechazo mientras no se devuelva al proveedor (EC-1155).
         total = (
-            CalidadInspeccionDetalle.objects.filter(
-                recepcion_detalle__recepcion__activo=True,
-                **filtro_recepcion_detalle,
-            )
-            .exclude(recepcion_detalle__recepcion__estatus=Recepcion.EstatusRecepcion.CANCELADA)
-            .exclude(calidad_inspeccion__estado=CalidadInspeccion.ESTADO_ANULADA)
-            .aggregate(total=Sum("cantidad_rechazada"))
+            rechazo_definitivo().filter(**filtro_recepcion_detalle)
+            .aggregate(total=Sum("cantidad_definitiva"))
             .get("total")
         )
         return Decimal(str(total or 0))
 
     def _rechazado_por_detalle(self, campo, ids):
-        """Rechazado por Calidad agrupado por renglón de origen, en una sola consulta."""
+        """Rechazado por Calidad (sin cuarentena) agrupado por renglón de origen, en una
+        sola consulta."""
         filas = (
-            CalidadInspeccionDetalle.objects.filter(
-                recepcion_detalle__recepcion__activo=True, **{f"{campo}__in": ids}
-            )
-            .exclude(recepcion_detalle__recepcion__estatus=Recepcion.EstatusRecepcion.CANCELADA)
-            .exclude(calidad_inspeccion__estado=CalidadInspeccion.ESTADO_ANULADA)
+            rechazo_definitivo().filter(**{f"{campo}__in": ids})
             .values(campo)
-            .annotate(total=Sum("cantidad_rechazada"))
+            .annotate(total=Sum("cantidad_definitiva"))
         )
         return {fila[campo]: Decimal(str(fila["total"] or 0)) for fila in filas}
 
@@ -3130,7 +3272,7 @@ class RecepcionViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelViewS
                 # llave, no en ``detalle``, que es del paso de renglones (#1640).
                 if oc:
                     # Todos los renglones de la OC: ``OrdenCompraDetalle`` no tiene
-                    # ``activo`` (al editar la OC se borran y se vuelven a crear). Los de
+                    # ``activo`` (al editar la OC, el que se quita se borra). Los de
                     # la OP sí tienen baja lógica, por eso abajo se filtra ``activo`` (#1641).
                     detalles_oc = {
                         d.pk: d

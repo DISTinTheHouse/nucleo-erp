@@ -645,9 +645,8 @@ class ExistenciaViewSet(ExportacionArchivoMixin, viewsets.ModelViewSet):
         pagina los productos (sin ``limit``, la lista completa como antes).
         """
         from produccion.models import OrdenProduccion, OrdenProduccionDetalle
-        from compras.models import (
-            CalidadInspeccionDetalle, OrdenCompra, OrdenCompraDetalle, Recepcion, RecepcionDetalle,
-        )
+        from compras.models import OrdenCompra, OrdenCompraDetalle, Recepcion, RecepcionDetalle
+        from compras.services.calidad import rechazo_definitivo
         from nucleo.listados import PaginacionOpcionalLimitOffset
 
         decimal_qty = models.DecimalField(max_digits=18, decimal_places=4)
@@ -668,19 +667,12 @@ class ExistenciaViewSet(ExportacionArchivoMixin, viewsets.ModelViewSet):
                 RecepcionDetalle.objects.filter(**{campo_detalle: OuterRef("pk")}, recepcion__activo=True)
                 .exclude(recepcion__estatus=Recepcion.EstatusRecepcion.CANCELADA)
             )
-            rechazado = (
-                CalidadInspeccionDetalle.objects.filter(
-                    **{f"recepcion_detalle__{campo_detalle}": OuterRef("pk")},
-                    recepcion_detalle__recepcion__activo=True,
-                )
-                .exclude(recepcion_detalle__recepcion__estatus=Recepcion.EstatusRecepcion.CANCELADA)
-                .exclude(calidad_inspeccion__estado="anulada")
-            )
+            rechazado = rechazo_definitivo().filter(**{f"recepcion_detalle__{campo_detalle}": OuterRef("pk")})
             # ``values(campo)`` agrupa por el renglón; en ``rechazado`` el campo va con el prefijo.
             rechazado_sum = Coalesce(
                 Subquery(
                     rechazado.order_by().values(f"recepcion_detalle__{campo_detalle}")
-                    .annotate(t=models.Sum("cantidad_rechazada")).values("t")[:1],
+                    .annotate(t=models.Sum("cantidad_definitiva")).values("t")[:1],
                     output_field=decimal_qty,
                 ),
                 Value(Decimal("0")),

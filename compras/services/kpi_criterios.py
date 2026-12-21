@@ -36,6 +36,7 @@ from compras.models import (
     Recepcion,
     RecepcionDetalle,
 )
+from compras.services.calidad import rechazo_definitivo
 from finanzas.models import FacturaProveedor, FacturaProveedorDetalle
 
 ESTATUS_OC_COMPROMETIDAS = (
@@ -132,11 +133,12 @@ def rechazos_oc(alcance: AlcanceCompras):
 
 
 def rechazado_para_neto(alcance: AlcanceCompras):
-    """Lo que el estatus de la OC resta de lo recibido: cualquier cantidad
-    rechazada por Calidad, sobre OCs comprometidas."""
-    return inspecciones_oc(alcance).filter(
+    """Lo que el estatus de la OC resta de lo recibido (``cantidad_definitiva`` de
+    ``rechazo_definitivo``), sobre OCs comprometidas."""
+    return rechazo_definitivo().filter(
+        alcance.oc(_RUTA_CALIDAD),
+        recepcion_detalle__recepcion__tipo_origen=Recepcion.TipoOrigen.ORDEN_COMPRA,
         recepcion_detalle__orden_compra_detalle__orden_compra__estatus__in=ESTATUS_OC_COMPROMETIDAS,
-        cantidad_rechazada__gt=0,
     )
 
 
@@ -202,7 +204,7 @@ def cumplimiento_por_unidad(alcance: AlcanceCompras, por_proveedor: bool = False
         fila(r, c)["cantidad_recibida"] += r["t"] or 0
 
     c = campos("recepcion_detalle__orden_compra_detalle__", "recepcion_detalle__orden_compra_detalle__orden_compra__")
-    for r in rechazado_para_neto(alcance).values(*c).annotate(t=Sum("cantidad_rechazada")).order_by():
+    for r in rechazado_para_neto(alcance).values(*c).annotate(t=Sum("cantidad_definitiva")).order_by():
         fila(r, c)["cantidad_recibida"] -= r["t"] or 0
 
     return por_unidad
@@ -247,7 +249,7 @@ def cumplimiento_pendiente_por_oc(alcance: AlcanceCompras):
     for r in (
         rechazado_para_neto(alcance)
         .values(oc_rech, f"recepcion_detalle__orden_compra_detalle__{unidad}")
-        .annotate(t=Sum("cantidad_rechazada")).order_by()
+        .annotate(t=Sum("cantidad_definitiva")).order_by()
     ):
         f = filas.get((r[oc_rech], r[f"recepcion_detalle__orden_compra_detalle__{unidad}"]))
         if f:

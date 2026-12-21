@@ -4,8 +4,8 @@
   ``?pre_orden``, ``?producto``).
 - ``GET /compras/necesidades/agrupadas/``: las pendientes, una fila por material
   (y sucursal) con lo que compras necesita para decidir.
-- ``POST /compras/ordenes/desde-necesidades/`` (``crear_oc_desde_necesidades``):
-  una OC consolidada en Borrador.
+- ``POST /compras/ordenes/desde-necesidades/`` (``crear_ocs_desde_necesidades``):
+  una OC consolidada en Borrador; dos si mezcla materia prima y producto terminado.
 
 Alcance: siempre ``user.empresa`` (superusuario incluido), como el listado de OC.
 """
@@ -21,6 +21,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.viewsets import GenericViewSet
 
+from catalogo.api.views import CODIGO_PRODUCTO_TERMINADO
 from catalogo.models import ProductoVariante
 from compras.models import NecesidadCompra, OrdenCompra, OrdenCompraDetalle
 from compras.services.orden_compra_view_service import puede_ver_contabilidad
@@ -240,15 +241,25 @@ def redondear_compra(cantidad, producto):
     return n
 
 
+def _tipo_compra(n):
+    """PT si la necesidad es de un SKU de producto terminado (EC-1155): se compra por
+    variante, con serie O, y solo se recibe en ``ALM-00`` (EC-1123). Lo demás es materia
+    prima, también un PT sin variante, que una OC de PT no admite. Es la misma regla con
+    que la edición de una OC de MP rechaza un SKU."""
+    tipo = n.producto.tipo
+    if n.producto_variante_id and tipo is not None and tipo.codigo == CODIGO_PRODUCTO_TERMINADO:
+        return OrdenCompra.TipoCompra.PRODUCTO_TERMINADO
+    return OrdenCompra.TipoCompra.MATERIA_PRIMA
+
+
 @transaction.atomic
-def crear_oc_desde_necesidades(user, proveedor_id, necesidad_ids):
+def crear_ocs_desde_necesidades(user, proveedor_id, necesidad_ids):
     """Una OC en Borrador con las necesidades pendientes, un renglón por
-    material (redondeado con ``redondear_compra``). Las necesidades pasan a
-    ``en_oc``; cada pre-orden registra ``oc_creada``. Devuelve la OC."""
+    material (redondeado con ``redondear_compra``); si mezclan materia prima y SKU de
+    producto terminado, una por tipo (``_tipo_compra``). Las necesidades pasan a
+    ``en_oc``; cada pre-orden registra ``oc_creada``. Devuelve las OC, la de MP primero."""
     from nucleo.models import Moneda
     from terceros.models import Proveedor
-    from produccion.services.pre_orden_service import eventos_oc
-    from produccion.models import PreOrdenEvento
     empresa = getattr(user, "empresa", None)
     if empresa is None:
         raise ValidationError({"empresa": "El usuario no tiene una empresa asignada."})
@@ -265,7 +276,7 @@ def crear_oc_desde_necesidades(user, proveedor_id, necesidad_ids):
         # Mismos candados que antes (necesidad y producto); la variante y su color van
         # en LEFT JOIN, que Postgres no deja bloquear.
         NecesidadCompra.objects.select_for_update(of=("self", "producto")).filter(pk__in=ids, empresa=empresa)
-        .select_related("producto", "producto_variante__color")
+        .select_related("producto__tipo", "producto_variante__color")
     )
     if len(necs) != len(ids):
         raise ValidationError({"necesidades": "Alguna necesidad no existe."})
@@ -280,13 +291,27 @@ def crear_oc_desde_necesidades(user, proveedor_id, necesidad_ids):
         or Moneda.objects.filter(empresa__isnull=True, codigo_iso="MXN", activo=True).first()
         or Moneda.objects.filter(empresa__isnull=True, activo=True).order_by("codigo_iso").first()
     )
+    por_tipo = defaultdict(list)
+    for n in necs:
+        por_tipo[_tipo_compra(n)].append(n)
+    return [
+        _crear_oc(user, empresa, sucursal_id, proveedor, moneda, tipo, por_tipo[tipo])
+        for tipo in (OrdenCompra.TipoCompra.MATERIA_PRIMA, OrdenCompra.TipoCompra.PRODUCTO_TERMINADO)
+        if tipo in por_tipo
+    ]
+
+
+def _crear_oc(user, empresa, sucursal_id, proveedor, moneda, tipo_compra, necs):
+    """La OC de ``crear_ocs_desde_necesidades`` para las necesidades de un tipo."""
+    from produccion.models import PreOrdenEvento
+    from produccion.services.pre_orden_service import eventos_oc
     por_material = defaultdict(list)
     for n in necs:
         por_material[(n.producto_id, n.producto_variante_id)].append(n)
     piezas = {p: redondear_compra(sum((n.cantidad for n in lista), CERO), lista[0].producto) for p, lista in por_material.items()}
     oc = OrdenCompra.objects.create(
         empresa=empresa, sucursal_id=sucursal_id, proveedor=proveedor, moneda=moneda, usuario=user,
-        tipo_compra=OrdenCompra.TipoCompra.MATERIA_PRIMA, estatus=OrdenCompra.EstatusOrdenCompra.BORRADOR,
+        tipo_compra=tipo_compra, estatus=OrdenCompra.EstatusOrdenCompra.BORRADOR,
         fecha_oc=timezone.localdate(), total_piezas=sum(piezas.values()),
         observaciones="Consolidada desde necesidades de compra de pre-órdenes de producción.",
     )
