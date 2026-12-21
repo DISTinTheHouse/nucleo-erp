@@ -1,4 +1,5 @@
 import logging
+from collections import Counter
 from nucleo.motivo import exigir_largo_motivo
 from datetime import timedelta
 from decimal import ROUND_DOWN, Decimal
@@ -1005,11 +1006,20 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
         if not detalle:
             return
         if materia_prima:
+            # Una OC que ya era de materia prima conserva las variantes que tenía (el
+            # color de las necesidades de compra, EC-1155), como PT con sus renglones
+            # legados; ninguna variante nueva.
+            previos = (
+                list(actuales.values_list("producto_id", "producto_variante_id"))
+                if oc is not None and oc.pk and oc.tipo_compra == tipo_compra else []
+            )
+            producto_de = {variante: producto for producto, variante in previos if variante}
             for idx, it in enumerate(detalle):
-                if it.get("producto_variante"):
+                if it.get("producto_variante") and it["producto_variante"] not in producto_de:
                     raise ValidationError(
                         {"detalle": f"El renglón #{idx + 1} trae SKU: en una OC de materia prima los renglones van por producto."}
                     )
+            self._rechazar_cambio_de_variante(detalle, previos, producto_de)
         elif tipo_compra == OrdenCompra.TipoCompra.PRODUCTO_TERMINADO:
             # PT se compra por SKU (#792). Sin variante solo se conserva un
             # renglón legado: el mismo producto ya iba sin variante en esta OC.
@@ -1054,6 +1064,28 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
                 raise ValidationError(
                     {"detalle": f"El producto del renglón #{idx + 1} no pertenece a la empresa de la orden."}
                 )
+
+    @staticmethod
+    def _rechazar_cambio_de_variante(detalle, previos, producto_de):
+        """OC de materia prima (EC-1155): de un renglón se editan precio y cantidad, no
+        la variante. Quitarle la variante o pasarlo a otra de la orden se ve como un
+        renglón de menos y otro de más del mismo producto. Solo quitar o solo agregar
+        renglones sigue permitido."""
+        antes = Counter(previos)
+        claves = [
+            (producto_de[it["producto_variante"]], it["producto_variante"]) if it.get("producto_variante")
+            else (it.get("producto"), None)
+            for it in detalle
+        ]
+        ahora = Counter(claves)
+        con_menos = {clave[0] for clave, n in antes.items() if ahora[clave] < n}
+        for idx, clave in enumerate(claves):
+            antes[clave] -= 1
+            if antes[clave] < 0 and clave[0] in con_menos:
+                raise ValidationError({"detalle": (
+                    f"El renglón #{idx + 1} cambia la variante de un renglón de la orden: "
+                    "en una OC de materia prima solo se editan su precio y cantidad."
+                )})
 
     def _armar_renglones(self, oc, detalle):
         """Renglones de la OC (sin guardar) a partir del body, y sus totales."""

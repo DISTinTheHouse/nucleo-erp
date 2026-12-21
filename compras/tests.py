@@ -12255,3 +12255,162 @@ class CalidadAuditoriaExternaTests(TestCase):
         with CaptureQueriesContext(connection) as capturado_auditoria:
             self.assertEqual(self._auditoria(auditoria).status_code, 200)
         self.assertLessEqual(len(capturado_auditoria), len(capturado_manual))
+
+
+class OrdenCompraRenglonesConColorTests(TestCase):
+    """EC-1155: la OC de materia prima que nace de necesidades con color se puede
+    preciar y autorizar (de un renglón con variante se editan precio y cantidad, no la
+    variante), y editar una OC no suelta las necesidades de sus renglones."""
+
+    @classmethod
+    def setUpTestData(cls):
+        from nucleo.models import UnidadMedida
+        from produccion.models import PreOrdenProduccion
+
+        cls.empresa = Empresa.objects.create(codigo="acme-col", razon_social="ACME Color SA")
+        cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="COL", nombre="COL")
+        cls.almacen = Almacen.objects.create(empresa=cls.empresa, sucursal=cls.sucursal, codigo="MP", nombre="MP")
+        for tipo, serie in (("ORDEN_COMPRA", "OC"), ("RECEPCION", "RC"), ("ORDEN_PRODUCCION", "OP")):
+            SerieFolio.objects.create(empresa=cls.empresa, sucursal=cls.sucursal, tipo_documento=tipo, serie=serie)
+        cls.proveedor = Proveedor.objects.create(
+            empresa=cls.empresa, nombre="Telas", codigo="P1", razon_social="Telas SA",
+            moneda=Moneda.objects.create(codigo_iso="MXN", nombre="Peso"),
+            sat_regimen_fiscal=SatRegimenFiscal.objects.create(codigo="601", descripcion="General"),
+            sat_forma_pago=SatFormaPago.objects.create(codigo="03", descripcion="Transferencia"),
+            sat_metodo_pago=SatMetodoPago.objects.create(codigo="PUE", descripcion="Una exhibición"),
+        )
+        cls.metro = UnidadMedida.objects.create(clave="mtr", nombre="Metro")
+        UnidadMedida.objects.create(clave="pz", nombre="Pieza")
+        mp = TipoProducto.objects.get_or_create(codigo="MP", defaults={"nombre": "Materia prima"})[0]
+        cls.negro, cls.gris = [
+            Color.objects.create(nombre=nombre, codigo=nombre[:3], codigo_hex="#000000") for nombre in ("NEGRO", "GRIS")
+        ]
+        cls.tela = Producto.objects.create(tipo=mp, empresa=cls.empresa, nombre="SHIFON", unidad_medida=cls.metro)
+        cls.hilo = Producto.objects.create(tipo=mp, empresa=cls.empresa, nombre="HILO", unidad_medida=cls.metro)
+        cls.tela_negra, cls.tela_gris = [
+            ProductoVariante.objects.create(
+                producto=cls.tela, empresa=cls.empresa, color=color, sku=f"SHI-{color.codigo}", precio_base="1",
+            )
+            for color in (cls.negro, cls.gris)
+        ]
+        cls.playera = ProductoVariante.objects.create(
+            producto=Producto.objects.create(tipo=_tipo_producto(), empresa=cls.empresa, nombre="PLAYERA"),
+            empresa=cls.empresa, color=cls.negro, sku="PLA-NEG", precio_base="1",
+        )
+        cls.usuario = Usuario.objects.create(
+            username="col", email="col@acme.test", empresa=cls.empresa, sucursal_default=cls.sucursal,
+            is_admin_empresa=True,
+        )
+        cls.pre = PreOrdenProduccion.objects.create(
+            empresa=cls.empresa, sucursal=cls.sucursal, origen="resurtido",
+            estatus=PreOrdenProduccion.Estatus.EN_COMPRA,
+        )
+
+    def setUp(self):
+        self.api = APIClient()
+        self.api.force_authenticate(user=self.usuario)
+
+    def _desde_necesidades(self, *materiales, cantidad="5"):
+        """OC de necesidades de ``materiales`` (una variante o, sin color, el producto)."""
+        from compras.models import NecesidadCompra
+
+        ids = [
+            NecesidadCompra.objects.create(
+                empresa=self.empresa, sucursal=self.sucursal, pre_orden=self.pre, cantidad=Decimal(cantidad),
+                producto=getattr(m, "producto", m), producto_variante=m if isinstance(m, ProductoVariante) else None,
+            ).pk
+            for m in materiales
+        ]
+        resp = self.api.post(
+            f"{ORDENES_URL}desde-necesidades/", {"proveedor": self.proveedor.pk, "necesidades": ids}, format="json",
+        )
+        self.assertEqual(resp.status_code, 201, resp.content)
+        return resp.json()["orden_compra"]["id"]
+
+    def _linea(self, material, cantidad=5, precio="45.50", **extra):
+        """Un renglón como lo manda el frontend: ``producto_variante`` o ``producto``, sin id."""
+        llave = "producto_variante" if isinstance(material, ProductoVariante) else "producto"
+        return {llave: material.pk, "cantidad": cantidad, "precio": precio, "descripcion": "Tela", **extra}
+
+    def _editar(self, oc_id, *lineas, via="put", header=None):
+        header = {"almacen": self.almacen.pk, **(header or {})}
+        if via == "put":  # encabezado plano y ``detalles``: el cuerpo del frontend
+            return self.api.put(f"{ORDENES_URL}{oc_id}/", {**header, "detalles": list(lineas)}, format="json")
+        return self.api.post(
+            f"{ORDENES_URL}onboarding/",
+            {"orden_compra_id": oc_id, "orden_compra": header, "detalle": list(lineas)}, format="json",
+        )
+
+    def _renglones(self, oc_id):
+        return list(
+            OrdenCompraDetalle.objects.filter(orden_compra_id=oc_id).order_by("id")
+            .values_list("producto_id", "producto_variante_id", "cantidad", "precio")
+        )
+
+    # --- variante en una OC de materia prima -------------------------------------------
+
+    def test_oc_de_necesidades_con_color_se_precia_y_autoriza(self):
+        for via in ("put", "onboarding"):
+            with self.subTest(via=via):
+                oc_id = self._desde_necesidades(self.tela_negra)
+                resp = self._editar(oc_id, self._linea(self.tela_negra, 8), via=via)
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertEqual(resp.json()["orden_compra"]["faltantes_autorizar"], [])
+                self.assertEqual(
+                    self._renglones(oc_id), [(self.tela.pk, self.tela_negra.pk, 8, Decimal("45.50"))],
+                )
+                resp = self.api.post(f"{ORDENES_URL}{oc_id}/aceptar/", {}, format="json")
+                self.assertEqual(resp.status_code, 200, resp.content)
+
+    def test_cambiar_la_variante_de_un_renglon_es_400(self):
+        solo_negra = (self.tela_negra,)
+        casos = {
+            "a otra variante": (solo_negra, [self._linea(self.tela_gris)], "El renglón #1 trae SKU"),
+            "quitarla": (solo_negra, [self._linea(self.tela)], "El renglón #1 cambia la variante"),
+            "a otra de la orden": (
+                (self.tela_negra, self.tela_gris), [self._linea(self.tela_negra), self._linea(self.tela_negra)],
+                "El renglón #2 cambia la variante",
+            ),
+            "ponerla en el renglón sin color": (
+                (self.tela_negra, self.tela), [self._linea(self.tela_negra), self._linea(self.tela_negra)],
+                "El renglón #2 cambia la variante",
+            ),
+        }
+        for caso, (materiales, lineas, mensaje) in casos.items():
+            oc_id = self._desde_necesidades(*materiales)
+            antes = self._renglones(oc_id)
+            for via in ("put", "onboarding"):
+                with self.subTest(caso=caso, via=via):
+                    resp = self._editar(oc_id, *lineas, via=via)
+                    self.assertEqual(resp.status_code, 400, resp.content)
+                    self.assertIn(mensaje, resp.json()["detalle"])
+                    self.assertEqual(self._renglones(oc_id), antes)
+
+    def test_agregar_variante_nueva_a_oc_de_mp_es_400(self):
+        oc_id = self._desde_necesidades(self.tela_negra)
+        resp = self._editar(oc_id, self._linea(self.tela_negra), self._linea(self.tela_gris))
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"detalle": (
+            "El renglón #2 trae SKU: en una OC de materia prima los renglones van por producto.")})
+
+    def test_oc_manual_de_mp_con_variante_sigue_en_400(self):
+        resp = self.api.post(f"{ORDENES_URL}onboarding/", {
+            "orden_compra": {"proveedor": self.proveedor.pk, "tipo_compra": "MP"},
+            "detalle": [self._linea(self.tela_negra)],
+        }, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(resp.json(), {"detalle": (
+            "El renglón #1 trae SKU: en una OC de materia prima los renglones van por producto.")})
+        self.assertFalse(OrdenCompra.objects.exists())
+
+    def test_pasar_de_pt_a_mp_reenviando_los_sku_sigue_en_400(self):
+        """La excepción es de una OC que ya era de materia prima."""
+        resp = self.api.post(f"{ORDENES_URL}onboarding/", {
+            "orden_compra": {"proveedor": self.proveedor.pk, "tipo_compra": "PT"},
+            "detalle": [self._linea(self.playera)],
+        }, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        oc_id = resp.json()["orden_compra"]["id"]
+        resp = self._editar(oc_id, self._linea(self.playera), header={"tipo_compra": "MP"})
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("trae SKU", resp.json()["detalle"])
