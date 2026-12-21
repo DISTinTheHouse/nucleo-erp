@@ -16421,3 +16421,82 @@ class MateriaPrimaPorColorTests(TestCase):
             movimiento_inventario__op=op, movimiento_inventario__tipo_movimiento="ENTRADA")
         self.assertEqual((entrada.cantidad, entrada.costo_unitario), (Decimal("15"), Decimal("60")))
         self.assertEqual(self._costo_promedio(), Decimal("74"))  # (35 x 80 + 15 x 60) / 50
+
+    # ------------------------------------------------------------------ EC-1152: orden de los candados
+
+    def _candados(self, accion):
+        """Ids de ``Existencia`` en el orden en que ``accion`` los bloquea por primera
+        vez, y las tablas de cada ``FOR UPDATE`` sobre ``existencias``."""
+        with CaptureQueriesContext(connection) as ctx:
+            accion()
+        ids, tablas = [], []
+        for consulta in [q["sql"] for q in ctx.captured_queries]:
+            if "FOR UPDATE" not in consulta or 'FROM "existencias"' not in consulta:
+                continue
+            tablas.append(consulta.split("FOR UPDATE", 1)[1].strip())
+            with connection.cursor() as cursor:
+                cursor.execute(consulta)
+                ids += [fila[0] for fila in cursor.fetchall() if fila[0] not in ids]
+        return ids, tablas
+
+    def _material_en_desorden(self):
+        """SHIFON (con y sin color) e HILO con ids intercalados y la más grande al final."""
+        otro = Almacen.objects.create(empresa=self.empresa, sucursal=self.sucursal, codigo="CAN", nombre="Candados")
+        Existencia.objects.filter(producto__in=[self.shifon, self.otra_mp]).delete()
+        for producto, variante, almacen, cantidad in (
+            (self.shifon, None, self.almacen, "4"), (self.otra_mp, None, self.almacen, "9"),
+            (self.shifon, self.neg, self.almacen, "12"), (self.shifon, self.gri, otro, "7"),
+            (self.otra_mp, None, otro, "60"), (self.shifon, self.neg, otro, "30"),
+        ):
+            Existencia.objects.create(
+                producto=producto, producto_variante=variante, almacen=almacen, cantidad=Decimal(cantidad))
+        bom = self._bom(self.pt, (None, "1"), (self.neg, "1"))
+        BomDetalle.objects.create(bom=bom, componente=self.otra_mp, cantidad=Decimal("1"), unidad=self.mtr)
+        return bom
+
+    def test_alta_recalculo_y_cancelacion_bloquean_existencias_por_id(self):
+        """Mismo orden (por id) en los tres caminos: con órdenes distintos, dos
+        peticiones a la vez sobre el mismo material se bloqueaban entre sí."""
+        from produccion.services.recalculo_consumo_service import RecalculoConsumoTelaService
+        bom = self._material_en_desorden()
+        ops = []
+
+        def recalcular(piezas):
+            RecalculoConsumoTelaService.recalcular(
+                ops[0].pk, self.empresa, piezas, [self.shifon.pk, self.otra_mp.pk], self.usuario)
+
+        for caso, accion in (
+            ("alta", lambda: ops.append(self._crear_op(bom, "10"))),
+            ("recálculo hacia arriba", lambda: recalcular(20)),
+            ("recálculo a la baja", lambda: recalcular(12)),
+            ("cancelación", lambda: self._cancelar(ops[0])),
+        ):
+            with self.subTest(caso=caso):
+                ids, tablas = self._candados(accion)
+                self.assertGreater(len(ids), 2)
+                self.assertEqual(ids, sorted(ids))
+                # Solo existencias: con el almacén bloqueado, el INSERT del movimiento
+                # de otra petición (su FK) también esperaría.
+                self.assertEqual(set(tablas), {'OF "existencias"'})
+
+    def test_descuento_consume_primero_la_existencia_mas_grande(self):
+        """El candado va por id; el consumo, de la más grande a la más chica (id en empate)."""
+        self._material_en_desorden()
+        plan = [
+            {"producto": self.shifon, "variante": self.neg, "cantidad": Decimal("35")},
+            {"producto": self.shifon, "variante": None, "cantidad": Decimal("12")},
+            {"producto": self.otra_mp, "variante": None, "cantidad": Decimal("61")},
+        ]
+        consumos = OrdenProduccionService._discount_existencias(plan, self.empresa, self.sucursal)
+        self.assertEqual(
+            [(c["producto"].nombre, c["producto_variante_id"], c["cantidad_before"], c["cantidad_consumida"])
+             for c in consumos],
+            [
+                ("SHIFON", self.neg.pk, Decimal("30"), Decimal("30")),
+                ("SHIFON", self.neg.pk, Decimal("12"), Decimal("5")),
+                # Sin color: NEGRO y GRIS quedaron en 7; gana el id menor (NEGRO).
+                ("SHIFON", self.neg.pk, Decimal("7"), Decimal("7")),
+                ("SHIFON", self.gri.pk, Decimal("7"), Decimal("5")),
+                ("HILO", None, Decimal("60"), Decimal("60")),
+                ("HILO", None, Decimal("9"), Decimal("1")),
+            ])

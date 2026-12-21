@@ -1,3 +1,5 @@
+from collections import defaultdict
+
 from nucleo.middleware import ip_auditoria
 from decimal import Decimal, ROUND_HALF_UP
 
@@ -128,8 +130,34 @@ class OrdenProduccionService:
         return sorted(plan.values(), key=lambda item: item["variante"] is None)
 
     @staticmethod
+    def _bloquear_existencias(filtro):
+        """Existencias de ``filtro`` bloqueadas en orden de id. El alta, el recálculo y
+        la cancelación de la OP bloquean todas las suyas así, en una consulta y antes de
+        mover alguna: con órdenes distintos se bloquearían entre sí. Solo
+        ``existencias`` (``of``): bloquear también el almacén haría esperar al
+        movimiento de otra petición, que lo referencia."""
+        return list(Existencia.objects.select_for_update(of=("self",)).filter(filtro).order_by("id"))
+
+    @staticmethod
     def _discount_existencias(plan, empresa, sucursal):
         consumos = []
+
+        # Variantes de los materiales sin color: también cuentan como su existencia.
+        variantes_de = defaultdict(set)
+        for pk, producto_id in ProductoVariante.objects.filter(
+            producto_id__in={item["producto"].pk for item in plan if item.get("variante") is None}
+        ).values_list("pk", "producto_id"):
+            variantes_de[producto_id].add(pk)
+        materiales = models.Q(pk__in=[])
+        for item in plan:
+            if item.get("variante") is not None:
+                materiales |= models.Q(producto_variante_id=item["variante"].pk)
+            else:
+                materiales |= models.Q(producto_id=item["producto"].pk)
+                materiales |= models.Q(producto_variante_id__in=variantes_de[item["producto"].pk])
+        bloqueadas = OrdenProduccionService._bloquear_existencias(
+            models.Q(almacen__empresa_id=empresa.pk, almacen__sucursal_id=sucursal.pk) & materiales
+        )
 
         for item in plan:
             producto = item["producto"]
@@ -137,24 +165,14 @@ class OrdenProduccionService:
             cantidad_requerida = item["cantidad"].quantize(QTY_PRECISION, rounding=ROUND_HALF_UP)
             if variante is not None:
                 # El BOM pide un color: solo la existencia de esa variante.
-                producto_filter = models.Q(producto_variante_id=variante.pk)
+                existencias = [ex for ex in bloqueadas if ex.producto_variante_id == variante.pk]
             else:
-                variante_ids = list(
-                    ProductoVariante.objects.filter(producto_id=producto.pk).values_list("pk", flat=True)
-                )
-                producto_filter = models.Q(producto_id=producto.pk)
-                if variante_ids:
-                    producto_filter |= models.Q(producto_variante_id__in=variante_ids)
-
-            existencias = list(
-                Existencia.objects.select_for_update()
-                .filter(
-                    almacen__empresa_id=empresa.pk,
-                    almacen__sucursal_id=sucursal.pk,
-                )
-                .filter(producto_filter)
-                .order_by("-cantidad", "id")
-            )
+                existencias = [
+                    ex for ex in bloqueadas
+                    if ex.producto_id == producto.pk or ex.producto_variante_id in variantes_de[producto.pk]
+                ]
+            # Se consume primero la más grande (con lo que dejaron los materiales anteriores).
+            existencias.sort(key=lambda ex: (-ex.cantidad, ex.pk))
 
             disponible = sum(
                 (OrdenProduccionService._to_decimal(ex.cantidad) for ex in existencias),

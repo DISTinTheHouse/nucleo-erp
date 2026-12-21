@@ -13,7 +13,7 @@ from nucleo.motivo import exigir_largo_motivo
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import Sum
+from django.db.models import Q, Sum
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
 
@@ -25,6 +25,7 @@ from produccion.models import (
     ConsumoProduccion, ConsumoProduccionDetalle, OrdenesBordado, OrdenesCorteManga, OrdenesReflejante,
     SalidaMaquila,
 )
+from produccion.services.orden_produccion_service import OrdenProduccionService
 
 CERO = Decimal("0")
 
@@ -142,14 +143,18 @@ def devolver_consumo_op(op, user, motivo, request=None):
     if not renglones:
         return []
 
+    # Todas bloqueadas por id antes de mover la primera, como el alta y el recálculo.
+    existencias = {}
+    for fila in OrdenProduccionService._bloquear_existencias(
+        Q(producto_id__in={k[0] for k, _ in renglones}, almacen_id__in={k[3] for k, _ in renglones})
+    ):
+        existencias.setdefault(
+            (fila.producto_id, fila.producto_variante_id, fila.variante_produccion_id, fila.almacen_id, fila.ubicacion_id),
+            fila)
+
     entradas = []
     for (prod, var, vp, alm, ubic), (cant, importe, con_costo, sin_costo) in sorted(renglones, key=lambda r: tuple(x or 0 for x in r[0])):
-        ex = (
-            Existencia.objects.select_for_update()
-            .filter(producto_id=prod, producto_variante_id=var, variante_produccion_id=vp,
-                    almacen_id=alm, ubicacion_id=ubic)
-            .order_by("id").first()
-        )
+        ex = existencias.get((prod, var, vp, alm, ubic))
         if ex is None:
             ex = Existencia(producto_id=prod, producto_variante_id=var, variante_produccion_id=vp,
                             almacen_id=alm, ubicacion_id=ubic, stock=0, cantidad=CERO)

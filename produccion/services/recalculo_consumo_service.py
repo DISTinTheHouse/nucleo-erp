@@ -130,9 +130,9 @@ class RecalculoConsumoTelaService:
         if any(e[0] is None for e in reparto):
             de_material |= models.Q(producto_id=producto.pk, producto_variante__isnull=True)
         existencias = {}
-        for fila in Existencia.objects.select_for_update().filter(
-            de_material, almacen_id__in={e[1] for e in reparto}, variante_produccion__isnull=True,
-        ).order_by("id"):
+        for fila in OrdenProduccionService._bloquear_existencias(
+            de_material & models.Q(almacen_id__in={e[1] for e in reparto}, variante_produccion__isnull=True)
+        ):
             existencias.setdefault((fila.producto_variante_id, fila.almacen_id, fila.ubicacion_id), fila)
 
         renglones = []
@@ -226,14 +226,12 @@ class RecalculoConsumoTelaService:
             })
 
         movimientos_salida, movimientos_entrada = [], []
-        # Saldo por material que comparten sus renglones con y sin color; se lee una
-        # vez, solo si algo regresa.
-        tomado = None
+        # Saldo por material que comparten sus renglones con y sin color.
         consumo_color = defaultdict(lambda: defaultdict(Decimal))
         for dato in materiales:
             if dato["producto_variante_id"] is not None:
                 consumo_color[dato["producto_id"]][dato["producto_variante_id"]] = dato["actual"]
-        resumen = []
+        cambian = []
         for dato in materiales:
             producto = telas[dato["producto_id"]]
             variante = variantes.get(dato["producto_variante_id"])
@@ -241,16 +239,28 @@ class RecalculoConsumoTelaService:
             actual = RecalculoConsumoTelaService._q(dato["actual"])
             objetivo = RecalculoConsumoTelaService._q(planeado * factor)
             delta = objetivo - actual
-            if delta == 0:
-                continue
+            if delta != 0:
+                cambian.append((producto, variante, delta, actual, objetivo))
+        suben = {p.pk for p, _v, delta, _a, _o in cambian if delta > 0}
+        bajan = {p.pk for p, _v, delta, _a, _o in cambian if delta < 0}
+        tomado = RecalculoConsumoTelaService._tomado_por_existencia(op, bajan) if bajan else {}
+        if len(cambian) > 1:
+            # Cada renglón bloquea sus existencias por id, pero uno tras otro no quedarían
+            # en orden: se bloquean todas antes de mover la primera.
+            OrdenProduccionService._bloquear_existencias(
+                models.Q(almacen__empresa_id=op.empresa_id, almacen__sucursal_id=op.sucursal_id)
+                & (models.Q(producto_id__in=suben) | models.Q(producto_variante__producto_id__in=suben))
+                | models.Q(almacen_id__in={e[1] for lotes in tomado.values() for e, _q in lotes})
+                & (models.Q(producto_id__in=bajan) | models.Q(producto_variante__producto_id__in=bajan))
+            )
+        resumen = []
+        for producto, variante, delta, actual, objetivo in cambian:
             if delta > 0:
                 consumos = OrdenProduccionService._discount_existencias(
                     [{"producto": producto, "variante": variante, "cantidad": delta}], op.empresa, op.sucursal
                 )
                 movimientos_salida.extend(consumos)
             else:
-                if tomado is None:
-                    tomado = RecalculoConsumoTelaService._tomado_por_existencia(op, ids)
                 movimientos_entrada.extend(RecalculoConsumoTelaService._devolver(
                     producto, -delta, tomado[producto.pk], consumo_color[producto.pk], variante
                 ))
