@@ -750,7 +750,14 @@ def repartir_recepcion_oc(oc_id):
                 resto -= asignado
                 nuevo_est = n.estatus
                 if n.estatus != N.Estatus.HUERFANA:
-                    nuevo_est = N.Estatus.RECIBIDA if asignado >= n.cantidad - EPS else N.Estatus.EN_OC
+                    if asignado >= n.cantidad - EPS:
+                        nuevo_est = N.Estatus.RECIBIDA
+                    elif n.pre_orden.estatus == E.CANCELADA:
+                        # ``cancelar`` no toca las ya recibidas: al rechazarlas Calidad (o
+                        # cancelar la recepción) nadie espera la reposición (EC-1155).
+                        nuevo_est = N.Estatus.HUERFANA
+                    else:
+                        nuevo_est = N.Estatus.EN_OC
                 if asignado != n.cantidad_recibida or nuevo_est != n.estatus:
                     nuevo_recibido = asignado - n.cantidad_recibida
                     n.cantidad_recibida, n.estatus = asignado, nuevo_est

@@ -13079,3 +13079,19 @@ class OrdenCompraRenglonesConColorTests(TestCase):
                 self.assertEqual(resp.status_code, 200, resp.content)
                 self.assertEqual(OrdenCompra.objects.get(pk=oc_id).sucursal_id, self.sucursal.pk)
                 self.assertEqual(self._ligas(oc_id), ligas)
+
+    def test_rechazo_deja_huerfana_la_necesidad_de_una_pre_orden_cancelada(self):
+        for aprobada, rechazada in ((0, 10), (6, 4)):
+            with self.subTest(aprobada=aprobada):
+                Existencia.objects.all().delete()
+                pre = self._pre_con_material()
+                renglon = self._recibir(self._oc_autorizada(pre), 10)
+                self.assertEqual(self._necesidades(pre)[0][0], "recibida")
+                resp = self.api.post(f"/api/v1/produccion/pre-ordenes/{pre.pk}/cancelar/", {}, format="json")
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertEqual(self._necesidades(pre)[0][0], "recibida")
+
+                self._inspeccionar(renglon, aprobada, rechazada)
+                self.assertEqual(self._necesidades(pre), [("huerfana", Decimal("10"), Decimal(aprobada))])
+                pre.refresh_from_db()
+                self.assertEqual(pre.estatus, "cancelada")
