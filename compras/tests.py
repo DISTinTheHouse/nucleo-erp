@@ -12864,7 +12864,7 @@ class OrdenCompraRenglonesConColorTests(TestCase):
                 resp = self._editar(oc_id, *lineas, via=via, header=a_otra)
                 self.assertEqual(resp.status_code, 400, resp.content)
                 self.assertEqual(list(resp.json()), ["sucursal"])
-                self.assertIn("necesidades de compra de su sucursal", resp.json()["sucursal"])
+                self.assertIn("necesidades de compra de la sucursal COL", resp.json()["sucursal"])
                 self.assertEqual(OrdenCompra.objects.get(pk=oc_id).sucursal_id, self.sucursal.pk)
                 self.assertEqual(self._ligas(oc_id), ligas)
                 # Reenviar la misma sucursal, como hace el frontend, no es un cambio.
@@ -13061,3 +13061,21 @@ class OrdenCompraRenglonesConColorTests(TestCase):
         # Confirmar no la duplica.
         self._confirmar(pre)
         self.assertEqual(pre.necesidades.filter(estatus="pendiente").count(), 1)
+
+    def test_oc_en_otra_sucursal_puede_regresar_a_la_de_sus_necesidades(self):
+        """Una OC movida a otra sucursal antes de que se rechazara el cambio."""
+        otra = Sucursal.objects.create(empresa=self.empresa, codigo="OTR", nombre="Otra")
+        tercera = Sucursal.objects.create(empresa=self.empresa, codigo="TER", nombre="Tercera")
+        for via in ("put", "onboarding"):
+            with self.subTest(via=via):
+                oc_id = self._desde_necesidades(self.tela_negra)
+                ligas = self._ligas(oc_id)
+                OrdenCompra.objects.filter(pk=oc_id).update(sucursal=otra)
+                linea = self._linea(self.tela_negra)
+                resp = self._editar(oc_id, linea, via=via, header={"sucursal": tercera.pk, "almacen": None})
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertIn("de la sucursal COL y solo puede estar en esa", resp.json()["sucursal"])
+                resp = self._editar(oc_id, linea, via=via, header={"sucursal": self.sucursal.pk})
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertEqual(OrdenCompra.objects.get(pk=oc_id).sucursal_id, self.sucursal.pk)
+                self.assertEqual(self._ligas(oc_id), ligas)

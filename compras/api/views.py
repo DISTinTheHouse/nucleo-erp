@@ -924,15 +924,21 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
 
     @staticmethod
     def _rechazar_cambio_de_sucursal(oc, sucursal_id):
-        """400 si la OC cambia de sucursal y tiene necesidades de compra ligadas (EC-1155):
-        son de su sucursal y la recepción las cerraría con material que llegó a otra. Las
-        canceladas ya no esperan nada. Sin cambio no consulta."""
+        """400 si la OC cambia a una sucursal que no es la de sus necesidades de compra
+        ligadas (EC-1155): la recepción las cerraría con material que llegó a otra. Las
+        canceladas ya no esperan nada. Regresarla a la de sus necesidades sí se puede. Sin
+        cambio no consulta."""
         if not oc.pk or str(sucursal_id) == str(oc.sucursal_id):
             return
-        if oc.necesidades.exclude(estatus=NecesidadCompra.Estatus.CANCELADA).exists():
+        ajena = (
+            oc.necesidades.exclude(estatus=NecesidadCompra.Estatus.CANCELADA).exclude(sucursal_id=sucursal_id)
+            .select_related("sucursal").first()
+        )
+        if ajena is not None:
             raise ValidationError({"sucursal": (
-                "La orden viene de necesidades de compra de su sucursal y no puede cambiar a otra. "
-                "Para comprar para otra sucursal, cancélala y crea una orden nueva."
+                f"La orden tiene necesidades de compra de la sucursal {ajena.sucursal.nombre} y solo puede estar "
+                "en esa sucursal mientras las tenga ligadas. Para comprar para otra sucursal, cancélala y crea "
+                "una orden nueva."
             )})
 
     @staticmethod
