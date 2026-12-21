@@ -14,6 +14,8 @@ E = OrdenProduccion.EstatusOrdenProduccion
 
 # Estatus de los que ya no se sale (el negocio ya cerró la OP).
 TERMINALES = frozenset({E.COMPLETADO, E.CANCELADO})
+# Todos los demás: la OP sigue viva, también Detenido (se reanuda).
+ABIERTOS = tuple(estatus for estatus in E if estatus not in TERMINALES)
 
 # Siguientes estatus permitidos desde cada uno. El flujo normal es
 # Pendiente -> Preparación -> En producción -> Revisión -> Completado; Detenido

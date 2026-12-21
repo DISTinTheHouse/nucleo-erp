@@ -6791,6 +6791,160 @@ class ListaMaterialEmpresaTenantTests(_BomTenantBase, TestCase):
         self.assertIn("producto_variante", resp.data)
 
 
+class ListaMaterialOpsAbiertasTests(_BomTenantBase, TestCase):
+    """``lista-material/?producto_variante_id=`` trae ``ops_abiertas`` (EC-1159): las OP
+    abiertas cuyos renglones usan ese BOM, también las de muestra."""
+
+    E = OrdenProduccion.EstatusOrdenProduccion
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.sucursal_b = Sucursal.objects.create(empresa=cls.empresa, codigo="CDMX", nombre="Sucursal B")
+        cls.admin = Usuario.objects.create(
+            username="ti-admin", email="ti-admin@acme-ti.test", empresa=cls.empresa,
+            sucursal_default=cls.sucursal, is_admin_empresa=True,
+        )
+        cls.superusuario = Usuario.objects.create(
+            username="ti-super", email="ti-super@acme-ti.test", empresa=cls.empresa, is_superuser=True,
+        )
+        # BOM de una muestra dada de alta en catálogo: ligado a las dos variantes.
+        cls.bom = ListaMaterialBom.objects.create(
+            empresa=cls.empresa, producto_variante=cls.variante, variante_produccion=cls.variante_produccion,
+        )
+        BomDetalle.objects.create(bom=cls.bom, componente=cls.componente, cantidad=1, unidad=cls.unidad)
+
+    def _op(self, folio, *, bom=None, estatus=None, activo=True, muestra=False, empresa=None, sucursal=None,
+            renglones=(True,)):
+        """OP con un renglón por cada valor de ``renglones`` (su ``activo``)."""
+        op = OrdenProduccion.objects.create(
+            empresa=empresa or self.empresa,
+            sucursal=sucursal or (self.otra_sucursal if empresa == self.otra_empresa else self.sucursal),
+            folio_op=folio, estatus_op=estatus or self.E.PENDIENTE, activo=activo,
+        )
+        origen = {"variante_produccion": self.variante_produccion} if muestra else {"producto_variante": self.variante}
+        for renglon_activo in renglones:
+            OrdenProduccionDetalle.objects.create(
+                op=op, bom=bom or self.bom, cantidad=1, unidad=self.unidad, activo=renglon_activo, **origen,
+            )
+        return op
+
+    def _boms(self, usuario=None, variante=None):
+        resp = self._client(usuario).get(self.URL_BOM, {"producto_variante_id": (variante or self.variante).pk})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    def _folios(self, **kwargs):
+        [bom] = self._boms(**kwargs)
+        return [op["folio_op"] for op in bom["ops_abiertas"]]
+
+    def test_lista_las_op_normales_y_de_muestra_por_folio(self):
+        muestra = self._op("2026-OP-00047", muestra=True)
+        normal = self._op("2026-OP-00046")
+
+        [bom] = self._boms()
+
+        self.assertEqual(bom["ops_abiertas"], [
+            {"op_id": normal.pk, "folio_op": "2026-OP-00046"},
+            {"op_id": muestra.pk, "folio_op": "2026-OP-00047"},
+        ])
+
+    def test_solo_los_estatus_abiertos(self):
+        for estatus in self.E:
+            self._op(f"OP-{estatus.value}", estatus=estatus)
+
+        self.assertEqual(self._folios(), ["OP-1", "OP-2", "OP-3", "OP-4", "OP-6"])
+
+    def test_excluye_op_y_renglones_inactivos(self):
+        self._op("OP-INACTIVA", activo=False)
+        self._op("OP-RENGLON-INACTIVO", renglones=(False,))
+        self._op("OP-MIXTA", renglones=(False, True))
+
+        self.assertEqual(self._folios(), ["OP-MIXTA"])
+
+    def test_una_op_con_varios_renglones_del_bom_sale_una_vez(self):
+        self._op("OP-1", renglones=(True, True))
+
+        self.assertEqual(self._folios(), ["OP-1"])
+
+    def test_bom_sin_op_trae_lista_vacia(self):
+        # La OP es de otro BOM.
+        self._op("OP-OTRO-BOM", bom=self._bom(variante=self.variante_2))
+
+        [bom] = self._boms()
+        self.assertEqual((bom["ops_abiertas"], bom["ops_abiertas_otras_sucursales"]), ([], 0))
+
+    def test_op_de_otra_sucursal_se_cuenta_sin_exponerla(self):
+        propia = self._op("OP-A")
+        # Dos renglones: la OP se cuenta una vez. Cerradas e inactivas no cuentan.
+        ajena = self._op("OP-B", sucursal=self.sucursal_b, renglones=(True, True))
+        self._op("OP-B-CERRADA", sucursal=self.sucursal_b, estatus=self.E.COMPLETADO)
+        self._op("OP-B-INACTIVA", sucursal=self.sucursal_b, activo=False)
+
+        [bom] = self._boms()
+
+        self.assertEqual(bom["ops_abiertas"], [{"op_id": propia.pk, "folio_op": "OP-A"}])
+        self.assertEqual(bom["ops_abiertas_otras_sucursales"], 1)
+        # Mismo alcance que el listado de OP.
+        _conceder_permisos(self.usuario, self.empresa, ["R-PRODUCCION-OP"])
+        self.assertEqual(self._client().get(f"/api/v1/produccion/orden-produccion/{ajena.pk}/").status_code, 404)
+
+    def test_admin_y_superusuario_ven_las_op_de_todas_las_sucursales(self):
+        self._op("OP-A")
+        self._op("OP-B", sucursal=self.sucursal_b)
+
+        for usuario in (self.admin, self.superusuario):
+            with self.subTest(usuario=usuario.username):
+                [bom] = self._boms(usuario=usuario)
+                self.assertEqual([op["folio_op"] for op in bom["ops_abiertas"]], ["OP-A", "OP-B"])
+                self.assertEqual(bom["ops_abiertas_otras_sucursales"], 0)
+
+    def test_nunca_salen_op_de_otra_empresa(self):
+        # Renglón inconsistente a propósito: una OP ajena que apunta al BOM propio.
+        self._op("OP-AJENA", empresa=self.otra_empresa)
+        self._op("OP-PROPIA")
+
+        for usuario in (self.usuario, self.admin, self.superusuario):
+            with self.subTest(usuario=usuario.username):
+                [bom] = self._boms(usuario=usuario)
+                self.assertEqual([op["folio_op"] for op in bom["ops_abiertas"]], ["OP-PROPIA"])
+                self.assertEqual(bom["ops_abiertas_otras_sucursales"], 0)
+        self._bom_ajeno()
+        self.assertEqual(self._boms(variante=self.variante_ajena), [])
+
+    def test_sin_el_filtro_la_respuesta_no_cambia(self):
+        self._op("OP-1")
+        client = self._client()
+
+        for params in ({}, {"producto_variante_id": ""}):
+            with self.subTest(params=params), CaptureQueriesContext(connection) as consultas:
+                [bom] = client.get(self.URL_BOM, params).json()
+                self.assertEqual(set(bom), ListaMaterialEmpresaTenantTests.CAMPOS_BOM)
+            self.assertFalse([q for q in consultas if "ordenes_produccion" in q["sql"]])
+        # Tampoco el detalle, aunque lleve el filtro.
+        detalle = client.get(f"{self.URL_BOM}{self.bom.pk}/", {"producto_variante_id": self.variante.pk}).json()
+        self.assertEqual(set(detalle), ListaMaterialEmpresaTenantTests.CAMPOS_BOM)
+
+    def test_una_sola_consulta_sin_importar_cuantas_op(self):
+        client = self._client()
+        params = {"producto_variante_id": self.variante.pk}
+
+        def consultas():
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(client.get(self.URL_BOM, params).status_code, 200)
+            return len(ctx), len([q for q in ctx if "ordenes_produccion" in q["sql"]])
+
+        with CaptureQueriesContext(connection) as sin_filtro:
+            client.get(self.URL_BOM)
+        sin_op = consultas()
+        for n in range(5):
+            self._op(f"OP-{n}", muestra=bool(n % 2), renglones=(True, True))
+            self._op(f"OP-B-{n}", sucursal=self.sucursal_b)
+
+        self.assertEqual(sin_op, (len(sin_filtro) + 1, 1))
+        self.assertEqual(consultas(), sin_op)
+
+
 class BomDetalleTenantTests(_BomTenantBase, TestCase):
     """``BomDetalleSerializer``: ``componente`` y ``variante_produccion`` deben
     ser de la empresa del usuario en todos sus consumidores -- anidado en
