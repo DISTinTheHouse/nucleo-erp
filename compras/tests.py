@@ -12762,8 +12762,8 @@ class OrdenCompraRenglonesConColorTests(TestCase):
         oc_id = self._oc_autorizada(primera, segunda)
         self._inspeccionar(self._recibir(oc_id, 10), 10)
         self._recibir(oc_id, 10)
-        llave = (self.tela.pk, self.tela_negra.pk)
-        self.assertEqual((_en_calidad(primera), _en_calidad(segunda)), ({}, {llave: Decimal("10")}))
+        self.assertEqual(
+            (_en_calidad(primera), _en_calidad(segunda)), ({}, {segunda.necesidades.get(): Decimal("10")}))
 
         Existencia.objects.filter(producto_variante=self.tela_negra).update(cantidad=0, stock=0)
         self._confirmar(primera)
@@ -12980,3 +12980,37 @@ class OrdenCompraRenglonesConColorTests(TestCase):
                 self._crear_ocs(self.playera, self.tela_negra)
         self.assertFalse(OrdenCompra.objects.exists())
         self.assertEqual(set(NecesidadCompra.objects.values_list("estatus", flat=True)), {"pendiente"})
+
+    # --- cerrar saldo ---------------------------------------------------------------------
+
+    def _cerrar_saldo(self, oc_id):
+        with self.captureOnCommitCallbacks(execute=True):
+            return self.api.post(f"{ORDENES_URL}{oc_id}/cerrar-saldo/", {"motivo": "No repone"}, format="json")
+
+    def test_cerrar_saldo_reabre_lo_que_falto_aunque_se_confirme_antes(self):
+        pre = self._pre_con_material()
+        oc_id = self._oc_autorizada(pre)
+        self._inspeccionar(self._recibir(oc_id, 10), 6, 4)
+        self._confirmar(pre)
+        # Lo aprobado ya es existencia: no es sobrante.
+        self.assertEqual(pre.necesidades.get().sobrante, Decimal("0"))
+        self.assertEqual(self._cerrar_saldo(oc_id).status_code, 200)
+        esperadas = [("recibida", Decimal("6"), Decimal("6")), ("pendiente", Decimal("4"), Decimal("0"))]
+        pre.refresh_from_db()
+        self.assertEqual((pre.estatus, self._necesidades(pre)), ("en_compra", esperadas))
+        # Confirmar otra vez no duplica ni quita nada.
+        self._confirmar(pre)
+        self.assertEqual(self._necesidades(pre), esperadas)
+
+    def test_recepcion_parcial_en_calidad_y_aprobada_no_genera_sobrante(self):
+        pre = self._pre_con_material()
+        oc_id = self._oc_autorizada(pre)
+        renglon = self._recibir(oc_id, 6)
+        en_oc = [("en_oc", Decimal("10"), Decimal("6"))]
+        for paso in ("en Calidad", "aprobada"):
+            with self.subTest(paso=paso):
+                self._confirmar(pre)
+                self.assertEqual(self._necesidades(pre), en_oc)
+                self.assertEqual(pre.necesidades.get().sobrante, Decimal("0"))
+            if paso == "en Calidad":
+                self._inspeccionar(renglon, 6)

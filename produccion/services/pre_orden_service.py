@@ -451,14 +451,16 @@ def _necesidades_activas(pre):
 
 
 def _en_calidad(pre):
-    """``{(producto_id, variante_id): cantidad}`` de las necesidades ya recibidas de la
-    pre-orden que sigue en Calidad: llegó, pero todavía no es existencia (EC-1155). De un
+    """``{necesidad: cantidad}``: lo recibido de cada necesidad de la pre-orden (en OC o
+    recibida) que sigue en Calidad: llegó, pero todavía no es existencia (EC-1155). De un
     renglón compartido, lo aprobado cubre primero a las necesidades más urgentes, el orden
-    de ``repartir_recepcion_oc``. 1 consulta si no hay recibidas; 5 si algo está en Calidad."""
+    de ``repartir_recepcion_oc``. 1 consulta si no hay en OC ni recibidas; 5 si algo está
+    en Calidad."""
     from compras.api.views import RecepcionViewSet
     from compras.models import NecesidadCompra as N, Recepcion, RecepcionDetalle
     renglones = set(N.objects.filter(
-        pre_orden=pre, pre_orden_detalle__isnull=True, estatus=N.Estatus.RECIBIDA, orden_compra_detalle__isnull=False,
+        pre_orden=pre, pre_orden_detalle__isnull=True, estatus__in=[N.Estatus.EN_OC, N.Estatus.RECIBIDA],
+        orden_compra_detalle__isnull=False,
     ).values_list("orden_compra_detalle_id", flat=True))
     en_calidad = dict(
         RecepcionDetalle.objects.filter(
@@ -470,7 +472,7 @@ def _en_calidad(pre):
     if not en_calidad:
         return {}
     recibido = RecepcionViewSet()._recibido_por_detalle("orden_compra_detalle_id", list(en_calidad))
-    out, repartido = defaultdict(lambda: CERO), defaultdict(lambda: CERO)
+    out, repartido = {}, defaultdict(lambda: CERO)
     for n in N.objects.filter(
         orden_compra_detalle_id__in=list(en_calidad),
         estatus__in=[N.Estatus.EN_OC, N.Estatus.RECIBIDA, N.Estatus.HUERFANA],
@@ -479,29 +481,34 @@ def _en_calidad(pre):
         inicio = repartido[det]
         repartido[det] = fin = inicio + n.cantidad_recibida
         pendiente = fin - max(inicio, recibido[det] - en_calidad[det])
-        if (pendiente > EPS and n.pre_orden_id == pre.pk and n.pre_orden_detalle_id is None
-                and n.estatus == N.Estatus.RECIBIDA):
-            out[(n.producto_id, n.producto_variante_id)] += pendiente
-    return dict(out)
+        if pendiente > EPS and n.pre_orden_id == pre.pk and n.pre_orden_detalle_id is None:
+            out[n] = pendiente
+    return out
 
 
 def _ajustar_necesidades(pre, mats, usuario=None):
     """Iguala las necesidades activas de la pre-orden a sus faltantes: crea las
     que faltan (o la diferencia), reduce las pendientes que sobran y, si ya
     están en una OC, deja el excedente en ``sobrante`` sin tocar la OC.
+    Una necesidad en OC cuenta por lo que falta recibir más lo que sigue en Calidad:
+    lo aprobado ya es existencia y no es ``sobrante`` (EC-1155).
     Devuelve las necesidades creadas."""
     from compras.models import NecesidadCompra as N
     # Por material: producto + el color que pide el BOM (``producto_variante``).
     pendiente_por_prod = defaultdict(list)
     activo_por_prod = defaultdict(lambda: CERO)
+    en_calidad = _en_calidad(pre)
+    netos = {}
     for n in _necesidades_activas(pre).order_by("-id"):
-        neto = n.cantidad - n.sobrante
+        aprobado = n.cantidad_recibida - en_calidad.get(n, CERO)
+        netos[n.pk] = max(n.cantidad - n.sobrante - aprobado, CERO)
         llave = (n.producto_id, n.producto_variante_id)
-        activo_por_prod[llave] += neto
+        activo_por_prod[llave] += netos[n.pk]
         pendiente_por_prod[llave].append(n)
-    # Lo recibido que sigue en Calidad ya está comprado: no se vuelve a pedir (EC-1155).
-    for llave, cantidad in _en_calidad(pre).items():
-        activo_por_prod[llave] += cantidad
+    # Una ya recibida que sigue en Calidad está comprada: no se vuelve a pedir (EC-1155).
+    for n, cantidad in en_calidad.items():
+        if n.estatus == N.Estatus.RECIBIDA:
+            activo_por_prod[(n.producto_id, n.producto_variante_id)] += cantidad
     fecha_req = compromiso(pre)
     creadas = []
     faltante = {(m["producto_id"], m.get("producto_variante_id")): m for m in mats}
@@ -522,8 +529,7 @@ def _ajustar_necesidades(pre, mats, usuario=None):
             for n in pendiente_por_prod[prod]:  # primero las más nuevas
                 if sobra <= EPS:
                     break
-                neto = n.cantidad - n.sobrante
-                quita = min(neto, sobra)
+                quita = min(netos[n.pk], sobra)
                 if n.estatus == N.Estatus.PENDIENTE:
                     n.cantidad -= quita
                     if n.cantidad <= EPS:
