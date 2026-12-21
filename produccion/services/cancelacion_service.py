@@ -119,7 +119,7 @@ def devolver_consumo_op(op, user, motivo, request=None):
             "cantidad", "costo_unitario",
         )
     )
-    neto = defaultdict(lambda: [CERO, CERO, CERO])  # cantidad neta, Σ costo×salida, Σ salida
+    neto = defaultdict(lambda: [CERO, CERO, CERO, CERO])  # neta, Σ costo×salida, Σ salida con costo, Σ sin costo
     salidas_op = []
     for d in detalles:
         salida = d["movimiento_inventario__tipo_movimiento"] == TipoMovimiento.SALIDA
@@ -131,8 +131,9 @@ def devolver_consumo_op(op, user, motivo, request=None):
         fila = neto[llave]
         if salida:
             fila[0] += cant
-            fila[1] += cant * Decimal(str(d["costo_unitario"] or 0))
-            fila[2] += cant
+            costo = Decimal(str(d["costo_unitario"] or 0))
+            fila[1] += cant * costo
+            fila[2 if costo else 3] += cant
             salidas_op.append((llave, cant))
         else:
             fila[0] -= cant
@@ -142,7 +143,7 @@ def devolver_consumo_op(op, user, motivo, request=None):
         return []
 
     entradas = []
-    for (prod, var, vp, alm, ubic), (cant, importe, salidas) in sorted(renglones, key=lambda r: tuple(x or 0 for x in r[0])):
+    for (prod, var, vp, alm, ubic), (cant, importe, con_costo, sin_costo) in sorted(renglones, key=lambda r: tuple(x or 0 for x in r[0])):
         ex = (
             Existencia.objects.select_for_update()
             .filter(producto_id=prod, producto_variante_id=var, variante_produccion_id=vp,
@@ -156,12 +157,19 @@ def devolver_consumo_op(op, user, motivo, request=None):
         ex.cantidad = antes + cant
         ex.stock = max(int(ex.cantidad), 0)
         ex.save()
-        costo = (importe / salidas) if salidas else None
-        entradas.append((MovimientoInventarioDetalle(
-            producto_id=prod, producto_variante_id=var, variante_produccion_id=vp, almacen_id=alm,
-            ubicacion_destino_id=ubic, cantidad=cant, costo_unitario=CERO,
-            cantidad_antes=antes, cantidad_despues=ex.cantidad,
-        ), costo))
+        # Lo que salió sin costo (antes del costeo) regresa sin valor, en su propio
+        # renglón: promediarlo con lo costeado bajaría el costo del material. Es lo
+        # primero que salió, así que es lo último que un recálculo ya regresó.
+        sin_valor = min(cant, sin_costo)
+        for parte, costo in ((cant - sin_valor, importe / con_costo if con_costo else None), (sin_valor, None)):
+            if parte <= 0:
+                continue
+            entradas.append((MovimientoInventarioDetalle(
+                producto_id=prod, producto_variante_id=var, variante_produccion_id=vp, almacen_id=alm,
+                ubicacion_destino_id=ubic, cantidad=parte, costo_unitario=CERO,
+                cantidad_antes=antes, cantidad_despues=antes + parte,
+            ), costo))
+            antes += parte
 
     mov = MovimientoInventario.objects.create(
         empresa_id=op.empresa_id, sucursal_id=op.sucursal_id, pedido_id=op.pedido_id, op=op,

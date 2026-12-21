@@ -30,6 +30,7 @@ from rest_framework.test import APIClient
 
 from catalogo.models import Color, Producto, ProductoVariante, Talla, TipoProducto, VarianteProductoProduccion
 from inventarios.models import (
+    CostoInventario,
     Almacen,
     Existencia,
     MovimientoInventario,
@@ -16370,3 +16371,53 @@ class MateriaPrimaPorColorTests(TestCase):
         hilo.refresh_from_db()
         self.assertEqual(hilo.cantidad, Decimal("30"))
         self.assertEqual(sum(self._foto().values()), Decimal("16"))
+
+    # ------------------------------------------------------------------ EC-1152: costo de lo devuelto
+
+    def _costo_promedio(self, costo=None):
+        """El promedio de SHIFON; con ``costo``, lo fija antes."""
+        fila, _ = CostoInventario.objects.get_or_create(empresa=self.empresa, producto=self.shifon)
+        if costo is not None:
+            CostoInventario.objects.filter(pk=fila.pk).update(costo_promedio=Decimal(costo))
+        fila.refresh_from_db()
+        return fila.costo_promedio
+
+    def test_cancelar_op_antigua_no_baja_el_costo_promedio(self):
+        """Lo que salió antes del costeo (costo 0) regresa sin valor; solo lo costeado
+        entra a su costo. Antes las 15 entraban a 16.67 y el promedio bajaba a 40."""
+        self._repartir("3")
+        ubicacion = Ubicacion.objects.create(almacen=self.almacen, pasillo="COSTO")
+        Existencia.objects.create(producto=self.shifon, almacen=self.almacen, ubicacion=ubicacion, cantidad=Decimal("50"))
+        inicial = self._foto()
+        op = self._crear_op(self._bom(self.pt, (None, "1")), "10")
+        self._quitar_almacen(op)  # y costo 0: aún no hay promedio
+        self._costo_promedio("50")
+        self._recalcular(op, 15)
+        devuelto = self._cancelar(op)
+        self.assertEqual(self._costo_promedio(), Decimal("50"))
+        self.assertEqual(self._foto(), inicial)
+        self.assertEqual(self._resumen_actual(op), {None: Decimal("0")})
+        self.assertEqual([Decimal(d["delta"]) for d in devuelto], [Decimal("5"), Decimal("10")])
+        self.assertEqual([Decimal(d["cantidad_after"]) for d in devuelto], [Decimal("40"), Decimal("50")])
+
+    def test_cancelar_op_antigua_revalua_solo_con_lo_costeado(self):
+        """Con otro promedio al cancelar, solo pesan las 5 que salieron con costo."""
+        a, = self._repartir("50")
+        op = self._crear_op(self._bom(self.pt, (None, "1")), "10")
+        self._costo_promedio("50")
+        self._recalcular(op, 15)
+        self._costo_promedio("85")
+        self._cancelar(op)  # (35 x 85 + 5 x 50) / 40; las otras 10 no lo mueven
+        self.assertEqual(self._costo_promedio(), Decimal("80.625"))
+
+    def test_cancelar_op_con_todo_costeado_regresa_en_un_renglon(self):
+        a, = self._repartir("50")
+        self._costo_promedio("50")
+        op = self._crear_op(self._bom(self.pt, (None, "1")), "10")
+        self._costo_promedio("80")
+        self._recalcular(op, 15)
+        self._cancelar(op)  # 10 a 50 y 5 a 80: las 15 entran a 60
+        entrada = MovimientoInventarioDetalle.objects.get(
+            movimiento_inventario__op=op, movimiento_inventario__tipo_movimiento="ENTRADA")
+        self.assertEqual((entrada.cantidad, entrada.costo_unitario), (Decimal("15"), Decimal("60")))
+        self.assertEqual(self._costo_promedio(), Decimal("74"))  # (35 x 80 + 15 x 60) / 50
