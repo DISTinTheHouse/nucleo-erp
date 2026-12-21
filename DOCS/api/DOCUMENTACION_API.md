@@ -3098,7 +3098,7 @@ COTIZACION_EDIT_WINDOW_MINUTES=45
     "detalle": [ { "producto": 55, "cantidad": 20, "precio": 120.5 } ] }
   ```
 
-  Si mandas `detalle`, **se borran y recrean todos los renglones** (no es merge parcial). Si lo omites, los renglones existentes no se tocan.
+  Si mandas `detalle`, es la lista completa (no es merge parcial): los renglones que no vengan se borran. Desde EC-1155, el renglón que ya estaba **se actualiza en su lugar y conserva su `id`**, y con él sus necesidades de compra, que se marcan recibidas al recibir la OC; antes se borraban y recreaban todos y las necesidades se quedaban «en OC». Se casa por `producto` + `producto_variante`. Si esa pareja se repite en varios renglones, manda el `id` del renglón (opcional; uno que no corresponde se ignora) y, sin él, el orden; al quitar alguno se conservan primero los que tienen necesidades. La respuesta y el `GET` los listan por `id`: los agregados van al final. Si omites `detalle`, los renglones existentes no se tocan.
 - También acepta el encabezado **plano** (sin `orden_compra`). Se valida igual que el anidado: un valor inválido (`fecha_vencimiento`, `porcentaje_iva`, ...) → `400` por campo.
 - Respuesta `200`: `{ "orden_compra": {...}, "detalle": [...] }`.
 - 404 si la OC no existe o no es de tu empresa (no 403).

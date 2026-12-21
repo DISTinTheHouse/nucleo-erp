@@ -521,6 +521,9 @@ class OrdenCompraOnboardingHeaderSerializer(serializers.Serializer):
 class OrdenCompraOnboardingDetalleInputSerializer(serializers.Serializer):
     # Uno de los dos: con ``producto_variante`` (OC de PT, por SKU) el producto
     # sale de la variante.
+    # ``id`` del renglón guardado (opcional, al editar): solo distingue entre renglones
+    # con el mismo producto y variante; uno que no corresponde se ignora (EC-1155).
+    id = serializers.IntegerField(required=False, allow_null=True)
     producto = serializers.IntegerField(required=False, allow_null=True)
     producto_variante = serializers.IntegerField(required=False, allow_null=True)
     cantidad = serializers.IntegerField(min_value=1)

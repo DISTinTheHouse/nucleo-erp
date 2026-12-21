@@ -12414,3 +12414,200 @@ class OrdenCompraRenglonesConColorTests(TestCase):
         resp = self._editar(oc_id, self._linea(self.playera), header={"tipo_compra": "MP"})
         self.assertEqual(resp.status_code, 400, resp.content)
         self.assertIn("trae SKU", resp.json()["detalle"])
+
+    # --- la edición conserva los renglones y sus necesidades --------------------------------
+
+    def _ligas(self, oc_id):
+        """``{(producto, variante) de la necesidad: id de su renglón}``."""
+        from compras.models import NecesidadCompra
+
+        return {
+            (n.producto_id, n.producto_variante_id): n.orden_compra_detalle_id
+            for n in NecesidadCompra.objects.filter(orden_compra_id=oc_id)
+        }
+
+    def _recibir_todo(self, oc_id):
+        lineas = OrdenCompraDetalle.objects.filter(orden_compra_id=oc_id).order_by("id")
+        with self.captureOnCommitCallbacks(execute=True):
+            resp = self.api.post(RECEPCION_ONBOARDING_URL, {
+                "recepcion": {"orden_compra": oc_id, "almacen": self.almacen.pk, "serie_codigo": "RC"},
+                "detalle": [{"orden_compra_detalle": d.pk, "cantidad_recibida": str(d.cantidad)} for d in lineas],
+            }, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return Recepcion.objects.get(orden_compra_id=oc_id)
+
+    def test_editar_conserva_las_necesidades_y_se_marcan_recibidas(self):
+        """Precio, cantidad, un renglón de más y otro de menos; con y sin color."""
+        from compras.models import NecesidadCompra
+
+        for via in ("put", "onboarding"):
+            with self.subTest(via=via):
+                oc_id = self._desde_necesidades(self.tela_negra, self.tela_gris, self.hilo)
+                ligas = self._ligas(oc_id)
+                self.assertNotIn(None, ligas.values())
+                # En otro orden, con precio y cantidad nuevos, y uno agregado sin color.
+                resp = self._editar(
+                    oc_id, self._linea(self.hilo, 7), self._linea(self.tela_gris, 6), self._linea(self.tela_negra, 9),
+                    self._linea(self.tela, 2), via=via,
+                )
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertEqual(self._ligas(oc_id), ligas)
+                self.assertEqual({d["id"] for d in resp.json()["detalle"]} & set(ligas.values()), set(ligas.values()))
+                # Quitar el agregado y repetir los demás tampoco las suelta.
+                resp = self._editar(
+                    oc_id, self._linea(self.tela_negra, 9), self._linea(self.tela_gris, 6), self._linea(self.hilo, 7),
+                    via=via,
+                )
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertEqual(self._ligas(oc_id), ligas)
+                self.assertEqual(len(self._renglones(oc_id)), 3)
+                self.assertEqual(self.api.post(f"{ORDENES_URL}{oc_id}/aceptar/", {}, format="json").status_code, 200)
+                self._recibir_todo(oc_id)
+                self.assertEqual(
+                    set(NecesidadCompra.objects.filter(orden_compra_id=oc_id).values_list("estatus", "cantidad_recibida")),
+                    {("recibida", Decimal("5"))},
+                )
+
+    def test_quitar_un_renglon_no_suelta_las_necesidades_de_los_demas(self):
+        oc_id = self._desde_necesidades(self.tela_negra, self.hilo)
+        ligas = self._ligas(oc_id)
+        resp = self._editar(oc_id, self._linea(self.tela_negra))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(len(self._renglones(oc_id)), 1)
+        self.assertEqual(self._ligas(oc_id)[(self.tela.pk, self.tela_negra.pk)], ligas[(self.tela.pk, self.tela_negra.pk)])
+
+    def test_renglones_repetidos_se_casan_por_id_o_por_su_necesidad(self):
+        oc_id = self._desde_necesidades(self.hilo)
+        ligado = self._ligas(oc_id)[(self.hilo.pk, None)]
+        libre = OrdenCompraDetalle.objects.create(
+            orden_compra_id=oc_id, producto=self.hilo, sucursal=self.sucursal, cantidad=1, precio=1,
+        ).pk
+
+        def cantidades():
+            return dict(OrdenCompraDetalle.objects.filter(orden_compra_id=oc_id).values_list("id", "cantidad"))
+
+        # Con ``id``, cada uno el suyo aunque cambien de orden; sin él, en el orden guardado.
+        self._editar(oc_id, self._linea(self.hilo, 20, id=libre), self._linea(self.hilo, 10, id=ligado))
+        self.assertEqual(cantidades(), {ligado: 10, libre: 20})
+        self._editar(oc_id, self._linea(self.hilo, 11), self._linea(self.hilo, 21))
+        self.assertEqual(cantidades(), {ligado: 11, libre: 21})
+        # Un ``id`` que no es de la orden se ignora.
+        self.assertEqual(self._editar(oc_id, self._linea(self.hilo, 12, id=0), self._linea(self.hilo, 22)).status_code, 200)
+        self.assertEqual(cantidades(), {ligado: 12, libre: 22})
+        # Queda uno: el que tiene la necesidad, aunque se haya creado después.
+        nuevo = OrdenCompraDetalle.objects.create(
+            orden_compra_id=oc_id, producto=self.hilo, sucursal=self.sucursal, cantidad=3, precio=1,
+        ).pk
+        self.pre.necesidades.filter(orden_compra_id=oc_id).update(orden_compra_detalle=nuevo)
+        self._editar(oc_id, self._linea(self.hilo, 30))
+        self.assertEqual(cantidades(), {nuevo: 30})
+        self.assertEqual(self._ligas(oc_id), {(self.hilo.pk, None): nuevo})
+
+    def test_historial_solo_de_los_renglones_que_cambian(self):
+        oc_id = self._desde_necesidades(self.tela_negra, self.hilo)
+        self._editar(oc_id, self._linea(self.tela_negra), self._linea(self.hilo))
+
+        def historial():
+            return list(OrdenCompraDetalle.history.filter(orden_compra_id=oc_id).order_by("history_id")
+                        .values_list("producto_id", "history_type"))
+
+        antes = historial()
+        self._editar(oc_id, self._linea(self.tela_negra, 6), self._linea(self.hilo))
+        self.assertEqual(historial(), antes + [(self.tela.pk, "~")])
+
+    def test_oc_de_pt_editada_conserva_sus_renglones(self):
+        resp = self.api.post(f"{ORDENES_URL}onboarding/", {
+            "orden_compra": {"proveedor": self.proveedor.pk, "tipo_compra": "PT"},
+            "detalle": [self._linea(self.playera)],
+        }, format="json")
+        oc_id, renglon = resp.json()["orden_compra"]["id"], resp.json()["detalle"][0]["id"]
+        resp = self._editar(oc_id, self._linea(self.playera, 9, "7.00"))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual([(d["id"], d["cantidad"], d["precio"]) for d in resp.json()["detalle"]], [(renglon, 9, "7.00")])
+        self.assertEqual(resp.json()["orden_compra"]["subtotal"], "63.00")
+
+    def test_consultas_de_la_edicion_no_crecen_con_los_renglones(self):
+        def consultas(n):
+            resp = self.api.post(f"{ORDENES_URL}onboarding/", {
+                "orden_compra": {"proveedor": self.proveedor.pk}, "detalle": [self._linea(self.hilo)] * n,
+            }, format="json")
+            oc_id = resp.json()["orden_compra"]["id"]
+            # Todos cambian, uno se quita y otro se agrega.
+            lineas = [self._linea(self.hilo, 8)] * (n - 1) + [self._linea(self.tela)]
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(self._editar(oc_id, *lineas).status_code, 200)
+            return len(ctx)
+
+        self.assertEqual(consultas(3), consultas(20))
+
+    # --- cadena completa ----------------------------------------------------------------
+
+    def test_cadena_del_bom_con_color_a_la_op(self):
+        # Tela sin color de sobra: no cubre el color ni la consume la OP.
+        sin_color = Existencia.objects.create(producto=self.tela, almacen=self.almacen, cantidad=1000, stock=1000)
+        self._cadena(self.tela_negra)
+        sin_color.refresh_from_db()
+        self.assertEqual(sin_color.cantidad, Decimal("1000"))
+
+    def test_cadena_del_bom_sin_color_a_la_op(self):
+        self._cadena(None)
+
+    def _cadena(self, variante):
+        """BOM -> pre-orden -> necesidad -> OC -> precio -> autorizar -> recibir -> Calidad
+        -> existencia -> la pre-orden queda Lista sola -> la OP la consume."""
+        from compras.models import NecesidadCompra
+        from produccion.models import (
+            BomDetalle, ConsumoProduccionDetalle, ListaMaterialBom, PreOrdenProduccion, PreOrdenProduccionDetalle,
+        )
+
+        bom = ListaMaterialBom.objects.create(empresa=self.empresa, producto_variante=self.playera)
+        BomDetalle.objects.create(
+            bom=bom, componente=self.tela, componente_variante=variante, cantidad=2, unidad=self.metro,
+        )
+        pre = PreOrdenProduccion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, origen="resurtido",
+            estatus=PreOrdenProduccion.Estatus.FALTAN_MATERIALES,
+        )
+        PreOrdenProduccionDetalle.objects.create(
+            pre_orden=pre, tipo_linea="fabricado", producto_variante=self.playera, cantidad=5,
+        )
+        pre_url = f"/api/v1/produccion/pre-ordenes/{pre.pk}/"
+        resp = self.api.post(f"{pre_url}confirmar-existencias/", {}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        necesidad = NecesidadCompra.objects.get(pre_orden=pre)
+        self.assertEqual((necesidad.producto_variante, necesidad.cantidad), (variante, Decimal("10")))
+
+        resp = self.api.post(f"{ORDENES_URL}desde-necesidades/", {
+            "proveedor": self.proveedor.pk, "necesidades": [necesidad.pk]}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        oc_id = resp.json()["orden_compra"]["id"]
+        self.assertEqual(self._editar(oc_id, self._linea(variante or self.tela, 10)).status_code, 200)
+        self.assertEqual(self.api.post(f"{ORDENES_URL}{oc_id}/aceptar/", {}, format="json").status_code, 200)
+
+        recepcion = self._recibir_todo(oc_id)
+        departamento = Departamento.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, codigo="CAL", nombre="Calidad")
+        inspector = Empleado.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, departamento=departamento, numero_empleado="1",
+            puesto=Puesto.objects.create(empresa=self.empresa, nombre="Inspector"), nombre="Ana",
+            apellido_paterno="Lopez", fecha_ingreso=timezone.localdate(),
+        )
+        with self.captureOnCommitCallbacks(execute=True):
+            resp = self.api.post("/api/v1/compras/calidad-inspecciones/onboarding/", {
+                "recepcion": recepcion.pk, "inspector": inspector.pk, "auditoria_externa": True}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+
+        existencia = Existencia.objects.get(producto=self.tela, producto_variante=variante)
+        self.assertEqual(existencia.cantidad, Decimal("10"))
+        necesidad.refresh_from_db()
+        self.assertEqual((necesidad.estatus, necesidad.cantidad_recibida), ("recibida", Decimal("10")))
+        # Sola, sin que nadie abra su detalle.
+        pre.refresh_from_db()
+        self.assertEqual(pre.estatus, PreOrdenProduccion.Estatus.LISTA)
+
+        resp = self.api.post(f"{pre_url}crear-op/", {}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        existencia.refresh_from_db()
+        self.assertEqual(existencia.cantidad, Decimal("0"))
+        consumo = ConsumoProduccionDetalle.objects.get(consumo_produccion__op_id=resp.json()["op_id"])
+        self.assertEqual((consumo.producto_variante, consumo.cantidad), (variante, Decimal("10")))
