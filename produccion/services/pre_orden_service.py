@@ -450,6 +450,41 @@ def _necesidades_activas(pre):
     return N.objects.filter(pre_orden=pre, pre_orden_detalle__isnull=True, estatus__in=[N.Estatus.PENDIENTE, N.Estatus.EN_OC])
 
 
+def _en_calidad(pre):
+    """``{(producto_id, variante_id): cantidad}`` de las necesidades ya recibidas de la
+    pre-orden que sigue en Calidad: llegó, pero todavía no es existencia (EC-1155). De un
+    renglón compartido, lo aprobado cubre primero a las necesidades más urgentes, el orden
+    de ``repartir_recepcion_oc``. 1 consulta si no hay recibidas; 5 si algo está en Calidad."""
+    from compras.api.views import RecepcionViewSet
+    from compras.models import NecesidadCompra as N, Recepcion, RecepcionDetalle
+    renglones = set(N.objects.filter(
+        pre_orden=pre, pre_orden_detalle__isnull=True, estatus=N.Estatus.RECIBIDA, orden_compra_detalle__isnull=False,
+    ).values_list("orden_compra_detalle_id", flat=True))
+    en_calidad = dict(
+        RecepcionDetalle.objects.filter(
+            orden_compra_detalle_id__in=renglones, recepcion__activo=True,
+            recepcion__estatus=Recepcion.EstatusRecepcion.EN_CALIDAD,
+        ).order_by().values("orden_compra_detalle_id").annotate(t=Sum("cantidad_recibida"))
+        .values_list("orden_compra_detalle_id", "t")
+    ) if renglones else {}
+    if not en_calidad:
+        return {}
+    recibido = RecepcionViewSet()._recibido_por_detalle("orden_compra_detalle_id", list(en_calidad))
+    out, repartido = defaultdict(lambda: CERO), defaultdict(lambda: CERO)
+    for n in N.objects.filter(
+        orden_compra_detalle_id__in=list(en_calidad),
+        estatus__in=[N.Estatus.EN_OC, N.Estatus.RECIBIDA, N.Estatus.HUERFANA],
+    ).order_by(models.F("fecha_requerida").asc(nulls_last=True), "id"):
+        det = n.orden_compra_detalle_id
+        inicio = repartido[det]
+        repartido[det] = fin = inicio + n.cantidad_recibida
+        pendiente = fin - max(inicio, recibido[det] - en_calidad[det])
+        if (pendiente > EPS and n.pre_orden_id == pre.pk and n.pre_orden_detalle_id is None
+                and n.estatus == N.Estatus.RECIBIDA):
+            out[(n.producto_id, n.producto_variante_id)] += pendiente
+    return dict(out)
+
+
 def _ajustar_necesidades(pre, mats, usuario=None):
     """Iguala las necesidades activas de la pre-orden a sus faltantes: crea las
     que faltan (o la diferencia), reduce las pendientes que sobran y, si ya
@@ -464,6 +499,9 @@ def _ajustar_necesidades(pre, mats, usuario=None):
         llave = (n.producto_id, n.producto_variante_id)
         activo_por_prod[llave] += neto
         pendiente_por_prod[llave].append(n)
+    # Lo recibido que sigue en Calidad ya está comprado: no se vuelve a pedir (EC-1155).
+    for llave, cantidad in _en_calidad(pre).items():
+        activo_por_prod[llave] += cantidad
     fecha_req = compromiso(pre)
     creadas = []
     faltante = {(m["producto_id"], m.get("producto_variante_id")): m for m in mats}
@@ -506,7 +544,8 @@ def _ajustar_necesidades(pre, mats, usuario=None):
 def _estatus_segun(pre, mats):
     if not _faltan(mats):
         return E.LISTA
-    return E.EN_COMPRA if (_necesidades_activas(pre).exists() or _oc_flujo_anterior(pre)) else E.FALTAN_MATERIALES
+    en_compra = _necesidades_activas(pre).exists() or _oc_flujo_anterior(pre) or _en_calidad(pre)
+    return E.EN_COMPRA if en_compra else E.FALTAN_MATERIALES
 
 
 def _oc_flujo_anterior(pre):

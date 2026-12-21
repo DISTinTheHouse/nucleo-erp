@@ -12663,3 +12663,108 @@ class OrdenCompraRenglonesConColorTests(TestCase):
         self.assertEqual(existencia.cantidad, Decimal("0"))
         consumo = ConsumoProduccionDetalle.objects.get(consumo_produccion__op_id=resp.json()["op_id"])
         self.assertEqual((consumo.producto_variante, consumo.cantidad), (variante, Decimal("10")))
+
+    # --- material en Calidad --------------------------------------------------------------
+
+    def _pre_con_material(self, piezas=5):
+        """Pre-orden de ``piezas`` que piden 2 de tela negra cada una, ya confirmada:
+        ``(pre-orden, OC autorizada de su necesidad)``."""
+        from produccion.models import BomDetalle, ListaMaterialBom, PreOrdenProduccion, PreOrdenProduccionDetalle
+
+        bom, creado = ListaMaterialBom.objects.get_or_create(empresa=self.empresa, producto_variante=self.playera)
+        if creado:
+            BomDetalle.objects.create(
+                bom=bom, componente=self.tela, componente_variante=self.tela_negra, cantidad=2, unidad=self.metro,
+            )
+        pre = PreOrdenProduccion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, origen="resurtido",
+            estatus=PreOrdenProduccion.Estatus.FALTAN_MATERIALES,
+        )
+        PreOrdenProduccionDetalle.objects.create(
+            pre_orden=pre, tipo_linea="fabricado", producto_variante=self.playera, cantidad=piezas,
+        )
+        self._confirmar(pre)
+        return pre
+
+    def _confirmar(self, pre):
+        with self.captureOnCommitCallbacks(execute=True):
+            resp = self.api.post(f"/api/v1/produccion/pre-ordenes/{pre.pk}/confirmar-existencias/", {}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        pre.refresh_from_db()
+
+    def _oc_autorizada(self, *pres):
+        """OC de las necesidades pendientes de ``pres``, con precio y autorizada."""
+        from compras.models import NecesidadCompra
+
+        necesidades = NecesidadCompra.objects.filter(pre_orden__in=pres, estatus="pendiente")
+        cantidad = int(sum(n.cantidad for n in necesidades))
+        resp = self.api.post(f"{ORDENES_URL}desde-necesidades/", {
+            "proveedor": self.proveedor.pk, "necesidades": [n.pk for n in necesidades]}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        oc_id = resp.json()["orden_compra"]["id"]
+        self.assertEqual(self._editar(oc_id, self._linea(self.tela_negra, cantidad)).status_code, 200)
+        self.assertEqual(self.api.post(f"{ORDENES_URL}{oc_id}/aceptar/", {}, format="json").status_code, 200)
+        return oc_id
+
+    def _recibir(self, oc_id, cantidad):
+        linea = OrdenCompraDetalle.objects.get(orden_compra_id=oc_id)
+        with self.captureOnCommitCallbacks(execute=True):
+            resp = self.api.post(RECEPCION_ONBOARDING_URL, {
+                "recepcion": {"orden_compra": oc_id, "almacen": self.almacen.pk, "serie_codigo": "RC"},
+                "detalle": [{"orden_compra_detalle": linea.pk, "cantidad_recibida": str(cantidad)}],
+            }, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return RecepcionDetalle.objects.filter(orden_compra_detalle=linea).latest("pk")
+
+    def _inspeccionar(self, renglon, aprobada, rechazada=0):
+        departamento, _ = Departamento.objects.get_or_create(
+            empresa=self.empresa, sucursal=self.sucursal, codigo="CAL", defaults={"nombre": "Calidad"})
+        puesto, _ = Puesto.objects.get_or_create(empresa=self.empresa, nombre="Inspector")
+        inspector, _ = Empleado.objects.get_or_create(
+            empresa=self.empresa, sucursal=self.sucursal, departamento=departamento, puesto=puesto, numero_empleado="1",
+            defaults={"nombre": "Ana", "apellido_paterno": "Lopez", "fecha_ingreso": timezone.localdate()},
+        )
+        with self.captureOnCommitCallbacks(execute=True):
+            resp = self.api.post("/api/v1/compras/calidad-inspecciones/onboarding/", {
+                "recepcion": renglon.recepcion_id, "inspector": inspector.pk, "detalle": [{
+                    "recepcion_detalle": renglon.pk, "cantidad_aprobada": str(aprobada),
+                    "cantidad_rechazada": str(rechazada), "resultado": "rechazo" if rechazada else "liberado",
+                    "motivo_rechazo": "Manchada" if rechazada else "",
+                }]}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+
+    def _necesidades(self, pre):
+        return list(pre.necesidades.order_by("id").values_list("estatus", "cantidad", "cantidad_recibida"))
+
+    def test_material_en_calidad_no_se_vuelve_a_pedir(self):
+        pre = self._pre_con_material()
+        renglon = self._recibir(self._oc_autorizada(pre), 10)
+        recibida = [("recibida", Decimal("10"), Decimal("10"))]
+        pre.refresh_from_db()
+        self.assertEqual((pre.estatus, self._necesidades(pre)), ("en_compra", recibida))
+
+        self._confirmar(pre)
+        self.assertEqual((pre.estatus, self._necesidades(pre)), ("en_compra", recibida))
+
+        self._inspeccionar(renglon, 10)
+        pre.refresh_from_db()
+        self.assertEqual((pre.estatus, self._necesidades(pre)), ("lista", recibida))
+
+    def test_en_calidad_solo_cubre_a_la_necesidad_que_sigue_ahi(self):
+        """Un renglón de dos pre-órdenes: lo aprobado es de la primera, lo que está en
+        Calidad de la segunda. Si se consume lo aprobado, solo la primera vuelve a pedir."""
+        from produccion.services.pre_orden_service import _en_calidad
+
+        primera = self._pre_con_material()
+        segunda = self._pre_con_material()
+        oc_id = self._oc_autorizada(primera, segunda)
+        self._inspeccionar(self._recibir(oc_id, 10), 10)
+        self._recibir(oc_id, 10)
+        llave = (self.tela.pk, self.tela_negra.pk)
+        self.assertEqual((_en_calidad(primera), _en_calidad(segunda)), ({}, {llave: Decimal("10")}))
+
+        Existencia.objects.filter(producto_variante=self.tela_negra).update(cantidad=0, stock=0)
+        self._confirmar(primera)
+        self._confirmar(segunda)
+        self.assertEqual([n[0] for n in self._necesidades(primera)], ["recibida", "pendiente"])
+        self.assertEqual([n[0] for n in self._necesidades(segunda)], ["recibida"])
