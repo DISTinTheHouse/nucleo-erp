@@ -16312,3 +16312,61 @@ class MateriaPrimaPorColorTests(TestCase):
                          [(self.almacen.pk, ubicacion.pk, "15.00000000")])
         self.assertEqual(self._foto(), inicial)
         self.assertEqual(self._resumen_actual(op), {None: Decimal("0")})
+
+    def _regresar_como_antes(self, op, existencia, cantidad, variante=None):
+        """Lo que hacía el recálculo a la baja antes de #1940: todo el sobrante a una
+        existencia, aunque la OP no hubiera tomado tanto de ella."""
+        existencia.refresh_from_db()
+        antes = existencia.cantidad
+        existencia.cantidad = antes + Decimal(cantidad)
+        existencia.save()
+        consumo = ConsumoProduccion.objects.create(op=op)
+        consumo.detalles.create(producto=self.shifon, producto_variante=variante, cantidad=-Decimal(cantidad))
+        mov = MovimientoInventario.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, op=op, tipo_movimiento="ENTRADA", usuario=self.usuario)
+        mov.detalles.create(
+            producto=self.shifon, producto_variante_id=existencia.producto_variante_id, almacen=existencia.almacen,
+            cantidad=Decimal(cantidad), cantidad_antes=antes, cantidad_despues=existencia.cantidad)
+
+    def test_cancelar_op_mal_recalculada_devuelve_solo_lo_neto(self):
+        """#1940: una OP recalculada antes del arreglo puede tener existencias a las
+        que regresó más de lo tomado. Antes cancelar ignoraba ese saldo: 25 en vez de 21."""
+        a, b, c, d = self._repartir("6", "5", "5", "5")
+        op = self._crear_op(self._bom(self.pt, (None, "1")), "10")  # A 6, B 4
+        self._recalcular(op, 20)  # C 5, D 5
+        self._regresar_como_antes(op, a, "10")  # A queda en -4
+        devuelto = self._cancelar(op)
+        # El 4 de más en A cuenta contra la última salida (D): de 5 regresa 1.
+        self.assertEqual(
+            {x["almacen_id"]: Decimal(x["delta"]) for x in devuelto},
+            {b.almacen_id: Decimal("4"), c.almacen_id: Decimal("5"), d.almacen_id: Decimal("1")})
+        self.assertEqual(sum(self._foto().values()), Decimal("21"))
+        self.assertEqual(self._resumen_actual(op), {None: Decimal("0")})
+
+    def test_cancelar_op_mal_recalculada_con_color_deja_el_resumen_en_ceros(self):
+        """Se compensa por material, también entre sus colores: el sobrante del renglón
+        sin color que se fue de más a GRIS o a NEGRO."""
+        for caso, pv, de_mas in (("a gris", self.pt, self.gri), ("a negro", self.pt2, self.neg)):
+            with self.subTest(caso=caso):
+                self._existencias(neg="30", gri="5", producto="26")
+                fila = {e.producto_variante_id: e for e in Existencia.objects.filter(producto=self.shifon)}
+                op = self._crear_op(self._bom(pv, (self.neg, "1"), (None, "1")), "10")  # NEGRO 10, SHIFON 10
+                self._recalcular(op, 30)  # NEGRO 20; sin color: SHIFON 16 y GRIS 4
+                self._regresar_como_antes(op, fila[self.neg.pk], "20", variante=self.neg)
+                self._regresar_como_antes(op, fila[de_mas.pk], "20")
+                self._cancelar(op)
+                self.assertEqual(sum(self._foto().values()), Decimal("61"))
+                self.assertEqual(self._resumen_actual(op), {self.neg.pk: Decimal("0"), None: Decimal("0")})
+
+    def test_cancelar_compensa_cada_material_por_separado(self):
+        a, *_resto = self._repartir("6", "5", "5")
+        hilo = Existencia.objects.create(producto=self.otra_mp, almacen=self.almacen, cantidad=Decimal("30"))
+        bom = self._bom(self.pt, (None, "1"))
+        BomDetalle.objects.create(bom=bom, componente=self.otra_mp, cantidad=Decimal("2"), unidad=self.mtr)
+        op = self._crear_op(bom, "5")  # A 5, HILO 10
+        self._recalcular(op, 14)  # 9 de las otras dos
+        self._regresar_como_antes(op, a, "9")  # A queda en -4
+        self._cancelar(op)
+        hilo.refresh_from_db()
+        self.assertEqual(hilo.cantidad, Decimal("30"))
+        self.assertEqual(sum(self._foto().values()), Decimal("16"))

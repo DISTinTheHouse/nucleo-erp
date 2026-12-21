@@ -74,12 +74,36 @@ def exigir_op_cancelable(op):
         raise ValidationError({"salidas_maquila": f"La OP tiene la salida a maquila {sm[0]} {'recibida' if sm[1] == SalidaMaquila.Estatus.RECIBIDA else 'enviada'}: cancélala primero."})
 
 
+def _compensar_negativos(neto, salidas):
+    """Deja en ``neto`` solo lo que el material tiene tomado en total (#1940).
+
+    Una OP recalculada a la baja antes de #1940 pudo regresar a una existencia más de
+    lo que tomó de ella: su saldo es negativo y el de las demás suma de más. Ese
+    exceso se resta de los saldos positivos del mismo material, de la última salida a
+    la primera (lo regresado cuenta contra lo último que salió). ``salidas``: las
+    llaves de ``neto`` en el orden en que salieron, una por renglón con su cantidad.
+    Regresa los ``producto_id`` compensados; sin saldos negativos no cambia nada."""
+    exceso = defaultdict(lambda: CERO)
+    for llave, fila in neto.items():
+        if fila[0] < 0:
+            exceso[llave[0]] -= fila[0]
+    if not exceso:
+        return set()
+    for llave, cantidad in reversed(salidas):
+        resta = min(exceso.get(llave[0], CERO), cantidad, max(neto[llave][0], CERO))
+        if resta > 0:
+            neto[llave][0] -= resta
+            exceso[llave[0]] -= resta
+    return set(exceso)
+
+
 def devolver_consumo_op(op, user, motivo, request=None):
     """ENTRADA que regresa lo consumido neto por la OP (consumo inicial menos lo
     devuelto en recálculos) a la misma existencia (almacén/ubicación), al costo
-    promedio con que salió. Deja ``ConsumoProduccion`` negativo para que el
-    consumo de la OP quede en cero y el evento de inventario para los reportes.
-    Regresa los renglones devueltos."""
+    promedio con que salió. Nunca más de lo neto del material, aunque un recálculo
+    viejo haya regresado de más a una existencia (``_compensar_negativos``). Deja
+    ``ConsumoProduccion`` negativo para que el consumo de la OP quede en cero y el
+    evento de inventario para los reportes. Regresa los renglones devueltos."""
     detalles = (
         MovimientoInventarioDetalle.objects.filter(
             movimiento_inventario__op=op,
@@ -87,6 +111,7 @@ def devolver_consumo_op(op, user, motivo, request=None):
             movimiento_inventario__transferencia__isnull=True,
             movimiento_inventario__tipo_movimiento__in=[TipoMovimiento.SALIDA, TipoMovimiento.ENTRADA],
         )
+        .order_by("id")
         .values(
             "movimiento_inventario__tipo_movimiento", "producto_id", "producto_variante_id",
             "variante_produccion_id", "almacen_id", "ubicacion_origen_id", "ubicacion_destino_id",
@@ -95,6 +120,7 @@ def devolver_consumo_op(op, user, motivo, request=None):
         )
     )
     neto = defaultdict(lambda: [CERO, CERO, CERO])  # cantidad neta, Σ costo×salida, Σ salida
+    salidas_op = []
     for d in detalles:
         salida = d["movimiento_inventario__tipo_movimiento"] == TipoMovimiento.SALIDA
         ubic = d["ubicacion_origen_id"] if salida else d["ubicacion_destino_id"]
@@ -107,8 +133,10 @@ def devolver_consumo_op(op, user, motivo, request=None):
             fila[0] += cant
             fila[1] += cant * Decimal(str(d["costo_unitario"] or 0))
             fila[2] += cant
+            salidas_op.append((llave, cant))
         else:
             fila[0] -= cant
+    compensados = _compensar_negativos(neto, salidas_op)
     renglones = [(k, v) for k, v in neto.items() if v[0] > 0 and k[3]]
     if not renglones:
         return []
@@ -161,7 +189,9 @@ def devolver_consumo_op(op, user, motivo, request=None):
         ).values("producto_id", "producto_variante_id").annotate(t=Sum("cantidad"))
         .values_list("producto_id", "producto_variante_id", "t")
     ):
-        del_color = min(max(Decimal(str(neto or 0)), CERO), devuelto[(prod, var)])
+        # Compensado, lo del color pudo regresar por otra existencia del material.
+        tope = -por_material[(prod, None)] if prod in compensados else devuelto[(prod, var)]
+        del_color = min(max(Decimal(str(neto or 0)), CERO), tope)
         if del_color > 0:
             por_material[(prod, var)] -= del_color
             por_material[(prod, None)] += del_color
