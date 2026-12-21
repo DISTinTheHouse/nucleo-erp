@@ -15957,7 +15957,7 @@ class MateriaPrimaPorColorTests(TestCase):
         return pre
 
     def test_pre_orden_necesidades_y_oc_por_color(self):
-        from compras.api.necesidades import crear_oc_desde_necesidades
+        from compras.api.necesidades import crear_ocs_desde_necesidades
         from compras.models import NecesidadCompra, OrdenCompraDetalle
         from produccion.services.pre_orden_service import _ajustar_necesidades, materiales
         from terceros.models import Proveedor
@@ -15990,7 +15990,7 @@ class MateriaPrimaPorColorTests(TestCase):
             sat_forma_pago=SatFormaPago.objects.get_or_create(codigo="03", defaults={"descripcion": "Transf"})[0],
             sat_metodo_pago=SatMetodoPago.objects.get_or_create(codigo="PUE", defaults={"descripcion": "PUE"})[0],
         )
-        oc = crear_oc_desde_necesidades(self.usuario, proveedor.pk, [creadas[0].pk])
+        [oc] = crear_ocs_desde_necesidades(self.usuario, proveedor.pk, [creadas[0].pk])
         det = OrdenCompraDetalle.objects.get(orden_compra=oc)
         self.assertEqual((det.producto_id, det.producto_variante_id, det.descripcion),
                          (self.shifon.pk, self.neg.pk, "SHIFON - NEGRO"))

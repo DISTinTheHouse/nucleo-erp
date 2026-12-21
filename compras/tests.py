@@ -12773,8 +12773,10 @@ class OrdenCompraRenglonesConColorTests(TestCase):
 
     # --- SKU de producto terminado en una OC de necesidades ----------------------------------
 
-    def test_oc_de_necesidades_con_sku_de_pt_se_precia_solo_como_pt(self):
+    def test_oc_mp_anterior_con_sku_de_pt_se_precia_solo_como_pt(self):
+        """Una OC de antes de que los SKU de PT nacieran en una OC PT."""
         oc_id = self._desde_necesidades(self.playera)
+        OrdenCompra.objects.filter(pk=oc_id).update(tipo_compra="MP")
         antes = self._renglones(oc_id)
         for via in ("put", "onboarding"):
             with self.subTest(via=via):
@@ -12798,7 +12800,11 @@ class OrdenCompraRenglonesConColorTests(TestCase):
         self.assertIn("almacen", resp.json())
 
     def test_oc_con_color_y_sku_de_pt_solo_rechaza_el_sku(self):
-        oc_id = self._desde_necesidades(self.tela_negra, self.playera)
+        oc_id = self._desde_necesidades(self.tela_negra)
+        OrdenCompraDetalle.objects.create(
+            orden_compra_id=oc_id, producto=self.playera.producto, producto_variante=self.playera,
+            sucursal=self.sucursal, cantidad=5,
+        )
         resp = self._editar(oc_id, self._linea(self.tela_negra), self._linea(self.playera))
         self.assertEqual(resp.status_code, 400, resp.content)
         self.assertIn("El renglón #2 trae SKU", resp.json()["detalle"])
@@ -12872,3 +12878,105 @@ class OrdenCompraRenglonesConColorTests(TestCase):
                 resp = self._editar(sin_necesidades, self._linea(self.hilo), via=via, header=a_otra)
                 self.assertEqual(resp.status_code, 200, resp.content)
                 self.assertEqual(OrdenCompra.objects.get(pk=sin_necesidades).sucursal_id, otra.pk)
+
+    # --- tipo de compra de las OC de necesidades -------------------------------------------
+
+    def _crear_ocs(self, *materiales, clave=None):
+        """``(respuesta, {material: id de su necesidad}, reintento)`` de ``desde-necesidades/``."""
+        from compras.models import NecesidadCompra
+
+        ids = {
+            m: NecesidadCompra.objects.create(
+                empresa=self.empresa, sucursal=self.sucursal, pre_orden=self.pre, cantidad=Decimal("5"),
+                producto=getattr(m, "producto", m), producto_variante=m if isinstance(m, ProductoVariante) else None,
+            ).pk
+            for m in materiales
+        }
+        encabezados = {"HTTP_IDEMPOTENCY_KEY": clave} if clave else {}
+
+        def enviar():
+            resp = self.api.post(f"{ORDENES_URL}desde-necesidades/", {
+                "proveedor": self.proveedor.pk, "necesidades": list(ids.values())}, format="json", **encabezados)
+            self.assertEqual(resp.status_code, 201, resp.content)
+            return resp.json()
+
+        return enviar(), ids, enviar
+
+    def _oc_por_necesidad(self, ids):
+        from compras.models import NecesidadCompra
+
+        por_id = dict(NecesidadCompra.objects.filter(pk__in=ids.values()).values_list("pk", "orden_compra_id"))
+        return {m: por_id[pk] for m, pk in ids.items()}
+
+    def test_necesidades_de_pt_nacen_en_una_oc_pt_que_se_recibe_en_alm00(self):
+        data, ids, _ = self._crear_ocs(self.playera)
+        oc = data["orden_compra"]
+        self.assertEqual((oc["tipo_compra"], [o["id"] for o in data["ordenes_compra"]]), ("PT", [oc["id"]]))
+        ligas = self._ligas(oc["id"])
+        alm00 = Almacen.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, codigo="ALM-00", nombre="PRODUCTO TERMINADO",
+            tipo_almacen=TipoAlmacen.PRODUCTO_TERMINADO,
+        )
+        # Precio y cantidad, sin tocar el tipo: la necesidad sigue ligada.
+        resp = self._editar(oc["id"], self._linea(self.playera, 6), header={"almacen": alm00.pk, "tipo_compra": "PT"})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(self._ligas(oc["id"]), ligas)
+        self.assertNotIn(None, ligas.values())
+        resp = self.api.post(f"{ORDENES_URL}{oc['id']}/aceptar/", {}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertTrue(resp.json()["orden_compra"]["folio"].startswith("O-"))
+
+        def recibir(almacen):
+            with self.captureOnCommitCallbacks(execute=True):
+                return self.api.post(RECEPCION_ONBOARDING_URL, {
+                    "recepcion": {"orden_compra": oc["id"], "almacen": almacen.pk, "serie_codigo": "RC"},
+                    "detalle": [{"orden_compra_detalle": ligas[(self.playera.producto_id, self.playera.pk)],
+                                 "cantidad_recibida": "6"}],
+                }, format="json")
+
+        self.assertEqual(recibir(self.almacen).status_code, 400)
+        resp = recibir(alm00)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(self.pre.necesidades.get(pk=ids[self.playera]).estatus, "recibida")
+
+    def test_necesidades_de_mp_nacen_en_una_oc_mp(self):
+        """Con color, sin color y un PT sin variante (que una OC de PT no admite)."""
+        data, ids, _ = self._crear_ocs(self.tela_negra, self.hilo, self.playera.producto)
+        self.assertEqual([o["tipo_compra"] for o in data["ordenes_compra"]], ["MP"])
+        self.assertEqual(set(self._oc_por_necesidad(ids).values()), {data["orden_compra"]["id"]})
+        self.assertEqual(len(self._renglones(data["orden_compra"]["id"])), 3)
+
+    def test_lote_mixto_crea_una_oc_por_tipo(self):
+        data, ids, _ = self._crear_ocs(self.playera, self.tela_negra, self.hilo)
+        mp, pt = data["ordenes_compra"]
+        self.assertEqual((mp["tipo_compra"], pt["tipo_compra"], data["orden_compra"]["id"]), ("MP", "PT", mp["id"]))
+        self.assertEqual(
+            self._oc_por_necesidad(ids), {self.playera: pt["id"], self.tela_negra: mp["id"], self.hilo: mp["id"]})
+        self.assertEqual((mp["total_piezas"], pt["total_piezas"]), (10, 5))
+        ligas_mp, ligas_pt = self._ligas(mp["id"]), self._ligas(pt["id"])
+        self.assertNotIn(None, {*ligas_mp.values(), *ligas_pt.values()})
+        # Cada una se precia por su lado y conserva sus necesidades.
+        self.assertEqual(self._editar(mp["id"], self._linea(self.tela_negra), self._linea(self.hilo)).status_code, 200)
+        self.assertEqual(self._editar(pt["id"], self._linea(self.playera, 9)).status_code, 200)
+        self.assertEqual((self._ligas(mp["id"]), self._ligas(pt["id"])), (ligas_mp, ligas_pt))
+        eventos = self.pre.eventos.filter(evento="oc_creada").count()
+        self.assertEqual(eventos, 2)
+
+    def test_reintento_de_un_lote_mixto_responde_las_mismas_oc(self):
+        data, ids, reintentar = self._crear_ocs(self.playera, self.tela_negra, clave=str(uuid.uuid4()))
+        creadas = [o["id"] for o in data["ordenes_compra"]]
+        self.assertEqual([o["id"] for o in reintentar()["ordenes_compra"]], creadas)
+        self.assertEqual(OrdenCompra.objects.count(), 2)
+        # Pedida después en otra OC, la necesidad no la mete en la respuesta del reintento.
+        otra = OrdenCompra.objects.get(pk=creadas[1])
+        OrdenCompra.objects.filter(pk=otra.pk).update(created_at=otra.created_at + timedelta(minutes=5))
+        self.assertEqual([o["id"] for o in reintentar()["ordenes_compra"]], creadas[:1])
+
+    def test_lote_mixto_es_atomico(self):
+        from compras.models import NecesidadCompra
+
+        with mock.patch("produccion.services.pre_orden_service.eventos_oc", side_effect=[None, RuntimeError]):
+            with self.assertRaises(RuntimeError):
+                self._crear_ocs(self.playera, self.tela_negra)
+        self.assertFalse(OrdenCompra.objects.exists())
+        self.assertEqual(set(NecesidadCompra.objects.values_list("estatus", flat=True)), {"pendiente"})

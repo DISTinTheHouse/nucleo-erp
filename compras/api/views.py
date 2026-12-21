@@ -1023,8 +1023,9 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
         if materia_prima:
             # Una OC que ya era de materia prima conserva las variantes que tenía (el
             # color de las necesidades de compra, EC-1155), como PT con sus renglones
-            # legados; ninguna variante nueva. Un SKU de producto terminado (resurtido de
-            # compra directa) no: su OC se cambia a PT, que solo se recibe en ALM-00 (EC-1123).
+            # legados; ninguna variante nueva. Un SKU de producto terminado (de una OC de
+            # necesidades anterior a ``_tipo_compra``) no: su OC se cambia a PT, que solo se
+            # recibe en ALM-00 (EC-1123).
             filas = (
                 list(actuales.values_list("producto_id", "producto_variante_id", "producto__tipo__codigo"))
                 if oc is not None and oc.pk and oc.tipo_compra == tipo_compra else []
@@ -1409,7 +1410,7 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
 
     def respuesta_repetida(self, instancia):
         if self.action == "desde_necesidades":
-            return self._respuesta_desde_necesidades(instancia).data
+            return self._respuesta_desde_necesidades(self._ocs_del_envio(instancia)).data
         return self._respuesta_oc(instancia).data
 
     def _alta_onboarding(self, request):
@@ -1555,22 +1556,37 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
     def desde_necesidades(self, request):
         """Una OC consolidada (Borrador) desde necesidades de compra pendientes:
         ``{proveedor, necesidades: [ids]}``. Un renglón por material, redondeado
-        al mínimo/múltiplo de compra del material si lo tiene."""
-        from compras.api.necesidades import crear_oc_desde_necesidades
+        al mínimo/múltiplo de compra del material si lo tiene. Los SKU de producto
+        terminado van en una OC PT; si se mezclan con materia prima salen dos OC
+        (``ordenes_compra``) y ``orden_compra`` es la de MP (EC-1155)."""
+        from compras.api.necesidades import crear_ocs_desde_necesidades
         _exigir_permiso_oc(request, PERMISO_CREAR_OC)
 
         def alta():
-            oc = crear_oc_desde_necesidades(  # atómica
+            ocs = crear_ocs_desde_necesidades(  # atómica
                 request.user, request.data.get("proveedor"), request.data.get("necesidades"),
             )
-            return self._respuesta_desde_necesidades(oc)
+            return self._respuesta_desde_necesidades(ocs)
 
         return self.alta_idempotente(request, alta)
 
-    def _respuesta_desde_necesidades(self, oc):
-        # Nace en Borrador sin precios ni almacén: ``faltantes_autorizar`` lo dice desde ya (#1882).
+    def _ocs_del_envio(self, oc):
+        """Las OC que creó el envío repetido (la clave solo guarda la primera, ``oc``): con
+        ella, la que nació en ese momento con otras de las necesidades del mismo body. Si
+        esa ya se canceló, sus necesidades se liberaron y no sale."""
+        otras = self.get_queryset().filter(
+            pk__in=NecesidadCompra.objects.filter(
+                pk__in=self.request.data["necesidades"], empresa_id=oc.empresa_id,
+            ).values("orden_compra_id"),
+            created_at__range=(oc.created_at, oc.created_at + timedelta(seconds=10)),
+        ).exclude(pk=oc.pk).order_by("pk")
+        return [oc, *otras]
+
+    def _respuesta_desde_necesidades(self, ocs):
+        # Nacen en Borrador sin precios ni almacén: ``faltantes_autorizar`` lo dice desde ya (#1882).
+        ordenes = [self._orden_compra_con_faltantes(self._oc_para_respuesta(oc.pk)) for oc in ocs]
         return Response(
-            {"orden_compra": self._orden_compra_con_faltantes(self._oc_para_respuesta(oc.pk))},
+            {"orden_compra": ordenes[0], "ordenes_compra": ordenes},
             status=status.HTTP_201_CREATED,
         )
 
