@@ -139,7 +139,7 @@ def _con_pendiente(qs, campo, abierta):
         recibido=_recibido_neto(campo),
         en_calidad=ExpressionWrapper(
             _suma(_recepciones_en_calidad(), "cantidad_recibida", campo)
-            + _suma(en_cuarentena(), "cantidad_rechazada", renglon), output_field=NUM),
+            + _suma(en_cuarentena(), "cantidad_apartada", renglon), output_field=NUM),
     ).annotate(pendiente=Case(
         When(abierta, then=Greatest(F("cantidad") - F("recibido"), F("en_calidad"), output_field=NUM)),
         default=F("en_calidad"), output_field=NUM,

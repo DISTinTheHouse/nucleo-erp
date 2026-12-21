@@ -672,7 +672,7 @@ class ExistenciaViewSet(ExportacionArchivoMixin, viewsets.ModelViewSet):
             rechazado_sum = Coalesce(
                 Subquery(
                     rechazado.order_by().values(f"recepcion_detalle__{campo_detalle}")
-                    .annotate(t=models.Sum("cantidad_rechazada")).values("t")[:1],
+                    .annotate(t=models.Sum("cantidad_definitiva")).values("t")[:1],
                     output_field=decimal_qty,
                 ),
                 Value(Decimal("0")),

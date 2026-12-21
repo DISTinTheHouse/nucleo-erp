@@ -13180,3 +13180,141 @@ class OrdenCompraRenglonesConColorTests(TestCase):
         _pre, oc_id, _ = self._todo_en_cuarentena()
         fila = renglones_oc(self.empresa.pk).get(orden_compra_id=oc_id)
         self.assertEqual((fila.recibido, fila.en_calidad, fila.pendiente), (Decimal("0"), Decimal("10"), Decimal("10")))
+
+    # --- cuarentena devuelta al proveedor: rechazo definitivo ----------------------------------
+
+    DEVOLUCIONES_URL = "/api/v1/compras/devoluciones-proveedor/"
+
+    def _devolver(self, renglon, cantidad):
+        inspeccion = CalidadInspeccion.objects.exclude(estado="anulada").get(recepcion=renglon.recepcion_id)
+        with self.captureOnCommitCallbacks(execute=True):
+            resp = self.api.post(self.DEVOLUCIONES_URL, {
+                "calidad_inspeccion": inspeccion.pk, "motivo": "Tono distinto",
+                "detalles": [{"calidad_detalle": inspeccion.detalles.get().pk, "cantidad": str(cantidad)}],
+            }, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        return resp.json()["id"]
+
+    def _cancelar_devolucion(self, dev_id):
+        with self.captureOnCommitCallbacks(execute=True):
+            return self.api.post(f"{self.DEVOLUCIONES_URL}{dev_id}/cancelar/", {"motivo": "No salió"}, format="json")
+
+    def _assert_oc(self, oc_id, pre, estatus, recibidas, necesidades, por_recibir):
+        """Estatus, progreso, oferta de recepción y necesidades: la misma cuenta."""
+        self.assertEqual(self._estatus_oc(oc_id), estatus)
+        self.assertEqual(self.api.get(f"{ORDENES_URL}{oc_id}/").json()["piezas_recibidas"], recibidas)
+        self.assertEqual(self._necesidades(pre), necesidades)
+        ofrecidas = self.api.get(RECEPCION_ONBOARDING_URL).json()["busqueda"]["ordenes_compra"]
+        pendiente = {o["id"]: Decimal(str(o["detalle"][0]["cantidad_pendiente"])) for o in ofrecidas}.get(oc_id, 0)
+        self.assertEqual(pendiente, por_recibir)
+
+    def test_cuarentena_devuelta_reabre_la_oc_y_admite_reposicion(self):
+        pre, oc_id, renglon = self._todo_en_cuarentena()
+        self._devolver(renglon, 10)
+        en_oc = [("en_oc", Decimal("10"), Decimal("0"))]
+        self._assert_oc(oc_id, pre, Estatus.AUTORIZADA, "0.0000", en_oc, 10)
+        # Sigue ligada a la OC, que la va a reponer: confirmar no la duplica.
+        self._confirmar(pre)
+        self.assertEqual((pre.estatus, self._necesidades(pre)), ("en_compra", en_oc))
+        self._inspeccionar(self._recibir(oc_id, 10), 10)
+        self._assert_oc(oc_id, pre, Estatus.RECIBIDA, "10.0000", [("recibida", Decimal("10"), Decimal("10"))], 0)
+        pre.refresh_from_db()
+        self.assertEqual(pre.estatus, "lista")
+
+    def test_cuarentena_devuelta_permite_cerrar_el_saldo(self):
+        pre, oc_id, renglon = self._todo_en_cuarentena()
+        self._assert_cerrar_pendiente_de_calidad(oc_id)
+        dev_id = self._devolver(renglon, 10)
+        self.assertEqual(self._cerrar_saldo(oc_id).status_code, 200)
+        cerrada = [("recibida", Decimal("0"), Decimal("0")), ("pendiente", Decimal("10"), Decimal("0"))]
+        self._assert_oc(oc_id, pre, Estatus.RECIBIDA, "0.0000", cerrada, 0)
+        # Cerrada ya no se revierte su calidad: esa cuarentena no tendría salida.
+        resp = self._cancelar_devolucion(dev_id)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(list(resp.json()), ["orden_compra"])
+        self._assert_oc(oc_id, pre, Estatus.RECIBIDA, "0.0000", cerrada, 0)
+
+    def test_cancelar_la_devolucion_regresa_a_cuarentena(self):
+        pre, oc_id, renglon = self._todo_en_cuarentena()
+        dev_id = self._devolver(renglon, 10)
+        self.assertEqual(self._estatus_oc(oc_id), Estatus.AUTORIZADA)
+        self.assertEqual(self._cancelar_devolucion(dev_id).status_code, 200)
+        recibida = [("recibida", Decimal("10"), Decimal("10"))]
+        self._assert_oc(oc_id, pre, Estatus.RECIBIDA, "10.0000", recibida, 0)
+        self._confirmar(pre)
+        self.assertEqual((pre.estatus, self._necesidades(pre)), ("en_compra", recibida))
+        self._assert_cerrar_pendiente_de_calidad(oc_id)
+        # Y se puede liberar, como cualquier cuarentena.
+        self._revertir_calidad(renglon)
+        self._inspeccionar(renglon, 10)
+        pre.refresh_from_db()
+        self.assertEqual(pre.estatus, "lista")
+
+    def test_devolucion_parcial_solo_rechaza_lo_devuelto(self):
+        from ventas.services.stock_digital import renglones_oc
+
+        pre, oc_id, renglon = self._todo_en_cuarentena()
+        primera = self._devolver(renglon, 4)
+        parcial = [("en_oc", Decimal("10"), Decimal("6"))]
+        self._assert_oc(oc_id, pre, Estatus.PARCIALMENTE_RECIBIDA, "6.0000", parcial, 4)
+        fila = renglones_oc(self.empresa.pk).get(orden_compra_id=oc_id)
+        self.assertEqual((fila.recibido, fila.en_calidad, fila.pendiente), (Decimal("0"), Decimal("6"), Decimal("10")))
+        self._confirmar(pre)
+        self.assertEqual(self._necesidades(pre), parcial)
+        self.assertEqual(pre.necesidades.get().sobrante, Decimal("0"))
+        self._assert_cerrar_pendiente_de_calidad(oc_id)
+        # Se devuelve el resto y se cancela la primera: ahora son 4 en cuarentena.
+        self._devolver(renglon, 6)
+        self._assert_oc(oc_id, pre, Estatus.AUTORIZADA, "0.0000", [("en_oc", Decimal("10"), Decimal("0"))], 10)
+        self.assertEqual(self._cancelar_devolucion(primera).status_code, 200)
+        self._assert_oc(
+            oc_id, pre, Estatus.PARCIALMENTE_RECIBIDA, "4.0000", [("en_oc", Decimal("10"), Decimal("4"))], 6)
+        self._assert_cerrar_pendiente_de_calidad(oc_id)
+
+    def test_devolver_cuarentena_de_una_oc_ya_cerrada_regresa_la_necesidad(self):
+        """OC cerrada con cuarentena antes de que ``cerrar-saldo/`` lo impidiera."""
+        pre, oc_id, renglon = self._todo_en_cuarentena()
+        OrdenCompra.objects.filter(pk=oc_id).update(saldo_cerrado=True)
+        self._devolver(renglon, 4)
+        self._assert_oc(
+            oc_id, pre, Estatus.RECIBIDA, "6.0000",
+            [("recibida", Decimal("6"), Decimal("6")), ("pendiente", Decimal("4"), Decimal("0"))], 0)
+
+    def test_devolver_un_rechazo_no_recalcula_la_oc(self):
+        pre = self._pre_con_material()
+        oc_id = self._oc_autorizada(pre)
+        renglon = self._recibir(oc_id, 10)
+        self._inspeccionar(renglon, 6, 4)
+        antes = OrdenCompra.objects.filter(pk=oc_id).values().get(), self._necesidades(pre)
+        dev_id = self._devolver(renglon, 4)
+        self.assertEqual((OrdenCompra.objects.filter(pk=oc_id).values().get(), self._necesidades(pre)), antes)
+        self.assertEqual(self._cancelar_devolucion(dev_id).status_code, 200)
+        self.assertEqual((OrdenCompra.objects.filter(pk=oc_id).values().get(), self._necesidades(pre)), antes)
+
+    def test_cuarentena_devuelta_reabre_la_op_completada(self):
+        from produccion.models import ListaMaterialBom, OrdenProduccion, OrdenProduccionDetalle
+
+        E = OrdenProduccion.EstatusOrdenProduccion
+        op = OrdenProduccion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, folio_op="OP-Q", estatus_op=E.REVISION)
+        detalle = OrdenProduccionDetalle.objects.create(
+            op=op, cantidad=10, producto_variante=self.playera, unidad=self.metro,
+            bom=ListaMaterialBom.objects.create(empresa=self.empresa, producto_variante=self.playera),
+        )
+        renglon = RecepcionDetalle.objects.create(
+            recepcion=Recepcion.objects.create(
+                tipo_origen="OP", op=op, empresa=self.empresa, sucursal=self.sucursal, almacen=self.almacen,
+                proveedor=self.proveedor, usuario=self.usuario, folio="RC-Q", fecha_recepcion=timezone.now(),
+                estatus=Recepcion.EstatusRecepcion.EN_CALIDAD,
+            ),
+            producto=self.playera.producto, orden_produccion_detalle=detalle, cantidad_recibida=10,
+        )
+        self._inspeccionar(renglon, 0, 10, "cuarentena")
+        OrdenProduccion.objects.filter(pk=op.pk).update(estatus_op=E.COMPLETADO, fecha_fin=timezone.now())
+        dev_id = self._devolver(renglon, 4)
+        op.refresh_from_db()
+        self.assertEqual((op.estatus_op, op.fecha_fin), (E.REVISION, None))
+        # Cancelarla no la completa: cerrar la OP es decisión del usuario.
+        self.assertEqual(self._cancelar_devolucion(dev_id).status_code, 200)
+        op.refresh_from_db()
+        self.assertEqual(op.estatus_op, E.REVISION)

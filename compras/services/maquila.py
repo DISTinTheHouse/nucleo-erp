@@ -135,7 +135,7 @@ def op_por_recibir():
         .alias(
             total_recibido=suma(recibido, "cantidad_recibida", "orden_produccion_detalle"),
             total_rechazado=suma(
-                rechazado, "cantidad_rechazada", "recepcion_detalle__orden_produccion_detalle"),
+                rechazado, "cantidad_definitiva", "recepcion_detalle__orden_produccion_detalle"),
         )
         .filter(Q(cantidad__gt=F("total_recibido") - F("total_rechazado")) | Exists(con_sm))
     )
@@ -162,7 +162,7 @@ def oc_por_recibir():
         OrdenCompraDetalle.objects.filter(orden_compra=OuterRef("pk"))
         .alias(
             total_recibido=suma(recibido, "cantidad_recibida", "orden_compra_detalle"),
-            total_rechazado=suma(rechazado, "cantidad_rechazada", "recepcion_detalle__orden_compra_detalle"),
+            total_rechazado=suma(rechazado, "cantidad_definitiva", "recepcion_detalle__orden_compra_detalle"),
         )
         .filter(cantidad__gt=F("total_recibido") - F("total_rechazado"))
     )

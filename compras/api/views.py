@@ -268,7 +268,7 @@ def anotar_progreso_oc(qs):
         .annotate(oc_ref=F("recepcion_detalle__orden_compra_detalle__orden_compra_id"))
     )
     return qs.annotate(
-        progreso_recibido=_suma_por_oc(recibido, "cantidad_recibida") - _suma_por_oc(rechazado, "cantidad_rechazada"),
+        progreso_recibido=_suma_por_oc(recibido, "cantidad_recibida") - _suma_por_oc(rechazado, "cantidad_definitiva"),
     )
 
 
@@ -762,8 +762,8 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
                 recepcion_detalle__orden_compra_detalle__orden_compra=oc
             ).exists():
                 raise ValidationError({"recepciones": (
-                    "La OC tiene material en cuarentena, todavía pendiente de Calidad: revierte la inspección y "
-                    "libéralo o recházalo antes de cerrar el saldo."
+                    "La OC tiene material en cuarentena, todavía pendiente de Calidad: revierte la inspección para "
+                    "liberarlo o rechazarlo, o devuélvelo al proveedor, antes de cerrar el saldo."
                 )})
             if oc.estatus != OrdenCompra.EstatusOrdenCompra.PARCIALMENTE_RECIBIDA and not self._todo_rechazado(oc):
                 raise ValidationError({"estatus": (
@@ -2631,10 +2631,10 @@ class RecepcionViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelViewS
     def _cantidad_rechazada_calidad(self, **filtro_recepcion_detalle):
         # Lo que calidad rechaza deja de contar como "recibido": vuelve a ser
         # pendiente para la OC/OP de origen (ver DOCS/arquitectura/flujo-recepcion-calidad-compras.md).
-        # La cuarentena no es rechazo: sigue contando como recibida (EC-1155).
+        # La cuarentena no es rechazo mientras no se devuelva al proveedor (EC-1155).
         total = (
             rechazo_definitivo().filter(**filtro_recepcion_detalle)
-            .aggregate(total=Sum("cantidad_rechazada"))
+            .aggregate(total=Sum("cantidad_definitiva"))
             .get("total")
         )
         return Decimal(str(total or 0))
@@ -2645,7 +2645,7 @@ class RecepcionViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelViewS
         filas = (
             rechazo_definitivo().filter(**{f"{campo}__in": ids})
             .values(campo)
-            .annotate(total=Sum("cantidad_rechazada"))
+            .annotate(total=Sum("cantidad_definitiva"))
         )
         return {fila[campo]: Decimal(str(fila["total"] or 0)) for fila in filas}
 
