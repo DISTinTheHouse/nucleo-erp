@@ -680,7 +680,8 @@ def recalcular_listas(empresa_id, sucursal_id, op=None, motivo=None):
 def repartir_recepcion_oc(oc_id):
     """Tras recibir una OC: lo recibido de cada renglón se reparte entre sus
     necesidades por ``fecha_requerida`` (la más urgente primero) y se
-    recalculan las pre-órdenes afectadas."""
+    recalculan las pre-órdenes con algo recibido. Corre al recibir y otra vez al
+    inspeccionar Calidad, que es cuando entra la existencia."""
     from compras.models import NecesidadCompra as N, OrdenCompra, Recepcion, RecepcionDetalle
     necs = list(
         N.objects.filter(orden_compra_id=oc_id, estatus__in=[N.Estatus.EN_OC, N.Estatus.RECIBIDA, N.Estatus.HUERFANA])
@@ -715,7 +716,11 @@ def repartir_recepcion_oc(oc_id):
                     if nuevo_recibido > EPS and n.estatus != N.Estatus.HUERFANA:
                         evento(n.pre_orden, EV.MATERIAL_RECIBIDO, None,
                                f"{nombre_necesidad(n)}: {nuevo_recibido.normalize():f} (OC {oc.get('folio') or oc_id}).")
-                        afectadas.add(n.pre_orden_id)
+                # Aunque el reparto no cambie: la recepción marca lo recibido, pero la
+                # existencia entra después, al aprobar Calidad, que vuelve a llamar aquí.
+                # Sin esto la pre-orden no quedaba Lista hasta abrir su detalle (EC-1155).
+                if n.cantidad_recibida > EPS and n.estatus != N.Estatus.HUERFANA:
+                    afectadas.add(n.pre_orden_id)
     if oc.get("pre_orden_id"):  # OC de la versión anterior (una por pre-orden)
         afectadas.add(oc["pre_orden_id"])
     recalcular_ids(afectadas)
