@@ -12842,3 +12842,33 @@ class OrdenCompraRenglonesConColorTests(TestCase):
         self._inspeccionar(reposicion, 4)
         pre.refresh_from_db()
         self.assertEqual((pre.estatus, len(self._necesidades(pre))), ("lista", 1))
+
+    # --- cambio de sucursal ---------------------------------------------------------------
+
+    def test_cambiar_de_sucursal_con_necesidades_ligadas_es_400(self):
+        otra = Sucursal.objects.create(empresa=self.empresa, codigo="OTR", nombre="Otra")
+        almacen = Almacen.objects.create(empresa=self.empresa, sucursal=otra, codigo="MP2", nombre="MP2")
+        self.usuario.sucursales.set([self.sucursal, otra])
+        a_otra = {"sucursal": otra.pk, "almacen": almacen.pk}
+        for via in ("put", "onboarding"):
+            with self.subTest(via=via):
+                oc_id = self._desde_necesidades(self.tela_negra, self.hilo)
+                lineas = [self._linea(self.tela_negra), self._linea(self.hilo)]
+                ligas = self._ligas(oc_id)
+                resp = self._editar(oc_id, *lineas, via=via, header=a_otra)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(list(resp.json()), ["sucursal"])
+                self.assertIn("necesidades de compra de su sucursal", resp.json()["sucursal"])
+                self.assertEqual(OrdenCompra.objects.get(pk=oc_id).sucursal_id, self.sucursal.pk)
+                self.assertEqual(self._ligas(oc_id), ligas)
+                # Reenviar la misma sucursal, como hace el frontend, no es un cambio.
+                resp = self._editar(oc_id, *lineas, via=via, header={"sucursal": self.sucursal.pk})
+                self.assertEqual(resp.status_code, 200, resp.content)
+
+                resp = self.api.post(f"{ORDENES_URL}onboarding/", {
+                    "orden_compra": {"proveedor": self.proveedor.pk}, "detalle": [self._linea(self.hilo)],
+                }, format="json")
+                sin_necesidades = resp.json()["orden_compra"]["id"]
+                resp = self._editar(sin_necesidades, self._linea(self.hilo), via=via, header=a_otra)
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertEqual(OrdenCompra.objects.get(pk=sin_necesidades).sucursal_id, otra.pk)

@@ -36,6 +36,7 @@ from compras.models import (
     CalidadInspeccion,
     CalidadInspeccionDetalle,
     DevolucionProveedor,
+    NecesidadCompra,
     OrdenCompra,
     OrdenCompraDetalle,
     OrdenCompraRutaCritica,
@@ -906,6 +907,19 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
         return str(suc_almacen) != str(sucursal_id)
 
     @staticmethod
+    def _rechazar_cambio_de_sucursal(oc, sucursal_id):
+        """400 si la OC cambia de sucursal y tiene necesidades de compra ligadas (EC-1155):
+        son de su sucursal y la recepción las cerraría con material que llegó a otra. Las
+        canceladas ya no esperan nada. Sin cambio no consulta."""
+        if not oc.pk or str(sucursal_id) == str(oc.sucursal_id):
+            return
+        if oc.necesidades.exclude(estatus=NecesidadCompra.Estatus.CANCELADA).exists():
+            raise ValidationError({"sucursal": (
+                "La orden viene de necesidades de compra de su sucursal y no puede cambiar a otra. "
+                "Para comprar para otra sucursal, cancélala y crea una orden nueva."
+            )})
+
+    @staticmethod
     def _aplicar_tipo_cambio(oc, header):
         """``tipo_cambio`` del encabezado (#809): en MXN no aplica y queda ``null``;
         en otra moneda es obligatorio (400 si falta), porque convierte el precio de la
@@ -1476,6 +1490,7 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
                 self._sucursales_del_usuario(user, empresa).filter(pk=sucursal_id).exists()
             ):
                 raise ValidationError({"sucursal": "No tienes asignada esta sucursal."})
+            self._rechazar_cambio_de_sucursal(oc, sucursal_id)
             has_almacen = "almacen" in header
             if has_almacen:
                 almacen_id = self._validar_almacen_oc(
@@ -1696,6 +1711,8 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
                 proveedor_id=proveedor_id if has_proveedor else None,
                 moneda_id=moneda_id if has_moneda else None,
             )
+            if has_sucursal and sucursal_id:
+                self._rechazar_cambio_de_sucursal(oc, sucursal_id)
             has_almacen = "almacen" in header
             if has_almacen:
                 almacen_id = self._validar_almacen_oc(
