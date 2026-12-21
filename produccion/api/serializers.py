@@ -483,6 +483,25 @@ class ListaMaterialBomSerializer(serializers.ModelSerializer):
         except Exception:
             raise serializers.ValidationError("Error updating bom")
 
+
+class OpAbiertaBomSerializer(serializers.Serializer):
+    op_id = serializers.IntegerField()
+    folio_op = serializers.CharField()
+
+
+class ListaMaterialBomConOpsSerializer(ListaMaterialBomSerializer):
+    """BOM con sus OP abiertas (EC-1159): solo ``lista-material/?producto_variante_id=``.
+    Lee ``renglones_op_abiertas``, precargado y ordenado por folio en la vista."""
+
+    ops_abiertas = serializers.SerializerMethodField()
+
+    @extend_schema_field(OpAbiertaBomSerializer(many=True))
+    def get_ops_abiertas(self, bom):
+        # Una OP puede llevar varios renglones del mismo BOM: sale una vez.
+        folios = {renglon.op_id: renglon.op.folio_op for renglon in bom.renglones_op_abiertas}
+        return [{"op_id": op_id, "folio_op": folio} for op_id, folio in folios.items()]
+
+
 def _linea_ot(d):
     """Renglones de OB/OR/OCM: agrupados por línea del pedido; ``ListaEnOrdenDeTalla``
     ordena las tallas dentro de cada una (EC-1080)."""

@@ -103,6 +103,7 @@ from produccion.api.serializers import (
     AltaCatalogoInputSerializer,
     ConsumoPorTallaInputSerializer,
     ConsumoPorTallaSerializer,
+    ListaMaterialBomConOpsSerializer,
     ListaMaterialBomSerializer,
     BomDetalleSerializer,
     BomBulkItemSerializer,
@@ -723,8 +724,34 @@ class _EscrituraConCodigoMixin:
         return super().destroy(request, *args, **kwargs)
 
 
+def _renglones_op_abiertas(empresa):
+    """Renglones activos de OP abiertas de ``empresa``, por folio, para ``ops_abiertas``
+    del BOM (EC-1159). Se llega por ``bom`` y no por variante: una OP de muestra guarda
+    ``variante_produccion`` aunque su BOM ya esté ligado a la variante de catálogo."""
+    return (
+        OrdenProduccionDetalle.objects.filter(
+            activo=True, op__activo=True, op__empresa=empresa,
+            op__estatus_op__in=estatus_op_service.ABIERTOS,
+        )
+        .select_related('op').only('bom_id', 'op__folio_op').order_by('op__folio_op')
+    )
+
+
 class ListaMaterialBomViewSet(viewsets.ModelViewSet):
     serializer_class = ListaMaterialBomSerializer
+
+    def _con_ops_abiertas(self):
+        """``ops_abiertas`` solo sale en el listado filtrado por variante."""
+        return (
+            self.action == 'list'
+            and entero_param(self.request, 'producto_variante_id', positivo=True) is not None
+        )
+
+    def get_serializer_class(self):
+        # ``request`` es ``None`` al generar el esquema OpenAPI.
+        if self.request is not None and self._con_ops_abiertas():
+            return ListaMaterialBomConOpsSerializer
+        return super().get_serializer_class()
 
     def get_queryset(self):
         user = self.request.user
@@ -746,6 +773,11 @@ class ListaMaterialBomViewSet(viewsets.ModelViewSet):
         producto_variante_id = entero_param(self.request, 'producto_variante_id', positivo=True)
         if producto_variante_id is not None:
             queryset = queryset.filter(producto_variante_id=producto_variante_id)
+        if self._con_ops_abiertas():
+            queryset = queryset.prefetch_related(Prefetch(
+                'ordenproducciondetalle_set', queryset=_renglones_op_abiertas(empresa),
+                to_attr='renglones_op_abiertas',
+            ))
 
         return queryset
 
