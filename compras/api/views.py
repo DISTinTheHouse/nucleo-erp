@@ -49,6 +49,7 @@ from compras.models import (
 from finanzas.api.idempotencia import AltaIdempotenteBase, CodigoDeErrorEnEncabezadoMixin, PARAMETRO_IDEMPOTENCY_KEY
 from finanzas.api.views import ConcurrencyConflictsAs409Mixin
 from finanzas.models import FacturaProveedor
+from compras.services.calidad import en_cuarentena, rechazo_definitivo
 from compras.services.kpi_criterios import (
     MONEY,
     AlcanceCompras,
@@ -263,12 +264,7 @@ def anotar_progreso_oc(qs):
         .annotate(oc_ref=F("orden_compra_detalle__orden_compra_id"))
     )
     rechazado = (
-        CalidadInspeccionDetalle.objects.filter(
-            recepcion_detalle__orden_compra_detalle__orden_compra_id=OuterRef("pk"),
-            recepcion_detalle__recepcion__activo=True,
-        )
-        .exclude(recepcion_detalle__recepcion__estatus=Recepcion.EstatusRecepcion.CANCELADA)
-        .exclude(calidad_inspeccion__estado=CalidadInspeccion.ESTADO_ANULADA)
+        rechazo_definitivo().filter(recepcion_detalle__orden_compra_detalle__orden_compra_id=OuterRef("pk"))
         .annotate(oc_ref=F("recepcion_detalle__orden_compra_detalle__orden_compra_id"))
     )
     return qs.annotate(
@@ -733,8 +729,8 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
     def _todo_rechazado(oc):
         """``True`` si la OC está Autorizada porque Calidad rechazó todo lo que recibió
         (EC-1155): tiene alguna recepción viva y ningún renglón conserva algo recibido
-        (recibido − rechazado, la regla de su estatus; lo que sigue en Calidad cuenta como
-        recibido). Sin recepciones es una OC que solo está esperando al proveedor."""
+        (recibido − rechazado, la regla de su estatus; lo que sigue en Calidad o en
+        cuarentena cuenta como recibido). Sin recepciones es una OC que solo está esperando al proveedor."""
         if oc.estatus != OrdenCompra.EstatusOrdenCompra.AUTORIZADA:
             return False
         renglones = list(OrdenCompraDetalle.objects.filter(orden_compra=oc).values_list("pk", flat=True))
@@ -760,6 +756,15 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
             oc = OrdenCompra.objects.select_for_update().filter(pk=oc.pk, activo=True).first()
             if oc is None:
                 raise NotFound("Orden de compra no encontrada.")
+            # Primero: con todo en cuarentena la OC está Recibida y su error sería el de abajo.
+            # Cerrada ya no se podría revertir la inspección para liberar ese material (EC-1155).
+            if not oc.saldo_cerrado and en_cuarentena().filter(
+                recepcion_detalle__orden_compra_detalle__orden_compra=oc
+            ).exists():
+                raise ValidationError({"recepciones": (
+                    "La OC tiene material en cuarentena, todavía pendiente de Calidad: revierte la inspección y "
+                    "libéralo o recházalo antes de cerrar el saldo."
+                )})
             if oc.estatus != OrdenCompra.EstatusOrdenCompra.PARCIALMENTE_RECIBIDA and not self._todo_rechazado(oc):
                 raise ValidationError({"estatus": (
                     "Solo se cierra el saldo de una OC parcialmente recibida o con todo lo recibido rechazado por Calidad."
@@ -2626,26 +2631,19 @@ class RecepcionViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelViewS
     def _cantidad_rechazada_calidad(self, **filtro_recepcion_detalle):
         # Lo que calidad rechaza deja de contar como "recibido": vuelve a ser
         # pendiente para la OC/OP de origen (ver DOCS/arquitectura/flujo-recepcion-calidad-compras.md).
+        # La cuarentena no es rechazo: sigue contando como recibida (EC-1155).
         total = (
-            CalidadInspeccionDetalle.objects.filter(
-                recepcion_detalle__recepcion__activo=True,
-                **filtro_recepcion_detalle,
-            )
-            .exclude(recepcion_detalle__recepcion__estatus=Recepcion.EstatusRecepcion.CANCELADA)
-            .exclude(calidad_inspeccion__estado=CalidadInspeccion.ESTADO_ANULADA)
+            rechazo_definitivo().filter(**filtro_recepcion_detalle)
             .aggregate(total=Sum("cantidad_rechazada"))
             .get("total")
         )
         return Decimal(str(total or 0))
 
     def _rechazado_por_detalle(self, campo, ids):
-        """Rechazado por Calidad agrupado por renglón de origen, en una sola consulta."""
+        """Rechazado por Calidad (sin cuarentena) agrupado por renglón de origen, en una
+        sola consulta."""
         filas = (
-            CalidadInspeccionDetalle.objects.filter(
-                recepcion_detalle__recepcion__activo=True, **{f"{campo}__in": ids}
-            )
-            .exclude(recepcion_detalle__recepcion__estatus=Recepcion.EstatusRecepcion.CANCELADA)
-            .exclude(calidad_inspeccion__estado=CalidadInspeccion.ESTADO_ANULADA)
+            rechazo_definitivo().filter(**{f"{campo}__in": ids})
             .values(campo)
             .annotate(total=Sum("cantidad_rechazada"))
         )

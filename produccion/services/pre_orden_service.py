@@ -452,23 +452,19 @@ def _necesidades_activas(pre):
 
 def _en_calidad(pre):
     """``{necesidad: cantidad}``: lo recibido de cada necesidad de la pre-orden (en OC o
-    recibida) que sigue en Calidad: llegó, pero todavía no es existencia (EC-1155). De un
+    recibida) que sigue en Calidad (esperando inspección o en cuarentena): llegó, pero
+    todavía no es existencia (EC-1155). De un
     renglón compartido, lo aprobado cubre primero a las necesidades más urgentes, el orden
-    de ``repartir_recepcion_oc``. 1 consulta si no hay en OC ni recibidas; 5 si algo está
+    de ``repartir_recepcion_oc``. 1 consulta si no hay en OC ni recibidas; 6 si algo está
     en Calidad."""
     from compras.api.views import RecepcionViewSet
-    from compras.models import NecesidadCompra as N, Recepcion, RecepcionDetalle
+    from compras.models import NecesidadCompra as N
+    from compras.services.calidad import pendiente_de_calidad
     renglones = set(N.objects.filter(
         pre_orden=pre, pre_orden_detalle__isnull=True, estatus__in=[N.Estatus.EN_OC, N.Estatus.RECIBIDA],
         orden_compra_detalle__isnull=False,
     ).values_list("orden_compra_detalle_id", flat=True))
-    en_calidad = dict(
-        RecepcionDetalle.objects.filter(
-            orden_compra_detalle_id__in=renglones, recepcion__activo=True,
-            recepcion__estatus=Recepcion.EstatusRecepcion.EN_CALIDAD,
-        ).order_by().values("orden_compra_detalle_id").annotate(t=Sum("cantidad_recibida"))
-        .values_list("orden_compra_detalle_id", "t")
-    ) if renglones else {}
+    en_calidad = pendiente_de_calidad(renglones) if renglones else {}
     if not en_calidad:
         return {}
     recibido = RecepcionViewSet()._recibido_por_detalle("orden_compra_detalle_id", list(en_calidad))
@@ -724,7 +720,7 @@ def recalcular_listas(empresa_id, sucursal_id, op=None, motivo=None):
 
 def repartir_recepcion_oc(oc_id):
     """Tras recibir una OC: lo recibido de cada renglón, menos lo que Calidad rechazó
-    (la regla del estatus de la OC), se reparte entre sus necesidades por
+    (sin la cuarentena, que sigue pendiente de Calidad; la regla del estatus de la OC), se reparte entre sus necesidades por
     ``fecha_requerida`` (la más urgente primero) y se recalculan las pre-órdenes con
     algo recibido. Corre al recibir y otra vez al inspeccionar Calidad, que es cuando
     entra la existencia."""

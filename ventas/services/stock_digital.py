@@ -66,6 +66,7 @@ from django.db.models.functions import Coalesce, Greatest
 from compras.models import (
     CalidadInspeccion, CalidadInspeccionDetalle, OrdenCompra, OrdenCompraDetalle, Recepcion, RecepcionDetalle,
 )
+from compras.services.calidad import en_cuarentena
 from inventarios.models import ALMACEN_SURTIDO, Existencia, TipoAlmacen
 from produccion.models import OrdenProduccion, OrdenProduccionDetalle
 from ventas.models import Pedido, PedidoDetalleTalla
@@ -108,7 +109,8 @@ def _recepciones_en_calidad():
 
 
 def _rechazos_vivos():
-    """Rechazos de Calidad de las recepciones liberadas, sin inspecciones anuladas."""
+    """Lo que Calidad no aprobó de las recepciones liberadas, sin inspecciones anuladas:
+    también la cuarentena, que tampoco entró al inventario."""
     return CalidadInspeccionDetalle.objects.filter(recepcion_detalle__recepcion__activo=True).exclude(
         recepcion_detalle__recepcion__estatus=Recepcion.EstatusRecepcion.CANCELADA).exclude(
         recepcion_detalle__recepcion__estatus__in=ESTATUS_RECEPCION_EN_CALIDAD).exclude(
@@ -129,11 +131,15 @@ def _con_pendiente(qs, campo, abierta):
     FK de ``RecepcionDetalle`` al renglón). De una orden ``abierta`` (``Q``): lo
     que falta por entrar, nunca menos de lo que está en Calidad. De una cerrada:
     solo lo que sigue en Calidad, así que solo se miran las que tienen algo ahí
-    (#1649)."""
+    (#1649). La cuarentena también sigue en Calidad (EC-1155)."""
     con_calidad = _recepciones_en_calidad().filter(**{f"{campo}__isnull": False}).values(campo)
-    return qs.filter(abierta | Q(pk__in=con_calidad)).annotate(
+    renglon = f"recepcion_detalle__{campo}"
+    con_cuarentena = en_cuarentena().filter(**{f"{renglon}__isnull": False}).values(renglon)
+    return qs.filter(abierta | Q(pk__in=con_calidad) | Q(pk__in=con_cuarentena)).annotate(
         recibido=_recibido_neto(campo),
-        en_calidad=_suma(_recepciones_en_calidad(), "cantidad_recibida", campo),
+        en_calidad=ExpressionWrapper(
+            _suma(_recepciones_en_calidad(), "cantidad_recibida", campo)
+            + _suma(en_cuarentena(), "cantidad_rechazada", renglon), output_field=NUM),
     ).annotate(pendiente=Case(
         When(abierta, then=Greatest(F("cantidad") - F("recibido"), F("en_calidad"), output_field=NUM)),
         default=F("en_calidad"), output_field=NUM,

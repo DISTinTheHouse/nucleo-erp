@@ -36,6 +36,7 @@ from compras.models import (
     Recepcion,
     RecepcionDetalle,
 )
+from compras.services.calidad import rechazo_definitivo
 from finanzas.models import FacturaProveedor, FacturaProveedorDetalle
 
 ESTATUS_OC_COMPROMETIDAS = (
@@ -132,11 +133,11 @@ def rechazos_oc(alcance: AlcanceCompras):
 
 
 def rechazado_para_neto(alcance: AlcanceCompras):
-    """Lo que el estatus de la OC resta de lo recibido: cualquier cantidad
-    rechazada por Calidad, sobre OCs comprometidas."""
+    """Lo que el estatus de la OC resta de lo recibido: lo rechazado por Calidad (sin
+    cuarentena, ``rechazo_definitivo``), sobre OCs comprometidas."""
     return inspecciones_oc(alcance).filter(
         recepcion_detalle__orden_compra_detalle__orden_compra__estatus__in=ESTATUS_OC_COMPROMETIDAS,
-        cantidad_rechazada__gt=0,
+        pk__in=rechazo_definitivo().values("pk"),
     )
 
 

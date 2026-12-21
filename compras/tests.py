@@ -12718,7 +12718,7 @@ class OrdenCompraRenglonesConColorTests(TestCase):
         self.assertEqual(resp.status_code, 200, resp.content)
         return RecepcionDetalle.objects.filter(orden_compra_detalle=linea).latest("pk")
 
-    def _inspeccionar(self, renglon, aprobada, rechazada=0):
+    def _inspeccionar(self, renglon, aprobada, rechazada=0, resultado=None):
         departamento, _ = Departamento.objects.get_or_create(
             empresa=self.empresa, sucursal=self.sucursal, codigo="CAL", defaults={"nombre": "Calidad"})
         puesto, _ = Puesto.objects.get_or_create(empresa=self.empresa, nombre="Inspector")
@@ -12730,7 +12730,8 @@ class OrdenCompraRenglonesConColorTests(TestCase):
             resp = self.api.post("/api/v1/compras/calidad-inspecciones/onboarding/", {
                 "recepcion": renglon.recepcion_id, "inspector": inspector.pk, "detalle": [{
                     "recepcion_detalle": renglon.pk, "cantidad_aprobada": str(aprobada),
-                    "cantidad_rechazada": str(rechazada), "resultado": "rechazo" if rechazada else "liberado",
+                    "cantidad_rechazada": str(rechazada),
+                    "resultado": resultado or ("rechazo" if rechazada else "liberado"),
                     "motivo_rechazo": "Manchada" if rechazada else "",
                 }]}, format="json")
         self.assertEqual(resp.status_code, 200, resp.content)
@@ -13095,3 +13096,87 @@ class OrdenCompraRenglonesConColorTests(TestCase):
                 self.assertEqual(self._necesidades(pre), [("huerfana", Decimal("10"), Decimal(aprobada))])
                 pre.refresh_from_db()
                 self.assertEqual(pre.estatus, "cancelada")
+
+    # --- cuarentena: pendiente de Calidad, no rechazo ------------------------------------------
+
+    def _revertir_calidad(self, renglon):
+        inspeccion = CalidadInspeccion.objects.exclude(estado="anulada").get(recepcion=renglon.recepcion_id)
+        with self.captureOnCommitCallbacks(execute=True):
+            resp = self.api.post(
+                f"/api/v1/compras/calidad-inspecciones/{inspeccion.pk}/revertir/", {"motivo": "Se decide"}, format="json",
+            )
+        self.assertEqual(resp.status_code, 200, resp.content)
+
+    def _todo_en_cuarentena(self):
+        pre = self._pre_con_material()
+        oc_id = self._oc_autorizada(pre)
+        renglon = self._recibir(oc_id, 10)
+        self._inspeccionar(renglon, 0, 10, "cuarentena")
+        return pre, oc_id, renglon
+
+    def _assert_cerrar_pendiente_de_calidad(self, oc_id):
+        resp = self._cerrar_saldo(oc_id)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(list(resp.json()), ["recepciones"])
+        self.assertIn("pendiente de Calidad", resp.json()["recepciones"])
+
+    def test_cuarentena_sigue_cubierta_y_no_se_cierra(self):
+        pre, oc_id, _ = self._todo_en_cuarentena()
+        recibida = [("recibida", Decimal("10"), Decimal("10"))]
+        pre.refresh_from_db()
+        self.assertEqual((pre.estatus, self._necesidades(pre)), ("en_compra", recibida))
+        self.assertEqual(self._estatus_oc(oc_id), Estatus.RECIBIDA)
+        self._assert_cerrar_pendiente_de_calidad(oc_id)
+        self._confirmar(pre)
+        self.assertEqual((pre.estatus, self._necesidades(pre)), ("en_compra", recibida))
+        # El progreso de la OC y lo que ofrece la recepción siguen la misma regla.
+        self.assertEqual(self.api.get(f"{ORDENES_URL}{oc_id}/").json()["piezas_recibidas"], "10.0000")
+        ofrecidas = self.api.get(RECEPCION_ONBOARDING_URL).json()["busqueda"]["ordenes_compra"]
+        self.assertNotIn(oc_id, [o["id"] for o in ofrecidas])
+
+    def test_cuarentena_liberada_entra_como_una_aprobacion(self):
+        pre, oc_id, renglon = self._todo_en_cuarentena()
+        self._revertir_calidad(renglon)
+        self._inspeccionar(renglon, 10)
+        pre.refresh_from_db()
+        self.assertEqual(
+            (pre.estatus, self._necesidades(pre)), ("lista", [("recibida", Decimal("10"), Decimal("10"))]))
+        self.assertEqual(Existencia.objects.get(producto_variante=self.tela_negra).cantidad, Decimal("10"))
+        self.assertEqual(self._estatus_oc(oc_id), Estatus.RECIBIDA)
+
+    def test_cuarentena_que_termina_en_rechazo_se_cierra(self):
+        pre, oc_id, renglon = self._todo_en_cuarentena()
+        self._revertir_calidad(renglon)
+        self._inspeccionar(renglon, 0, 10)
+        self.assertEqual(self._estatus_oc(oc_id), Estatus.AUTORIZADA)
+        self.assertEqual(self._cerrar_saldo(oc_id).status_code, 200)
+        self.assertEqual(
+            self._necesidades(pre),
+            [("recibida", Decimal("0"), Decimal("0")), ("pendiente", Decimal("10"), Decimal("0"))])
+
+    def test_rechazo_y_cuarentena_solo_resta_lo_rechazado(self):
+        pre = self._pre_con_material()
+        oc_id = self._oc_autorizada(pre)
+        self._inspeccionar(self._recibir(oc_id, 4), 0, 4)
+        apartado = self._recibir(oc_id, 6)
+        self._inspeccionar(apartado, 0, 6, "cuarentena")
+        en_oc = [("en_oc", Decimal("10"), Decimal("6"))]
+        self.assertEqual((self._estatus_oc(oc_id), self._necesidades(pre)), (Estatus.PARCIALMENTE_RECIBIDA, en_oc))
+        self._confirmar(pre)
+        self.assertEqual((pre.estatus, self._necesidades(pre)), ("en_compra", en_oc))
+        self.assertEqual(pre.necesidades.get().sobrante, Decimal("0"))
+        self._assert_cerrar_pendiente_de_calidad(oc_id)
+        # Se liberan 2 de las 6: faltan 8.
+        self._revertir_calidad(apartado)
+        self._inspeccionar(apartado, 2, 4)
+        self.assertEqual(self._cerrar_saldo(oc_id).status_code, 200)
+        self.assertEqual(
+            self._necesidades(pre),
+            [("recibida", Decimal("2"), Decimal("2")), ("pendiente", Decimal("8"), Decimal("0"))])
+
+    def test_stock_digital_cuenta_la_cuarentena_en_calidad(self):
+        from ventas.services.stock_digital import renglones_oc
+
+        _pre, oc_id, _ = self._todo_en_cuarentena()
+        fila = renglones_oc(self.empresa.pk).get(orden_compra_id=oc_id)
+        self.assertEqual((fila.recibido, fila.en_calidad, fila.pendiente), (Decimal("0"), Decimal("10"), Decimal("10")))
