@@ -400,14 +400,15 @@ def _liberar_saldo_necesidades(oc):
     return nuevas
 
 
-def _liberar_necesidades_de_oc(oc, despues):
-    """Cancelar o eliminar la OC (EC-1143): libera sus necesidades de pre-orden
-    (``liberar_necesidades_oc``), recalcula al confirmar las pre-órdenes afectadas
+def _liberar_necesidades_de_oc(oc, despues, renglones=None):
+    """Cancelar o eliminar la OC (EC-1143), o quitarle ``renglones`` (ids, EC-1155):
+    libera sus necesidades de pre-orden (``liberar_necesidades_oc``; con ``renglones``,
+    solo las de esos), recalcula al confirmar las pre-órdenes afectadas
     (estatus y semáforo) y suma a ``despues`` (la auditoría) cuántas volvieron a
     Pendiente y cuántas se cancelaron, solo si la OC tenía necesidades."""
     from produccion.services.pre_orden_service import liberar_necesidades_oc, recalcular_ids
 
-    pendientes, canceladas, pre_ordenes = liberar_necesidades_oc(oc.pk)
+    pendientes, canceladas, pre_ordenes = liberar_necesidades_oc(oc.pk, renglones)
     if pre_ordenes:
         transaction.on_commit(lambda ids=pre_ordenes: recalcular_ids(ids))
     if pendientes or canceladas:
@@ -1134,7 +1135,8 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
         """Deja en la OC los ``renglones`` del body. El que ya estaba (mismo producto y
         variante) se actualiza en su lugar y conserva su id: borrarlo y recrearlo soltaba
         sus necesidades de compra (``SET_NULL``), que ya no se marcaban recibidas
-        (EC-1155). Solo se crean los agregados y se borran los quitados.
+        (EC-1155). Solo se crean los agregados y se borran los quitados, cuyas
+        necesidades se liberan como al cancelar la OC.
 
         Con el producto y la variante repetidos en varios renglones manda el ``id`` del
         body, si viene; si no, el orden, y al quitar alguno se conservan primero los que
@@ -1175,6 +1177,8 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
         # ``*_with_history`` conserva el historial por renglón.
         quitados = [actual.pk for filas in libres.values() for actual in filas]
         if quitados:
+            # Antes del borrado, que las dejaría sin renglón (``SET_NULL``).
+            _liberar_necesidades_de_oc(oc, {}, renglones=quitados)
             OrdenCompraDetalle.objects.filter(pk__in=quitados).delete()
         if cambiados:
             bulk_update_with_history(cambiados, OrdenCompraDetalle, list(self.CAMPOS_RENGLON))

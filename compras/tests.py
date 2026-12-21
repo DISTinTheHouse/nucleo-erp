@@ -12468,13 +12468,65 @@ class OrdenCompraRenglonesConColorTests(TestCase):
                     {("recibida", Decimal("5"))},
                 )
 
-    def test_quitar_un_renglon_no_suelta_las_necesidades_de_los_demas(self):
+    def test_quitar_un_renglon_regresa_su_necesidad_a_pendiente(self):
+        """Como al cancelar la OC: sin OC ni renglón, se puede pedir en otra. Las de los
+        demás renglones siguen ligadas."""
+        for via in ("put", "onboarding"):
+            with self.subTest(via=via):
+                oc_id = self._desde_necesidades(self.tela_negra, self.hilo)
+                ligas = self._ligas(oc_id)
+                quitada = self.pre.necesidades.get(orden_compra_id=oc_id, producto=self.tela)
+                # Lo que ya no hacía falta no se vuelve a pedir.
+                self.pre.necesidades.filter(pk=quitada.pk).update(sobrante=2)
+
+                with mock.patch("produccion.services.pre_orden_service.recalcular_ids") as recalcular, \
+                        self.captureOnCommitCallbacks(execute=True):
+                    resp = self._editar(oc_id, self._linea(self.hilo, 9), via=via)
+                self.assertEqual(resp.status_code, 200, resp.content)
+                recalcular.assert_called_once_with([self.pre.pk])
+
+                quitada.refresh_from_db()
+                self.assertEqual(
+                    (quitada.estatus, quitada.orden_compra_id, quitada.orden_compra_detalle_id, quitada.cantidad,
+                     quitada.sobrante),
+                    ("pendiente", None, None, Decimal("3"), Decimal("0")),
+                )
+                self.assertEqual(self._ligas(oc_id), {(self.hilo.pk, None): ligas[(self.hilo.pk, None)]})
+                self.assertEqual(
+                    self.pre.necesidades.get(orden_compra_id=oc_id).estatus, "en_oc",
+                )
+                # Otra vez en necesidades de compra, y se pide en otra OC.
+                agrupadas = self.api.get("/api/v1/compras/necesidades/agrupadas/").json()
+                self.assertEqual(
+                    [(f["variante"], [n["id"] for n in f["necesidades"]]) for f in agrupadas],
+                    [(self.tela_negra.pk, [quitada.pk])],
+                )
+                resp = self.api.post(f"{ORDENES_URL}desde-necesidades/", {
+                    "proveedor": self.proveedor.pk, "necesidades": [quitada.pk]}, format="json")
+                self.assertEqual(resp.status_code, 201, resp.content)
+
+    def test_quitar_un_renglon_con_pre_orden_cerrada_cancela_su_necesidad(self):
+        from produccion.models import PreOrdenProduccion
+
         oc_id = self._desde_necesidades(self.tela_negra, self.hilo)
-        ligas = self._ligas(oc_id)
-        resp = self._editar(oc_id, self._linea(self.tela_negra))
+        quitada = self.pre.necesidades.get(producto=self.tela)
+        PreOrdenProduccion.objects.filter(pk=self.pre.pk).update(estatus=PreOrdenProduccion.Estatus.CONVERTIDA)
+        self.assertEqual(self._editar(oc_id, self._linea(self.hilo)).status_code, 200)
+        quitada.refresh_from_db()
+        self.assertEqual(quitada.estatus, "cancelada")
+        self.assertEqual(self.pre.necesidades.get(producto=self.hilo).estatus, "en_oc")
+
+    def test_quitar_un_renglon_sin_necesidad_no_toca_ninguna(self):
+        oc_id = self._desde_necesidades(self.tela_negra)
+        self._editar(oc_id, self._linea(self.tela_negra), self._linea(self.hilo, 4))
+        antes = list(self.pre.necesidades.values())
+        with mock.patch("produccion.services.pre_orden_service.recalcular_ids") as recalcular, \
+                self.captureOnCommitCallbacks(execute=True):
+            resp = self._editar(oc_id, self._linea(self.tela_negra))
         self.assertEqual(resp.status_code, 200, resp.content)
-        self.assertEqual(len(self._renglones(oc_id)), 1)
-        self.assertEqual(self._ligas(oc_id)[(self.tela.pk, self.tela_negra.pk)], ligas[(self.tela.pk, self.tela_negra.pk)])
+        recalcular.assert_not_called()
+        self.assertEqual(self._renglones(oc_id), [(self.tela.pk, self.tela_negra.pk, 5, Decimal("45.50"))])
+        self.assertEqual(list(self.pre.necesidades.values()), antes)
 
     def test_renglones_repetidos_se_casan_por_id_o_por_su_necesidad(self):
         oc_id = self._desde_necesidades(self.hilo)

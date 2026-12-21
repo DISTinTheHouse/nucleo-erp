@@ -1063,8 +1063,9 @@ def _pedidos_cubiertos(empresa_id, sucursal_id):
     ).values("pedido_id")
 
 
-def liberar_necesidades_oc(oc_id):
-    """Al cancelar o eliminar una OC: sus necesidades vuelven a Pendiente (se
+def liberar_necesidades_oc(oc_id, renglones=None):
+    """Al cancelar o eliminar una OC, o al quitarle ``renglones`` (ids; solo las
+    necesidades de esos, EC-1155): sus necesidades vuelven a Pendiente (se
     pueden consolidar en otra OC) si su pre-orden sigue abierta, por lo que aún
     hace falta (``cantidad - sobrante``, con ``sobrante`` en 0); si ya no hace
     falta nada, si la pre-orden ya se cerró o si la necesidad estaba huérfana,
@@ -1073,6 +1074,8 @@ def liberar_necesidades_oc(oc_id):
     from compras.models import NecesidadCompra as N
     ahora = timezone.now()
     base = N.objects.filter(orden_compra_id=oc_id)
+    if renglones is not None:
+        base = base.filter(orden_compra_detalle_id__in=renglones)
     vivas = base.filter(estatus__in=[N.Estatus.EN_OC, N.Estatus.HUERFANA])
     pre_ids = sorted(set(vivas.values_list("pre_orden_id", flat=True)))
     # EC-1143: el estatus de la pre-orden se lee con su fila bloqueada (por pk, como
