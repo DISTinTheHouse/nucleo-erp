@@ -12270,7 +12270,9 @@ class OrdenCompraRenglonesConColorTests(TestCase):
         cls.empresa = Empresa.objects.create(codigo="acme-col", razon_social="ACME Color SA")
         cls.sucursal = Sucursal.objects.create(empresa=cls.empresa, codigo="COL", nombre="COL")
         cls.almacen = Almacen.objects.create(empresa=cls.empresa, sucursal=cls.sucursal, codigo="MP", nombre="MP")
-        for tipo, serie in (("ORDEN_COMPRA", "OC"), ("RECEPCION", "RC"), ("ORDEN_PRODUCCION", "OP")):
+        for tipo, serie in (
+            ("ORDEN_COMPRA", "OC"), ("ORDEN_COMPRA_PT", "O"), ("RECEPCION", "RC"), ("ORDEN_PRODUCCION", "OP"),
+        ):
             SerieFolio.objects.create(empresa=cls.empresa, sucursal=cls.sucursal, tipo_documento=tipo, serie=serie)
         cls.proveedor = Proveedor.objects.create(
             empresa=cls.empresa, nombre="Telas", codigo="P1", razon_social="Telas SA",
@@ -12768,3 +12770,36 @@ class OrdenCompraRenglonesConColorTests(TestCase):
         self._confirmar(segunda)
         self.assertEqual([n[0] for n in self._necesidades(primera)], ["recibida", "pendiente"])
         self.assertEqual([n[0] for n in self._necesidades(segunda)], ["recibida"])
+
+    # --- SKU de producto terminado en una OC de necesidades ----------------------------------
+
+    def test_oc_de_necesidades_con_sku_de_pt_se_precia_solo_como_pt(self):
+        oc_id = self._desde_necesidades(self.playera)
+        antes = self._renglones(oc_id)
+        for via in ("put", "onboarding"):
+            with self.subTest(via=via):
+                resp = self._editar(oc_id, self._linea(self.playera), via=via)
+                self.assertEqual(resp.status_code, 400, resp.content)
+                self.assertEqual(resp.json(), {"detalle": (
+                    "El renglón #1 trae SKU: en una OC de materia prima los renglones van por producto.")})
+                self.assertEqual(self._renglones(oc_id), antes)
+        ligas = self._ligas(oc_id)
+        resp = self._editar(oc_id, self._linea(self.playera), header={"tipo_compra": "PT"})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(self._ligas(oc_id), ligas)
+        self.assertEqual(self.api.post(f"{ORDENES_URL}{oc_id}/aceptar/", {}, format="json").status_code, 200)
+        # EC-1123: fuera de ALM-00 no se recibe.
+        renglon = OrdenCompraDetalle.objects.get(orden_compra_id=oc_id)
+        resp = self.api.post(RECEPCION_ONBOARDING_URL, {
+            "recepcion": {"orden_compra": oc_id, "almacen": self.almacen.pk, "serie_codigo": "RC"},
+            "detalle": [{"orden_compra_detalle": renglon.pk, "cantidad_recibida": "5"}],
+        }, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("almacen", resp.json())
+
+    def test_oc_con_color_y_sku_de_pt_solo_rechaza_el_sku(self):
+        oc_id = self._desde_necesidades(self.tela_negra, self.playera)
+        resp = self._editar(oc_id, self._linea(self.tela_negra), self._linea(self.playera))
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("El renglón #2 trae SKU", resp.json()["detalle"])
+        self.assertEqual(self._editar(oc_id, self._linea(self.tela_negra)).status_code, 200)

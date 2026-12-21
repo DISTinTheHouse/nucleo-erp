@@ -1009,12 +1009,17 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
         if materia_prima:
             # Una OC que ya era de materia prima conserva las variantes que tenía (el
             # color de las necesidades de compra, EC-1155), como PT con sus renglones
-            # legados; ninguna variante nueva.
-            previos = (
-                list(actuales.values_list("producto_id", "producto_variante_id"))
+            # legados; ninguna variante nueva. Un SKU de producto terminado (resurtido de
+            # compra directa) no: su OC se cambia a PT, que solo se recibe en ALM-00 (EC-1123).
+            filas = (
+                list(actuales.values_list("producto_id", "producto_variante_id", "producto__tipo__codigo"))
                 if oc is not None and oc.pk and oc.tipo_compra == tipo_compra else []
             )
-            producto_de = {variante: producto for producto, variante in previos if variante}
+            previos = [(producto, variante) for producto, variante, _tipo in filas]
+            producto_de = {
+                variante: producto for producto, variante, tipo in filas
+                if variante and tipo != CODIGO_PRODUCTO_TERMINADO
+            }
             for idx, it in enumerate(detalle):
                 if it.get("producto_variante") and it["producto_variante"] not in producto_de:
                     raise ValidationError(
