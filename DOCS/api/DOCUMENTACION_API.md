@@ -3824,7 +3824,7 @@ Los demás `GET` no cambian. Recepciones (#1510): antes bastaba la sesión; los 
 Para cuando el proveedor surtió parcial y ya no mandará el resto.
 
 - Requiere `A-COMPRAS-OC`. Body `{"motivo": "Proveedor ya no surte"}`, obligatorio.
-- Solo aplica a una OC **Parcialmente recibida** (`estatus: 4`) sin recepciones esperando calidad. Si no → `400`.
+- Aplica a una OC **Parcialmente recibida** (`estatus: 4`), o **Autorizada** (`3`) porque Calidad rechazó todo lo que recibió (EC-1155: tiene alguna recepción no cancelada y ningún renglón conserva algo recibido); en los dos casos, sin recepciones esperando calidad. Si no → `400`; una Autorizada sin recepciones se cancela, no se cierra. La recepción, el rechazo y las devoluciones a proveedor no se tocan.
 - La OC pasa a **Recibida** (`estatus: 5`) con `saldo_cerrado: true`, `motivo_cierre`, `fecha_cierre`, `cerrada_por` y `cerrada_por_nombre` (#1373) (en el detalle, el listado y el historial de OC del proveedor; de solo lectura). El detalle de la pre-orden (`GET /api/v1/produccion/pre-ordenes/{id}/`) también trae `saldo_cerrado` en cada `ordenes_compra[]` (#1376). No se reabre, y su calidad ya no se puede revertir.
 - Necesidades de pre-orden en la OC: cada una se queda con lo que sí llegó (Recibida). **Lo que faltaba vuelve a ser una necesidad Pendiente sin OC**, para comprarlo en otra OC, siempre que su pre-orden siga abierta. Después se recalculan las pre-órdenes.
 - Responde `200` con la OC (forma del retrieve). Auditoría `compras/CERRAR_SALDO`.

@@ -13014,3 +13014,50 @@ class OrdenCompraRenglonesConColorTests(TestCase):
                 self.assertEqual(pre.necesidades.get().sobrante, Decimal("0"))
             if paso == "en Calidad":
                 self._inspeccionar(renglon, 6)
+
+    def test_cerrar_saldo_con_todo_rechazado_regresa_la_necesidad(self):
+        from compras.models import DevolucionProveedor
+
+        pre = self._pre_con_material()
+        oc_id = self._oc_autorizada(pre)
+        # Autorizada sin recepciones: no se cierra.
+        resp = self._cerrar_saldo(oc_id)
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(list(resp.json()), ["estatus"])
+
+        renglon = self._recibir(oc_id, 10)
+        # Nada rechazado todavía: sigue en Calidad.
+        self.assertEqual(self._cerrar_saldo(oc_id).status_code, 400)
+        self._inspeccionar(renglon, 0, 10)
+        inspeccion = CalidadInspeccion.objects.get(recepcion=renglon.recepcion_id)
+        resp = self.api.post("/api/v1/compras/devoluciones-proveedor/", {
+            "calidad_inspeccion": inspeccion.pk, "motivo": "Manchada",
+            "detalles": [{"calidad_detalle": inspeccion.detalles.get().pk, "cantidad": "10"}],
+        }, format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+
+        def registros():
+            return (
+                list(Recepcion.objects.filter(orden_compra_id=oc_id).values()),
+                list(RecepcionDetalle.objects.filter(recepcion=renglon.recepcion_id).values()),
+                list(CalidadInspeccion.objects.filter(pk=inspeccion.pk).values()),
+                list(inspeccion.detalles.values()), list(DevolucionProveedor.objects.values()),
+            )
+
+        antes = registros()
+        resp = self._cerrar_saldo(oc_id)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual((resp.json()["estatus"], resp.json()["saldo_cerrado"]), (Estatus.RECIBIDA, True))
+        self.assertEqual(registros(), antes)
+        pendiente = pre.necesidades.get(estatus="pendiente")
+        self.assertEqual((pendiente.cantidad, pendiente.orden_compra_id), (Decimal("10"), None))
+        pre.refresh_from_db()
+        self.assertEqual(pre.estatus, "en_compra")
+        from auditoria.models import BitacoraDocumento
+        self.assertEqual(
+            BitacoraDocumento.objects.get(documento_id=str(oc_id), estatus_codigo="SALDO_CERRADO").estatus_anterior,
+            "Autorizada",
+        )
+        # Confirmar no la duplica.
+        self._confirmar(pre)
+        self.assertEqual(pre.necesidades.filter(estatus="pendiente").count(), 1)

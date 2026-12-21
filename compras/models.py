@@ -170,7 +170,7 @@ class OrdenCompra(StatusLifecycleModel):
     # Solo lo escribe ``POST ordenes/{id}/cancelar/``. Nulo en las OC que ya
     # estaban en CANCELADA (puestas desde el admin) antes de existir la acción.
     motivo_cancelacion = models.TextField(blank=True, null=True)
-    # ``POST ordenes/{id}/cerrar-saldo/``: la OC parcial se da por terminada (el
+    # ``POST ordenes/{id}/cerrar-saldo/``: la OC parcial (o con todo rechazado) se da por terminada (el
     # proveedor ya no surte el resto). Queda RECIBIDA aunque falten piezas.
     saldo_cerrado = models.BooleanField(default=False)
     motivo_cierre = models.TextField(blank=True, default='')

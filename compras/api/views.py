@@ -729,10 +729,23 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
         OrdenCompra.TipoCompra.PRODUCTO_TERMINADO: (("ORDEN_COMPRA_PT", "Orden de Compra PT"), "O"),
     }
 
+    @staticmethod
+    def _todo_rechazado(oc):
+        """``True`` si la OC está Autorizada porque Calidad rechazó todo lo que recibió
+        (EC-1155): tiene alguna recepción viva y ningún renglón conserva algo recibido
+        (recibido − rechazado, la regla de su estatus; lo que sigue en Calidad cuenta como
+        recibido). Sin recepciones es una OC que solo está esperando al proveedor."""
+        if oc.estatus != OrdenCompra.EstatusOrdenCompra.AUTORIZADA:
+            return False
+        renglones = list(OrdenCompraDetalle.objects.filter(orden_compra=oc).values_list("pk", flat=True))
+        # Trae los renglones con recepciones vivas; vacío si no hay ninguna.
+        recibido = RecepcionViewSet()._recibido_por_detalle("orden_compra_detalle_id", renglones)
+        return bool(recibido) and all(cantidad <= 0 for cantidad in recibido.values())
+
     @action(detail=True, methods=["post"], url_path="cerrar-saldo")
     def cerrar_saldo(self, request, pk=None):
-        """Da por terminada una OC parcialmente recibida: el proveedor ya no surtirá
-        el resto. Queda RECIBIDA con ``saldo_cerrado``; lo que faltaba de sus
+        """Da por terminada una OC parcialmente recibida, o Autorizada porque Calidad
+        rechazó todo lo recibido (EC-1155): el proveedor ya no surtirá el resto. Queda RECIBIDA con ``saldo_cerrado``; lo que faltaba de sus
         necesidades de pre-orden vuelve a Pendiente (otra OC puede cubrirlo).
         ``A-COMPRAS-OC`` y ``motivo``. No se reabre."""
         from compras.services.orden_compra_view_service import filtrar_campos_contabilidad_orden_compra
@@ -747,8 +760,10 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
             oc = OrdenCompra.objects.select_for_update().filter(pk=oc.pk, activo=True).first()
             if oc is None:
                 raise NotFound("Orden de compra no encontrada.")
-            if oc.estatus != OrdenCompra.EstatusOrdenCompra.PARCIALMENTE_RECIBIDA:
-                raise ValidationError({"estatus": "Solo se cierra el saldo de una OC parcialmente recibida."})
+            if oc.estatus != OrdenCompra.EstatusOrdenCompra.PARCIALMENTE_RECIBIDA and not self._todo_rechazado(oc):
+                raise ValidationError({"estatus": (
+                    "Solo se cierra el saldo de una OC parcialmente recibida o con todo lo recibido rechazado por Calidad."
+                )})
             if Recepcion.objects.filter(
                 orden_compra=oc, activo=True, estatus=Recepcion.EstatusRecepcion.EN_CALIDAD
             ).exists():
@@ -756,6 +771,7 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
                     "La OC tiene recepciones esperando calidad: inspecciónalas o cancélalas antes de cerrar el saldo."
                 )})
             antes = {"estatus": oc.estatus, "saldo_cerrado": False}
+            estatus_anterior = oc.get_estatus_display()
             oc.saldo_cerrado, oc.motivo_cierre = True, motivo
             oc.fecha_cierre = timezone.now()
             oc.cerrada_por = request.user if getattr(request.user, "pk", None) else None
@@ -770,7 +786,7 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
             BitacoraDocumento.objects.create(
                 empresa_id=oc.empresa_id, sucursal_id=oc.sucursal_id, tipo_documento="orden_compra",
                 documento_id=str(oc.pk), folio=(oc.folio or "")[:60], accion=BitacoraDocumento.Accion.ESTATUS,
-                estatus_anterior="Parcialmente recibida", estatus_nuevo="Saldo cerrado",
+                estatus_anterior=estatus_anterior, estatus_nuevo="Saldo cerrado",
                 estatus_codigo="SALDO_CERRADO", total=oc.gran_total, moneda_id=oc.moneda_id,
                 usuario=oc.cerrada_por,
             )
