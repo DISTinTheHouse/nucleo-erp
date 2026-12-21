@@ -12803,3 +12803,42 @@ class OrdenCompraRenglonesConColorTests(TestCase):
         self.assertEqual(resp.status_code, 400, resp.content)
         self.assertIn("El renglón #2 trae SKU", resp.json()["detalle"])
         self.assertEqual(self._editar(oc_id, self._linea(self.tela_negra)).status_code, 200)
+
+    # --- rechazo de Calidad ---------------------------------------------------------------
+
+    def _estatus_oc(self, oc_id):
+        return OrdenCompra.objects.get(pk=oc_id).estatus
+
+    def test_rechazo_total_regresa_la_necesidad_a_la_oc(self):
+        pre = self._pre_con_material()
+        oc_id = self._oc_autorizada(pre)
+        self._inspeccionar(self._recibir(oc_id, 10), 0, 10)
+        en_oc = [("en_oc", Decimal("10"), Decimal("0"))]
+        self.assertEqual(self._estatus_oc(oc_id), Estatus.AUTORIZADA)
+        self._confirmar(pre)
+        self.assertEqual((pre.estatus, self._necesidades(pre)), ("en_compra", en_oc))
+        # La reposición la completa.
+        reposicion = self._recibir(oc_id, 10)
+        self._confirmar(pre)
+        self.assertEqual((pre.estatus, len(self._necesidades(pre))), ("en_compra", 1))
+        self._inspeccionar(reposicion, 10)
+        pre.refresh_from_db()
+        self.assertEqual(
+            (pre.estatus, self._necesidades(pre)), ("lista", [("recibida", Decimal("10"), Decimal("10"))]))
+
+    def test_rechazo_parcial_resta_solo_lo_rechazado(self):
+        pre = self._pre_con_material()
+        oc_id = self._oc_autorizada(pre)
+        self._inspeccionar(self._recibir(oc_id, 10), 6, 4)
+        self.assertEqual(self._estatus_oc(oc_id), Estatus.PARCIALMENTE_RECIBIDA)
+        self.assertEqual(self._necesidades(pre), [("en_oc", Decimal("10"), Decimal("6"))])
+        self._confirmar(pre)
+        self.assertEqual((pre.estatus, len(self._necesidades(pre))), ("en_compra", 1))
+        # Llega la reposición: en Calidad sigue cubierta y al aprobarla queda Lista.
+        reposicion = self._recibir(oc_id, 4)
+        self._confirmar(pre)
+        self.assertEqual(
+            (pre.estatus, self._necesidades(pre)), ("en_compra", [("recibida", Decimal("10"), Decimal("10"))]))
+        self._inspeccionar(reposicion, 4)
+        pre.refresh_from_db()
+        self.assertEqual((pre.estatus, len(self._necesidades(pre))), ("lista", 1))

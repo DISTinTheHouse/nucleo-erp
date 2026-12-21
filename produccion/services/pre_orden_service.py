@@ -717,11 +717,13 @@ def recalcular_listas(empresa_id, sucursal_id, op=None, motivo=None):
 
 
 def repartir_recepcion_oc(oc_id):
-    """Tras recibir una OC: lo recibido de cada renglón se reparte entre sus
-    necesidades por ``fecha_requerida`` (la más urgente primero) y se
-    recalculan las pre-órdenes con algo recibido. Corre al recibir y otra vez al
-    inspeccionar Calidad, que es cuando entra la existencia."""
-    from compras.models import NecesidadCompra as N, OrdenCompra, Recepcion, RecepcionDetalle
+    """Tras recibir una OC: lo recibido de cada renglón, menos lo que Calidad rechazó
+    (la regla del estatus de la OC), se reparte entre sus necesidades por
+    ``fecha_requerida`` (la más urgente primero) y se recalculan las pre-órdenes con
+    algo recibido. Corre al recibir y otra vez al inspeccionar Calidad, que es cuando
+    entra la existencia."""
+    from compras.api.views import RecepcionViewSet
+    from compras.models import NecesidadCompra as N, OrdenCompra
     necs = list(
         N.objects.filter(orden_compra_id=oc_id, estatus__in=[N.Estatus.EN_OC, N.Estatus.RECIBIDA, N.Estatus.HUERFANA])
         .select_related("pre_orden", "producto", "producto_variante__color")
@@ -730,13 +732,8 @@ def repartir_recepcion_oc(oc_id):
     oc = OrdenCompra.objects.filter(pk=oc_id).values("folio", "pre_orden_id").first() or {}
     afectadas = set()
     if necs:
-        recibido = {
-            d: Decimal(str(t or 0))
-            for d, t in RecepcionDetalle.objects.filter(
-                orden_compra_detalle_id__in={n.orden_compra_detalle_id for n in necs}, recepcion__activo=True,
-            ).exclude(recepcion__estatus=Recepcion.EstatusRecepcion.CANCELADA)
-            .values("orden_compra_detalle_id").annotate(t=Sum("cantidad_recibida")).values_list("orden_compra_detalle_id", "t")
-        }
+        recibido = RecepcionViewSet()._recibido_por_detalle(
+            "orden_compra_detalle_id", {n.orden_compra_detalle_id for n in necs} - {None})
         por_renglon = defaultdict(list)
         for n in necs:
             por_renglon[n.orden_compra_detalle_id].append(n)
