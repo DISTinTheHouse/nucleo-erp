@@ -43,7 +43,7 @@ class LotePicking(models.Model):
         CANCELADO = "CANCELADO", "Cancelado"
 
     almacen = models.ForeignKey("inventarios.Almacen", on_delete=models.CASCADE, related_name="lotes_picking")
-    operador = models.ForeignKey("usuarios.Usuario", on_delete=models.CASCADE, related_name="lotes_picking", blank=True, null=True)
+    operador = models.ForeignKey("usuarios.Usuario", on_delete=models.PROTECT, related_name="lotes_picking", blank=True, null=True)
 
     estado = models.CharField(max_length=50, choices=Estado.choices, default=Estado.PENDIENTE)
 
@@ -55,7 +55,7 @@ class LotePicking(models.Model):
     fecha_inicio = models.DateTimeField(blank=True, null=True)
     fecha_fin = models.DateTimeField(blank=True, null=True)
 
-    usuario = models.ForeignKey("usuarios.Usuario", on_delete=models.CASCADE, related_name="lotes_picking_creados")
+    usuario = models.ForeignKey("usuarios.Usuario", on_delete=models.PROTECT, related_name="lotes_picking_creados")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -95,7 +95,7 @@ class Oleada(models.Model):
     estado = models.CharField(max_length=50, choices=Estado.choices, default=Estado.ABIERTA)
     total_pedidos = models.IntegerField(default=0)
     total_lineas = models.IntegerField(default=0)
-    usuario = models.ForeignKey("usuarios.Usuario", on_delete=models.CASCADE, related_name="oleadas")
+    usuario = models.ForeignKey("usuarios.Usuario", on_delete=models.PROTECT, related_name="oleadas")
 
     class Meta:
         db_table = "oleadas"
@@ -131,7 +131,7 @@ class Picking(CancelacionMixin):
     sucursal = models.ForeignKey("nucleo.Sucursal", on_delete=models.CASCADE, related_name="pickings")
 
     pedido = models.ForeignKey("ventas.Pedido", on_delete=models.CASCADE, related_name="pickings")
-    operador = models.ForeignKey("usuarios.Usuario", on_delete=models.CASCADE, related_name="pickings_operadores")
+    operador = models.ForeignKey("usuarios.Usuario", on_delete=models.PROTECT, related_name="pickings_operadores")
     almacen = models.ForeignKey("inventarios.Almacen", on_delete=models.CASCADE, related_name="pickings")
     almacen_destino = models.ForeignKey("inventarios.Almacen", on_delete=models.CASCADE, related_name="pickings_destino", blank=True, null=True,)
 
@@ -173,7 +173,7 @@ class Picking(CancelacionMixin):
 
     observaciones = models.TextField(blank=True, null=True)
 
-    usuario = models.ForeignKey("usuarios.Usuario", on_delete=models.CASCADE, related_name="pickings_usuarios")
+    usuario = models.ForeignKey("usuarios.Usuario", on_delete=models.PROTECT, related_name="pickings_usuarios")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -243,7 +243,7 @@ class PickingDetalle(models.Model):
     cantidad_surtida = models.DecimalField(max_digits=18, decimal_places=4, default=0)
 
     estado = models.CharField(max_length=50, choices=EstadoLinea.choices, default=EstadoLinea.PENDIENTE)
-    operador = models.ForeignKey("usuarios.Usuario", on_delete=models.CASCADE, related_name="picking_detalle", blank=True, null=True)
+    operador = models.ForeignKey("usuarios.Usuario", on_delete=models.PROTECT, related_name="picking_detalle", blank=True, null=True)
 
     fecha_surtido = models.DateTimeField(blank=True, null=True)
     
@@ -301,7 +301,14 @@ class Packing(CancelacionMixin):
 
     pedido = models.ForeignKey("ventas.Pedido", on_delete=models.CASCADE, related_name="packings")
     picking = models.ForeignKey(Picking, on_delete=models.CASCADE, related_name="packings")
-    operador = models.ForeignKey("usuarios.Usuario", on_delete=models.CASCADE, related_name="packings_operadores")
+    # Dónde se empacó (#1852): el ``almacen_actual`` del picking al dar de alta el packing.
+    # No cambia aunque el picking se traslade después ni al cancelar. Nulo sólo en los
+    # packings anteriores a 0045 que ya estaban cancelados o son anteriores al
+    # 14-nov-2026 (el backfill de 0045 no los infiere).
+    almacen_empaque = models.ForeignKey(
+        "inventarios.Almacen", on_delete=models.PROTECT, related_name="+", null=True, blank=True,
+    )
+    operador = models.ForeignKey("usuarios.Usuario", on_delete=models.PROTECT, related_name="packings_operadores")
     estado = models.CharField(max_length=50, choices=EstadoPacking.choices, default=EstadoPacking.PENDIENTE)
 
     numero_cajas = models.PositiveIntegerField(default=0)
@@ -315,7 +322,7 @@ class Packing(CancelacionMixin):
     fecha_inicio = models.DateTimeField(blank=True, null=True)
     fecha_fin = models.DateTimeField(blank=True, null=True)
 
-    usuario = models.ForeignKey("usuarios.Usuario", on_delete=models.CASCADE, related_name="packings_usuarios")
+    usuario = models.ForeignKey("usuarios.Usuario", on_delete=models.PROTECT, related_name="packings_usuarios")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -469,6 +476,101 @@ class DespachoGuia(models.Model):
         return f"{self.despacho_id}-{self.caja_id}: {self.guia}"
 
 
+class RastreoGuia(models.Model):
+    """EC-1120: el último rastreo que dio la paquetería para una guía de un despacho.
+
+    Solo informativo: nunca cambia el despacho (``entregar`` sigue siendo manual). Cuelga
+    del despacho y del texto de la guía, no de ``DespachoGuia``, porque el despacho con
+    una sola guía la guarda solo en ``Despacho.guia``. Hereda el alcance del despacho
+    (empresa y sucursal de su packing) y solo se lee por ``despachos/{id}/rastreo/``.
+    """
+
+    class Estatus(models.TextChoices):
+        PREPARACION = "PREPARACION", "En preparación"
+        EN_TRANSITO = "EN_TRANSITO", "En tránsito"
+        ENTREGADO = "ENTREGADO", "Entregado"
+        INCIDENCIA = "INCIDENCIA", "Incidencia"
+        DESCONOCIDO = "DESCONOCIDO", "Sin clasificar"
+        NO_ENCONTRADA = "NO_ENCONTRADA", "No encontrada en la paquetería"
+        # Solo intentos fallidos, sin datos de la paquetería todavía.
+        SIN_CONSULTAR = "SIN_CONSULTAR", "Sin consultar"
+
+    despacho = models.ForeignKey(Despacho, on_delete=models.CASCADE, related_name="rastreos")
+    guia = models.CharField(max_length=100)
+    paqueteria = models.CharField(max_length=15)
+    estatus = models.CharField(max_length=15, choices=Estatus.choices)
+    # El código tal como lo manda la paquetería (DHL: ``statusCode``).
+    codigo_paqueteria = models.CharField(max_length=40, blank=True, default="")
+    descripcion = models.TextField(blank=True, default="")
+    ubicacion = models.CharField(max_length=200, blank=True, default="")
+    fecha_estatus = models.DateTimeField(null=True, blank=True)
+    # [{fecha, estatus, codigo, descripcion, ubicacion}], el más reciente primero.
+    eventos = models.JSONField(default=list, blank=True)
+    # Header ``Content-Language`` tal como lo manda la paquetería; puede no ser el idioma
+    # real del texto (DHL manda "en" con descripciones en español). No se expone.
+    idioma = models.CharField(max_length=10, blank=True, default="")
+    # Última respuesta de la paquetería (en SIN_CONSULTAR, el último intento).
+    consultado_en = models.DateTimeField()
+    # Falla propia de esta guía (timeout, 5xx...): no se reintenta antes de esta hora,
+    # para que la siguiente petición consulte otra guía pendiente.
+    reintentar_desde = models.DateTimeField(null=True, blank=True)
+    # Por qué el rastreo guardado no es el de la última consulta; vacío si lo es.
+    ultimo_error = models.CharField(max_length=300, blank=True, default="")
+    # Términos de DHL: los datos de rastreo se borran 30 días después de la entrega.
+    eventos_purgados_en = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "rastreo_guias"
+        verbose_name = "Rastreo de guía"
+        verbose_name_plural = "Rastreos de guías"
+        constraints = [
+            models.UniqueConstraint(fields=["despacho", "guia"], name="rastreo_guia_despacho_guia_unica"),
+        ]
+        indexes = [
+            # La purga de cada ``rastreo/`` solo recorre las entregadas aún sin purgar.
+            models.Index(
+                fields=["fecha_estatus", "consultado_en"], name="rastreo_guia_por_purgar",
+                condition=models.Q(estatus="ENTREGADO", eventos_purgados_en__isnull=True),
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.despacho_id}-{self.guia}: {self.estatus}"
+
+
+class CuotaRastreo(models.Model):
+    """EC-1120: llamadas hechas a la API de rastreo de una paquetería por día (UTC).
+
+    Freno global para el plan de la paquetería (DHL: 250 al día, una cada 5 s): vive en
+    la base porque en Vercel cada instancia tiene su propia caché.
+    """
+
+    paqueteria = models.CharField(max_length=15)
+    fecha = models.DateField()
+    llamadas = models.PositiveIntegerField(default=0)
+    ultima_llamada = models.DateTimeField(null=True, blank=True)
+    # Falla que afecta a todas las guías (429, credencial rechazada): nadie llama a la
+    # paquetería hasta esta hora.
+    pausado_hasta = models.DateTimeField(null=True, blank=True)
+    pausa_motivo = models.CharField(max_length=300, blank=True, default="")
+    # Código del error que causó la pausa (``RASTREO_LIMITE``, ``RASTREO_CREDENCIAL``): sin
+    # rastreo guardado, la petición responde con ese error mientras dure la pausa.
+    pausa_codigo = models.CharField(max_length=40, blank=True, default="")
+
+    class Meta:
+        db_table = "rastreo_cuotas"
+        verbose_name = "Cuota de rastreo"
+        verbose_name_plural = "Cuotas de rastreo"
+        constraints = [
+            models.UniqueConstraint(fields=["paqueteria", "fecha"], name="rastreo_cuota_paqueteria_fecha_unica"),
+        ]
+
+    def __str__(self):
+        return f"{self.paqueteria} {self.fecha}: {self.llamadas}"
+
+
 class DespachoDetalle(models.Model):
     despacho = models.ForeignKey(
         Despacho, on_delete=models.CASCADE, related_name="despacho_detalle"
@@ -582,7 +684,7 @@ class Transferencia(CancelacionMixin):
     )
 
     usuario = models.ForeignKey(
-        "usuarios.Usuario", on_delete=models.CASCADE, related_name="transferencias"
+        "usuarios.Usuario", on_delete=models.PROTECT, related_name="transferencias"
     )
     observaciones = models.TextField(blank=True, null=True)
     fecha_creacion = models.DateTimeField(auto_now_add=True)
@@ -693,7 +795,7 @@ class EtiquetaRFIDImpresion(models.Model):
     )
     usuario = models.ForeignKey(
         "usuarios.Usuario",
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
         related_name="etiquetas_rfid_impresiones",
         null=True,
         blank=True,

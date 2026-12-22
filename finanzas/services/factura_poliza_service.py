@@ -1,7 +1,5 @@
 """Asiento de una factura de venta: cargo a Clientes, abono a Ventas e IVA trasladado."""
 
-from decimal import Decimal
-
 from finanzas.exceptions import ErrorDeNegocio
 from finanzas.models import ConceptoContable, Poliza
 from finanzas.services.poliza_motor_service import PolizaMotorService
@@ -25,11 +23,13 @@ class FacturaPolizaService:
     def lineas(factura):
         folio = factura.folio or str(factura.pk)
         referencia = folio
-        neto = (factura.subtotal or Decimal("0")) - (factura.descuento or Decimal("0"))
-        # En pesos (EC-581): fuera de MXN, el ingreso se queda con el redondeo para que cuadre.
+        # En pesos (EC-581). El ingreso se queda con el redondeo para que cuadre: fuera de MXN por
+        # el tipo de cambio y, en pesos, por el centavo que ``registrar-pendiente-cobro/`` tolera
+        # entre ``total`` y ``subtotal - descuento + impuestos`` (auditoría 14 dic 2026: POL-000008
+        # quedó contabilizada con 99.99 contra 100.00). En una factura que cuadra es el mismo neto.
         tc = tipo_cambio_de(factura)
         total, impuestos = a_mxn(factura.total, tc), a_mxn(factura.impuestos, tc)
-        neto = neto if tc == 1 else total - impuestos
+        neto = total - impuestos
         return [
             {
                 "concepto": ConceptoContable.CLIENTES,

@@ -116,15 +116,27 @@ class PaginacionOpcionalLimitOffset(LimitOffsetPagination):
 
 
 class OrdenamientoEstableFilter(OrderingFilter):
-    """``?ordering=`` con ``id`` como último desempate: sin él, las filas con el
-    mismo valor se repiten o se pierden entre páginas con ``offset``. El
-    desempate sigue la dirección del primer campo."""
+    """``?ordering=`` con ``campo_desempate`` (``id`` por omisión) como último
+    desempate: sin él, las filas con el mismo valor se repiten o se pierden entre
+    páginas con ``offset``. El desempate sigue la dirección del primer campo y no
+    se agrega si ya viene un término único (``id``, ``pk`` o el desempate)."""
+
+    campo_desempate = "id"
 
     def get_ordering(self, request, queryset, view):
         ordering = super().get_ordering(request, queryset, view)
-        if ordering and not any(campo.lstrip("-") in ("id", "pk") for campo in ordering):
-            ordering = [*ordering, "-id" if ordering[0].startswith("-") else "id"]
+        unicos = {"id", "pk", self.campo_desempate}
+        if ordering and not any(campo.lstrip("-") in unicos for campo in ordering):
+            desempate = self.campo_desempate
+            ordering = [*ordering, f"-{desempate}" if ordering[0].startswith("-") else desempate]
         return ordering
+
+
+class OrdenamientoPorCodigoFilter(OrdenamientoEstableFilter):
+    """``OrdenamientoEstableFilter`` que desempata por ``codigo`` (único), para los
+    catálogos SAT cuya PK no se llama ``id`` (prod-serv y unidades, #1834)."""
+
+    campo_desempate = "codigo"
 
 
 class PaginacionOpcionalDocumentada(PaginacionOpcionalLimitOffset):

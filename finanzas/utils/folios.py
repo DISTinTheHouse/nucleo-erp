@@ -1,4 +1,5 @@
-from django.db import transaction
+from django.db import connection, transaction
+from django.db.models import Q
 from django.core.exceptions import ValidationError
 from nucleo.models import SerieFolio
 
@@ -6,16 +7,76 @@ from nucleo.models import SerieFolio
 TIPOS_DOCUMENTO_FACTURA = ["Factura", "FACTURA", "Facturas", "FAC"]
 TIPOS_DOCUMENTO_POLIZA = ["Poliza", "POLIZA", "Polizas", "POL"]
 TIPOS_DOCUMENTO_COBRO = ["COBROS", "Cobro", "Cobros"]
+# Solo tipos que dicen "nota de crédito" sin ambigüedad (auditoría 14 dic 2026): una serie
+# cuyo tipo es otro (aunque su serie sea "C", o su tipo "NC") no se usa para notas. Se compara
+# sin mayúsculas, no sin acentos: por eso van las dos formas, y las mayúsculas con acento (el
+# front las guarda así) porque ``UPPER`` de PostgreSQL no convierte acentos con locale C.
+TIPOS_DOCUMENTO_NOTA_CREDITO = [
+    "Nota de Crédito", "Nota de Credito", "Notas de Crédito", "Notas de Credito",
+    "NOTA DE CRÉDITO", "NOTAS DE CRÉDITO",
+    "NOTA_CREDITO", "NOTAS_CREDITO", "Nota Credito", "NotaCredito",
+]
+# Folios ocupados que se saltan seguidos antes de rendirse, como en pólizas y WMS.
+MAX_FOLIOS_OCUPADOS_NOTA_CREDITO = 1000
+
+# #1904: espacio del candado consultivo de los folios de factura de la empresa (el de WMS es 1245 y
+# el de las notas de crédito 1890).
+CANDADO_FOLIOS_FACTURA = 1904
+# Folios ocupados que se saltan seguidos antes de rendirse, como en pólizas y WMS.
+MAX_FOLIOS_OCUPADOS_FACTURA = 1000
+# El mismo texto que ``SerieFolio.consumir_siguiente_folio`` sin serie activa.
+SIN_SERIE_FACTURA = (
+    "No se encontró una serie de folio activa para Factura en la empresa y sucursal indicadas. "
+    "Configure la serie antes de generar el documento."
+)
+
+
+def tomar_candado_folios_factura(empresa_id):
+    """Candado de los folios de factura de la empresa hasta el fin de la transacción (#1904), como el
+    de los folios de WMS (#1245): dos altas de la empresa no generan ni capturan el mismo folio. Va
+    dentro de la transacción del alta, antes de revisar o generar el folio."""
+    empresa_pk = getattr(empresa_id, "pk", empresa_id)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT pg_advisory_xact_lock(%s, %s)", [CANDADO_FOLIOS_FACTURA, int(empresa_pk) % 2147483647]
+        )
+
+
+def folio_factura_ocupado(empresa_id, folio):
+    """Otra factura activa de la empresa ya tiene ``folio`` (#1904): la regla con la que
+    ``registrar-pendiente-cobro/`` rechaza un folio capturado."""
+    from finanzas.models import Factura
+
+    empresa_pk = getattr(empresa_id, "pk", empresa_id)
+    return Factura.objects.filter(empresa_id=empresa_pk, folio=folio, activo=True).exists()
 
 
 @transaction.atomic
 def generate_factura_folio(empresa_id, sucursal_id):
-    """Shim backward-compatible. Delegación a ``SerieFolio.consumir_siguiente_folio``."""
-    return SerieFolio.consumir_siguiente_folio(
-        empresa_id,
-        sucursal_id,
-        TIPOS_DOCUMENTO_FACTURA,
-        descripcion_documento="Factura",
+    """Siguiente folio de la serie de facturas de la sucursal, consumido de forma atómica.
+
+    #1904: con el candado de folios de factura de la empresa tomado (dura hasta el fin de la
+    transacción del alta), salta los folios que ya tiene otra factura activa de la empresa (uno
+    capturado a mano, o el de otra sucursal con la misma serie), como pólizas (#1573) y WMS (#1245).
+    La serie queda consumida hasta el folio libre. Sin serie activa, o con su rango agotado,
+    ``ValidationError`` como antes.
+    """
+    tomar_candado_folios_factura(empresa_id)
+    serie = SerieFolio.resolve(empresa_id, sucursal_id, TIPOS_DOCUMENTO_FACTURA, lock=True)
+    if serie is None:
+        raise ValidationError(SIN_SERIE_FACTURA)
+    for _ in range(MAX_FOLIOS_OCUPADOS_FACTURA):
+        try:
+            folio, consecutivo, anio = serie.get_siguiente_folio()
+        except ValueError as e:
+            raise ValidationError(str(e))
+        serie.folio_actual = consecutivo
+        serie.ultimo_anio = anio
+        if not folio_factura_ocupado(empresa_id, folio):
+            serie.save(update_fields=["folio_actual", "ultimo_anio", "updated_at"])
+            return folio
+    raise ValidationError(
+        "La serie de facturas choca con folios ya usados en la empresa; ajusta su folio actual."
     )
 
 
@@ -113,4 +174,42 @@ def generate_cobro_folio(empresa_id, sucursal_id):
         return None
     return SerieFolio.consumir_siguiente_folio(
         empresa_id, sucursal_id, TIPOS_DOCUMENTO_COBRO, descripcion_documento="Cobro"
+    )
+
+
+@transaction.atomic
+def generate_nota_credito_folio(empresa_id, sucursal_id, ocupado):
+    """Folio de una nota de crédito de la serie de notas de la sucursal (``TIPOS_DOCUMENTO_NOTA_CREDITO``),
+    o ``None`` si la sucursal no tiene esa serie: entonces la nota se queda con el folio que traiga
+    (o sin folio), como antes.
+
+    ``ocupado(folio)`` dice si otra nota de la empresa ya lo tiene (un folio capturado a mano) y se
+    salta, como en ``generate_poliza_folio``. La serie queda bloqueada hasta el fin de la
+    transacción de la emisión: dos emisiones de la sucursal no eligen el mismo folio.
+    """
+    # Una sola consulta: ``SerieFolio.resolve`` hace una por tipo y aquí son diez, en cada
+    # emisión sin folio (también cuando la sucursal no tiene serie de notas).
+    tipos = Q()
+    for tipo in TIPOS_DOCUMENTO_NOTA_CREDITO:
+        tipos |= Q(tipo_documento__iexact=tipo)
+    serie = (
+        SerieFolio.objects.select_for_update()
+        .filter(tipos, empresa=empresa_id, sucursal=sucursal_id, activo=True)
+        .order_by("id_serie_folio")
+        .first()
+    )
+    if serie is None:
+        return None
+    for _ in range(MAX_FOLIOS_OCUPADOS_NOTA_CREDITO):
+        try:
+            folio, consecutivo, anio = serie.get_siguiente_folio()
+        except ValueError as e:
+            raise ValidationError(str(e))
+        serie.folio_actual = consecutivo
+        serie.ultimo_anio = anio
+        if not ocupado(folio):
+            serie.save(update_fields=["folio_actual", "ultimo_anio", "updated_at"])
+            return folio
+    raise ValidationError(
+        "La serie de notas de crédito choca con folios ya usados; ajusta su folio actual."
     )

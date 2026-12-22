@@ -32,13 +32,22 @@ from django.conf import settings
 from auditoria.models import AuditoriaEvento
 from inventarios.services import costeo
 from inventarios.models import (
+    ALMACEN_SURTIDO as ALMACEN_PRODUCTO_TERMINADO,
     Existencia,
     MovimientoInventario,
     MovimientoInventarioDetalle,
     TipoMovimiento,
     inventario_reservas,
 )
+from finanzas.api.idempotencia import (
+    PARAMETRO_IDEMPOTENCY_KEY,
+    AltaIdempotenteBase,
+    CodigoDeErrorEnEncabezadoMixin,
+    DocumentoIdempotenteYaNoExiste,
+)
+from finanzas.api.views import ConcurrencyConflictsAs409Mixin
 from finanzas.models import Factura, FacturaDetalle, NotaCreditoDetalle
+from finanzas.services.facturama.cfdi_payload import errores_pago_con_cfdi_vigente
 from ventas.models import (
     Cotizacion,
     CotizacionComentario,
@@ -98,9 +107,11 @@ from ventas.scope import (
     alcance_cotizaciones,
     cotizaciones_base,
     pedidos_base,
+    pedidos_leibles_q,
     pedidos_visibles,
 )
 from ventas.utils.helpers import (
+    _precios_por_talla,
     _save_cotizacion_detalle,
     _save_servicios_extras,
     _save_pedido_detalle,
@@ -133,7 +144,7 @@ from nucleo.permisos import (
 from rest_framework.permissions import IsAuthenticated
 from nucleo.importes import quitar_montos
 from nucleo.scope import exigir_empresa_activa
-from nucleo.selectores import ids_de_tokens, q_param
+from nucleo.selectores import id_de_busqueda, ids_de_tokens, q_param
 from wms.models import Estado as EstadoWms, Picking, PickingDetalle
 
 logger = logging.getLogger(__name__)
@@ -299,7 +310,10 @@ def _copiar_renglones_cotizacion_a_pedido(cotizacion, pedido, claves_sat_servici
 
     La cotización no guarda claves SAT de sus servicios: ``claves_sat_servicios``
     trae las ``(sat_prodserv_id, sat_unidad_id)`` que tenía el pedido, por
-    posición (orden por ``id``, como ``_save_pedido_servicios_extras``) (EC-791)."""
+    posición (orden por ``id``, como ``_save_pedido_servicios_extras``) (EC-791).
+
+    Al final recalcula los importes por renglón (#1121) y el encabezado del pedido
+    (#1832): el ``subtotal`` y el ``gran_total`` copiados de la cotización no cuentan."""
     detalles = list(_cotizacion_detalles_prefetch_qs(cotizacion))
     pedido_detalles = PedidoDetalle.objects.bulk_create(
         [
@@ -361,6 +375,7 @@ def _copiar_renglones_cotizacion_a_pedido(cotizacion, pedido, claves_sat_servici
         )
     PedidoServicioExtra.objects.bulk_create(servicios)
     subtotales.recalcular_pedido(pedido)  # #1121
+    subtotales.recalcular_totales_pedido(pedido)  # #1832
 
 
 class PedidoConDependencias(APIException):
@@ -622,14 +637,25 @@ def _notificar_cambios_solicitados(cotizacion):
     )
 
 
-class CotizacionViewSet(viewsets.ModelViewSet):
+class CotizacionViewSet(
+    ConcurrencyConflictsAs409Mixin, CodigoDeErrorEnEncabezadoMixin, AltaIdempotenteBase, viewsets.ModelViewSet,
+):
+    # #1850: ``Idempotency-Key`` (opcional) solo en ``autorizar/``; la base no envuelve
+    # ``create``. Una sola clave para ``/cotizaciones/`` y ``/mesa-control/``: el reintento
+    # por cualquiera de las dos rutas responde el pedido ya generado.
+    idempotencia_endpoint = "ventas.cotizaciones.autorizar"
+    idempotencia_documento = "autorización"
+    idempotencia_femenino = True
     # #1020: lecturas con código R-*; el detalle también desde ``/orders/[id]``.
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
     # Lecturas sin código R-* a propósito; cualquier otra no declarada se niega (#1108).
-    acciones_sin_codigo = ("onboarding", "opciones", "tablero", "comentarios")
+    acciones_sin_codigo = ("onboarding", "comentarios")
     codigos_lectura = {
         "list": CODIGOS_COTIZACIONES,
         "kpis": CODIGOS_COTIZACIONES,
+        # #1811: los catálogos de los filtros y el tablero del listado, con su código.
+        "opciones": CODIGOS_COTIZACIONES,
+        "tablero": CODIGOS_COTIZACIONES,
         "retrieve": CODIGOS_COTIZACIONES + CODIGOS_PEDIDO_NEUTRO,
     }
     queryset = cotizaciones_base()
@@ -1487,7 +1513,7 @@ class CotizacionViewSet(viewsets.ModelViewSet):
             # ``producto_ids=1,2``: resolver lo ya elegido (editar una cotización) sin
             # bajar el catálogo. Mismo parser y tope que ``?ids=`` de los ``selector/``.
             # Separados por comas o repetidos (``producto_ids=1&producto_ids=2``), como
-            # ``_ids_filtro`` del catálogo; el tope y el 400 aplican a la lista completa.
+            # ``nucleo.selectores.ids_filtro``; el tope y el 400 aplican a la lista completa.
             crudos_ids = [c for c in qp.getlist("producto_ids") if not vacio(c)]
             if crudos_ids:
                 producto_ids = ids_de_tokens([t for c in crudos_ids for t in c.split(",")], "producto_ids")
@@ -2499,10 +2525,41 @@ class CotizacionViewSet(viewsets.ModelViewSet):
             }
         )
 
+    @extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY])
     @action(detail=True, methods=["post"], url_path="autorizar")
     def autorizar(self, request, pk=None):
-        user = request.user
-        self._require_mesa_control(user)
+        self._require_mesa_control(request.user)
+        # #1850: con ``Idempotency-Key``, el reintento tras una respuesta perdida responde la
+        # cotización y su pedido (201) en lugar del 400 "debe estar EN REVISION". Se resuelve
+        # antes de ``get_object()``: en Mesa de Control la autorizada ya no está en su listado.
+        return self.alta_idempotente(request, lambda: self._autorizar(request))
+
+    def objeto_id_de_respuesta(self, response):
+        return response.data["cotizacion"]["id"]
+
+    def visibles_para_repetir(self):
+        # En ``autorizar/`` el queryset es solo el alcance: los filtros del listado aplican
+        # únicamente a sus acciones (``cotizaciones_listado.ACCIONES_FILTRADAS``).
+        return self.get_queryset()
+
+    def respuesta_repetida(self, cotizacion):
+        """La cotización y el pedido que generó, en su estado actual, con el contexto del
+        detalle del pedido (el del alta da por hecho un pedido sin surtido ni documentos)."""
+        pedido = (
+            Pedido.objects.filter(cotizacion=cotizacion, activo=True)
+            .select_related("cotizacion")
+            .prefetch_related(_pedido_detalles_prefetch(), _pedido_servicios_extras_prefetch())
+            .order_by("-id")
+            .first()
+        )
+        if pedido is None:
+            raise DocumentoIdempotenteYaNoExiste("El pedido que generó esta autorización ya fue eliminado.")
+        return {
+            "cotizacion": CotizacionSerializer(cotizacion).data,
+            "pedido": PedidoSerializer(pedido, context=PedidoViewSet._contexto_detalle(pedido)).data,
+        }
+
+    def _autorizar(self, request):
         cotizacion = self.get_object()
         empresa = cotizacion.empresa
 
@@ -2877,7 +2934,8 @@ class CotizacionViewSet(viewsets.ModelViewSet):
             "`{\"cliente\": [{value, label, nombre}], \"vendedor\": [{value, label}], "
             "\"moneda\": [{value, label}]}` sobre las cotizaciones que el usuario ve, sin "
             "reaccionar a filtros. Cada `value` es el parámetro del listado; `sin_cliente` y "
-            "`sin_moneda` van al final sólo si existen. Cualquier parámetro → 400."
+            "`sin_moneda` van al final sólo si existen. Mismo permiso de lectura que el "
+            "listado (#1811). Cualquier parámetro → 400."
         ),
         responses=OpenApiTypes.OBJECT,
     )
@@ -2966,8 +3024,10 @@ def _nombre_corto(nombre, largo=40):
 # publica cada backend.
 PARAMETROS_LISTADO_PEDIDOS = [
     OpenApiParameter("q", OpenApiTypes.STR, description=(
-        "Contiene la frase completa, en folio, OC y nombre, razón social o RFC del cliente. "
-        "`search` busca en los mismos campos, por palabras."
+        "Contiene la frase completa, en folio, OC y nombre, razón social o RFC del cliente; "
+        "si son dígitos ASCII, con o sin `#` delante y con o sin ceros a la izquierda, "
+        "también el id exacto (el `#<id>` de un pedido sin folio). "
+        "`search` busca en los mismos campos de texto, por palabras."
     )),
     OpenApiParameter("folio", OpenApiTypes.STR, description="Contiene, solo en el folio."),
     OpenApiParameter("cliente", OpenApiTypes.INT, description="Id del cliente."),
@@ -3036,7 +3096,7 @@ class PedidoViewSet(viewsets.ModelViewSet):
     search_fields = list(CAMPOS_BUSQUEDA)
 
     def get_serializer_class(self):
-        # Listado: serializer minimalista (9 campos escalares). Resto de acciones
+        # Listado: serializer minimalista (escalares y ``parcialidades``). Resto de acciones
         # (retrieve/create/update/...): ``PedidoSerializer`` completo con
         # ``detalles``/``servicios_extras``/``documentos``.
         if getattr(self, "action", None) == "list":
@@ -3268,11 +3328,18 @@ class PedidoViewSet(viewsets.ModelViewSet):
             + ["estatus", "cambios_solicitados_at", "updated_at"]
         )
         # Copia del pedido (ya validado en ``_save_pedido_detalle``) a la cotización:
-        # copia del servidor, fuera del alcance de la matriz (EC-575).
+        # copia del servidor, fuera del alcance de la matriz (EC-575). Las tallas llevan
+        # el precio que quedó en el pedido, no el que tenía la cotización (#1836).
         _save_cotizacion_detalle(
-            cotizacion, detalle_data, cotizacion.empresa, self.request.user, validar_matriz=False
+            cotizacion, detalle_data, cotizacion.empresa, self.request.user, validar_matriz=False,
+            precios_talla_previos=_precios_por_talla(
+                PedidoDetalleTalla.objects.filter(pedido_detalle__pedido=pedido), "pedido_detalle"
+            ),
         )
         _save_servicios_extras(cotizacion, servicios_extras_data)
+        # #1832: sus totales, recalculados de sus renglones; el anticipo ya se revisó en
+        # el pedido con los mismos importes.
+        subtotales.recalcular_totales_cotizacion(cotizacion, revisar_anticipo=False)
 
     def _get_bloqueos_edicion_estricta(self, pedido):
         """Bloqueos de la edición estricta de mesa de control, en UNA consulta sobre
@@ -3504,7 +3571,7 @@ class PedidoViewSet(viewsets.ModelViewSet):
         # todas las empresas).
         base = super().get_queryset()
         if self._incluye_cancelados():  # #1118
-            base = Pedido.objects.filter(Q(activo=True) | Q(estatus=Pedido.ESTATUS_CANCELADO))
+            base = Pedido.objects.filter(pedidos_leibles_q())
         qs = pedidos_visibles(base, user)
         # ``?mis_pedidos=true``: sólo los pedidos que nacieron de una cotización
         # creada por el usuario autenticado. El vendedor no vive en ``Pedido``,
@@ -3517,10 +3584,15 @@ class PedidoViewSet(viewsets.ModelViewSet):
             qs = qs.filter(cotizacion__vendedor=user)
         # ``?q=`` busca en folio, OC y los datos del cliente congelados en el pedido
         # (EC-757): todo en la tabla ``pedidos``, sin JOIN, con los índices trigram
-        # de nombre y razón social. ``?folio=`` sigue buscando solo el folio.
+        # de nombre y razón social. ``?folio=`` sigue buscando solo el folio. Si ``q``
+        # es un id ("123", "#123", #1864: el "#<id>" que el front pinta en un pedido
+        # sin folio), también trae ese pedido, siempre dentro del alcance de arriba.
         q = q_param(self.request)
         if q:
-            qs = qs.filter(reduce(operator.or_, (Q(**{f"{c}__icontains": q}) for c in self.CAMPOS_BUSQUEDA)))
+            condicion = reduce(operator.or_, (Q(**{f"{c}__icontains": q}) for c in self.CAMPOS_BUSQUEDA))
+            if (pk := id_de_busqueda(q)) is not None:
+                condicion |= Q(pk=pk)
+            qs = qs.filter(condicion)
         folio = (self.request.query_params.get("folio") or "").strip()
         if folio:
             qs = qs.filter(folio__icontains=folio)
@@ -3588,7 +3660,7 @@ class PedidoViewSet(viewsets.ModelViewSet):
                 qs = pedidos_listado.anotar_columnas(qs)
         # El shape de detalle (retrieve/create/update) serializa ``detalles`` +
         # ``tallas`` vía ``PedidoSerializer``: se prefetchean para evitar el N+1.
-        # El listado usa ``PedidoListSerializer`` (9 campos escalares) y NO los
+        # El listado usa ``PedidoListSerializer`` (escalares y ``parcialidades``) y NO los
         # toca, así que ahí se omite el prefetch — es lo que baja el tiempo del
         # listado de ~15s a <1s. ``documentos`` sólo lo añade ``retrieve()``.
         # ``editar-mesa-control-contexto`` tampoco: sólo lee ``pk`` y ``folio``
@@ -3681,6 +3753,8 @@ class PedidoViewSet(viewsets.ModelViewSet):
         empresa = self.request.user.empresa
         with transaction.atomic():
             pedido = serializer.save(empresa=empresa)
+            # #1832: ``subtotal`` y ``gran_total`` del servidor (sin renglones: los cargos).
+            subtotales.recalcular_totales_pedido(pedido)
             self._asignar_folio(pedido, empresa)
             self._snapshot_facturacion(pedido)
 
@@ -3695,12 +3769,23 @@ class PedidoViewSet(viewsets.ModelViewSet):
         if campos_mesa_control & set(serializer.validated_data.keys()):
             self._require_mesa_control(self.request.user)
         # La restricción #537 (campos de contabilidad) ya corrió en ``update()``,
-        # antes de validar el payload.
+        # antes de validar el payload. #1886: con una factura timbrada vigente, el método
+        # y la forma de pago ya van en su CFDI y no cambian.
+        errores_cfdi = errores_pago_con_cfdi_vigente(serializer.instance, serializer.validated_data)
+        if errores_cfdi:
+            raise ValidationError(errores_cfdi)
         self._validar_cambio_estatus(serializer.instance, serializer.validated_data.get("estatus"))
         self._validar_vaciado_confirmacion(serializer.instance, serializer.validated_data)
         nuevo_cliente = serializer.validated_data.get("cliente")
         cambio_cliente = nuevo_cliente is not None and nuevo_cliente.pk != serializer.instance.cliente_id
-        pedido = serializer.save()
+        with transaction.atomic():
+            pedido = serializer.save()
+            # #1832: como en la cotización. El anticipo contra el total sólo si el PATCH
+            # trae montos (EC-571).
+            subtotales.recalcular_totales_pedido(
+                pedido,
+                revisar_anticipo=not subtotales.CAMPOS_QUE_REVISAN_ANTICIPO.isdisjoint(serializer.validated_data),
+            )
         if cambio_cliente:
             _vaciar_foto_cliente(pedido)
             self._snapshot_facturacion(pedido)
@@ -4235,8 +4320,9 @@ class PedidoViewSet(viewsets.ModelViewSet):
                     status=status.HTTP_409_CONFLICT,
                 )
 
-            # ``documento_actual``: el header no trae ``instance``; si el payload
-            # omite ``anticipo`` o ``gran_total`` se compara contra lo guardado (EC-571).
+            # ``documento_actual``: el header no trae ``instance``; da los montos que el
+            # payload omite para las reglas de no negativos. Los topes de anticipo y
+            # descuento los revisa el recálculo contra los totales recalculados (#1832).
             serializer = PedidoMesaControlUpdateSerializer(
                 data=request.data,
                 context={**self.get_serializer_context(), "documento_actual": pedido},
@@ -4248,6 +4334,11 @@ class PedidoViewSet(viewsets.ModelViewSet):
             servicios_extras_data = (
                 serializer.validated_data.get("servicios_extras") or []
             )
+            # #1886: la misma regla que el PATCH del pedido. Hoy los bloqueos de arriba ya
+            # detienen al pedido con factura emitida o ligada a sus renglones (409).
+            errores_cfdi = errores_pago_con_cfdi_vigente(pedido, pedido_data)
+            if errores_cfdi:
+                raise ValidationError(errores_cfdi)
 
             if "cliente" in pedido_data and pedido_data["cliente"].pk != pedido.cliente_id:
                 _vaciar_foto_cliente(pedido)  # #1127
@@ -4279,6 +4370,12 @@ class PedidoViewSet(viewsets.ModelViewSet):
                         }
                     )
             _save_pedido_servicios_extras(pedido, servicios_extras_data)
+            # #1832: el encabezado sale de los renglones y servicios recién guardados, no
+            # del payload; sus 400 van en ``pedido``, como los del serializer.
+            try:
+                subtotales.recalcular_totales_pedido(pedido)
+            except ValidationError as exc:
+                raise ValidationError({"pedido": exc.detail}) from exc
             self._aplicar_pedido_a_cotizacion(
                 pedido, cotizacion, detalle_data, servicios_extras_data
             )
@@ -4420,7 +4517,7 @@ class PedidoViewSet(viewsets.ModelViewSet):
         )
 
     # Las prendas siempre salen de PRODUCTO TERMINADO hacia el destino (#694).
-    ALMACEN_SURTIDO = "ALM-00"
+    ALMACEN_SURTIDO = ALMACEN_PRODUCTO_TERMINADO
 
     def _cobertura_alm00(self, pedido, pantalla=False):
         """Tallas del pedido en orden de captura (línea, ``id``) y lo que cubre de cada una
@@ -4600,6 +4697,9 @@ class PedidoViewSet(viewsets.ModelViewSet):
         return {
             "pedido_id": pedido.pk,
             "folio": pedido.folio,
+            # La sucursal cuyo ALM-00 da ``stock_disponible`` (#1805): el front abre
+            # Stock digital con ``?sucursal=`` sin pedir el detalle. Sin consulta extra.
+            "sucursal": pedido.sucursal_id,
             "almacen_surtido": self.ALMACEN_SURTIDO,
             "total_piezas": sum(r["cantidad"] for r in renglones),
             # Mismo criterio que ``destinos_aplicables``, sin volver a consultar.
@@ -5026,9 +5126,10 @@ class PedidoViewSet(viewsets.ModelViewSet):
     )
     @action(detail=False, methods=["get"], url_path="opciones")
     def opciones(self, request):
-        """Clientes, vendedores, meses de creación y de confirmación y
-        clasificaciones presentes en los pedidos que el usuario ve, en una
-        consulta. No reaccionan a los filtros (como ``por-almacen/resumen/``)."""
+        """Clientes, vendedores, meses de creación y de confirmación,
+        clasificaciones y monedas (#1762) presentes en los pedidos que el usuario
+        ve, en una consulta. No reaccionan a los filtros (como
+        ``por-almacen/resumen/``)."""
         validar_parametros(request, {"mis_pedidos"})
         # Incluye cancelados (activo=False, #1118): el filtro estatus=5 debe poder ofrecer sus meses (#1195).
         qs = pedidos_visibles(Pedido.objects.filter(Q(activo=True) | Q(estatus=Pedido.ESTATUS_CANCELADO)), request.user)
@@ -5173,10 +5274,30 @@ class PedidoViewSet(viewsets.ModelViewSet):
         }
 
 
+def _guardar_renglon_y_recalcular(serializer, pedido_de, campo_importe):
+    """#1832: alta o edición de un renglón suelto (``/pedido-detalle/``,
+    ``/pedido-detalle-talla/``). Como en los demás caminos, se recalculan los importes por
+    renglón (#1121) y el encabezado del pedido, también el del anterior si el renglón
+    cambió de pedido. Sin revisar el anticipo: estos endpoints nunca lo compararon."""
+    anterior = pedido_de(serializer.instance) if serializer.instance is not None else None
+    with transaction.atomic():
+        renglon = serializer.save()
+        for pedido in {p.pk: p for p in (anterior, pedido_de(renglon)) if p is not None}.values():
+            subtotales.recalcular_pedido(pedido)
+            subtotales.recalcular_totales_pedido(pedido, revisar_anticipo=False)
+    renglon.refresh_from_db(fields=[campo_importe])  # la respuesta, con su importe nuevo
+
+
 class PedidoDetalleViewSet(viewsets.ModelViewSet):
     queryset = PedidoDetalle.objects.all()
     serializer_class = PedidoDetalleSerializer
     http_method_names = ["get", "post", "patch"]
+
+    def perform_create(self, serializer):
+        _guardar_renglon_y_recalcular(serializer, lambda detalle: detalle.pedido, "subtotal_linea")
+
+    def perform_update(self, serializer):
+        _guardar_renglon_y_recalcular(serializer, lambda detalle: detalle.pedido, "subtotal_linea")
 
     def get_queryset(self):
         # Aislamiento multi-tenant vía la FK ``pedido`` -> ``Pedido.empresa``.
@@ -5201,6 +5322,12 @@ class PedidoDetalleTallaViewSet(viewsets.ModelViewSet):
     queryset = PedidoDetalleTalla.objects.all()
     serializer_class = PedidoDetalleTallaSerializer
     http_method_names = ["get", "post", "patch"]
+
+    def perform_create(self, serializer):
+        _guardar_renglon_y_recalcular(serializer, lambda talla: talla.pedido_detalle.pedido, "subtotal_talla")
+
+    def perform_update(self, serializer):
+        _guardar_renglon_y_recalcular(serializer, lambda talla: talla.pedido_detalle.pedido, "subtotal_talla")
 
     def get_queryset(self):
         # Aislamiento multi-tenant vía ``pedido_detalle`` -> ``pedido`` ->
@@ -5235,15 +5362,26 @@ class MesaControlViewSet(CotizacionViewSet):
     # numérico → 404.
     tablero = None
 
-    # ``opciones/`` con el mismo código que el listado, como ``kpis/``. En
-    # ``CotizacionViewSet`` va sin código (``acciones_sin_codigo``), acotada al
-    # vendedor; aquí ve toda la empresa, y un operador del departamento MESACONTROL
-    # sin código de lectura recibiría los catálogos de la empresa mientras el
-    # listado le responde 403. ``codigos_lectura`` manda sobre ``acciones_sin_codigo``.
+    # ``onboarding/`` (#1722) no se publica aquí: la heredada era una copia idéntica de
+    # ``cotizaciones/onboarding/`` (mismo permiso y datos, sin el alcance de Mesa de
+    # Control) que nadie usa; las cotizaciones se capturan por esa y Mesa de Control
+    # edita pedidos por ``pedidos/{id}/editar-mesa-control/``. Como ``tablero``: GET
+    # ``/mesa-control/onboarding/`` cae en el detalle → 404, y POST → 405.
+    onboarding = None
+
+    # ``opciones/`` con el mismo código que el listado, como ``kpis/``. Desde #1811
+    # ``CotizacionViewSet`` también lo exige; aquí se deja explícito porque ve toda la
+    # empresa: sin él, un operador del departamento MESACONTROL sin código de lectura
+    # recibiría los catálogos de la empresa mientras el listado le responde 403.
     codigos_lectura = {**CotizacionViewSet.codigos_lectura, "opciones": CODIGOS_COTIZACIONES}
 
     def get_queryset(self):
         return self._alcance_mesa(cotizaciones_base().filter(estatus__in=self.ESTATUS_LISTADO))
+
+    def visibles_para_repetir(self):
+        # #1850: la cotización ya autorizada (estatus 3) sale del listado [2, 5], no del
+        # alcance de Mesa de Control: el reintento de ``autorizar/`` la sigue viendo.
+        return self._alcance_mesa(cotizaciones_base())
 
     @extend_schema(
         summary="KPIs de cotizaciones de Mesa de Control (todos los estatus)",

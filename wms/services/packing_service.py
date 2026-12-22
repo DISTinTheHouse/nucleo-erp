@@ -8,6 +8,7 @@ from django.db.models.expressions import RawSQL
 from rest_framework.exceptions import ValidationError
 from nucleo.kpis import error_de_parametro
 
+from ventas.api.selector_pedidos import nombre_cliente_pedido
 from ventas.services.retencion_service import bloquear_pedido_vivo
 from ventas.models import Pedido
 from wms.utils.decimales import MENSAJE_PIEZAS_ENTERAS, es_pieza_entera, normalizar_decimal
@@ -168,7 +169,7 @@ class PackingService:
             "folio": picking.folio,
             "pedido": picking.pedido_id,
             "pedido_folio": getattr(picking.pedido, "folio", None),
-            "cliente_nombre": getattr(picking.pedido.cliente, "nombre", None)
+            "cliente_nombre": nombre_cliente_pedido(picking.pedido)
             if getattr(picking, "pedido_id", None)
             else None,
             "sucursal": picking.sucursal_id,
@@ -240,7 +241,7 @@ class PackingService:
             "pedido": picking.pedido_id,
             "pedido_folio": getattr(picking.pedido, "folio", None),
             "cliente": getattr(picking.pedido, "cliente_id", None),
-            "cliente_nombre": getattr(picking.pedido.cliente, "nombre", None)
+            "cliente_nombre": nombre_cliente_pedido(picking.pedido)
             if getattr(picking, "pedido_id", None)
             else None,
             "sucursal": picking.sucursal_id,
@@ -324,11 +325,46 @@ class PackingService:
                 )
 
     @classmethod
+    def lineas_fraccionarias_completas(cls, picking, pares):
+        """#1830: ids de ``picking_detalle`` cuya fracción se acepta al empacar.
+
+        El embarque va en piezas enteras (#1814), pero un surtido anterior puede dejar un
+        pendiente de empacar fraccionario (2.5) que así no se completaba nunca. Solo pasa
+        la línea con pendiente fraccionario (lo surtido menos lo empacado vivo) cuyos
+        renglones, ``pares`` de ``(picking_detalle, cantidad)`` en todas las cajas, suman
+        exactamente ese pendiente: la línea se empaca completa. Sin fracciones en
+        ``pares``, ninguna consulta; con ellas, dos, sin importar cuántas líneas.
+        """
+        fraccionarias = {pd for pd, cantidad in pares if pd and not es_pieza_entera(cantidad)}
+        if not fraccionarias:
+            return set()
+        suma = defaultdict(lambda: Decimal("0"))
+        for pd, cantidad in pares:
+            if pd:
+                suma[int(pd)] += cls._normalize_quantity(cantidad)
+        surtido = dict(
+            PickingDetalle.objects.filter(picking=picking, pk__in=[int(pd) for pd in fraccionarias])
+            .exclude(estado=PickingDetalle.EstadoLinea.CANCELADA)
+            .values_list("pk", "cantidad_surtida")
+        )
+        empacado = cls._historical_packed_map(picking, picking_detalle_ids=list(surtido))
+        completas = set()
+        for pd, cantidad_surtida in surtido.items():
+            pendiente = cls._normalize_quantity(cantidad_surtida) - empacado[pd]
+            if not es_pieza_entera(pendiente) and suma[pd] == pendiente:
+                completas.add(pd)
+        return completas
+
+    @classmethod
     def _resolve_requested_rows(cls, picking, requested_rows):
         if not requested_rows:
             raise ValidationError(
                 {"packing_detalle": "Debe enviar al menos una línea para empacar."}
             )
+        # #1830: la fracción de una línea con pendiente fraccionario que se empaca completa.
+        completas = cls.lineas_fraccionarias_completas(
+            picking, [(row.get("picking_detalle"), row.get("cantidad_empacada")) for row in requested_rows]
+        )
 
         picking_rows = {
             row.id: row
@@ -358,9 +394,10 @@ class PackingService:
                         )
                     }
                 )
-            if not es_pieza_entera(cantidad_empacada):
-                # Hotfix go-live: también aquí, no sólo en el serializer (cajas incluidas).
-                raise ValidationError({"packing_detalle": f"{MENSAJE_PIEZAS_ENTERAS} (cantidad_empacada)"})
+            if not es_pieza_entera(cantidad_empacada) and int(picking_detalle_id) not in completas:
+                # Hotfix go-live: también aquí, no sólo en el serializer (cajas incluidas). El
+                # texto limpio: la llave ya dice dónde falló (#1826).
+                raise ValidationError({"packing_detalle": MENSAJE_PIEZAS_ENTERAS})
 
             picking_detalle_id = int(picking_detalle_id)
             requested_by_picking_detalle[picking_detalle_id] += cantidad_empacada
@@ -519,6 +556,7 @@ class PackingService:
             sucursal=picking.sucursal,
             pedido=picking.pedido,
             picking=picking,
+            almacen_empaque=actual,  # dónde se empacó; ya no cambia (#1852)
             operador=picking.operador,
             usuario=user,
             **data,

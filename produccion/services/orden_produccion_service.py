@@ -1,6 +1,9 @@
+from collections import defaultdict
+
 from nucleo.middleware import ip_auditoria
 from decimal import Decimal, ROUND_HALF_UP
 
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import models, transaction
 from rest_framework.exceptions import ValidationError
 
@@ -43,9 +46,15 @@ class OrdenProduccionService:
         return (cantidad_op * cantidad_base * factor_desperdicio).quantize(QTY_PRECISION, rounding=ROUND_HALF_UP)
 
     @staticmethod
+    def _nombre_material(producto, variante=None):
+        """Material para los mensajes: el producto y, si el BOM pide color, su SKU."""
+        return f"{producto.nombre} ({variante.sku})" if variante is not None else producto.nombre
+
+    @staticmethod
     def _build_consumption_plan(op_rows, empresa):
-        # Consolidamos el consumo por insumo para validar y descontar inventario
-        # una sola vez por producto componente.
+        # Consolidamos el consumo por material para validar y descontar inventario
+        # una sola vez por material: el producto componente y, si el BOM lo pide,
+        # su color (``componente_variante``). Dos colores son dos materiales.
         plan = {}
 
         for idx, row in enumerate(op_rows, start=1):
@@ -77,7 +86,7 @@ class OrdenProduccionService:
                 )
 
             bom_detalles = list(
-                bom.materia_prima_detalle.filter(activo=True).select_related("componente")
+                bom.materia_prima_detalle.filter(activo=True).select_related("componente", "componente_variante")
             )
             if not bom_detalles:
                 raise ValidationError(
@@ -91,46 +100,79 @@ class OrdenProduccionService:
                         {"orden_produccion_detalle": f"Detalle #{idx}: existe un insumo sin producto en el BOM."}
                     )
 
+                variante = bom_det.componente_variante
+                if variante is not None and variante.producto_id != componente.pk:
+                    raise ValidationError(
+                        {"orden_produccion_detalle": f"Detalle #{idx}: la variante {variante.sku} del BOM no es del material {componente.nombre}."}
+                    )
+
                 cantidad_base = OrdenProduccionService._to_decimal(bom_det.cantidad)
                 if cantidad_base <= 0:
                     raise ValidationError(
-                        {"orden_produccion_detalle": f"Detalle #{idx}: el insumo {componente.nombre} tiene cantidad inválida en el BOM."}
+                        {"orden_produccion_detalle": f"Detalle #{idx}: el insumo {OrdenProduccionService._nombre_material(componente, variante)} tiene cantidad inválida en el BOM."}
                     )
 
                 cantidad_requerida = OrdenProduccionService._cantidad_requerida(cantidad_op, bom_det)
 
-                if componente.pk not in plan:
-                    plan[componente.pk] = {
+                llave = (componente.pk, bom_det.componente_variante_id)
+                if llave not in plan:
+                    plan[llave] = {
                         "producto": componente,
+                        # ``None``: cualquier existencia del componente (producto o variantes).
+                        "variante": variante,
                         "cantidad": Decimal("0.0000"),
                     }
-                plan[componente.pk]["cantidad"] += cantidad_requerida
+                plan[llave]["cantidad"] += cantidad_requerida
 
-        return list(plan.values())
+        # Primero los materiales con color: esa existencia es solo suya. Los sin color
+        # toman después de lo que quede (del producto o de cualquiera de sus variantes).
+        # Sin colores en el BOM, el orden es el de siempre (``sorted`` es estable).
+        return sorted(plan.values(), key=lambda item: item["variante"] is None)
+
+    @staticmethod
+    def _bloquear_existencias(filtro):
+        """Existencias de ``filtro`` bloqueadas en orden de id. El alta, el recálculo y
+        la cancelación de la OP bloquean todas las suyas así, en una consulta y antes de
+        mover alguna: con órdenes distintos se bloquearían entre sí. Solo
+        ``existencias`` (``of``): bloquear también el almacén haría esperar al
+        movimiento de otra petición, que lo referencia."""
+        return list(Existencia.objects.select_for_update(of=("self",)).filter(filtro).order_by("id"))
 
     @staticmethod
     def _discount_existencias(plan, empresa, sucursal):
         consumos = []
 
+        # Variantes de los materiales sin color: también cuentan como su existencia.
+        variantes_de = defaultdict(set)
+        for pk, producto_id in ProductoVariante.objects.filter(
+            producto_id__in={item["producto"].pk for item in plan if item.get("variante") is None}
+        ).values_list("pk", "producto_id"):
+            variantes_de[producto_id].add(pk)
+        materiales = models.Q(pk__in=[])
+        for item in plan:
+            if item.get("variante") is not None:
+                materiales |= models.Q(producto_variante_id=item["variante"].pk)
+            else:
+                materiales |= models.Q(producto_id=item["producto"].pk)
+                materiales |= models.Q(producto_variante_id__in=variantes_de[item["producto"].pk])
+        bloqueadas = OrdenProduccionService._bloquear_existencias(
+            models.Q(almacen__empresa_id=empresa.pk, almacen__sucursal_id=sucursal.pk) & materiales
+        )
+
         for item in plan:
             producto = item["producto"]
+            variante = item.get("variante")
             cantidad_requerida = item["cantidad"].quantize(QTY_PRECISION, rounding=ROUND_HALF_UP)
-            variante_ids = list(
-                ProductoVariante.objects.filter(producto_id=producto.pk).values_list("pk", flat=True)
-            )
-            producto_filter = models.Q(producto_id=producto.pk)
-            if variante_ids:
-                producto_filter |= models.Q(producto_variante_id__in=variante_ids)
-
-            existencias = list(
-                Existencia.objects.select_for_update()
-                .filter(
-                    almacen__empresa_id=empresa.pk,
-                    almacen__sucursal_id=sucursal.pk,
-                )
-                .filter(producto_filter)
-                .order_by("-cantidad", "id")
-            )
+            if variante is not None:
+                # El BOM pide un color: solo la existencia de esa variante.
+                existencias = [ex for ex in bloqueadas if ex.producto_variante_id == variante.pk]
+            else:
+                existencias = [
+                    ex for ex in bloqueadas
+                    if ex.producto_id == producto.pk or ex.producto_variante_id in variantes_de[producto.pk]
+                ]
+            # Se consume primero la más grande (con lo que dejaron los materiales anteriores).
+            existencias.sort(key=lambda ex: (-ex.cantidad, ex.pk))
 
             disponible = sum(
                 (OrdenProduccionService._to_decimal(ex.cantidad) for ex in existencias),
@@ -140,7 +182,7 @@ class OrdenProduccionService:
                 raise ValidationError(
                     {
                         "inventario": (
-                            f"Existencia insuficiente para {producto.nombre}. "
+                            f"Existencia insuficiente para {OrdenProduccionService._nombre_material(producto, variante)}. "
                             f"Requerido: {cantidad_requerida}, disponible: {disponible}."
                         )
                     }
@@ -170,6 +212,9 @@ class OrdenProduccionService:
                     {
                         "producto": producto,
                         "producto_id": producto.pk,
+                        # El color que pidió el BOM (``None`` sin color): la llave del consumo.
+                        "variante_bom_id": variante.pk if variante is not None else None,
+                        # La variante de la existencia descontada: la del movimiento.
                         "producto_variante_id": existencia.producto_variante_id,
                         "existencia_id": existencia.pk,
                         "almacen_id": existencia.almacen_id,
@@ -185,23 +230,26 @@ class OrdenProduccionService:
 
     @staticmethod
     def _registrar_consumo(op, consumos):
+        # Un renglón por material: producto y el color que pidió el BOM.
         consumo = ConsumoProduccion.objects.create(op=op)
         resumen = {}
 
         for item in consumos:
-            producto_id = item["producto_id"]
-            if producto_id not in resumen:
-                resumen[producto_id] = {
+            llave = (item["producto_id"], item.get("variante_bom_id"))
+            if llave not in resumen:
+                resumen[llave] = {
                     "producto": item["producto"],
+                    "producto_variante_id": llave[1],
                     "cantidad": Decimal("0.0000"),
                 }
-            resumen[producto_id]["cantidad"] += item["cantidad_consumida"]
+            resumen[llave]["cantidad"] += item["cantidad_consumida"]
 
         ConsumoProduccionDetalle.objects.bulk_create(
             [
                 ConsumoProduccionDetalle(
                     consumo_produccion=consumo,
                     producto=data["producto"],
+                    producto_variante_id=data["producto_variante_id"],
                     cantidad=data["cantidad"].quantize(QTY_PRECISION, rounding=ROUND_HALF_UP),
                 )
                 for data in resumen.values()
@@ -305,7 +353,13 @@ class OrdenProduccionService:
         sucursal = validated_data["sucursal"]
         plan = OrdenProduccionService._build_consumption_plan(op_rows, empresa)
 
-        folio_op = generate_op_folio(empresa, sucursal)
+        # #1900: sin serie de OP activa en la sucursal, o con su rango agotado, el 400 de
+        # Finanzas (EC-1115) en vez del 500. Sólo esta ``ValidationError`` de Django: la de
+        # DRF revierte el alta completa, también el cambio de estatus de la pre-orden.
+        try:
+            folio_op = generate_op_folio(empresa, sucursal)
+        except DjangoValidationError as exc:
+            raise ValidationError({"serie_folio": exc.messages})
         op = OrdenProduccion.objects.create(
             folio_op=folio_op,
             usuario_asignado=user,
@@ -362,14 +416,20 @@ class OrdenProduccionService:
                     models.Prefetch(
                         'bom__materia_prima_detalle',
                         # ``componente__unidad_medida``: una sola unidad por material (#1140).
-                        queryset=BomDetalle.objects.select_related('componente__unidad_medida', 'unidad'),
+                        # ``componente_variante__color``: el color de la materia prima.
+                        queryset=BomDetalle.objects.select_related(
+                            'componente__unidad_medida', 'unidad', 'componente_variante__color',
+                        ),
                     ),
                 ),
             ),
-            # ``unidad_medida``: la ``unidad`` de ``consumos_resumen`` (EC-880).
+            # ``unidad_medida``: la ``unidad`` de ``consumos_resumen`` (EC-880);
+            # ``producto_variante__color``: el color de la materia prima consumida.
             models.Prefetch(
                 'consumoproduccion_set__detalles',
-                queryset=ConsumoProduccionDetalle.objects.select_related('producto__unidad_medida'),
+                queryset=ConsumoProduccionDetalle.objects.select_related(
+                    'producto__unidad_medida', 'producto_variante__color',
+                ),
             ),
             # ``pedidos[].cliente`` (EC-880): una consulta para todos los pedidos.
             models.Prefetch(
@@ -436,8 +496,15 @@ class OrdenProduccionService:
                         continue
 
                     comp = bom_det.componente
-                    code = comp.cod_proscai if comp.cod_proscai else (comp.codigo if comp.codigo else "")
-                    name = comp.nombre
+                    color = bom_det.componente_variante
+                    if color is None:
+                        # ``cod_proscai`` y, sin él, ``codigo`` (``Producto.clave_material``, #1689).
+                        code = comp.clave_material
+                        name = comp.nombre
+                    else:
+                        # Con color: el código de artículo de la variante y "Material - Color".
+                        code = ProductoVariante.clave_material_de(color.sku, color.cod_proscai)
+                        name = ProductoVariante.nombre_material_de(comp.nombre, color.color.nombre)
                     # Una sola unidad por material en todo el detalle (#1140):
                     # la del producto y, si no tiene, la del renglón del BOM.
                     unidad = unidad_del_material(comp, bom_det.unidad)
@@ -448,7 +515,7 @@ class OrdenProduccionService:
                     bom_qty = float(bom_det.cantidad)
                     needed = qty * bom_qty
 
-                    key = (code, name, unit)
+                    key = (code, name, unit, bom_det.componente_variante_id)
                     p_data["habilitacion"][key] = p_data["habilitacion"].get(key, 0.0) + needed
                     con_desperdicio = p_data["habilitacion_con_desperdicio"]
                     con_desperdicio[key] = con_desperdicio.get(key, Decimal("0")) + (
@@ -476,14 +543,16 @@ class OrdenProduccionService:
             )
 
             habilitacion_list = []
-            for (code, name, unit), raw_qty in p_info["habilitacion"].items():
+            for (code, name, unit, variante_id), raw_qty in p_info["habilitacion"].items():
                 raw_qty_formatted = int(raw_qty) if raw_qty.is_integer() else round(raw_qty, 4)
 
                 habilitacion_list.append({
                     "codigo": code,
                     "descripcion": name,
                     "unidad": unit,
-                    "total": raw_qty_formatted
+                    "total": raw_qty_formatted,
+                    # Color de la materia prima (``componente_variante`` del BOM); ``None`` sin color.
+                    "variante": variante_id,
                 })
 
             productos_list.append({
@@ -500,8 +569,8 @@ class OrdenProduccionService:
                 # ``total`` como texto a 4 decimales, igual que ``consumos``.
                 # ``habilitacion`` conserva su valor (sin desperdicio).
                 "habilitacion_con_desperdicio": [
-                    {"codigo": code, "descripcion": name, "unidad": unit, "total": str(total)}
-                    for (code, name, unit), total in p_info["habilitacion_con_desperdicio"].items()
+                    {"codigo": code, "descripcion": name, "unidad": unit, "total": str(total), "variante": variante_id}
+                    for (code, name, unit, variante_id), total in p_info["habilitacion_con_desperdicio"].items()
                 ],
             })
 
@@ -515,13 +584,15 @@ class OrdenProduccionService:
         res_data = serializer.data
         res_data["op_info"] = op.folio_op
         res_data["productos"] = productos_list
+        from produccion.services.consumo_resumen import material_consumido
         res_data["consumos"] = [
             {
                 "consumo_produccion_id": consumo.consumo_produccion_id,
                 "detalles": [
                     {
                         "producto": detalle.producto_id,
-                        "producto_nombre": getattr(detalle.producto, "nombre", None),
+                        # Con color: "Material - Color", su variante y su SKU.
+                        **material_consumido(detalle),
                         "cantidad": str(detalle.cantidad),
                     }
                     for detalle in consumo.detalles.all()

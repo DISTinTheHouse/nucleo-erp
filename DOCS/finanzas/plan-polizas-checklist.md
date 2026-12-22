@@ -24,7 +24,7 @@ Marca `[x]` conforme se complete cada punto. Contexto, decisiones y detalle téc
 - [ ] Un pago (y un cobro) genera una póliza
 - [ ] Todos los movimientos del diagrama generan póliza
 - [ ] Cancelar genera otra póliza con los movimientos contrarios, el mismo día
-- [ ] Una factura con cobros aplicados se puede cancelar
+- [ ] Una factura con cobros aplicados se puede cancelar — **en revisión** (auditoría 14 dic 2026): hoy se bloquea con `400 estatus` hasta cancelar REP, cobros y notas, en ese orden; ver «Preguntas abiertas».
 - [ ] Notas de crédito incluidas
 - [ ] Facturas PPD llevan complemento de pago
 - [x] Alertas de vencidas a 30 / 60 / 90 / 120 días, según el plazo de cada cliente
@@ -82,6 +82,8 @@ Detalle: `DOCS/finanzas/motor-polizas.md`.
 
 ## Preguntas abiertas para contabilidad
 - [ ] Factura cancelada con cobros: ¿saldo a favor del cliente o se cancelan también los cobros?
+  - Comportamiento actual (auditoría 14 dic 2026, caso F-00119/COB-00034): **se cancelan primero los cobros** (su importe regresa a la CxC con contrapóliza) y el REP antes que ellos; el ERP no crea saldo a favor. Antes la factura se cancelaba y lo cobrado quedaba en Clientes sin documento, con el REP vigente citando una factura cancelada.
+  - Falta que contabilidad defina qué pasa con el dinero ya recibido (devolución, aplicarlo a la factura que sustituya, anticipo del cliente con su CFDI). Si se elige anticipo/saldo a favor, se diseña como documento propio con su póliza; no como un saldo implícito en Clientes.
 - [ ] ¿"Pagar más de una vez" prohíbe parcialidades?
 - [ ] IVA en PPD: cuentas por trasladar/acreditar
 - [ ] Compras: ¿inventario o gasto por defecto?

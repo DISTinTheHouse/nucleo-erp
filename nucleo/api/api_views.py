@@ -21,10 +21,12 @@ from .serializers import (
     EmpresaSerializer, SucursalSerializer, DepartamentoSerializer, MonedaSerializer, SerieFolioSerializer,
     CambiarEmpresaSerializer, UserEmpresaSerializer,
 )
+from django_filters.rest_framework import DjangoFilterBackend
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from seguridad.api.api_views import IsSuperUserOrReadOnly
-from ..listados import PaginacionOpcionalDocumentada
+from ..indices import sin_acentos
+from ..listados import BusquedaSoloListadoFilter, OrdenamientoPorCodigoFilter, PaginacionOpcionalDocumentada
 from ..scope import empresas_activas
 from ..selectores import q_param
 
@@ -185,7 +187,9 @@ class SerieFolioViewSet(viewsets.ModelViewSet):
         instance.soft_delete()
 
 _PARAMS_CATALOGO_SAT = [
-    OpenApiParameter("q", OpenApiTypes.STR, description="Busca en código o descripción (contiene; sin distinguir mayúsculas)."),
+    OpenApiParameter("q", OpenApiTypes.STR, description=(
+        "Busca en código o descripción (contiene; sin distinguir mayúsculas ni acentos: "
+        "á é í ó ú ü y la ñ como n, #1833).")),
     OpenApiParameter("limit", OpenApiTypes.INT, description=(
         "Opcional (#1661). Sin él, la lista completa en un arreglo, como siempre; con él, "
         "`{count, next, previous, results}` (máximo 500 por página). No entero positivo → 400.")),
@@ -194,9 +198,11 @@ _PARAMS_CATALOGO_SAT = [
 
 
 class _CatalogoSatViewSet(viewsets.ReadOnlyModelViewSet):
-    """Catálogo SAT de solo lectura: ``?q=`` en código o descripción y paginación
-    opcional con ``?limit=``/``?offset=`` (#1661), en orden de código (único, así que
-    las páginas no repiten ni pierden filas).
+    """Catálogo SAT de solo lectura: ``?q=`` en código o descripción (sin distinguir
+    mayúsculas ni acentos, #1833) y paginación opcional con ``?limit=``/``?offset=``
+    (#1661), en orden de código (único, así que las páginas no repiten ni pierden
+    filas). ``?ordering=`` desempata por código en la dirección del primer campo
+    (#1834): ``descripcion`` = ``descripcion,codigo``.
 
     El listado se arma con ``values()`` de los mismos campos del serializer: el de
     prod-serv tiene 52 mil filas y armar un objeto por fila era la mayor parte de
@@ -204,17 +210,29 @@ class _CatalogoSatViewSet(viewsets.ReadOnlyModelViewSet):
 
     permission_classes = [permissions.IsAuthenticated]
     pagination_class = PaginacionOpcionalDocumentada
+    # Los filtros globales, en el mismo orden, con el ``OrderingFilter`` cambiado por
+    # uno que desempata por ``codigo``: estos modelos no tienen ``id`` (#1834). Sin
+    # ``ordering_fields``: la lista blanca sigue siendo la del serializer y un campo
+    # inválido se sigue ignorando (sin 400).
+    filter_backends = [DjangoFilterBackend, BusquedaSoloListadoFilter, OrdenamientoPorCodigoFilter]
 
     def get_queryset(self):
         qs = super().get_queryset().order_by("codigo")
         q = q_param(self.request)
         if q:
-            qs = qs.filter(models.Q(codigo__icontains=q) | models.Q(descripcion__icontains=q))
+            # La descripción sin distinguir acentos (#1833): el término pasa en SQL por la
+            # MISMA expresión que la columna (``sin_acentos``, la del GIN de prod-serv).
+            # ``alias`` no agrega la columna al ``values()`` del listado, y ``contains``
+            # con una expresión escapa en SQL los ``%``, ``_`` y ``\`` del término.
+            qs = qs.alias(descripcion_sin_acentos=sin_acentos("descripcion")).filter(
+                models.Q(codigo__icontains=q)
+                | models.Q(descripcion_sin_acentos__contains=sin_acentos(models.Value(q)))
+            )
         return qs
 
     @extend_schema(parameters=_PARAMS_CATALOGO_SAT)
     def list(self, request, *args, **kwargs):
-        # ``filter_queryset``: ``?ordering=`` sigue valiendo como antes (filtros globales).
+        # ``filter_queryset``: ``?ordering=`` con desempate por código (#1834).
         filas = self.filter_queryset(self.get_queryset()).values(*self.get_serializer_class().Meta.fields)
         pagina = self.paginate_queryset(filas)
         if pagina is not None:
@@ -223,13 +241,15 @@ class _CatalogoSatViewSet(viewsets.ReadOnlyModelViewSet):
 
 
 class SatClaveProdServViewSet(_CatalogoSatViewSet):
-    """Claves de Producto/Servicio SAT (``?q=`` en código o descripción)."""
+    """Claves de Producto/Servicio SAT (``?q=`` en código o descripción, sin distinguir
+    mayúsculas ni acentos)."""
     queryset = SatClaveProdServ.objects.filter(activo=True)
     serializer_class = SatClaveProdServSerializer
 
 
 class SatClaveUnidadViewSet(_CatalogoSatViewSet):
-    """Claves de Unidad SAT (``?q=`` en código o descripción)."""
+    """Claves de Unidad SAT (``?q=`` en código o descripción, sin distinguir mayúsculas
+    ni acentos)."""
     queryset = SatClaveUnidad.objects.filter(activo=True)
     serializer_class = SatClaveUnidadSerializer
 

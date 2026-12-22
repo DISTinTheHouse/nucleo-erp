@@ -5,6 +5,7 @@ from rest_framework.exceptions import ValidationError
 from inventarios.models import Almacen
 from nucleo.listados import nombre_para_mostrar_usuario, recortar
 from nucleo.models import SerieFolio
+from ventas.api.selector_pedidos import nombre_cliente_pedido
 from ventas.models import Pedido
 from wms.services.picking_pipeline.pendientes import pedidos_por_surtir_q
 
@@ -188,17 +189,17 @@ def sugerir_apartados_por_defecto(pedido):
     return resolver_apartados_safe(pedido.empresa_id, pedido.sucursal_id)
 
 
-def armar_payload_vacio(con_catalogos=True):
+def armar_payload_vacio(con_catalogos=True, con_pedidos=True):
     """Esqueleto del GET onboarding cuando no hay contexto suficiente.
 
     El ``PickingService.onboarding_payload`` lo devuelve directamente si el
     usuario no tiene ``empresa``. Debe tener el mismo shape que el payload
     completo para que Next.js no dependa de si el backend sugiere datos o no:
-    con ``?vista=detalle`` tampoco trae los catálogos (``con_catalogos=False``).
+    con ``?vista=detalle`` tampoco trae los catálogos (``con_catalogos=False``) y con
+    ``?vista=catalogos`` no trae ``pedidos`` ni ``pedidos_truncado`` (``con_pedidos=False``).
     """
     catalogos = {
-        "pedidos": [],
-        "pedidos_truncado": False,
+        **({"pedidos": [], "pedidos_truncado": False} if con_pedidos else {}),
         "operadores": [],
         "operadores_truncado": False,
         "almacenes": [],
@@ -234,13 +235,21 @@ LIMITE_PEDIDOS_MAX = 500
 LIMITE_CATALOGO = 100
 
 
+def pedidos_en_alcance(empresa, es_staff, sucursal_ids):
+    """Pedidos de la empresa activa y, si no es staff, de ``sucursal_ids``, sin la regla
+    de "por surtir": el alcance de ``pedidos_visibles`` y el de ``?ids=`` de
+    ``pickings/onboarding/pedidos/`` (EC-1096)."""
+    pedido_qs = Pedido.objects.filter(empresa=empresa)
+    return pedido_qs if es_staff else pedido_qs.filter(sucursal_id__in=sucursal_ids)
+
+
 def pedidos_visibles(empresa, es_staff, sucursal_ids):
     """Pedidos por surtir del usuario: la lista del onboarding y su ``?pedido=``."""
-    pedido_qs = (
+    return (
+        pedidos_en_alcance(empresa, es_staff, sucursal_ids)
         # Activo, autorizado o en proceso, programado, no retenido y con algo surtible
         # pendiente (#823): misma regla que ``surtido-pedidos/?por_surtir=1`` (EC-988).
         # Va antes del tope, para que el corte cuente solo pedidos surtibles.
-        Pedido.objects.filter(empresa=empresa)
         .filter(pedidos_por_surtir_q())
         # ``empresa`` además de cliente/sucursal: ``armar_header_preview`` lee
         # ``pedido.empresa`` para el preview del folio, y sin esto era una
@@ -248,7 +257,6 @@ def pedidos_visibles(empresa, es_staff, sucursal_ids):
         .select_related("cliente", "sucursal", "empresa")
         .order_by("-id")
     )
-    return pedido_qs if es_staff else pedido_qs.filter(sucursal_id__in=sucursal_ids)
 
 
 def almacenes_visibles(empresa, es_staff, sucursal_ids):
@@ -307,13 +315,16 @@ def _catalogo_almacenes(almacenes_qs):
     }
 
 
-def cargar_catalogos(user, empresa, es_staff, sucursal_ids, pedido_qs, almacenes_qs, limite_pedidos=LIMITE_PEDIDOS):
+def cargar_catalogos(user, empresa, es_staff, sucursal_ids, pedido_qs, almacenes_qs, limite_pedidos=LIMITE_PEDIDOS,
+                     con_pedidos=True):
     """Catálogos del paso 1 del GET onboarding: ``(payload, almacenes_por_sucursal)``.
 
     ``pedido_qs`` y ``almacenes_qs`` son los de ``pedidos_visibles`` y
     ``almacenes_visibles``, que el onboarding también usa para resolver los ids pedidos.
+    ``con_pedidos=False`` (``?vista=catalogos``, EC-1097): sin ``pedidos`` ni
+    ``pedidos_truncado`` y sin sus consultas.
     """
-    pedidos, truncado = recortar(pedido_qs, limite_pedidos)
+    pedidos, truncado = recortar(pedido_qs, limite_pedidos) if con_pedidos else ([], False)
     # Almacén sugerido por destino: una consulta para las sucursales de los 50, no una por pedido.
     almacenes_por_sucursal = almacenes_por_destino_de_sucursales(
         empresa.pk, {pedido.sucursal_id for pedido in pedidos}
@@ -325,7 +336,7 @@ def cargar_catalogos(user, empresa, es_staff, sucursal_ids, pedido_qs, almacenes
             "id": pedido.id,
             "folio": pedido.folio,
             "cliente": pedido.cliente_id,
-            "cliente_nombre": getattr(pedido.cliente, "nombre", None),
+            "cliente_nombre": nombre_cliente_pedido(pedido),
             "sucursal": pedido.sucursal_id,
             "sucursal_nombre": getattr(pedido.sucursal, "nombre", None),
             "programaciones": programaciones_de(
@@ -349,8 +360,7 @@ def cargar_catalogos(user, empresa, es_staff, sucursal_ids, pedido_qs, almacenes
     operadores, operadores_truncado = recortar(operadores_qs, LIMITE_CATALOGO)
 
     payload = {
-        "pedidos": pedidos_payload,
-        "pedidos_truncado": truncado,
+        **({"pedidos": pedidos_payload, "pedidos_truncado": truncado} if con_pedidos else {}),
         "operadores": [
             {"id": operador.id, "nombre": nombre_para_mostrar_usuario(operador)} for operador in operadores
         ],

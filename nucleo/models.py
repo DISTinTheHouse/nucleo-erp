@@ -1,7 +1,7 @@
 from django.contrib.postgres.indexes import OpClass
 from django.db import models, transaction
 from django.db.models.functions import Upper
-from nucleo.indices import GinIndexSoloPostgres
+from nucleo.indices import GinIndexSoloPostgres, sin_acentos
 from nucleo.choices import StatusChoices
 
 class StatusLifecycleModel(models.Model):
@@ -400,13 +400,15 @@ class SerieFolio(StatusLifecycleModel):
 
     @classmethod
     def preview_siguiente_folio(cls, empresa_id, sucursal_id, tipos_documento):
-        """Preview del siguiente folio sin lock ni persistencia. Devuelve str o None."""
+        """Preview del siguiente folio sin lock ni persistencia. Devuelve str, o None sin
+        serie o con el rango agotado. Cualquier otro error sube al llamador (#1874), que
+        decide si lo registra: antes se tragaba y parecía "sin serie"."""
         serie_folio = cls.resolve(empresa_id, sucursal_id, tipos_documento, lock=False)
         if serie_folio is None:
             return None
         try:
             folio_formateado, _, _ = serie_folio.get_siguiente_folio()
-        except Exception:
+        except ValueError:  # "Rango de folios agotado": no hay siguiente que mostrar
             return None
         return folio_formateado
 
@@ -487,8 +489,14 @@ class SatClaveProdServ(models.Model):
             # recorría las 52 mil filas (~120 ms por consulta, dos con ``?limit=``).
             # GIN trigram sobre ``UPPER`` de cada columna, como los del catálogo (ver
             # ``nucleo.indices``): el ``OR`` de las dos usa un ``BitmapOr``.
+            # La descripción se busca sin acentos (#1833) con ``sin_acentos``, la misma
+            # expresión del filtro: su GIN es ``sat_prodserv_desc_sa_trgm``. El de
+            # ``UPPER(descripcion)`` se conserva para la búsqueda del admin.
             GinIndexSoloPostgres(OpClass(Upper("codigo"), name="gin_trgm_ops"), name="sat_prodserv_codigo_up_trgm"),
             GinIndexSoloPostgres(OpClass(Upper("descripcion"), name="gin_trgm_ops"), name="sat_prodserv_desc_up_trgm"),
+            GinIndexSoloPostgres(
+                OpClass(sin_acentos("descripcion"), name="gin_trgm_ops"), name="sat_prodserv_desc_sa_trgm",
+            ),
         ]
 
     def __str__(self):
@@ -523,6 +531,20 @@ class SatRegimenFiscal(models.Model):
 
     def __str__(self):
         return f"{self.codigo} - {self.descripcion}"
+
+    #: Tipo de persona por el largo del RFC: 12 caracteres es moral, 13 física.
+    TIPO_PERSONA_POR_LARGO_RFC = {12: "moral", 13: "fisica"}
+
+    def aplica_a_rfc(self, rfc):
+        """#1897: ``False`` si el régimen no aplica al tipo de persona del RFC (13 caracteres:
+        física; 12: moral), según ``aplica_fisica``/``aplica_moral`` (``c_RegimenFiscal`` del
+        SAT). ``True`` si aplica o si no se puede saber: un RFC vacío o de otro largo, o un
+        régimen sin ninguna de las dos banderas. Única definición de la regla: el alta y la
+        edición del cliente y ``importar-csf`` la usan."""
+        tipo = self.TIPO_PERSONA_POR_LARGO_RFC.get(len((rfc or "").strip()))
+        if tipo is None or not (self.aplica_fisica or self.aplica_moral):
+            return True
+        return self.aplica_fisica if tipo == "fisica" else self.aplica_moral
 
 # =========================
 # CONFIGURACIÓN FISCAL

@@ -15,13 +15,13 @@ from ventas.models import (
     PedidoServicioExtra,
 )
 from ventas.services.subtotales import (
-    MSJ_ANTICIPO_MAYOR_AL_TOTAL, MSJ_DESCUENTO_MAYOR_AL_SUBTOTAL, MSJ_MONTO_NEGATIVO,
+    MSJ_ANTICIPO_MAYOR_AL_TOTAL, MSJ_DESCUENTO_MAYOR_AL_SUBTOTAL, MSJ_MONTO_NEGATIVO, OTROS_CARGOS,
 )
 from ventas.services.sku_produccion_service import (
     cargar_variantes_produccion,
     skus_produccion_por_talla,
 )
-from catalogo.codigos import sku_base_proscai
+from catalogo.codigos import sku_base_renglon
 from catalogo.tallas import ListaEnOrdenDeTalla, ordenar_tallas
 from catalogo.compatibilidad import exigir_compatibilidad
 from nucleo.models import SatClaveProdServ, SatClaveUnidad
@@ -94,6 +94,14 @@ def _exigir_codigos_postales(serializer, attrs, campos):
     exigir_codigos_postales(attrs, campos, cliente_actual)
 
 
+def _cp_de_envio_vacio_a_null(attrs):
+    """#1816: sin CP de envío se guarda null, no ``""`` (el front manda ``""`` con el
+    campo vacío). Solo si viene en el body: lo ya guardado no se toca. También en el
+    pedido: la edición de Mesa de Control copia su ``codigo_postal`` a la cotización."""
+    if attrs.get("codigo_postal") == "":
+        attrs["codigo_postal"] = None
+
+
 def importes_iva(documento):
     """``(importe_sin_iva, importe_iva)`` de una cotización o pedido (EC-571, CO-08).
 
@@ -103,12 +111,13 @@ def importes_iva(documento):
     misma cuenta y siempre suman ``gran_total``. ``importe_sin_iva`` es ``Decimal``
     (contrato previo); ``importe_iva`` es texto con dos decimales, como ``gran_total``.
 
-    En la cotización ``gran_total`` lo calcula el servidor al guardar (salvo con
-    ``CARGOS_SIN_REGLA``, ver ``ventas.services.subtotales.recalcular_totales_cotizacion``) como
+    En la cotización ``gran_total`` lo calcula el servidor al guardar (ver
+    ``ventas.services.subtotales.recalcular_totales_cotizacion``) como
     ``round(base × (1 + iva/100))``; el error de ese redondeo es menor a medio
     centavo, así que ``importe_sin_iva`` recupera la base exacta (subtotal −
-    descuento_global + cargos) e ``importe_iva`` el IVA de esa base. En el pedido
-    ``gran_total`` sigue siendo el que guardó el cliente o el copiado de la cotización.
+    descuento_global + servicios extra, flete, seguros y ``OTROS_CARGOS``) e
+    ``importe_iva`` el IVA de esa base. En el pedido también, con la misma cuenta
+    (``recalcular_totales_pedido``, #1832).
     """
     gran_total = getattr(documento, "gran_total", None)
     iva = getattr(documento, "iva", None)
@@ -144,10 +153,10 @@ class _ImportesIvaMixin:
             ultimo = self._importes_iva_de = (obj, importes_iva(obj))
         return ultimo[1]
 
-    def get_importe_sin_iva(self, obj):
+    def get_importe_sin_iva(self, obj) -> Decimal:
         return self._importes_iva(obj)[0]
 
-    def get_importe_iva(self, obj):
+    def get_importe_iva(self, obj) -> str:
         return self._importes_iva(obj)[1]
 
 
@@ -158,19 +167,23 @@ class _ImportesIvaMixin:
 # sobre lo guardado, solo los campos que vienen) y
 # ``enviar_revision``/``autorizar``/``aceptar_cambios`` (todo lo guardado).
 #
-# ``descuento_global`` (EC-1084) sólo entra en las reglas de la cotización
-# (``CAMPOS_MONTO_COTIZACION``): no negativo y no mayor al ``subtotal``. El tope se
-# revisa sólo si ``valores`` trae ``subtotal``: los serializers no lo pasan porque el
-# del cliente no cuenta (el bruto real lo calcula y lo revisa
-# ``recalcular_totales_cotizacion`` al guardar); lo guardado sí, porque es el del
-# servidor.
+# ``descuento_global`` (EC-1084) entra en las reglas de la cotización y, desde #1832, en
+# las del pedido (``CAMPOS_MONTO_COTIZACION``): no negativo y no mayor al ``subtotal``. El
+# tope se revisa sólo si ``valores`` trae ``subtotal``: los serializers no lo pasan porque
+# el del cliente no cuenta (el bruto real lo calcula y lo revisa
+# ``recalcular_totales_cotizacion``/``recalcular_totales_pedido`` al guardar); lo
+# guardado sí, porque es el del servidor.
 #
-# En la cotización el serializer tampoco compara ``anticipo`` contra ``gran_total``
-# (``compara_total=False``): el ``gran_total`` del cliente se ignora y la regla la
-# revisa ``recalcular_totales_cotizacion`` contra el recalculado.
+# En la cotización y en el pedido el serializer tampoco compara ``anticipo`` contra
+# ``gran_total`` (``compara_total=False``): el ``gran_total`` del cliente se ignora y la
+# regla la revisa el recálculo contra el recalculado.
+#
+# ``OTROS_CARGOS`` (#1838) entran a la base del IVA como ``flete`` y ``seguros``, así que
+# tampoco aceptan negativos: uno negativo descontaría sin el tope de ``descuento_global``.
+# También en el pedido, que se recalcula con la misma cuenta (#1832).
 CAMPOS_MONTO_NO_NEGATIVO = ("anticipo", "flete", "seguros")
 CAMPOS_MONTO = (*CAMPOS_MONTO_NO_NEGATIVO, "gran_total")
-CAMPOS_MONTO_COTIZACION = (*CAMPOS_MONTO, "descuento_global")
+CAMPOS_MONTO_COTIZACION = (*CAMPOS_MONTO, "descuento_global", *OTROS_CARGOS)
 
 
 def errores_montos(valores, campos=CAMPOS_MONTO, compara_total=True):
@@ -181,7 +194,7 @@ def errores_montos(valores, campos=CAMPOS_MONTO, compara_total=True):
     sin montos no se rechaza por lo que ya estaba guardado.
     """
     errores = {}
-    for campo in CAMPOS_MONTO_NO_NEGATIVO:
+    for campo in (*CAMPOS_MONTO_NO_NEGATIVO, *OTROS_CARGOS):
         if campo in campos and (valores.get(campo) or 0) < 0:
             errores[campo] = [MSJ_MONTO_NEGATIVO]
     revisa_total = compara_total and ("anticipo" in campos or "gran_total" in campos)
@@ -327,12 +340,12 @@ def _exigir_empresa_del_padre(serializer, attrs, campo_padre, empresa_id, campos
         raise serializers.ValidationError(errores, code="does_not_exist")
 
 
-class CotizacionSerializer(serializers.ModelSerializer):
-    # Solo lectura (EC-571, CO-08): ver ``importes_iva``.
+class CotizacionSerializer(_ImportesIvaMixin, serializers.ModelSerializer):
+    # Solo lectura (EC-571, CO-08): ver ``importes_iva``. ``importe_sin_iva`` (#1837),
+    # número como en el listado y el detalle, para que el alta, el PATCH, el onboarding
+    # y las acciones de flujo lo devuelvan sin derivarlo de ``gran_total``.
+    importe_sin_iva = serializers.SerializerMethodField()
     importe_iva = serializers.SerializerMethodField()
-
-    def get_importe_iva(self, obj):
-        return importes_iva(obj)[1]
 
     def validate_sucursal(self, sucursal):
         return _exigir_empresa_documento(self, "sucursal", sucursal)
@@ -355,6 +368,7 @@ class CotizacionSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         _exigir_codigos_postales(self, attrs, CAMPOS_CP_COTIZACION)
+        _cp_de_envio_vacio_a_null(attrs)
         _exigir_montos(self, attrs, CAMPOS_MONTO_COTIZACION, compara_total=False)
         return attrs
 
@@ -695,30 +709,17 @@ class PedidoDetalleReadSerializer(serializers.ModelSerializer):
         fields = "__all__"
 
     def get_sku_base(self, obj):
-        # SKU del renglón (producto + color) sin la talla. Concatena y normaliza
-        # (sin espacios, mayúsculas) igual que el snapshot ``sku`` de
-        # ``_save_cotizacion_detalle`` (``ventas/utils/helpers.py``), pero NO
-        # con su regla para códigos faltantes: aquel conserva las partes que
-        # haya (``703M`` sin producto), aquí falta uno -> ``None``. Sin
-        # producto (muestra), sin color o sin alguno de los dos códigos ->
-        # ``None``. Sale de las FK del renglón, que
-        # ``_pedido_detalles_prefetch()`` ya trae con ``select_related`` — no
-        # de los SKU de las variantes.
-        producto, color = obj.producto, obj.color
-        codigo_producto = (getattr(producto, "codigo", None) or "").strip()
-        codigo_color = (getattr(color, "codigo", None) or "").strip()
-        if codigo_producto and codigo_color:
-            return f"{codigo_producto}{codigo_color}".replace(" ", "").upper()
-        if codigo_producto or color is None:
-            return None
-        # Catálogo oficial de Proscai: el producto no tiene ``codigo`` y el color del
-        # SKU no es ``color.codigo``, así que sale de los SKU de sus tallas
-        # (``cod_proscai`` + color). Las variantes ya vienen en el prefetch de las
-        # tallas (``select_related("variante")``): 0 consultas.
-        return sku_base_proscai(
-            getattr(producto, "cod_proscai", None),
-            [t.variante.sku for t in obj.tallas.all() if t.variante_id],
-        )
+        # Regla compartida con el onboarding de surtido (``sku_base_renglon``).
+        # Sale de las FK del renglón, que ``_pedido_detalles_prefetch()`` ya trae
+        # con ``select_related``; en el catálogo oficial de Proscai, de los SKU
+        # de sus tallas, que ya vienen en el prefetch (``select_related("variante")``):
+        # 0 consultas.
+        # Función generadora y no ``(... for t in obj.tallas.all())``: esa evalúa
+        # ``obj.tallas.all()`` al crearse, aunque el catálogo interno no la use.
+        def skus():
+            yield from (t.variante.sku for t in obj.tallas.all() if t.variante_id)
+
+        return sku_base_renglon(obj.producto, obj.color, skus())
 
     def get_tallas(self, obj):
         # Reusamos la clase PedidoDetalleTallaReadSerializer pero le inyectamos
@@ -770,10 +771,12 @@ class PedidoListSerializer(serializers.ModelSerializer):
     tiempo de respuesta de ~15s a <1s. Campos explícitos, no ``__all__``.
 
     ``estatus_display``/``clasificacion``/``clasificacion_display``/
-    ``fecha_entrega_min``/``fecha_entrega_max``/``programacion_conf``/
+    ``fecha_entrega_min``/``fecha_entrega_max``/``parcialidades``/
     ``total_parcialidades`` se agregaron para la pestaña de "Programación de
     pedidos" de mesa de control: le basta este mismo listado para armar su
-    tabla, sin pedir el detalle completo de cada pedido uno por uno.
+    tabla, sin pedir el detalle completo de cada pedido uno por uno. La
+    programación viaja una sola vez, en ``parcialidades`` (#1741): el JSON
+    completo ``programacion_conf`` sólo lo traen el detalle y ``programar/``.
     """
 
     estatus_display = serializers.CharField(source="get_estatus_display", read_only=True)
@@ -783,11 +786,11 @@ class PedidoListSerializer(serializers.ModelSerializer):
     fecha_entrega_min = serializers.SerializerMethodField()
     fecha_entrega_max = serializers.SerializerMethodField()
     total_parcialidades = serializers.SerializerMethodField()
-    # Mismos datos que ``programacion_conf.programaciones``, expuestos aparte
-    # en top-level para que el frontend arme "1 línea por parcialidad" en la
-    # pestaña de Programación de pedidos sin tener que leer el JSON interno
-    # de ``programacion_conf``. Cada item: destino/cantidad/comentarios/
-    # fecha/usuario_id/usuario_nombre (mismo shape que arma ``programar``).
+    # ``programacion_conf.programaciones`` en top-level, para que el frontend
+    # arme "1 línea por parcialidad" sin leer el JSON interno. Es la única copia
+    # de la programación en el listado (#1741: antes también iba
+    # ``programacion_conf`` y viajaba dos veces). Cada item: destino/cantidad/
+    # comentarios/fecha/usuario_id/usuario_nombre (mismo shape que arma ``programar``).
     parcialidades = serializers.SerializerMethodField()
     # EC-571, PE-01. ``piezas`` y ``vendedor_nombre`` (de ``cotizacion.vendedor``) los
     # anota ``PedidoViewSet.get_queryset`` en el listado (``pedidos_listado``):
@@ -807,6 +810,9 @@ class PedidoListSerializer(serializers.ModelSerializer):
     # ordena ``?ordering=piezas_programadas``; 0 sin programación.
     piezas_programadas = serializers.SerializerMethodField()
     vendedor_nombre = serializers.CharField(read_only=True, allow_null=True)
+    # EC-1149: código ISO de ``moneda``, anotado en ``pedidos_listado.anotar_columnas``
+    # (el mismo de ``exportar/``). No es un importe: también va a quien no los ve.
+    moneda_codigo = serializers.CharField(read_only=True, allow_null=True)
 
     def get_piezas_surtidas(self, obj):
         return int(obj.piezas_surtidas or 0)
@@ -837,6 +843,11 @@ class PedidoListSerializer(serializers.ModelSerializer):
             "oc",
             "cliente_razon_social",
             "cliente_nombre",
+            # #1808: C.P. de envío y fiscal (ver ``extra_kwargs``), columnas de
+            # ``pedidos``: sin consulta extra. Mesa de Control pinta el de envío, como
+            # el ``codigo_postal`` del listado de cotizaciones.
+            "codigo_postal",
+            "cliente_codigo_postal",
             "gran_total",
             "subtotal",
             "created_at",
@@ -847,12 +858,14 @@ class PedidoListSerializer(serializers.ModelSerializer):
             "clasificacion_display",
             "fecha_entrega_min",
             "fecha_entrega_max",
-            "programacion_conf",
             "total_parcialidades",
             "parcialidades",
             "activo",
             "cliente",
             "moneda",
+            "moneda_codigo",
+            # Id de la sucursal del pedido (#1805): columna de la fila, sin consulta extra.
+            "sucursal",
             "piezas",
             "piezas_programables",
             "piezas_muestra",
@@ -862,6 +875,14 @@ class PedidoListSerializer(serializers.ModelSerializer):
             "retenido",
             "motivo_retencion",
         ]
+        extra_kwargs = {
+            "codigo_postal": {"read_only": True, "help_text": (
+                "C.P. de envío capturado en el pedido (#1808): el de la columna C.P. de Mesa de Control."
+            )},
+            "cliente_codigo_postal": {"read_only": True, "help_text": (
+                "C.P. fiscal del cliente congelado en el pedido, el del CFDI (#1808)."
+            )},
+        }
 
 class PedidoSerializer(serializers.ModelSerializer):
     folio = serializers.CharField(read_only=True)
@@ -968,7 +989,9 @@ class PedidoSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         _exigir_codigos_postales(self, attrs, CAMPOS_CP_PEDIDO)
-        _exigir_montos(self, attrs)
+        _cp_de_envio_vacio_a_null(attrs)
+        # #1832: las reglas de la cotización; el anticipo, contra el total recalculado.
+        _exigir_montos(self, attrs, CAMPOS_MONTO_COTIZACION, compara_total=False)
         return attrs
 
     def get_servicios_extras(self, obj):
@@ -1270,8 +1293,10 @@ class PedidoMesaControlHeaderSerializer(serializers.ModelSerializer):
         # Anidado en ``PedidoMesaControlUpdateSerializer``, sin ``instance``: el
         # cliente siempre viene en ``attrs`` (es obligatorio en ``Pedido``); los
         # montos que falten se toman del pedido (``context["documento_actual"]``).
+        # El anticipo contra el total recalculado lo revisa la vista (#1832).
         _exigir_codigos_postales(self, attrs, CAMPOS_CP_PEDIDO)
-        _exigir_montos(self, attrs)
+        _cp_de_envio_vacio_a_null(attrs)
+        _exigir_montos(self, attrs, CAMPOS_MONTO_COTIZACION, compara_total=False)
         return attrs
 
     def validate_cliente(self, cliente):
@@ -1385,6 +1410,10 @@ class PedidoProgramarSerializer(serializers.Serializer):
 class CotizacionOnboardingTallaInputSerializer(serializers.Serializer):
     talla = serializers.IntegerField()
     cantidad = serializers.IntegerField(min_value=1)
+    # Precio propio de la talla (#1836), con las mismas reglas que el del renglón. Sin él,
+    # la talla conserva el que tenía (al editar, mismo renglón y mismo precio de renglón)
+    # o toma el del renglón (``_save_cotizacion_detalle``).
+    precio_unitario = serializers.DecimalField(max_digits=10, decimal_places=2, required=False)
     lleva_bordado = serializers.BooleanField(required=False, default=False)
     bordado_config = serializers.JSONField(required=False, allow_null=True)
     lleva_reflejante = serializers.BooleanField(required=False, default=False)

@@ -134,7 +134,7 @@ class OrdenCompra(StatusLifecycleModel):
     # Pesos por unidad de ``moneda``; obligatorio si no es MXN. Convierte el
     # precio de la OC al costo en pesos del inventario que se recibe (#809).
     tipo_cambio = models.DecimalField(max_digits=12, decimal_places=6, null=True, blank=True)
-    usuario = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    usuario = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
     pedido = models.ForeignKey(Pedido, on_delete=models.SET_NULL, related_name='ordenes_compra', null=True, blank=True)
     # Una OC puede surtir varios pedidos. ``pedido`` (FK) se conserva por
     # compatibilidad y siempre refleja el primero de ``pedidos``.
@@ -170,7 +170,7 @@ class OrdenCompra(StatusLifecycleModel):
     # Solo lo escribe ``POST ordenes/{id}/cancelar/``. Nulo en las OC que ya
     # estaban en CANCELADA (puestas desde el admin) antes de existir la acción.
     motivo_cancelacion = models.TextField(blank=True, null=True)
-    # ``POST ordenes/{id}/cerrar-saldo/``: la OC parcial se da por terminada (el
+    # ``POST ordenes/{id}/cerrar-saldo/``: la OC parcial (o con todo rechazado) se da por terminada (el
     # proveedor ya no surte el resto). Queda RECIBIDA aunque falten piezas.
     saldo_cerrado = models.BooleanField(default=False)
     motivo_cierre = models.TextField(blank=True, default='')
@@ -324,7 +324,7 @@ class Recepcion(models.Model):
     proveedor = models.ForeignKey(Proveedor, on_delete=models.CASCADE, related_name='recepciones', null=True, blank=True)
     almacen = models.ForeignKey(Almacen, on_delete=models.CASCADE)
     transportista = models.ForeignKey(Transportista, on_delete=models.CASCADE, related_name='recepciones', null=True)
-    usuario = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='recepciones')
+    usuario = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='recepciones')
 
     folio = models.CharField(max_length=30, unique=True)
     remision = models.CharField(max_length=50, null=True)
@@ -537,7 +537,7 @@ class RecepcionRFIDEncuadre(models.Model):
     )
     usuario = models.ForeignKey(
         settings.AUTH_USER_MODEL,
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
         related_name="rfid_encuadres_recepcion",
     )
     serie_codigo = models.CharField(max_length=2, default="RC")
@@ -661,6 +661,11 @@ class CalidadInspeccion(models.Model):
     fecha = models.DateField()
     estado = models.CharField(max_length=20, choices=ESTADO_CHOICES, default='pendiente')
     observaciones = models.TextField(blank=True, null=True)
+    # Casilla «Auditoría externa» del onboarding: la auditó alguien de fuera y se
+    # aceptó toda la mercancía (lo recibido de cada renglón, ``liberado``). ``db_default``:
+    # el código anterior, que omite la columna, sigue dando de alta entre la migración y el
+    # deploy.
+    auditoria_externa = models.BooleanField(default=False, db_default=False)
     motivo_anulacion = models.TextField(blank=True, default='')
     fecha_anulacion = models.DateTimeField(null=True, blank=True)
     anulada_por = models.ForeignKey(
@@ -709,7 +714,9 @@ class CalidadInspeccionDetalle(models.Model):
     cantidad_inspeccionada = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     cantidad_aprobada = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     cantidad_rechazada = models.DecimalField(max_digits=10, decimal_places=2, default=0)
-    resultado = models.TextField(max_length=20, choices=RESULTADO_CHOICES, default='aprobado')
+    # Sin default (#1881): el que tenía, 'aprobado', no está en los choices. La API siempre
+    # lo exige; así tampoco un alta por ORM o el admin lo dejan con un valor inválido.
+    resultado = models.TextField(max_length=20, choices=RESULTADO_CHOICES)
     motivo_rechazo = models.TextField(blank=True, null=True)
 
     class Meta:
@@ -774,8 +781,11 @@ class DevolucionProveedor(models.Model):
     fecha = models.DateTimeField(auto_now_add=True)
     usuario = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name='+')
     total = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    # #1866: con ``related_name`` el movimiento llega a su devolución en la misma consulta
+    # (``inventarios.api.origen``): su origen es la devolución, no la recepción.
     movimiento_inventario = models.ForeignKey(
-        'inventarios.MovimientoInventario', on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+        'inventarios.MovimientoInventario', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='devoluciones_proveedor',
     )
     motivo_cancelacion = models.TextField(blank=True, default='')
     fecha_cancelacion = models.DateTimeField(null=True, blank=True)
@@ -784,7 +794,8 @@ class DevolucionProveedor(models.Model):
     )
     # ENTRADA de delta 0 que deja la cancelación (EC-1040); antes solo quedaba en la auditoría.
     movimiento_cancelacion = models.ForeignKey(
-        'inventarios.MovimientoInventario', on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+        'inventarios.MovimientoInventario', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='devoluciones_proveedor_canceladas',
     )
     activo = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)

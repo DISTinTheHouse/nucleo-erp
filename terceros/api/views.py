@@ -23,12 +23,18 @@ from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_sche
 from terceros.models import Proveedor, Cliente, DireccionCliente
 from terceros.api.serializers import (
     ClienteConUltimaCompraSerializer,
+    ClienteSelectorSerializer,
     ClienteSerializer,
     DireccionClienteSerializer,
     ProveedorSerializer,
+    clientes_con_rfc_duplicado,
     verificar_rfc_cliente,
 )
 from nucleo.kpis import entero_param, error_de_parametro, rango_fechas, TOPE_DRILL_DOWN, validar_parametros
+from nucleo.selectores import (
+    PARAM_ACTIVO, PARAM_Q, PaginacionSelector, activo_param, ids_param, palabras_q, q_param,
+    respuesta_selector,
+)
 from nucleo.listados import (
     OrdenamientoEstableFilter,
     OrdenamientoPorColumnas,
@@ -42,7 +48,10 @@ from finanzas.services.facturama.client import FacturamaClient
 from finanzas.services.facturama.exceptions import FacturamaAPIException
 from terceros.scope import clientes_base, clientes_con_cartera_visible, clientes_visibles, ve_cartera_de_todos
 import logging
-from nucleo.permisos import CODIGOS_CLIENTES, CODIGOS_PEDIDO_NEUTRO, LecturaPorCodigo, permisos_de_la_peticion
+from nucleo.permisos import (
+    CODIGO_CLIENTES_BORRAR, CODIGO_CLIENTES_CREAR, CODIGO_CLIENTES_EDITAR, CODIGOS_CLIENTES,
+    CODIGOS_CLIENTES_SELECTOR, CODIGOS_PEDIDO_NEUTRO, LecturaPorCodigo, exigir_codigo, permisos_de_la_peticion,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +70,9 @@ class OrdenamientoClientes(OrdenamientoPorColumnas):
 
 class ClienteViewSet(viewsets.ModelViewSet):
     # #1020: lecturas con código R-*; el detalle también desde ``/orders/[id]``.
+    # #1896: alta, edición y baja exigen su código (C-/E-/D-CRM-CLIENTES) al entrar a la
+    # acción, antes de leer el body o de buscar el cliente; ``importar-csf`` prellena el alta
+    # y la edición (EC-1113), así que basta C- o E-.
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
     # Lecturas sin código R-* a propósito; cualquier otra no declarada se niega (#1108).
     acciones_sin_codigo = ("verificar_rfc", "en_facturama")
@@ -68,6 +80,8 @@ class ClienteViewSet(viewsets.ModelViewSet):
         "list": CODIGOS_CLIENTES,
         "kpis": CODIGOS_CLIENTES,
         "retrieve": CODIGOS_CLIENTES + CODIGOS_PEDIDO_NEUTRO,
+        # EC-1141: también Facturación, que no lee el listado completo.
+        "selector": CODIGOS_CLIENTES_SELECTOR,
     }
     queryset = clientes_base()
     serializer_class = ClienteSerializer
@@ -225,6 +239,7 @@ class ClienteViewSet(viewsets.ModelViewSet):
 
     @transaction.atomic
     def create(self, request, *args, **kwargs):
+        exigir_codigo(request, CODIGO_CLIENTES_CREAR)
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         self.perform_create(serializer)
@@ -233,9 +248,18 @@ class ClienteViewSet(viewsets.ModelViewSet):
         data["facturama_sincronizado"] = getattr(serializer, "facturama_sincronizado", None)
         return Response(data, status=201, headers=self.get_success_headers(serializer.data))
 
+    def update(self, request, *args, **kwargs):
+        # PUT y PATCH (``partial_update`` llama a ``update``).
+        exigir_codigo(request, CODIGO_CLIENTES_EDITAR)
+        return super().update(request, *args, **kwargs)
+
     @transaction.atomic
     def perform_update(self, serializer):
         facturama.sincronizar(serializer.save())
+
+    def destroy(self, request, *args, **kwargs):
+        exigir_codigo(request, CODIGO_CLIENTES_BORRAR)
+        return super().destroy(request, *args, **kwargs)
 
     @transaction.atomic
     def perform_destroy(self, instance):
@@ -251,6 +275,7 @@ class ClienteViewSet(viewsets.ModelViewSet):
     def importar_csf(self, request):
         """Lee una Constancia de Situación Fiscal (PDF, campo ``archivo``) y devuelve los datos
         para prellenar el alta. No crea ni guarda nada: el alta sigue siendo ``POST /clientes/``."""
+        exigir_codigo(request, CODIGO_CLIENTES_CREAR, CODIGO_CLIENTES_EDITAR)
         archivo = request.FILES.get("archivo")
         if archivo is None:
             raise ValidationError({"archivo": "Adjunta la constancia en PDF."})
@@ -266,7 +291,62 @@ class ClienteViewSet(viewsets.ModelViewSet):
         existente = clientes_visibles(clientes_base(), request.user).filter(
             rfc=datos["rfc"], activo=True
         ).values_list("id", flat=True).first()
-        return Response({"datos": datos, "cliente_existente_id": existente})
+        # ``cliente_existente_id`` solo apunta a un cliente que el usuario ve; ``rfc_ya_registrado``
+        # aplica la misma regla que el alta (toda la empresa), sin delatar el id (EC-1114).
+        duplicados = clientes_con_rfc_duplicado(getattr(request.user, "empresa", None), datos["rfc"])
+        return Response({
+            "datos": datos,
+            "cliente_existente_id": existente,
+            "rfc_ya_registrado": bool(duplicados is not None and duplicados.exists()),
+        })
+
+    @extend_schema(
+        summary="Clientes para selectores (ligero y paginado)",
+        description=(
+            "EC-1141. Contrato de los `selector/` (EC-886): `q` busca cada una de sus primeras "
+            "10 palabras en nombre, razón social, RFC o clave; `limit` (50 por defecto, máx. "
+            "500), `offset` e `ids`. Sólo clientes activos salvo `activo`, en orden `nombre, id`, "
+            "con el alcance del listado "
+            "(`clientes_visibles`). Lo leen los códigos del listado más "
+            "`R-CONTABILIDAD-FACTURACION`."
+        ),
+        parameters=[
+            PARAM_Q,
+            PARAM_ACTIVO,
+            OpenApiParameter("ids", OpenApiTypes.STR, description=(
+                "Ids separados por comas (máx. 500), para resolver la etiqueta de lo ya "
+                "elegido: regresa los que el usuario puede ver, también los dados de baja, "
+                "sin aplicar `q` ni `activo`; sin `limit` todos caben en una página."
+            )),
+        ],
+        responses=ClienteSelectorSerializer(many=True),
+    )
+    @action(detail=False, methods=["get"], pagination_class=PaginacionSelector)
+    def selector(self, request):
+        """Clientes para selectores con búsqueda en servidor (EC-1141).
+
+        No parte de ``get_queryset``: ése excluye los dados de baja, que ``?ids=`` sí
+        resuelve, y anota ``vendedores``, que la fila no lleva. El alcance es el mismo
+        ``clientes_visibles`` (empresa activa y, a quien no ve todos, sus asignados), así
+        que ``ids`` nunca trae un cliente que el listado no mostraría por alcance."""
+        # Se validan siempre, también con ``ids``: un parámetro inválido es 400.
+        ids = ids_param(request)
+        q = q_param(request)
+        activo = activo_param(request)
+        qs = clientes_visibles(Cliente.objects.all(), request.user).only(
+            "id", "nombre", "razon_social", "rfc", "clave", "activo",
+        ).order_by("nombre", "id")
+        if ids is not None:
+            qs = qs.filter(pk__in=ids)
+        else:
+            if activo is not None:
+                qs = qs.filter(activo=activo)
+            for palabra in palabras_q(q):
+                qs = qs.filter(
+                    Q(nombre__icontains=palabra) | Q(razon_social__icontains=palabra)
+                    | Q(rfc__icontains=palabra) | Q(clave__icontains=palabra)
+                )
+        return respuesta_selector(self, qs, ClienteSelectorSerializer)
 
     # ``detail=False`` fuera de ``get_queryset()`` a propósito (EC-422): mismo
     # criterio que los demás ``kpis`` -- todo con ``aggregate()``/``Sum``/
@@ -448,7 +528,10 @@ class ClienteViewSet(viewsets.ModelViewSet):
         ).count()
         return {
             "disponible": True,
-            "criterio": "Clientes activos dados de alta en el mes en curso (hora del centro de México).",
+            "criterio": (
+                "Clientes dados de alta en el mes en curso (hora del centro de México); "
+                "no exige compras ni cuenta los dados de baja."
+            ),
             "total": total,
             "mes": desde.strftime("%Y-%m"),
             "desde": desde,
@@ -831,6 +914,11 @@ class ProveedorViewSet(viewsets.ModelViewSet):
     ),
 )
 class DireccionClienteViewSet(viewsets.ModelViewSet):
+    # #1907: alta y edición PUT/PATCH (E-CRM-CLIENTES) y baja (D-CRM-CLIENTES) exigen su código
+    # al entrar a la acción, como las de clientes (#1896): antes de leer el body o de buscar la
+    # dirección. El alta pide E- y no C-: agregar una dirección edita el registro del cliente y
+    # el front muestra "Agregar Dirección" con E-CRM-CLIENTES. Las lecturas siguen sin código:
+    # la cotización y el pedido leen las direcciones.
     queryset = DireccionCliente.objects.filter(activo=True)
     serializer_class = DireccionClienteSerializer
 
@@ -857,14 +945,28 @@ class DireccionClienteViewSet(viewsets.ModelViewSet):
             qs = qs.filter(cliente_id=cliente_id)
         return qs
 
+    def create(self, request, *args, **kwargs):
+        # E-, no C-: el código con que el front muestra "Agregar Dirección".
+        exigir_codigo(request, CODIGO_CLIENTES_EDITAR)
+        return super().create(request, *args, **kwargs)
+
     def perform_create(self, serializer):
         # ``validate_cliente`` ya garantizó que el cliente es de la empresa y tiene empresa.
         serializer.save(empresa=serializer.validated_data["cliente"].empresa)
+
+    def update(self, request, *args, **kwargs):
+        # PUT y PATCH (``partial_update`` llama a ``update``).
+        exigir_codigo(request, CODIGO_CLIENTES_EDITAR)
+        return super().update(request, *args, **kwargs)
 
     def perform_update(self, serializer):
         # Un cliente heredado sin empresa conserva la de la dirección: nunca NULL.
         cliente = serializer.validated_data.get("cliente", serializer.instance.cliente)
         serializer.save(empresa=cliente.empresa if cliente.empresa_id else serializer.instance.empresa)
+
+    def destroy(self, request, *args, **kwargs):
+        exigir_codigo(request, CODIGO_CLIENTES_BORRAR)
+        return super().destroy(request, *args, **kwargs)
 
     def perform_destroy(self, instance):
         instance.soft_delete()

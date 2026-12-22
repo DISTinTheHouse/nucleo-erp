@@ -1,3 +1,4 @@
+import logging
 from collections import defaultdict
 from decimal import Decimal
 
@@ -8,6 +9,7 @@ from nucleo.kpis import error_de_parametro
 
 from logistica.models import Envio
 from hr.models import Empleado
+from ventas.api.selector_pedidos import nombre_cliente_pedido
 from ventas.models import Pedido, PedidoDetalleTalla
 from ventas.services.sku_produccion_service import TALLAS_DE_LINEA_NO_MUESTRA_Q, linea_no_muestra_q
 from wms.models import Despacho, DespachoDetalle, DespachoGuia, Packing, PackingDetalle, PickingDetalle
@@ -20,9 +22,16 @@ from wms.services.packing_service import _almacen_actual
 from wms.services.picking_pipeline.context import parse_pk_estricto
 from wms.utils.decimales import stock_espejo
 
+logger = logging.getLogger(__name__)
+
 # Línea de packing cuya línea de pedido no es muestra (mismo criterio que
 # ``TALLAS_DE_LINEA_NO_MUESTRA_Q``).
 PACKING_DETALLE_NO_MUESTRA_Q = linea_no_muestra_q("picking_detalle__pedido_detalle__")
+
+# 400 de un ``despacho_detalle`` con renglones repetidos (#1825), aquí y en
+# ``DespachoCreateSerializer``: el front lo muestra tal cual, así que va en lenguaje de
+# negocio; los ids (internos) van al log.
+MENSAJE_RENGLONES_REPETIDOS = "Hay renglones del embarque repetidos. Revisa la captura e inténtalo de nuevo."
 
 
 def _piezas(cantidad):
@@ -111,7 +120,7 @@ class DespachoService:
             "folio": packing.folio,
             "pedido": packing.pedido_id,
             "pedido_folio": getattr(packing.pedido, "folio", None),
-            "cliente_nombre": getattr(packing.pedido.cliente, "nombre", None)
+            "cliente_nombre": nombre_cliente_pedido(packing.pedido)
             if getattr(packing, "pedido_id", None)
             else None,
             "sucursal": packing.sucursal_id,
@@ -202,7 +211,7 @@ class DespachoService:
             "pedido": packing.pedido_id,
             "pedido_folio": getattr(packing.pedido, "folio", None),
             "cliente": getattr(packing.pedido, "cliente_id", None),
-            "cliente_nombre": getattr(packing.pedido.cliente, "nombre", None)
+            "cliente_nombre": nombre_cliente_pedido(packing.pedido)
             if getattr(packing, "pedido_id", None)
             else None,
             "sucursal": packing.sucursal_id,
@@ -374,9 +383,10 @@ class DespachoService:
         # SALIDA descontaba dos veces. Se rechaza antes de escribir nada.
         repetidos = sorted({i for i in requested_ids if requested_ids.count(i) > 1})
         if repetidos:
-            raise ValidationError(
-                {"despacho_detalle": f"Los siguientes packing_detalle vienen repetidos: {repetidos}"}
+            logger.warning(
+                "Despacho rechazado: packing_detalle repetidos %s en el packing %s.", repetidos, packing.pk,
             )
+            raise ValidationError({"despacho_detalle": MENSAJE_RENGLONES_REPETIDOS})
 
         invalid_ids = set(requested_ids) - set(packing_rows.keys())
         if invalid_ids:

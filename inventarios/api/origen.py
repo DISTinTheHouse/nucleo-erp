@@ -7,7 +7,11 @@ consulta (``anotar_origen``): nada de recorrer relaciones por fila.
 
 Precedencia (el documento más específico gana):
 
-1. Recepción: RECEPCION; si es SALIDA, es una devolución a proveedor → DEVOLUCION.
+0. Devolución a proveedor (#1866): su SALIDA y la ENTRADA de su cancelación (EC-1040)
+   → DEVOLUCION con el folio y el id de la devolución. También llevan la recepción,
+   pero varias devoluciones de una recepción se distinguen por su propio folio.
+1. Recepción: RECEPCION; si es SALIDA (otra que no sea de una devolución, p. ej. la
+   reversa de calidad o la cancelación de la recepción) → DEVOLUCION.
 2. Transferencia: PICKING si la generó un picking (folio del picking), si no
    TRANSFERENCIA.
 3. Despacho de WMS: PICKING (folio del picking del packing despachado).
@@ -24,8 +28,15 @@ from django.db.models import F, Q
 
 M = "movimiento_inventario__"
 
-#: nombre corto -> ruta desde ``MovimientoInventarioDetalle``.
+#: nombre corto -> ruta desde ``MovimientoInventarioDetalle``. Las de la devolución a
+#: proveedor son LEFT JOIN por la FK indexada de la devolución al movimiento: cada
+#: movimiento es de una sola devolución (el servicio crea uno por alta y por cancelación),
+#: así que no repiten renglones.
 CAMPOS_ORIGEN = {
+    "devprov_id": M + "devoluciones_proveedor__id",
+    "devprov_folio": M + "devoluciones_proveedor__folio",
+    "devprov_cancelada_id": M + "devoluciones_proveedor_canceladas__id",
+    "devprov_cancelada_folio": M + "devoluciones_proveedor_canceladas__folio",
     "recepcion_id": M + "recepcion_id",
     "recepcion_folio": M + "recepcion__folio",
     "transferencia_id": M + "transferencia_id",
@@ -56,8 +67,20 @@ def nombres_valores():
     return [f"o_{k}" for k in CAMPOS_ORIGEN]
 
 
+def devolucion_proveedor(o):
+    """``(id, folio)`` de la devolución a proveedor del movimiento (su SALIDA o la ENTRADA
+    de su cancelación), o ``None``. ``o(campo)`` lee el valor anotado (#1866)."""
+    for prefijo in ("devprov", "devprov_cancelada"):
+        if o(f"{prefijo}_id"):
+            return o(f"{prefijo}_id"), o(f"{prefijo}_folio") or f"DVP-{o(f'{prefijo}_id')}"
+    return None
+
+
 def resolver_origen(tipo_movimiento, movimiento_id, o):
     """``(origen_tipo, origen_folio, origen_id)``. ``o(campo)`` lee el valor anotado."""
+    devolucion = devolucion_proveedor(o)
+    if devolucion:
+        return "DEVOLUCION", devolucion[1], devolucion[0]
     if o("recepcion_id"):
         tipo = "DEVOLUCION" if tipo_movimiento == "SALIDA" else "RECEPCION"
         return tipo, o("recepcion_folio") or f"REC-{o('recepcion_id')}", o("recepcion_id")
@@ -83,7 +106,7 @@ def resolver_origen(tipo_movimiento, movimiento_id, o):
 _PREFIJOS = {"AJ": M + "ajuste_inventario_id", "DEV": M + "devolucion_id", "MOV": "movimiento_inventario_id"}
 _FOLIOS = (
     "recepcion_folio", "transferencia_folio", "tr_picking_folio", "despacho_picking_folio",
-    "op_folio", "pedido_folio", "factura_folio",
+    "op_folio", "pedido_folio", "factura_folio", "devprov_folio", "devprov_cancelada_folio",
 )
 
 
@@ -116,5 +139,7 @@ def filtro_busqueda(texto):
             | Q(**{CAMPOS_ORIGEN["recepcion_folio"] + "__icontains": palabra})
             | Q(**{CAMPOS_ORIGEN["transferencia_folio"] + "__icontains": palabra})
             | Q(**{CAMPOS_ORIGEN["op_folio"] + "__icontains": palabra})
+            | Q(**{CAMPOS_ORIGEN["devprov_folio"] + "__icontains": palabra})
+            | Q(**{CAMPOS_ORIGEN["devprov_cancelada_folio"] + "__icontains": palabra})
         )
     return q

@@ -25,9 +25,13 @@ class PolizaService:
         return cargos.quantize(CENTAVO), abonos.quantize(CENTAVO)
 
     @staticmethod
-    def validar_suma_cero(poliza: Poliza, detalles=None):
+    def validar_suma_cero(poliza: Poliza, detalles=None, *, tolerancia=Decimal("0.00")):
+        """Cargos igual a abonos, al centavo (auditoría 14 dic 2026: con la tolerancia de un
+        centavo, POL-000008 se contabilizó con 99.99 contra 100.00). ``tolerancia`` solo la usa
+        el motor, por los documentos fuera de este alcance que aún aceptan un centavo de
+        diferencia entre sus importes (ver ``PolizaMotorService._crear``)."""
         cargos, abonos = PolizaService.calcular_sumas(poliza, detalles)
-        if abs(cargos - abonos) > CENTAVO:
+        if abs(cargos - abonos) > tolerancia:
             raise ErrorDeNegocio(
                 {
                     "poliza_detalles": (

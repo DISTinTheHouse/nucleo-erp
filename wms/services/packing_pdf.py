@@ -12,7 +12,7 @@ from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-from wms.api.serializers import _cajas_de_packing, PackingDetalleReadSerializer
+from wms.api.serializers import _cajas_de_packing, ordenar_renglones_packing, PackingDetalleReadSerializer
 
 
 def _cliente(packing):
@@ -38,7 +38,7 @@ def generar_pdf_packing(packing):
         (f"Caja {c['numero']} de {len(cajas)} — {c['peso']} kg — {c['piezas']} piezas", c["contenido"])
         for c in cajas
     ]
-    sin_caja = [d for d in packing.packing_detalle.all() if not d.caja_id]
+    sin_caja = ordenar_renglones_packing([d for d in packing.packing_detalle.all() if not d.caja_id])  # #1828
     if sin_caja:
         filas = PackingDetalleReadSerializer(sin_caja, many=True).data
         secciones.append(("Sin caja", [

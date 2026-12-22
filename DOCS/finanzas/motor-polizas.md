@@ -11,7 +11,7 @@ Genera la póliza de un documento y la cancela con una contrapóliza.
 - Un documento tiene una sola póliza. Si ya existe, regresa esa (`uq_poliza_origen` sobre `origen_tipo` + `origen_id`).
 - La póliza nace **Contabilizada** y no se edita.
 - Si falta alguna cuenta, falla y lista todos los conceptos faltantes juntos. No queda nada guardado.
-- Si cargos y abonos no cuadran (tolerancia 0.01), falla y no guarda.
+- Si cargos y abonos no cuadran, falla y no guarda. Factura de venta, nota de crédito y cobro cuadran al centavo por construcción: el ingreso o Devoluciones se queda con el centavo de redondeo (auditoría 14 dic 2026, POL-000008 quedó contabilizada con 100.00 contra 99.99). El motor todavía acepta 0.01 de diferencia por los documentos de CxP y bancos que la arrastran; `contabilizar/` y `validar-cuadre/` de una póliza capturada a mano exigen cuadre exacto, y `cuadre_correcto` (póliza, previsualización y balanza) es `cargos == abonos`.
 - Los renglones en ceros se omiten.
 - Costo por póliza: 1 consulta para las cuentas, 1 para el centro de costo, el folio y 1 `bulk_create`.
 
@@ -40,7 +40,7 @@ API: `POST /api/v1/finanzas/polizas/{id}/cancelar/` responde la póliza original
 | Cuenta (concepto) | Cargo | Abono |
 |---|---|---|
 | Clientes | total | |
-| Ingresos por ventas | | subtotal - descuento |
+| Ingresos por ventas | | total - impuestos (= subtotal - descuento; se queda con el centavo de redondeo) |
 | IVA trasladado | | impuestos |
 
 - Fecha de la póliza = `fecha_emision` de la factura.
@@ -66,12 +66,15 @@ API: `POST /api/v1/finanzas/polizas/{id}/cancelar/` responde la póliza original
 
 | Documento | Cargo | Abono | Fecha | Tipo |
 |---|---|---|---|---|
-| Nota de crédito (Emitida) | Devoluciones y rebajas (subtotal) + IVA trasladado | Clientes (total) | `fecha_emision` | Diario |
+| Nota de crédito (Emitida) | Devoluciones y rebajas (total - IVA) + IVA trasladado | Clientes (total) | `fecha_emision` | Diario |
 | Factura de proveedor (Registrada) | Compras/inventario (subtotal - descuento) + IVA acreditable | Proveedores (total) | `fecha_emision` | Diario |
 | Movimiento bancario, retiro | Contrapartida | Banco | `fecha` | Egreso |
 | Movimiento bancario, depósito | Banco | Contrapartida | `fecha` | Ingreso |
 
 - **Nota de crédito:** se genera al emitirla. Cancelar una nota Emitida crea la contrapóliza; una en Borrador no genera nada.
+  - Con Facturama, se genera después del timbre o de un timbrado sin confirmar. Si Facturama la rechaza, la nota se cancela o vuelve a Borrador sin póliza ni contrapóliza (#723).
+  - Se genera con la fila de la nota bloqueada y releyendo que siga Emitida: una cancelación al mismo tiempo encuentra la póliza y genera su contrapóliza, o la póliza ya no se genera. Un reintento con la misma `Idempotency-Key` no la genera mientras la petición original sigue esperando a Facturama (auditoría 14 dic 2026).
+  - `conciliar-cfdi/` la genera si la nota resulta timbrada y no la tenía (la emisión se interrumpió esperando a Facturama).
 - **Factura de proveedor:** se genera al quedar Registrada (al crearla así o al pasar de Borrador). Compras va al concepto `ComprasInventario`; si contabilidad decide gasto, se reconfigura ese concepto.
 - **Movimiento bancario:** solo los manuales (sin cobro ni pago; esos salen en su documento). La contrapartida es `cuenta_contable_contrapartida` del movimiento o, si no trae, el concepto `ContrapartidaMovimientoCargo` / `ContrapartidaMovimientoAbono`. Cancelarlo crea la contrapóliza.
 - **Sucursal:** la de la factura (nota y factura de proveedor); en el movimiento, la del usuario o la primera activa de la empresa.
@@ -79,7 +82,7 @@ API: `POST /api/v1/finanzas/polizas/{id}/cancelar/` responde la póliza original
 
 ## Cancelar una factura de venta
 
-`POST /api/v1/finanzas/facturas/{id}/cancelar/` con `motivo` opcional (se agrega a `observaciones`). Responde la factura con `contrapoliza_id`.
+`POST /api/v1/finanzas/facturas/{id}/cancelar/` con `motivo` y, si está timbrada, `motivo_sat` (detalle en `DOCS/api/DOCUMENTACION_API.md`, «Cancelar» de Facturama). Responde la factura con `contrapoliza_id`.
 
 | Factura | Qué pasa |
 |---|---|
@@ -87,8 +90,8 @@ API: `POST /api/v1/finanzas/polizas/{id}/cancelar/` responde la póliza original
 | Borrador | Pasa a Cancelada. No hay CxC ni póliza. |
 | Cancelada | No hace nada. No duplica la contrapóliza. |
 
-- **Con cobros aplicados se puede cancelar.** Los cobros y su póliza no se tocan: en la cuenta Clientes queda el importe cobrado como saldo a favor.
-- **Con notas de crédito Emitidas responde 400.** Hay que cancelar las notas primero.
+- **Con documentos vigentes que dependen de ella responde 400** (`estatus`, auditoría 14 dic 2026, caso F-00119): REP timbrado o sin confirmar, cobros aplicados y notas de crédito Emitidas o con su CFDI de egreso vigente. El mensaje lista los pasos en el orden del SAT: cancelar el REP, cancelar los cobros (su importe regresa a la CxC y se genera su contrapóliza), cancelar las notas (también su CFDI) y al final la factura.
+- **El ERP no convierte lo cobrado en saldo a favor.** Antes la factura se cancelaba con el cobro aplicado y el importe quedaba en Clientes sin documento. Qué hacer con el dinero (devolverlo, aplicarlo a la factura que sustituya o registrarlo como anticipo) es decisión de contabilidad; ver `DOCS/finanzas/plan-polizas-checklist.md`, «Preguntas abiertas».
 - Después de cancelar no se puede cobrar la factura, el pedido puede volver a facturarse y la alerta de mora la excluye.
 - Con la contabilización apagada cancela sin póliza.
-- **Pendiente:** cancelar el CFDI en Facturama. `Factura` no guarda el UUID y la emisión del CFDI es un endpoint aparte, sin liga a la factura.
+- Con CFDI, primero se cancela ante el SAT con Facturama y solo con `canceled` se cancela en el ERP (EC-806). Con la cancelación esperando al receptor responde `400 cancelacion_pendiente` y la factura no cambia.

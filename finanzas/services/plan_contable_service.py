@@ -6,13 +6,35 @@ ordenada por código": si una empresa tenía ``1000 Caja`` antes que
 en cualquier pasivo.
 """
 
+from django.db.models import Q
+
 from finanzas.exceptions import ErrorDeNegocio
 from finanzas.models import (
     CentroCosto,
     ConceptoContable,
     ConfiguracionContable,
+    CuentaBancaria,
     ParametrosContabilidad,
 )
+
+# Auditoría 14 dic 2026: producción tiene la contabilización apagada y sin plan de cuentas.
+# Encenderla así no genera pólizas: el primer documento falla ("Faltan cuentas configuradas") y
+# deja de emitirse. Para encenderla, cada concepto que usa el motor necesita su cuenta (regla por
+# omisión, ``clave=""``), activa y de movimientos. Qué cuenta es la correcta lo decide contabilidad.
+CONCEPTOS_PARA_ENCENDER = (
+    ConceptoContable.CLIENTES,                # facturas, cobros y notas de crédito
+    ConceptoContable.INGRESO_VENTAS,          # facturas
+    ConceptoContable.IVA_TRASLADADO,          # facturas y notas de crédito
+    ConceptoContable.DEVOLUCIONES_VENTAS,     # notas de crédito
+    ConceptoContable.PROVEEDORES,             # facturas de proveedor y pagos
+    ConceptoContable.COMPRAS_INVENTARIO,      # facturas de proveedor
+    ConceptoContable.IVA_ACREDITABLE,         # facturas de proveedor
+    ConceptoContable.CONTRAPARTIDA_MB_CARGO,  # retiros bancarios sin documento
+    ConceptoContable.CONTRAPARTIDA_MB_ABONO,  # depósitos bancarios sin documento
+)
+# Solo si hay cuentas bancarias en moneda extranjera: cobro a otro tipo de cambio que la factura (EC-585).
+CONCEPTOS_CAMBIARIOS = (ConceptoContable.UTILIDAD_CAMBIARIA, ConceptoContable.PERDIDA_CAMBIARIA)
+_CUENTA_USABLE = {"cuenta_contable__activo": True, "cuenta_contable__acepta_movimientos": True}
 
 
 class PlanContableService:
@@ -37,6 +59,48 @@ class PlanContableService:
         if piso is not None and fecha is not None and fecha < piso:
             return False
         return True
+
+    @staticmethod
+    def faltantes_para_encender(empresa_id):
+        """Lo que falta configurar para encender la contabilización automática sin que el primer
+        documento falle (``CONCEPTOS_PARA_ENCENDER``, una cuenta para cada banco y, con moneda
+        extranjera, ``CONCEPTOS_CAMBIARIOS``). Textos para el usuario; vacía si no falta nada.
+
+        Solo revisa que cada concepto tenga una cuenta usable, no que sea la correcta: eso lo valida
+        contabilidad antes de encender.
+        """
+        configurados = set(
+            ConfiguracionContable.objects.filter(
+                empresa_id=empresa_id, activo=True, clave="", cuenta_contable__empresa_id=empresa_id, **_CUENTA_USABLE,
+            ).values_list("concepto", flat=True)
+        )
+        bancos = CuentaBancaria.objects.filter(empresa_id=empresa_id, activo=True)
+        requeridos = list(CONCEPTOS_PARA_ENCENDER)
+        if bancos.exclude(moneda__codigo_iso__iexact="MXN").exists():
+            requeridos += CONCEPTOS_CAMBIARIOS
+        faltantes = [ConceptoContable(c).label for c in requeridos if c not in configurados]
+        if ConceptoContable.BANCOS not in configurados:
+            sin_cuenta = [
+                b.alias or f"#{b.pk}"
+                for b in bancos.exclude(Q(cuenta_contable__isnull=False, **_CUENTA_USABLE)).order_by("pk")
+            ]
+            if sin_cuenta:
+                faltantes.append(
+                    "Bancos (cuenta por omisión), o una cuenta contable en las cuentas bancarias "
+                    + ", ".join(sin_cuenta)
+                )
+        return faltantes
+
+    @staticmethod
+    def exigir_para_encender(empresa_id):
+        """400 con todo lo que falta si se intenta encender sin plan suficiente."""
+        faltantes = PlanContableService.faltantes_para_encender(empresa_id)
+        if faltantes:
+            raise ErrorDeNegocio({"contabilizacion_automatica": (
+                "No se puede encender la contabilización automática: faltan cuentas para "
+                + "; ".join(faltantes)
+                + ". Configúralas con el plan de cuentas que valide contabilidad."
+            )})
 
     @staticmethod
     def mapa(empresa_id, pares):

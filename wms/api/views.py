@@ -57,8 +57,9 @@ from wms.models import (
     TransferenciaDetalle,
 )
 from nucleo.kpis import entero_param, error_de_parametro
-from nucleo.listados import PaginacionOpcionalLimitOffset, respuesta_listado_paginable
+from nucleo.listados import ListadoEstrictoMixin, PaginacionOpcionalLimitOffset, respuesta_listado_paginable
 from nucleo.permisos import (
+    CODIGO_TRANSFERENCIA_ALTA,
     CODIGO_WMS_ENVIO_ALTA,
     CODIGO_WMS_PACKING_ALTA,
     CODIGO_WMS_PICKING_ALTA,
@@ -81,6 +82,8 @@ from wms.api import (
 from wms.scope import documentos_wms_visibles
 from wms.services.picking_pipeline.context import parse_pk_estricto
 from wms.services import cancelacion_service
+from wms.services.rastreo import service as rastreo_service
+from wms.services.rastreo.exceptions import RastreoError
 from wms.services.despacho_service import DespachoService
 from wms.services.rfid_scan_service import (
     lector_desde_request,
@@ -141,6 +144,12 @@ def _vista_detalle(request):
     return request.query_params.get("vista") == "detalle"
 
 
+def _vista_catalogos(request):
+    """``?vista=catalogos`` del onboarding de picking (EC-1097): el paso 1 sin la lista
+    ``pedidos``, que el front pide paginada a ``onboarding/pedidos/``."""
+    return request.query_params.get("vista") == "catalogos"
+
+
 def _parametro_vista_detalle(param, quita):
     return OpenApiParameter("vista", OpenApiTypes.STR, enum=["detalle"], description=(
         f"`detalle`, con `{param}`: la respuesta no trae {quita}. Sin `{param}` o con otro valor no cambia nada."
@@ -154,15 +163,20 @@ def _parametro_vista_detalle(param, quita):
     create=extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY]),
 )
 class TransferenciaViewSet(
-    _AltaWmsIdempotenteMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet
+    ListadoEstrictoMixin, _AltaWmsIdempotenteMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin,
+    GenericViewSet,
 ):
     """Traspasos. Listado en modo servidor (EC-1038, ``transferencias_listado``): sin
     ``limit``, el arreglo de siempre; con ``limit``/``offset``, la página
     ``{count, next, previous, results}`` (tope 500). ``?vista=lista``, filtros,
     ``?search=`` y ``?ordering=``; inválidos → 400. ``filtros/`` con los mismos filtros.
+    Un parámetro que el listado y ``filtros/`` no admiten → 400 ``{"parametros": [...]}``
+    (#1708); el detalle, el alta y ``revertir/`` no cambian.
 
     Lectura con código (``LecturaPorCodigo``): listado y filtros, ``R-CONFIGURACION``;
-    el detalle, además, los del surtido, el pedido y la bitácora de documentos."""
+    el detalle, además, los del surtido, el pedido y la bitácora de documentos. El alta
+    pide ``C-CONFIGURACION``, el de "Nuevo traspaso" en el front (#1821); ``revertir/``,
+    ``WMS-CANCELAR`` o Mesa de Control (``cancelacion_service.exigir_permiso``)."""
 
     queryset = Transferencia.objects.all()
     serializer_class = TransferenciaSerializer
@@ -179,6 +193,8 @@ class TransferenciaViewSet(
     ]
     search_fields = list(transferencias_listado.CAMPOS_BUSQUEDA)
     ordering_fields = list(transferencias_listado.CAMPOS_ORDEN)
+    # #1708: el ``list`` (``ListadoEstrictoMixin``) y ``filtros/`` (``validar_parametros_ignorados``).
+    parametros_listado = transferencias_listado.PARAMETROS_LISTADO
 
     @property
     def pagination_class(self):
@@ -265,6 +281,8 @@ class TransferenciaViewSet(
         return Response(TransferenciaSerializer(res).data, status=status.HTTP_201_CREATED)
 
     def create(self, request):
+        # Mueve inventario (#1821): el código antes que el body y que la clave.
+        _exigir_codigo(request, CODIGO_TRANSFERENCIA_ALTA)
         return self.alta_idempotente(request, lambda: self._alta(request))
 
     @action(detail=True, methods=["post"], url_path="revertir", url_name="revertir")
@@ -311,8 +329,13 @@ class PickingViewSet(
     queryset = Picking.objects.all()
     serializer_class = PickingSerializer
     pagination_class = PaginacionOpcionalLimitOffset
-    idempotencia_endpoint = "wms.pickings"
     idempotencia_documento = "surtido"
+
+    @property
+    def idempotencia_endpoint(self):
+        # El alta (``create`` y ``onboarding/``) conserva su clave de siempre; ``trasladar/``
+        # lleva la suya (#1850).
+        return "wms.pickings.trasladar" if self.action == "trasladar" else "wms.pickings"
     # Sin ``OrderingFilter`` de DRF: sin lista blanca aceptaba cualquier campo del
     # serializer, sin desempate, y ``prioridad`` salía alfabética (ALTA, BAJA, MEDIA).
     # ``SearchFilter`` sólo en el listado (``BusquedaPickingsFilter``).
@@ -490,8 +513,28 @@ class PickingViewSet(
         _exigir_codigo(request, CODIGO_WMS_PACKING_ALTA)
         return selectores.pickings(self)
 
+    @extend_schema(
+        summary="Pedidos por surtir del onboarding, para el selector (paginado)",
+        description=(
+            "Los pedidos de la lista `pedidos` de `onboarding/` (mismo alcance, elegibilidad, "
+            "permiso `C-WMS-PICKING` y orden), sin su tope de 50 y con búsqueda en servidor "
+            "(EC-1096). Mismo contrato que los `selector/`: `q`, `limit`/`offset` e `ids`."
+        ),
+        parameters=[*selectores.selector_pedidos.PARAMETROS_OPENAPI],
+        responses=selectores.PaginaPedidosPorSurtirSerializer,
+        filters=False,
+    )
+    @action(detail=False, methods=["get"], url_path="onboarding/pedidos", url_name="onboarding-pedidos")
+    def onboarding_pedidos(self, request):
+        _exigir_codigo(request, CODIGO_WMS_PICKING_ALTA)
+        return selectores.pedidos_por_surtir(request)
+
     @extend_schema(methods=["GET"], parameters=[
-        _parametro_vista_detalle("pedido", "los catálogos del paso 1"),
+        OpenApiParameter("vista", OpenApiTypes.STR, enum=["detalle", "catalogos"], description=(
+            "`detalle`, con `pedido`: la respuesta no trae los catálogos del paso 1. "
+            "`catalogos`, sin `pedido`: sin `pedidos` ni `pedidos_truncado` (el resto igual); "
+            "con `pedido` es 400. Otro valor, o `detalle` sin `pedido`, no cambia nada."
+        )),
         OpenApiParameter("programacion_destino", OpenApiTypes.STR, enum=Picking.ProgramacionDestino.values, description=(
             "BORDADO, REFLEJANTE o CORTE_MANGA: `picking_detalle` trae sólo las tallas que llevan ese "
             "servicio. EMBARQUE, APARTADO o sin el parámetro: todas."
@@ -512,18 +555,25 @@ class PickingViewSet(
                 almacen_destino_id=almacen_destino_id,
                 limite_pedidos=request.query_params.get("pedidos_limit"),
                 vista_detalle=_vista_detalle(request),
+                vista_catalogos=_vista_catalogos(request),
                 programacion_destino=request.query_params.get("programacion_destino"),
             )
             return Response(payload)
 
         return self.alta_idempotente(request, lambda: self._alta(request))
 
+    @extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY])
     @action(detail=True, methods=["post"], url_path="trasladar", url_name="trasladar")
     def trasladar(self, request, pk=None):
-        """Mueve el picking a otro almacén (p. ej. de bordados a EMBARQUE)."""
+        """Mueve el picking a otro almacén (p. ej. de bordados a EMBARQUE). #1850: con
+        ``Idempotency-Key``, el reintento tras una respuesta perdida responde el surtido ya
+        trasladado (200, su estado actual) sin otra TR."""
         picking = self.get_object()  # otra empresa: 404 antes que 403
         if not request.user.tiene_permiso("C-WMS-PICKING"):  # mueve inventario (#695)
             raise PermissionDenied("No tienes permiso para trasladar pickings.")
+        return self.alta_idempotente(request, lambda: self._trasladar(request, picking))
+
+    def _trasladar(self, request, picking):
         serializer = PickingTrasladoSerializer(data=request.data, context={"request": request})
         serializer.is_valid(raise_exception=True)
         picking = PickingService.trasladar(
@@ -553,6 +603,8 @@ class PickingViewSet(
         return Response(PickingCanceladoSerializer(picking).data)
 
     def respuesta_repetida(self, instancia):
+        if self.action == "trasladar":  # lo que responde ``trasladar/``
+            return PickingSerializer(instancia).data
         # ``ordenes_trabajo_generadas`` siempre es ``[]`` (las OT van por Producción).
         return {**PickingSerializer(instancia).data, "ordenes_trabajo_generadas": []}
 
@@ -627,8 +679,8 @@ class PackingViewSet(
             super()
             .get_queryset()
             .select_related(
-                "pedido", "pedido__cliente", "picking", "picking__almacen", "operador", "usuario",
-                "cancelado_por",
+                "pedido", "pedido__cliente", "picking", "picking__almacen", "almacen_empaque", "operador",
+                "usuario", "cancelado_por",
             )
             .prefetch_related(
                 Prefetch("packing_cajas", queryset=PackingCaja.objects.order_by("numero")),
@@ -757,12 +809,16 @@ class PackingViewSet(
     parameters=[*despachos_listado.PARAMETROS_OPENAPI],
     responses=respuesta_listado_paginable("Despachos", DespachoSerializer, DespachoListSerializer),
 ))
-class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet):
+class DespachoViewSet(
+    ListadoEstrictoMixin, _AltaWmsIdempotenteMixin, _ReleerAltaMixin, mixins.ListModelMixin,
+    mixins.RetrieveModelMixin, GenericViewSet,
+):
     """EC-986: ``?limit=&offset=`` pagina (sin ``limit``, la lista completa como antes) y
     ``?vista=lista`` regresa filas ligeras; no dependen uno del otro. Búsqueda, orden y
     filtros en servidor, y ``filtros/`` con sus opciones
     (``wms/api/despachos_listado.py``). Las respuestas del detalle, el alta,
-    ``cancelar/`` y ``entregar/`` no cambian; el alta exige ``C-WMS-ENVIO``."""
+    ``cancelar/`` y ``entregar/`` no cambian; el alta exige ``C-WMS-ENVIO``. #1861: el
+    listado filtra por ``?packing=`` y responde 400 ante un parámetro que no lee."""
 
     # EC-986: ninguna otra pantalla abre el detalle de un despacho.
     permission_classes = [IsAuthenticated, LecturaPorCodigo]
@@ -770,12 +826,18 @@ class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveMo
         "list": CODIGOS_WMS_ENVIO,
         despachos_listado.ACCION_FILTROS: CODIGOS_WMS_ENVIO,
         "retrieve": CODIGOS_WMS_ENVIO,
+        "rastreo": CODIGOS_WMS_ENVIO,
     }
     # Sin código de lectura: la acción exige el del alta (``_exigir_codigo``).
     acciones_sin_codigo = ("onboarding",)
     queryset = Despacho.objects.all()
     serializer_class = DespachoSerializer
     pagination_class = PaginacionOpcionalLimitOffset
+    # #1850: ``Idempotency-Key`` en el alta (``create`` y ``POST onboarding/``), como surtido,
+    # embarque y traspaso. El despacho no tiene empresa propia: cuelga de su packing.
+    idempotencia_endpoint = "wms.despachos"
+    idempotencia_documento = "despacho"
+    idempotencia_campo_empresa = "packing__empresa_id"
     # Sin el ``OrderingFilter`` de DRF: sin lista blanca aceptaba relaciones inversas
     # (``despacho_detalle``) y repetía filas.
     filter_backends = [
@@ -785,10 +847,23 @@ class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveMo
     ]
     search_fields = list(despachos_listado.CAMPOS_BUSQUEDA)
     ordering_fields = list(despachos_listado.CAMPOS_ORDEN)
+    # #1861: sólo el ``list`` es estricto (``ListadoEstrictoMixin``); el detalle, ``filtros/``,
+    # ``onboarding/`` y las acciones conservan su contrato.
+    parametros_listado = despachos_listado.PARAMETROS_LISTADO
 
     def get_queryset(self):
         user = self.request.user
-        qs = (
+        if self.action == "rastreo":
+            # EC-1120: el rastreo no lee renglones ni relaciones; mismo alcance de abajo.
+            qs = super().get_queryset()
+        else:
+            qs = self._queryset_completo()
+        if _vista_lista(self):
+            qs = despachos_listado.ligero(qs)
+        return self._acotar(qs, user)
+
+    def _queryset_completo(self):
+        return (
             super()
             .get_queryset()
             .select_related(
@@ -828,9 +903,8 @@ class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveMo
             # Guías por caja como JSON en la misma consulta (listado y detalle).
             .annotate(guias_json=despachos_listado.GUIAS)
         )
-        if _vista_lista(self):
-            qs = despachos_listado.ligero(qs)
 
+    def _acotar(self, qs, user):
         # Superusuario incluido: solo su empresa activa (EC-798, #1148). Por id, sin
         # consultar la empresa.
         empresa_ids = empresa_ids_lectura(user)
@@ -879,6 +953,7 @@ class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveMo
         return Response(despachos_listado.catalogos_filtros(self.get_queryset()))
 
     @extend_schema(methods=["GET"], parameters=[_parametro_vista_detalle("packing", "`packings` (`choferes` se queda)")])
+    @extend_schema(methods=["POST"], parameters=[PARAMETRO_IDEMPOTENCY_KEY])
     @action(detail=False, methods=["get", "post"], url_path="onboarding", url_name="onboarding")
     def onboarding(self, request):
         _exigir_codigo(request, CODIGO_WMS_ENVIO_ALTA)
@@ -893,17 +968,21 @@ class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveMo
             )
             return Response(payload)
 
+        return self.alta_idempotente(request, lambda: self._alta(request))
+
+    def respuesta_repetida(self, instancia):
+        return DespachoSerializer(instancia).data
+
+    def _alta(self, request):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         despacho_instance = DespachoService.handle_store(serializer.validated_data, request.user)
         return Response(DespachoSerializer(self._releer(despacho_instance)).data, status=status.HTTP_201_CREATED)
 
+    @extend_schema(parameters=[PARAMETRO_IDEMPOTENCY_KEY])
     def create(self, request):
         _exigir_codigo(request, CODIGO_WMS_ENVIO_ALTA)
-        serializer = self.get_serializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        despacho_instance = DespachoService.handle_store(serializer.validated_data, request.user)
-        return Response(DespachoSerializer(self._releer(despacho_instance)).data, status=status.HTTP_201_CREATED)
+        return self.alta_idempotente(request, lambda: self._alta(request))
 
     @action(detail=True, methods=["post"], url_path="cancelar", url_name="cancelar")
     def cancelar(self, request, pk=None):
@@ -938,6 +1017,31 @@ class DespachoViewSet(_ReleerAltaMixin, mixins.ListModelMixin, mixins.RetrieveMo
         recibio = request.data.get("recibio") if hasattr(request.data, "get") else ""
         cancelacion_service.entregar_despacho(despacho, request, str(recibio or "").strip(), fecha)
         return Response(DespachoSerializer(self.get_queryset().get(pk=despacho.pk)).data)
+
+    @extend_schema(
+        summary="Rastreo del envío en la paquetería (EC-1120)",
+        description=(
+            "Solo envíos por paquetería DHL. Una entrada por guía (por caja o la del despacho) con el "
+            "último rastreo guardado; a lo más una guía vencida se vuelve a consultar por petición. "
+            "Solo informativo: no marca el envío como entregado. Contrato en "
+            "`DOCS/integraciones/dhl.md`. 400 si el envío no se rastrea; 502/503 si la paquetería "
+            "falla o no está configurada y no hay rastreo guardado que mostrar."
+        ),
+        responses=OpenApiTypes.OBJECT,
+    )
+    @action(detail=True, methods=["get"], url_path="rastreo", url_name="rastreo")
+    def rastreo(self, request, pk=None):
+        despacho = self.get_object()
+        try:
+            return Response(rastreo_service.rastrear_despacho(despacho))
+        except RastreoError as exc:
+            # ``detail`` es lo que el front muestra; ``error``/``message``/``details``
+            # como en Facturama.
+            estatus = 503 if exc.code in ("RASTREO_NO_CONFIGURADO", "RASTREO_LIMITE") else 502
+            return Response(
+                {"detail": exc.message, "error": exc.code, "message": exc.message, "details": exc.details},
+                status=estatus,
+            )
 
 
 TOPE_CONTEO_STATS = 10000
@@ -1112,7 +1216,7 @@ class EtiquetaRFIDViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, Gene
         for p in productos_qs[:30]:
             if p.pk in producto_ids_con_variantes:
                 continue
-            codigo_impresion = p.codigo or p.cod_proscai or f"PROD-{p.pk}"
+            codigo_impresion = p.identificador or f"PROD-{p.pk}"
             resultados.append({
                 "tipo": "producto",
                 "id": p.pk,

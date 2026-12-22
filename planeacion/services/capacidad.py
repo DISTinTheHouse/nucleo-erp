@@ -3,7 +3,9 @@
 Usa el BOM activo de cada variante y la misma regla que el consumo real de una OP
 (``OrdenProduccionService``): por pieza se requiere ``cantidad × (1 + desperdicio/100)``
 del componente, y su existencia es la suma de ``Existencia`` del producto componente
-(directa o de cualquiera de sus variantes) en los almacenes de la empresa.
+(directa o de cualquiera de sus variantes) en los almacenes de la empresa. Si el renglón
+pide un color (``componente_variante``), la existencia es solo la de esa variante y el
+material es el componente con ese color.
 
 Igual que la OP, **no convierte unidades**: si el BOM pide ``cm`` y el componente se
 inventaría en ``m`` el cálculo sale mal en ambos lados. También como la OP, cuentan
@@ -12,7 +14,7 @@ todos los insumos activos del BOM; ``obligatorio`` solo se informa. Los renglone
 
 ``fabricable`` es lo que alcanza para ESA variante sola: dos SKUs que comparten tela
 no pueden fabricar los dos su máximo a la vez. Para el total de un resurtido usar
-``necesidades`` (consolida por componente).
+``necesidades`` (consolida por componente y color).
 
 Dos consultas fijas, sin importar cuántas variantes.
 """
@@ -24,6 +26,7 @@ from decimal import Decimal
 from django.db.models import Sum
 from django.db.models.functions import Coalesce
 
+from catalogo.models import ProductoVariante
 from inventarios.models import Existencia
 from produccion.models import BomDetalle
 
@@ -44,18 +47,22 @@ def materiales(empresa, ids_variante, sucursales=None):
             "bom_id", "bom__producto_variante_id", "bom__version", "componente_id", "componente__nombre",
             "componente__unidad_medida_id", "componente__unidad_medida__clave", "unidad_id", "unidad__clave",
             "cantidad", "desperdicio", "obligatorio",
+            "componente_variante_id", "componente_variante__sku", "componente_variante__color__nombre",
         ).order_by("bom__producto_variante_id", "-bom__version", "bom_id")
     )
     componentes = {r["componente_id"] for r in renglones}
-    existencia = defaultdict(lambda: CERO)
+    # Por producto (cualquier existencia) y por variante (el color que pide el BOM).
+    existencia, de_variante = defaultdict(lambda: CERO), defaultdict(lambda: CERO)
     if componentes:
         qs = Existencia.objects.filter(almacen__empresa=empresa).annotate(
             comp=Coalesce("producto_id", "producto_variante__producto_id"),
         ).filter(comp__in=componentes)
         if sucursales is not None:
             qs = qs.filter(almacen__sucursal_id__in=sucursales)
-        for r in qs.values("comp").annotate(total=Sum("cantidad")):
+        for r in qs.values("comp", "producto_variante_id").annotate(total=Sum("cantidad")):
             existencia[r["comp"]] += r["total"] or CERO
+            if r["producto_variante_id"] is not None:
+                de_variante[r["producto_variante_id"]] += r["total"] or CERO
 
     por_variante = {}
     for r in renglones:
@@ -66,10 +73,17 @@ def materiales(empresa, ids_variante, sucursales=None):
         elif actual["bom_id"] != r["bom_id"]:
             continue  # más de un BOM activo: se usa la versión más alta
         por_pieza = (r["cantidad"] or CERO) * (1 + (r["desperdicio"] or CERO) / CIEN)
-        hay = existencia[r["componente_id"]]
+        color = r["componente_variante_id"]
+        hay = existencia[r["componente_id"]] if color is None else de_variante[color]
         actual["materiales"].append({
             "componente_id": r["componente_id"],
-            "componente_nombre": r["componente__nombre"],
+            # Color de la materia prima (``componente_variante``); ``None`` sin color.
+            "componente_variante_id": color,
+            "componente_variante_sku": r["componente_variante__sku"],
+            "componente_nombre": (
+                r["componente__nombre"] if color is None
+                else ProductoVariante.nombre_material_de(r["componente__nombre"], r["componente_variante__color__nombre"])
+            ),
             "unidad_bom": r["unidad__clave"],
             "unidad_inventario": r["componente__unidad_medida__clave"],
             "unidad_inconsistente": r["unidad_id"] != r["componente__unidad_medida_id"],
@@ -91,7 +105,8 @@ def resumen_variante(bom):
         "tiene_bom": True,
         "fabricable_con_existencia": limitante["alcanza_para"] if limitante else None,
         "limitante": (
-            {"componente_id": limitante["componente_id"], "componente_nombre": limitante["componente_nombre"]}
+            {"componente_id": limitante["componente_id"], "componente_variante_id": limitante["componente_variante_id"],
+             "componente_nombre": limitante["componente_nombre"]}
             if limitante else None
         ),
         "bom_con_alertas": any(m["unidad_inconsistente"] or m["por_pieza"] <= 0 for m in bom["materiales"]),
@@ -99,7 +114,7 @@ def resumen_variante(bom):
 
 
 def necesidades(boms, cantidades):
-    """Consolida por componente lo que se necesita para fabricar ``cantidades``
+    """Consolida por componente y color lo que se necesita para fabricar ``cantidades``
     (``{variante_id: piezas}``). Devuelve ``(componentes, sin_bom)``."""
     total = {}
     sin_bom = []
@@ -109,8 +124,9 @@ def necesidades(boms, cantidades):
             sin_bom.append(variante_id)
             continue
         for m in bom["materiales"]:
-            c = total.setdefault(m["componente_id"], {
-                "componente_id": m["componente_id"], "componente_nombre": m["componente_nombre"],
+            c = total.setdefault((m["componente_id"], m["componente_variante_id"]), {
+                "componente_id": m["componente_id"], "componente_variante_id": m["componente_variante_id"],
+                "componente_variante_sku": m["componente_variante_sku"], "componente_nombre": m["componente_nombre"],
                 "unidad_inventario": m["unidad_inventario"], "unidades_bom": set(),
                 "unidad_inconsistente": False, "requerido": CERO, "existencia": m["existencia"], "variantes": 0,
             })

@@ -74,6 +74,13 @@ class CobroService:
                 raise ErrorDeNegocio(
                     {"cobro_detalles": f"CxC {det.cxc_id} no encontrada."}
                 )
+            # EC-1111: antes que cualquier otra regla, para no evaluar (ni nombrar) una
+            # línea ajena; la CxC efectiva y su factura, ambas de la empresa del cobro. La
+            # factura viene en ``select_related``. Se nombra por su id, no por el folio.
+            if not cxc.admite_cobro_de_la_empresa(cobro.empresa_id):
+                raise ErrorDeNegocio(
+                    {"cobro_detalles": CuentaPorCobrar.mensaje_otra_empresa(cxc.pk)}
+                )
             if cxc.cliente_id != cobro.cliente_id:  # #643: también si el cliente cambió por PATCH
                 raise ErrorDeNegocio({"cobro_detalles": f"La {nombre_cxc(cxc.pk)} es de otro cliente."})
             # La regla de ``cobrable`` (lazzar-erp#353), un mensaje por causa (#1330) y
@@ -85,10 +92,6 @@ class CobroService:
             if cxc.factura.moneda_id != moneda_cuenta:  # #587
                 raise ErrorDeNegocio(
                     {"cuenta_bancaria": f"La {nombre_cxc(cxc.pk)} está en otra moneda que la cuenta bancaria."}
-                )
-            if cxc.empresa_efectiva_id != cobro.empresa_id:
-                raise ErrorDeNegocio(
-                    {"cobro_detalles": "CxC no pertenece a la misma empresa que el cobro."}
                 )
             importe = Decimal(str(det.importe_aplicado or 0))
             if importe <= 0:

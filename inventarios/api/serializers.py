@@ -1,4 +1,5 @@
 from rest_framework import serializers
+from inventarios.api.existencias_por_almacen import piezas_de
 from inventarios.models import Almacen, Ubicacion, Existencia, MovimientoInventario, MovimientoInventarioDetalle, AjusteInventario
 from nucleo.models import Sucursal
 
@@ -21,10 +22,13 @@ class AlmacenSerializer(serializers.ModelSerializer):
         model = Almacen
         fields = [
             'id_almacen', 'empresa', 'sucursal', 'codigo', 'nombre', 'estatus',
-            'permite_entrada', 'created_at', 'updated_at'
+            'tipo_almacen', 'permite_entrada', 'permite_salida', 'permite_transferencia',
+            'requiere_ubicacion', 'created_at', 'updated_at'
         ]
-        # permite_entrada se lee (selector del traslado de picking) pero no se edita aquí.
-        read_only_fields = ['id_almacen', 'created_at', 'updated_at', 'empresa', 'permite_entrada']
+        # El tipo y los flags se capturan en el alta y la edición (#1859): fuera de
+        # ``fields`` DRF los descartaba sin error. El WMS identifica EMBARQUE por nombre
+        # y como destino lo exige ``ACTIVO`` y con ``permite_entrada`` (#1842).
+        read_only_fields = ['id_almacen', 'created_at', 'updated_at', 'empresa']
 
     def validate(self, attrs):
         request = self.context.get('request')
@@ -38,9 +42,11 @@ class AlmacenSerializer(serializers.ModelSerializer):
         if sucursal:
             attrs['empresa'] = sucursal.empresa
 
-        # Si no es superuser, validar alcance
-        if user and not user.is_superuser and sucursal:
-            # Usuario debe tener acceso a la sucursal
+        # Alcance antes de guardar, superusuario incluido: solo su empresa activa (EC-816).
+        # Antes el superusuario se revisaba en ``perform_create`` después de guardar, así
+        # que el 403 dejaba el almacén creado en la otra empresa, y su PATCH lo movía.
+        if user and sucursal:
+            # Usuario debe tener acceso a la sucursal (superusuario y admin: todas)
             if not sucursal_en_alcance(user, sucursal.pk):
                 raise serializers.ValidationError({'sucursal': 'No tiene acceso a esta sucursal'})
             # Usuario debe tener acceso a la empresa
@@ -113,6 +119,14 @@ class ExistenciaSerializer(serializers.ModelSerializer):
     class Meta:
         model = Existencia
         fields = '__all__'
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        # #1820: ``stock`` son las piezas de ``cantidad``, la regla de ``por-almacen/``
+        # (``existencias_por_almacen.PIEZAS``), no el espejo, que las TR, despachos y
+        # reintegros dejaron desfasado en filas viejas. La columna se escribe igual que antes.
+        data['stock'] = piezas_de(instance.cantidad)
+        return data
 
     def validate(self, attrs):
         # Aislamiento multi-tenant: la existencia hereda la empresa de su

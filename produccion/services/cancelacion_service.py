@@ -13,6 +13,7 @@ from nucleo.motivo import exigir_largo_motivo
 from decimal import Decimal
 
 from django.db import transaction
+from django.db.models import Q, Sum
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
 
@@ -24,6 +25,7 @@ from produccion.models import (
     ConsumoProduccion, ConsumoProduccionDetalle, OrdenesBordado, OrdenesCorteManga, OrdenesReflejante,
     SalidaMaquila,
 )
+from produccion.services.orden_produccion_service import OrdenProduccionService
 
 CERO = Decimal("0")
 
@@ -73,12 +75,36 @@ def exigir_op_cancelable(op):
         raise ValidationError({"salidas_maquila": f"La OP tiene la salida a maquila {sm[0]} {'recibida' if sm[1] == SalidaMaquila.Estatus.RECIBIDA else 'enviada'}: cancélala primero."})
 
 
+def _compensar_negativos(neto, salidas):
+    """Deja en ``neto`` solo lo que el material tiene tomado en total (#1940).
+
+    Una OP recalculada a la baja antes de #1940 pudo regresar a una existencia más de
+    lo que tomó de ella: su saldo es negativo y el de las demás suma de más. Ese
+    exceso se resta de los saldos positivos del mismo material, de la última salida a
+    la primera (lo regresado cuenta contra lo último que salió). ``salidas``: las
+    llaves de ``neto`` en el orden en que salieron, una por renglón con su cantidad.
+    Regresa los ``producto_id`` compensados; sin saldos negativos no cambia nada."""
+    exceso = defaultdict(lambda: CERO)
+    for llave, fila in neto.items():
+        if fila[0] < 0:
+            exceso[llave[0]] -= fila[0]
+    if not exceso:
+        return set()
+    for llave, cantidad in reversed(salidas):
+        resta = min(exceso.get(llave[0], CERO), cantidad, max(neto[llave][0], CERO))
+        if resta > 0:
+            neto[llave][0] -= resta
+            exceso[llave[0]] -= resta
+    return set(exceso)
+
+
 def devolver_consumo_op(op, user, motivo, request=None):
     """ENTRADA que regresa lo consumido neto por la OP (consumo inicial menos lo
     devuelto en recálculos) a la misma existencia (almacén/ubicación), al costo
-    promedio con que salió. Deja ``ConsumoProduccion`` negativo para que el
-    consumo de la OP quede en cero y el evento de inventario para los reportes.
-    Regresa los renglones devueltos."""
+    promedio con que salió. Nunca más de lo neto del material, aunque un recálculo
+    viejo haya regresado de más a una existencia (``_compensar_negativos``). Deja
+    ``ConsumoProduccion`` negativo para que el consumo de la OP quede en cero y el
+    evento de inventario para los reportes. Regresa los renglones devueltos."""
     detalles = (
         MovimientoInventarioDetalle.objects.filter(
             movimiento_inventario__op=op,
@@ -86,37 +112,49 @@ def devolver_consumo_op(op, user, motivo, request=None):
             movimiento_inventario__transferencia__isnull=True,
             movimiento_inventario__tipo_movimiento__in=[TipoMovimiento.SALIDA, TipoMovimiento.ENTRADA],
         )
+        .order_by("id")
         .values(
             "movimiento_inventario__tipo_movimiento", "producto_id", "producto_variante_id",
             "variante_produccion_id", "almacen_id", "ubicacion_origen_id", "ubicacion_destino_id",
+            "ubicacion_origen__almacen_id", "ubicacion_destino__almacen_id",
             "cantidad", "costo_unitario",
         )
     )
-    neto = defaultdict(lambda: [CERO, CERO, CERO])  # cantidad neta, Σ costo×salida, Σ salida
+    neto = defaultdict(lambda: [CERO, CERO, CERO, CERO])  # neta, Σ costo×salida, Σ salida con costo, Σ sin costo
+    salidas_op = []
     for d in detalles:
         salida = d["movimiento_inventario__tipo_movimiento"] == TipoMovimiento.SALIDA
         ubic = d["ubicacion_origen_id"] if salida else d["ubicacion_destino_id"]
-        llave = (d["producto_id"], d["producto_variante_id"], d["variante_produccion_id"], d["almacen_id"], ubic)
+        # Los movimientos anteriores a EC-821 no traen almacén: es el de su ubicación.
+        almacen = d["almacen_id"] or d["ubicacion_origen__almacen_id" if salida else "ubicacion_destino__almacen_id"]
+        llave = (d["producto_id"], d["producto_variante_id"], d["variante_produccion_id"], almacen, ubic)
         cant = Decimal(str(d["cantidad"] or 0))
         fila = neto[llave]
         if salida:
             fila[0] += cant
-            fila[1] += cant * Decimal(str(d["costo_unitario"] or 0))
-            fila[2] += cant
+            costo = Decimal(str(d["costo_unitario"] or 0))
+            fila[1] += cant * costo
+            fila[2 if costo else 3] += cant
+            salidas_op.append((llave, cant))
         else:
             fila[0] -= cant
+    compensados = _compensar_negativos(neto, salidas_op)
     renglones = [(k, v) for k, v in neto.items() if v[0] > 0 and k[3]]
     if not renglones:
         return []
 
+    # Todas bloqueadas por id antes de mover la primera, como el alta y el recálculo.
+    existencias = {}
+    for fila in OrdenProduccionService._bloquear_existencias(
+        Q(producto_id__in={k[0] for k, _ in renglones}, almacen_id__in={k[3] for k, _ in renglones})
+    ):
+        existencias.setdefault(
+            (fila.producto_id, fila.producto_variante_id, fila.variante_produccion_id, fila.almacen_id, fila.ubicacion_id),
+            fila)
+
     entradas = []
-    for (prod, var, vp, alm, ubic), (cant, importe, salidas) in sorted(renglones, key=lambda r: tuple(x or 0 for x in r[0])):
-        ex = (
-            Existencia.objects.select_for_update()
-            .filter(producto_id=prod, producto_variante_id=var, variante_produccion_id=vp,
-                    almacen_id=alm, ubicacion_id=ubic)
-            .order_by("id").first()
-        )
+    for (prod, var, vp, alm, ubic), (cant, importe, con_costo, sin_costo) in sorted(renglones, key=lambda r: tuple(x or 0 for x in r[0])):
+        ex = existencias.get((prod, var, vp, alm, ubic))
         if ex is None:
             ex = Existencia(producto_id=prod, producto_variante_id=var, variante_produccion_id=vp,
                             almacen_id=alm, ubicacion_id=ubic, stock=0, cantidad=CERO)
@@ -124,12 +162,19 @@ def devolver_consumo_op(op, user, motivo, request=None):
         ex.cantidad = antes + cant
         ex.stock = max(int(ex.cantidad), 0)
         ex.save()
-        costo = (importe / salidas) if salidas else None
-        entradas.append((MovimientoInventarioDetalle(
-            producto_id=prod, producto_variante_id=var, variante_produccion_id=vp, almacen_id=alm,
-            ubicacion_destino_id=ubic, cantidad=cant, costo_unitario=CERO,
-            cantidad_antes=antes, cantidad_despues=ex.cantidad,
-        ), costo))
+        # Lo que salió sin costo (antes del costeo) regresa sin valor, en su propio
+        # renglón: promediarlo con lo costeado bajaría el costo del material. Es lo
+        # primero que salió, así que es lo último que un recálculo ya regresó.
+        sin_valor = min(cant, sin_costo)
+        for parte, costo in ((cant - sin_valor, importe / con_costo if con_costo else None), (sin_valor, None)):
+            if parte <= 0:
+                continue
+            entradas.append((MovimientoInventarioDetalle(
+                producto_id=prod, producto_variante_id=var, variante_produccion_id=vp, almacen_id=alm,
+                ubicacion_destino_id=ubic, cantidad=parte, costo_unitario=CERO,
+                cantidad_antes=antes, cantidad_despues=antes + parte,
+            ), costo))
+            antes += parte
 
     mov = MovimientoInventario.objects.create(
         empresa_id=op.empresa_id, sucursal_id=op.sucursal_id, pedido_id=op.pedido_id, op=op,
@@ -141,13 +186,33 @@ def devolver_consumo_op(op, user, motivo, request=None):
     MovimientoInventarioDetalle.objects.bulk_create([d for d, _ in entradas])
     costeo.costear(op.empresa_id, [(d, d.cantidad, c) for d, c in entradas], costeo.Origen.CONSUMO_OP)
 
-    por_producto = defaultdict(lambda: CERO)
+    # La devolución se registra en el renglón de consumo de donde salió, por
+    # material y color (#1936): a cada color le toca lo que regresa a su variante
+    # hasta su consumo neto; el resto, al renglón sin color del material.
+    devuelto = defaultdict(lambda: CERO)  # (producto, variante) -> regresado a esa existencia
     for d, _ in entradas:
-        por_producto[d.producto_id] -= d.cantidad
+        devuelto[(d.producto_id, d.producto_variante_id)] += d.cantidad
+    por_material = defaultdict(lambda: CERO)
+    for d, _ in entradas:
+        por_material[(d.producto_id, None)] -= d.cantidad
+    for prod, var, neto in (
+        ConsumoProduccionDetalle.objects.filter(
+            consumo_produccion__op=op, producto_variante__isnull=False,
+            producto_id__in={p for p, _v in devuelto},
+        ).values("producto_id", "producto_variante_id").annotate(t=Sum("cantidad"))
+        .values_list("producto_id", "producto_variante_id", "t")
+    ):
+        # Compensado, lo del color pudo regresar por otra existencia del material.
+        tope = -por_material[(prod, None)] if prod in compensados else devuelto[(prod, var)]
+        del_color = min(max(Decimal(str(neto or 0)), CERO), tope)
+        if del_color > 0:
+            por_material[(prod, var)] -= del_color
+            por_material[(prod, None)] += del_color
     consumo = ConsumoProduccion.objects.create(op=op)
     ConsumoProduccionDetalle.objects.bulk_create([
-        ConsumoProduccionDetalle(consumo_produccion=consumo, producto_id=p, cantidad=c)
-        for p, c in por_producto.items()
+        ConsumoProduccionDetalle(consumo_produccion=consumo, producto_id=p, producto_variante_id=v, cantidad=c)
+        for (p, v), c in sorted(por_material.items(), key=lambda r: (r[0][0], r[0][1] or 0))
+        if c != 0
     ])
 
     items = [

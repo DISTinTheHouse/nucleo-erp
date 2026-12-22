@@ -12,7 +12,7 @@ from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter
 
 from inventarios.api.listados_estrictos import (
-    OrdenamientoPorColumnasEstricto, filtrar_rango_fechas, valores_param,
+    OrdenamientoPorColumnasEstricto, filtrar_rango_fechas, parametros_listado, valores_param,
 )
 from inventarios.models import Almacen
 from nucleo.kpis import entero_param
@@ -54,6 +54,8 @@ PARAMETROS_FILTRO_OPENAPI = (
     OpenApiParameter("fecha_desde", OpenApiTypes.DATE, description="Alta desde (AAAA-MM-DD, hora de México)."),
     OpenApiParameter("fecha_hasta", OpenApiTypes.DATE, description="Alta hasta (AAAA-MM-DD, hora de México), inclusive."),
 )
+# Lo único que admiten el listado y ``filtros/`` (#1708): otro nombre → 400.
+PARAMETROS_LISTADO = parametros_listado(PARAMETROS_FILTRO_OPENAPI)
 PARAMETROS_LISTADO_OPENAPI = (
     OpenApiParameter("vista", OpenApiTypes.STR, enum=["lista"], description=(
         "`lista`: la misma fila ligera de siempre (alias). Otro valor → 400."

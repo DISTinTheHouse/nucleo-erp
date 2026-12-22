@@ -15,7 +15,8 @@ navegador (``flattenScheduledParcialidades``): mismas filas, mismo ``indice`` y
 - Importes (``subtotal``) con la regla de lectura del pedido (``puede_ver_contabilidad``,
   EC-784): a quien no los ve se le quita el campo de cada fila, como en el listado de
   pedidos, y se ignoran en silencio ``subtotal_min``/``subtotal_max`` y el orden por
-  ``subtotal`` (#837).
+  ``subtotal`` (#837). ``moneda`` (#1762) no revela importes y aplica siempre: acotar a
+  una moneda es lo que deja comparar el rango y el orden por ``subtotal``.
 - Parámetro desconocido, valor fuera de catálogo u orden fuera de la lista blanca → 400.
 
 Consultas por petición: los permisos, un ``aggregate`` (``count`` + ``total_pedidos``) y
@@ -27,7 +28,7 @@ from functools import reduce
 
 from django.contrib.postgres.aggregates import ArrayAgg
 from django.db.models import Case, CharField, Count, DateField, F, Q, Value, When
-from django.db.models.functions import Coalesce, JSONObject, NullIf, Trim, Trunc
+from django.db.models.functions import Trunc
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import mixins, serializers, viewsets
@@ -41,6 +42,10 @@ from nucleo.listados import PaginacionOpcionalLimitOffset, filtrar_rango
 from nucleo.opciones_filtros import clave_orden, mes_param, opciones_meses
 from nucleo.permisos import CODIGOS_PEDIDOS_PROGRAMADOS, LecturaPorCodigo
 from nucleo.selectores import q_param
+from ventas.api.pedidos_listado import (
+    anotar_pedido_mas_reciente, clientes_agregados, monedas_agregadas, opciones_moneda,
+)
+from ventas.api.selector_pedidos import razon_social_cliente_pedido_sql
 from ventas.api.serializers import DESTINOS_PROGRAMACION
 from ventas.models import Pedido, PedidoParcialidad
 from ventas.scope import pedidos_base, pedidos_visibles
@@ -72,21 +77,23 @@ ESPACIOS_TRIM_JS = (
 CON_COMENTARIO_REGEX = f"[^{ESPACIOS_TRIM_JS}]"
 
 # ``search`` (por palabras, todas deben aparecer) y ``q`` (la frase completa) buscan en
-# folio, OC y cliente del pedido (el snapshot congelado en ``pedidos``, como el
-# listado), y en destino (código y etiqueta) y comentarios de la parcialidad.
+# folio, OC y cliente del pedido (razón social, nombre y RFC del snapshot congelado en
+# ``pedidos``, como el listado, #1871), y en destino (código y etiqueta) y comentarios
+# de la parcialidad.
 CAMPOS_BUSQUEDA = (
-    "pedido__folio", "pedido__oc", "pedido__cliente_razon_social", "pedido__cliente_nombre",
+    "pedido__folio", "pedido__oc", "pedido__cliente_razon_social", "pedido__cliente_nombre", "pedido__cliente_rfc",
     "destino", "destino_etiqueta", "comentarios",
 )
 
-# ``?ordering=`` (columna del front → ruta en la consulta). NULL al final en ambos
-# sentidos. Siempre se desempata con ``ORDEN_POR_DEFECTO``: las parcialidades de un
+# ``?ordering=`` (columna del front → ruta o expresión en la consulta). NULL al final en
+# ambos sentidos. Siempre se desempata con ``ORDEN_POR_DEFECTO``: las parcialidades de un
 # pedido quedan juntas y en orden, y la paginación no repite ni pierde filas.
 ORDEN = {
     "folio": "pedido__folio",
     "destino": "destino",
     "cantidad": "cantidad",
-    "cliente": "pedido__cliente_razon_social",
+    # La etiqueta del filtro de ``opciones/`` (#1763): la foto del pedido y, vacía, el catálogo.
+    "cliente": razon_social_cliente_pedido_sql("pedido__"),
     "entrega": "fecha_entrega_min",
     "clasificacion": "pedido__clasificacion",
     "programacion": "ultima_programacion",
@@ -102,7 +109,7 @@ ORDEN_POR_DEFECTO = (
 
 PARAMETROS_LISTADO = frozenset({
     "limit", "offset", "ordering", "search", "q",
-    "cliente", "clasificacion", "mes", "mes_entrega", "mes_programacion",
+    "cliente", "moneda", "clasificacion", "mes", "mes_entrega", "mes_programacion",
     "destino", "parcialidades", "comentarios", "cantidad_min", "cantidad_max",
     "subtotal_min", "subtotal_max",
 })
@@ -118,7 +125,7 @@ def parcialidades_visibles(user, pedidos=None):
 
 
 def anotar_filas(qs):
-    """Columnas del pedido de cada fila, en la misma consulta (un JOIN a ``pedidos``)."""
+    """Columnas del pedido de cada fila, en la misma consulta (JOIN a ``pedidos`` y ``monedas``)."""
     entrega_min, entrega_max = rango_fecha_entrega_sql("pedido__")
     return qs.annotate(
         folio=F("pedido__folio"),
@@ -126,11 +133,13 @@ def anotar_filas(qs):
         estatus=F("pedido__estatus"),
         cliente_id=F("pedido__cliente_id"),
         cliente_razon_social=F("pedido__cliente_razon_social"),
+        cliente_nombre=F("pedido__cliente_nombre"),
         clasificacion=F("pedido__clasificacion"),
         created_at=F("pedido__created_at"),
         fecha_confirmacion=F("pedido__fecha_confirmacion"),
         subtotal=F("pedido__subtotal"),
         moneda=F("pedido__moneda_id"),
+        moneda_codigo=F("pedido__moneda__codigo_iso"),
         fecha_entrega_min=entrega_min,
         fecha_entrega_max=entrega_max,
     )
@@ -177,6 +186,10 @@ def filtrar_pedidos(request, ver_importes):
     cliente = entero_param(request, "cliente")
     if cliente is not None:
         qs = qs.filter(cliente_id=cliente)
+    # Id, como el listado de pedidos (#1762); con o sin permiso de importes.
+    moneda = entero_param(request, "moneda")
+    if moneda is not None:
+        qs = qs.filter(moneda_id=moneda)
     clasificaciones = _clasificaciones(request)
     if clasificaciones:
         qs = qs.filter(clasificacion__in=clasificaciones)
@@ -236,7 +249,7 @@ def ordenar(request, view, qs, ver_importes):
         if nombre in vistos or (nombre in ORDEN_IMPORTES and not ver_importes):
             continue
         vistos.add(nombre)
-        expresion = F(ORDEN[nombre])
+        expresion = F(ORDEN[nombre]) if isinstance(ORDEN[nombre], str) else ORDEN[nombre]
         terminos.append(expresion.desc(nulls_last=True) if campo.startswith("-") else expresion.asc(nulls_last=True))
     return qs.order_by(*terminos, *ORDEN_POR_DEFECTO)
 
@@ -301,6 +314,7 @@ class PedidoParcialidadSerializer(serializers.Serializer):
     estatus_display = serializers.SerializerMethodField()
     cliente_id = serializers.IntegerField(allow_null=True)
     cliente_razon_social = serializers.CharField(allow_null=True)
+    cliente_nombre = serializers.CharField(allow_null=True, help_text="Nombre congelado en el pedido (#1763).")
     clasificacion = serializers.CharField(allow_null=True)
     clasificacion_display = serializers.SerializerMethodField()
     fecha_entrega_min = serializers.DateField(allow_null=True)
@@ -311,6 +325,9 @@ class PedidoParcialidadSerializer(serializers.Serializer):
         max_digits=10, decimal_places=2, help_text="Sólo para quien ve importes (EC-784).",
     )
     moneda = serializers.IntegerField()
+    moneda_codigo = serializers.CharField(
+        read_only=True, allow_null=True, help_text="Código ISO de ``moneda`` (EC-1149); no depende del permiso de importes.",
+    )
 
     def get_estatus_display(self, obj) -> str:
         return self._ESTATUS.get(obj.estatus, str(obj.estatus))
@@ -326,13 +343,18 @@ def _parametros_listado():
     return [
         p("limit", OpenApiTypes.INT, "Filas por página (50 por defecto, tope 500)."),
         p("offset", OpenApiTypes.INT, "Desplazamiento."),
-        p("search", OpenApiTypes.STR, "Palabras (todas): folio, OC, cliente, destino o comentarios."),
+        p("search", OpenApiTypes.STR, (
+            "Palabras (todas): folio, OC, cliente (razón social, nombre o RFC del pedido), destino o comentarios."
+        )),
         p("q", OpenApiTypes.STR, "Frase completa, mismos campos que ``search``."),
         p("ordering", OpenApiTypes.STR, (
             f"Uno o varios de {', '.join(ORDEN)} (``-`` descendente). Siempre desempata por "
             "``-created_at, -pedido_id, indice``. ``subtotal`` se ignora sin permiso de importes."
         )),
         p("cliente", OpenApiTypes.INT, "Id del cliente del pedido."),
+        p("moneda", OpenApiTypes.INT, (
+            "Id de la moneda del pedido (``moneda`` de ``opciones/``); aplica también sin permiso de importes."
+        )),
         p("clasificacion", OpenApiTypes.STR, "Una o varias, separadas por coma."),
         p("mes", OpenApiTypes.STR, "Mes de creación del pedido, ``AAAA-MM``."),
         p("mes_entrega", OpenApiTypes.STR, "Mes de ``fecha_entrega_min``, ``AAAA-MM`` o ``sin_fecha``."),
@@ -381,22 +403,16 @@ class PedidoParcialidadViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
     )
     @action(detail=False, methods=["get"], url_path="opciones", pagination_class=None)
     def opciones(self, request):
-        """Clientes, clasificaciones, meses (creación, entrega y programación) y destinos
-        presentes en todas las parcialidades visibles, en una consulta. No reaccionan a
-        los filtros, como ``pedidos/opciones/``."""
+        """Clientes, clasificaciones, meses (creación, entrega y programación), destinos y
+        monedas (#1762) presentes en todas las parcialidades visibles, en una consulta. No
+        reaccionan a los filtros, como ``pedidos/opciones/``.
+
+        ``cliente``: una opción por cliente con la etiqueta de ``ordering=cliente``, la de su
+        pedido más reciente entre los que tienen parcialidades visibles (#1763)."""
         validar_parametros(request, set())
         qs = parcialidades_visibles(request.user).annotate(fecha_entrega_min=rango_fecha_entrega_sql("pedido__")[0])
-        datos = qs.order_by().aggregate(
-            clientes=ArrayAgg(
-                JSONObject(
-                    value=F("pedido__cliente_id"),
-                    label=Coalesce(
-                        NullIf(Trim(F("pedido__cliente__razon_social")), Value("")), F("pedido__cliente__nombre"),
-                    ),
-                ),
-                distinct=True,
-                filter=Q(pedido__cliente__isnull=False),
-            ),
+        datos = anotar_pedido_mas_reciente(qs, "pedido__").order_by().aggregate(
+            clientes=clientes_agregados("pedido__"),
             clasificaciones=ArrayAgg("pedido__clasificacion", distinct=True, filter=Q(pedido__clasificacion__isnull=False)),
             meses=ArrayAgg(
                 Trunc("pedido__created_at", "month", output_field=DateField()),
@@ -413,6 +429,7 @@ class PedidoParcialidadViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
             ),
             sin_programacion=Count("id", filter=Q(ultima_programacion__isnull=True)),
             destinos=ArrayAgg("destino", distinct=True, filter=Q(destino__isnull=False)),
+            monedas=monedas_agregadas("pedido__"),
         )
         clasificaciones = dict(Pedido.Clasificacion.choices)
         mes_entrega = opciones_meses(datos["meses_entrega"])
@@ -438,5 +455,6 @@ class PedidoParcialidadViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
             "destino": [
                 {"value": d, "label": DESTINO_ETIQUETAS[d]} for d in DESTINOS_PROGRAMACION if d in destinos
             ] + [{"value": d, "label": d} for d in sorted(destinos - set(DESTINOS_PROGRAMACION))],
+            "moneda": opciones_moneda(datos["monedas"]),
             "puede_ver_importes": puede_ver_contabilidad(request.user),
         })

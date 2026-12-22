@@ -11,6 +11,7 @@ from rest_framework.settings import api_settings
 from nucleo.listados import nombre_para_mostrar_usuario
 from nucleo.models import Sucursal
 from terceros.models import Cliente, Proveedor
+from ventas.models import Pedido
 from finanzas.models import (
     AlertaMora,
     Banco,
@@ -46,9 +47,11 @@ from finanzas.services.factura_proveedor_montos import (
 )
 from finanzas.scope import por_sucursal
 from finanzas.api.permisos import permisos_de_la_peticion
-from finanzas.services.factura_proveedor_recepcion import error_recepcion_no_facturable
+from finanzas.services.factura_proveedor_recepcion import error_folio_repetido, error_recepcion_no_facturable
 from finanzas.services.factura_proveedor_responsable import responsable_de_factura_proveedor
+from finanzas.services.factura_proveedor_tipo_cambio import resolver_tipo_cambio
 from finanzas.services.factura_service import FacturaService
+from finanzas.services.facturama.cfdi_payload import metodo_pago_de_la_factura
 from finanzas.services.factura_vendedor import vendedor_anotado
 from finanzas.services.poliza_origen_service import folios_de_origen
 from finanzas.services.poliza_service import PolizaService
@@ -156,6 +159,13 @@ class CancelacionFacturaInputSerializer(CancelacionInputSerializer):
     motivo_sat = serializers.ChoiceField(
         choices=MotivoCancelacionSat.choices, required=False,
         help_text="Motivo ante el SAT (02/03). Obligatorio si la factura tiene CFDI vigente.",
+    )
+
+
+class CancelacionNotaCreditoInputSerializer(CancelacionInputSerializer):
+    motivo_sat = serializers.ChoiceField(
+        choices=MotivoCancelacionSat.choices, required=False,
+        help_text="Motivo ante el SAT (02/03). Obligatorio si la nota tiene CFDI de egreso vigente.",
     )
 
 
@@ -289,6 +299,21 @@ class ConciliacionPrepararInputSerializer(serializers.Serializer):
     )
 
 
+_SIN_ANOTAR = object()
+
+
+def _factura_metodo_pago(obj, factura):
+    """EC-1107: ``factura_metodo_pago`` de una CxC o línea de cobro. Los viewsets lo anotan
+    (``metodo_pago_de_la_factura_en_consulta``); sin anotación se calcula con la misma
+    regla sobre la instancia (``metodo_pago_de_la_factura``)."""
+    valor = getattr(obj, "factura_metodo_pago", _SIN_ANOTAR)
+    return metodo_pago_de_la_factura(factura) if valor is _SIN_ANOTAR else valor
+
+
+#: Esquema de ``factura_metodo_pago``: el ``metodo_pago`` del pedido o ``null``.
+_CAMPO_FACTURA_METODO_PAGO = serializers.ChoiceField(choices=Pedido.MetodoPago.choices, allow_null=True)
+
+
 class CuentaPorCobrarSerializer(serializers.ModelSerializer):
     cliente_nombre = serializers.CharField(source="cliente.nombre", read_only=True)
     factura_id = serializers.IntegerField(read_only=True)
@@ -309,6 +334,10 @@ class CuentaPorCobrarSerializer(serializers.ModelSerializer):
         source="factura.sucursal.nombre", read_only=True, allow_null=True, default=None)
     sucursal_codigo = serializers.CharField(
         source="factura.sucursal.codigo", read_only=True, allow_null=True, default=None)
+    # EC-1107: PUE/PPD/NA del pedido de la factura (``metodo_pago_de_la_factura``), para
+    # saber sin otra petición si sus cobros llevan REP. ``null`` sin pedido o si es de
+    # otra empresa. ``CuentaPorCobrarViewSet`` lo anota.
+    factura_metodo_pago = serializers.SerializerMethodField()
     cobrable = serializers.SerializerMethodField()
     # #1328: por qué no es cobrable (null si lo es), con su texto para mostrar.
     motivo_no_cobrable = serializers.SerializerMethodField()
@@ -319,6 +348,10 @@ class CuentaPorCobrarSerializer(serializers.ModelSerializer):
         if not hasattr(obj, "_motivo_no_cobrable"):
             obj._motivo_no_cobrable = obj.motivo_no_cobrable()
         return obj._motivo_no_cobrable
+
+    @extend_schema_field(_CAMPO_FACTURA_METODO_PAGO)
+    def get_factura_metodo_pago(self, obj):
+        return _factura_metodo_pago(obj, obj.factura)
 
     @extend_schema_field(OpenApiTypes.BOOL)  # #1341
     def get_cobrable(self, obj):
@@ -362,6 +395,7 @@ class CuentaPorCobrarSerializer(serializers.ModelSerializer):
             "sucursal_id",
             "sucursal_nombre",
             "sucursal_codigo",
+            "factura_metodo_pago",
             "cobrable",
             "motivo_no_cobrable",
             "motivo_no_cobrable_display",
@@ -373,7 +407,7 @@ class CuentaPorCobrarSerializer(serializers.ModelSerializer):
     #: #1518: datos que salen de la factura; ``null`` si la factura es de otra empresa.
     CAMPOS_FACTURA_AJENA = ("factura_folio", "moneda_id", "moneda_codigo", "factura_cfdi_cancelado",
                             "factura_cfdi_cancelacion_solicitada", "factura_cfdi_pendiente", "factura",
-                            "sucursal_id", "sucursal_nombre", "sucursal_codigo")
+                            "sucursal_id", "sucursal_nombre", "sucursal_codigo", "factura_metodo_pago")
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
@@ -1130,7 +1164,7 @@ class PolizaSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin, Cre
 
     def get_cuadre_correcto(self, obj):
         cargos, abonos = self._sumas(obj)
-        return abs(cargos - abonos) <= Decimal("0.01")
+        return cargos == abonos  # al centavo, como ``contabilizar/`` (auditoría 14 dic 2026)
 
     def validate(self, attrs):
         req = self.context.get("request")
@@ -1206,6 +1240,7 @@ class FacturaProveedorSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombre
         # La factura de maquila nace en el servidor al recibir la SM (``facturar_maquila``):
         # por la API no se liga ni se cambia de SM, ni a una de otra empresa (#1293).
         read_only_fields = ["salida_maquila"]
+        extra_kwargs = {"tipo_cambio": {"min_value": Decimal("0.000001")}}  # #1854
 
     def get_tiene_pdf_adjunto(self, obj):
         anotado = getattr(obj, "_tiene_pdf", None)
@@ -1248,8 +1283,86 @@ class FacturaProveedorSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombre
                     raise ValidationError({"recepcion": "Recepción no corresponde a la OC."})
         self._validar_recepcion_facturable(attrs)
         self._validar_sucursal_del_documento(attrs)
+        self._validar_proveedor_y_moneda_de_la_oc(attrs)
+        self._validar_folio_en_la_recepcion(attrs)
         self._validar_montos_contra_lineas(attrs)
+        self._resolver_tipo_cambio(attrs)
         return attrs
+
+    def _resolver_tipo_cambio(self, attrs):
+        """#1854: pesos por unidad de su moneda (``resolver_tipo_cambio``). En el alta
+        siempre; al editar, solo si cambia la moneda, la fecha de emisión o el tipo de
+        cambio (reenviar lo guardado no es una edición; ``null`` pide resolverlo). Con CxP
+        viva no se recalcula: la CxP ya lo copió y cambiarlo responde 400
+        (``ensure_invoice_edit_keeps_account``). Una cancelada no se edita (``perform_update``)."""
+        inst = self.instance
+        if inst is None:
+            user = getattr(self.context.get("request"), "user", None)
+            attrs["tipo_cambio"] = resolver_tipo_cambio(
+                moneda=attrs.get("moneda"), capturado=attrs.get("tipo_cambio"),
+                fecha_emision=attrs.get("fecha_emision"), oc=attrs.get("oc"),
+                empresa_id=getattr(user, "empresa_id", None),
+            )
+            return
+        if inst.estatus == FacturaProveedor.FacturaProveedorStatus.CANCELADA:
+            return
+        moneda = attrs.get("moneda", inst.moneda)
+        fecha = attrs.get("fecha_emision", inst.fecha_emision)
+        enviado = attrs.get("tipo_cambio")
+        cambia_tipo = "tipo_cambio" in attrs and enviado != inst.tipo_cambio
+        if not cambia_tipo and moneda.pk == inst.moneda_id and fecha == inst.fecha_emision:
+            return
+        if enviado is None and CuentaPorPagar.objects.filter(factura_proveedor=inst).exclude(
+            estatus=CuentaPorPagar.EstatusCxP.CANCELADA
+        ).exists():
+            return
+        attrs["tipo_cambio"] = resolver_tipo_cambio(
+            moneda=moneda, capturado=enviado, fecha_emision=fecha,
+            oc=attrs.get("oc", inst.oc), empresa_id=inst.empresa_id,
+        )
+
+    def _validar_proveedor_y_moneda_de_la_oc(self, attrs):
+        """Proveedor y moneda son los de la OC, como ya los siembra el front: una factura en
+        MXN sobre una OC en USD (o de otro proveedor) dejaba la CxP en otra moneda que sus
+        precios. Al editar, solo el campo que cambia (los dos si cambia la OC); reenviar lo
+        guardado no es una edición."""
+        if not {"oc", "proveedor", "moneda"} & attrs.keys():
+            return
+        inst = self.instance
+        oc = attrs["oc"] if "oc" in attrs else getattr(inst, "oc", None)
+        if oc is None:
+            return
+        cambia_oc = inst is None or oc.pk != inst.oc_id
+        for campo, nombre in (("proveedor", "el proveedor"), ("moneda", "la moneda")):
+            if campo in attrs:
+                valor = attrs[campo]
+                if not cambia_oc and getattr(valor, "pk", None) == getattr(inst, f"{campo}_id"):
+                    continue  # reenvío del valor guardado: no es una edición
+            elif cambia_oc:
+                valor = getattr(inst, campo, None)
+            else:
+                continue
+            esperado = getattr(oc, f"{campo}_id", None)
+            if valor is not None and esperado is not None and valor.pk != esperado:
+                raise ValidationError({campo: f"Debe ser {nombre} de la orden de compra."})
+
+    def _validar_folio_en_la_recepcion(self, attrs):
+        """Al editar: el folio no se repite entre las facturas vivas de la recepción. En el
+        alta lo revisa ``perform_create`` con la recepción bloqueada. Solo si cambia el folio
+        o la recepción, y solo en una factura viva (una cancelada no ocupa folio)."""
+        inst = self.instance
+        if inst is None or inst.estatus == FacturaProveedor.FacturaProveedorStatus.CANCELADA or not inst.activo:
+            return
+        folio = attrs["folio"] if "folio" in attrs else inst.folio
+        recepcion = attrs["recepcion"] if "recepcion" in attrs else inst.recepcion
+        if recepcion is None:
+            return
+        mismo_folio = (folio or "").strip().upper() == (inst.folio or "").strip().upper()
+        if mismo_folio and recepcion.pk == inst.recepcion_id:
+            return
+        error = error_folio_repetido(recepcion.pk, folio, excluir_pk=inst.pk)
+        if error:
+            raise ValidationError({"folio": error})
 
     def _validar_recepcion_facturable(self, attrs):
         """#1659: ni una recepción cancelada ni una que Calidad revisó sin aprobar nada.
@@ -1394,11 +1507,16 @@ class CuentaPorPagarSerializer(
         if fp is not None and fp.empresa_id != instance.empresa_id:
             data.update(dict.fromkeys((  # #1518
                 "factura_proveedor_folio", "moneda_id", "moneda_codigo", "sucursal_id", "sucursal_nombre", "sucursal_codigo",
+                "moneda", "tipo_cambio",  # #1854: los copió de esa factura
             )))
+        elif fp is not None and data.get("moneda") is None:
+            data["moneda"] = fp.moneda_id  # #1854: CxP anterior a que copiara la de su factura
         return data
     class Meta:
         model = CuentaPorPagar
         fields = "__all__"
+        # #1854: los de su factura, al nacer, al revivirla o al re-apuntarla (servidor).
+        read_only_fields = ("moneda", "tipo_cambio")
 
     def get_total_pagado(self, obj):
         t = Decimal(str(obj.total or 0)) - Decimal(str(obj.saldo or 0))
@@ -1447,7 +1565,7 @@ class CuentaPorPagarSerializer(
             # En una edición se vuelve a cruzar contra la factura si cambia algo de
             # lo que ata la CxP a ella: si no, una CxP creada cuadrada podía
             # editarse después hacia otra factura, otro proveedor u otro total. Al
-            # re-apuntarla se cruza además la moneda, que la CxP lee de su factura.
+            # re-apuntarla se cruza además la moneda, la de sus importes (#1854).
             self._validate_matches_invoice(
                 attrs.get("proveedor", self.instance.proveedor),
                 attrs.get("total", self.instance.total),
@@ -1494,7 +1612,7 @@ class CuentaPorPagarCreateSerializer(CuentaPorPagarSerializer):
     """
 
     class Meta(CuentaPorPagarSerializer.Meta):
-        read_only_fields = ("saldo", "estatus")
+        read_only_fields = (*CuentaPorPagarSerializer.Meta.read_only_fields, "saldo", "estatus")
 
 
 class CuentaPorPagarLecturaSerializer(ResponsableFacturaProveedorMixin, CuentaPorPagarSerializer):
@@ -1719,9 +1837,16 @@ class PagoSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin, Creat
         return fields
 
     def validate_pago_detalles(self, value):
-        return _exigir_lineas_sin_repetir(
-            value, "cxp", "pago", "CxP", _empresa_del_documento(self), "factura_proveedor",
-        )
+        empresa_id = _empresa_del_documento(self)
+        # #1889 (EC-1111 en cobros): la CxP y su factura de proveedor, ambas de la empresa del
+        # pago, antes que cualquier otra regla de las líneas, para no nombrar una ajena por su
+        # folio. El queryset de ``cxp`` acota sólo por la CxP y ya trae la factura en
+        # ``select_related``: sin consultas extra.
+        for linea in value:
+            cxp = linea.get("cxp")
+            if cxp is not None and not cxp.admite_pago_de_la_empresa(empresa_id):
+                raise ValidationError(CuentaPorPagar.mensaje_otra_empresa(cxp.pk))
+        return _exigir_lineas_sin_repetir(value, "cxp", "pago", "CxP", empresa_id, "factura_proveedor")
 
     def validate(self, attrs):
         if self.instance is not None:
@@ -1849,7 +1974,13 @@ class NotaCreditoSerializer(CancelacionSoloLecturaMixin, CanceladoPorNombreMixin
     class Meta:
         model = NotaCredito
         fields = "__all__"
-        read_only_fields = ("cfdi_uuid", "facturama_id", "cfdi_fecha_timbrado", "cfdi_pendiente")
+        # El estado fiscal solo lo escriben el timbrado, la conciliación y la cancelación ante
+        # el SAT (auditoría 14 dic 2026).
+        read_only_fields = (
+            "cfdi_uuid", "facturama_id", "cfdi_fecha_timbrado", "cfdi_pendiente", "cfdi_pendiente_desde",
+            "cfdi_cancelado", "cfdi_cancelacion_solicitada", "cfdi_cancelacion_motivo",
+            "cfdi_cancelacion_en_curso_desde",
+        )
 
     def validate(self, attrs):
         req = self.context.get("request")
@@ -2002,12 +2133,39 @@ class CobroDetalleLecturaSerializer(_FacturaDeLaEmpresaDelDocumentoMixin, CobroD
     # Factura de la CxC, con los nombres de ``CuentaPorCobrarSerializer``. Sin saldo.
     factura_id = serializers.IntegerField(source="cxc.factura_id", read_only=True)
     factura_folio = serializers.CharField(source="cxc.factura.folio", read_only=True, default=None)
+    # EC-1107: como en ``CuentaPorCobrarSerializer``; ``CobroViewSet`` lo anota en las líneas.
+    factura_metodo_pago = serializers.SerializerMethodField()
 
-    documento, factura, campos_factura = "cobro", "cxc.factura", ("factura_id", "factura_folio")
+    documento, factura, campos_factura = (
+        "cobro", "cxc.factura", ("factura_id", "factura_folio", "factura_metodo_pago"))
+
+    @extend_schema_field(_CAMPO_FACTURA_METODO_PAGO)
+    def get_factura_metodo_pago(self, obj):
+        return _factura_metodo_pago(obj, obj.cxc.factura)
+
+
+def _linea_ppd(cobro, linea):
+    """EC-1107: la línea es de una factura de la empresa del cobro y su
+    ``factura_metodo_pago`` es PPD (lo que la línea serializada muestra). EC-1111: la
+    empresa con la regla del REP (``admite_cobro_de_la_empresa``: CxC efectiva y factura)."""
+    return linea.cxc.admite_cobro_de_la_empresa(cobro.empresa_id) and _factura_metodo_pago(linea, linea.cxc.factura) == "PPD"
 
 
 class CobroLecturaSerializer(CobroSerializer):
     cobro_detalles = CobroDetalleLecturaSerializer(many=True, read_only=True)
+    # EC-1107: ``true`` solo si el cobro tiene líneas y todas son de facturas PPD (la regla
+    # de ``factura_metodo_pago``). No dice si el REP se puede timbrar: las demás condiciones
+    # (cobro aplicado, sin REP, facturas timbradas...) siguen en ``timbrar-rep/``. Solo en
+    # la lectura (listado, ``?ligero=1`` y detalle); las respuestas de escritura no lo traen.
+    facturas_ppd = serializers.SerializerMethodField()
+
+    @extend_schema_field(OpenApiTypes.BOOL)
+    def get_facturas_ppd(self, obj) -> bool:
+        anotado = getattr(obj, "facturas_ppd", None)  # listado ligero (``CobroViewSet``)
+        if anotado is not None:
+            return anotado
+        lineas = list(obj.cobro_detalles.all())  # listado y detalle: las del prefetch
+        return bool(lineas) and all(_linea_ppd(obj, linea) for linea in lineas)
 
 
 class _NumPartidasMixin(serializers.Serializer):
@@ -2038,8 +2196,8 @@ class PagoDetalleLecturaSerializer(_FacturaDeLaEmpresaDelDocumentoMixin, PagoDet
 class PagoLecturaSerializer(PagoSerializer):
     pago_detalles = PagoDetalleLecturaSerializer(many=True, read_only=True)
     # El pago no guarda moneda: es la de su cuenta bancaria, con la forma de
-    # ``FacturaSerializer`` (id + código ISO). Sin tipo de cambio: el lado de
-    # proveedores no lo registra en ningún documento.
+    # ``FacturaSerializer`` (id + código ISO). Sin tipo de cambio: el pago todavía
+    # no lo registra; su CxP y su factura de proveedor sí (#1854).
     moneda = serializers.IntegerField(source="cuenta_bancaria.moneda_id", read_only=True)
     moneda_nombre = serializers.CharField(source="cuenta_bancaria.moneda.codigo_iso", read_only=True)
 
