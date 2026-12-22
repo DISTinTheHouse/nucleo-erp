@@ -41,6 +41,10 @@ class MovimientoBancarioService:
                 Decimal("0.01")
             )
         movimiento.saldo = nuevo_saldo
+        # Fase 1 CxC (1.2, M-06): el saldo después del movimiento se calculaba y no se
+        # guardaba; la fila quedaba con el que mandara el cliente (o 0).
+        if movimiento.pk:
+            movimiento.save(update_fields=["saldo", "updated_at"])
         cuenta.saldo_actual = nuevo_saldo
         cuenta.save()
         MovimientoBancarioPolizaService.generar(movimiento, usuario)

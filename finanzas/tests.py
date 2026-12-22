@@ -6419,11 +6419,15 @@ class FacturamaAccesoTests(TestCase):
         from nucleo.models import Moneda, Sucursal
         from terceros.models import Cliente
 
+        cls.sucursal = Sucursal.objects.create(empresa=cls.duena, nombre="S")
         Factura.objects.create(
-            empresa=cls.duena, sucursal=Sucursal.objects.create(empresa=cls.duena, nombre="S"),
+            empresa=cls.duena, sucursal=cls.sucursal,
             cliente=Cliente.objects.create(empresa=cls.duena, nombre="C"),
             moneda=Moneda.objects.create(codigo_iso="MXN", nombre="Peso"), facturama_id="abc123",
         )
+        # Fase 1 CxC (1.6): el CFDI se ve con las reglas de ``GET /facturas/``, sucursal incluida.
+        cls.usuario_duena.sucursal_default = cls.sucursal
+        cls.usuario_duena.save(update_fields=["sucursal_default"])
 
     def setUp(self):
         self.client = APIClient()
@@ -6481,6 +6485,15 @@ class FacturamaAccesoTests(TestCase):
         otro = "/api/v1/finanzas/facturama/cfdi/xml/payroll/zzz/"
         self.assertEqual(self._get(self.admin_duena, otro).status_code, 404)
         self.assertEqual(self._get(self.usuario_duena, otro.replace("cfdi/xml", "cfdi/acuse/pdf")).status_code, 404)
+        # Fase 1 CxC (1.6): tampoco el de una sucursal que no ve, ni ``received`` con un id del ERP.
+        from nucleo.models import Sucursal
+
+        otra_sucursal = Usuario.objects.create(
+            username="otra-suc@duena.test", email="otra-suc@duena.test", empresa=self.duena,
+            sucursal_default=Sucursal.objects.create(empresa=self.duena, codigo="OTRA", nombre="Otra"),
+        )
+        self.assertEqual(self._get(otra_sucursal, self.CFDI_XML).status_code, 404)
+        self.assertEqual(self._get(self.usuario_duena, self.CFDI_XML.replace("issued", "received")).status_code, 404)
         self.servicio.get_cfdi_file.assert_not_called()
 
     def test_listar_cfdis_con_permiso_de_contabilidad_sin_r_fin_facturama(self):
@@ -6488,7 +6501,9 @@ class FacturamaAccesoTests(TestCase):
 
         self.servicio.list_cfdis.return_value = [{"Id": "abc123"}]
         self.servicio.get_cfdi.return_value = {"Id": "abc123"}
-        conta = Usuario.objects.create(username="conta@duena.test", email="conta@duena.test", empresa=self.duena)
+        conta = Usuario.objects.create(
+            username="conta@duena.test", email="conta@duena.test", empresa=self.duena, sucursal_default=self.sucursal,
+        )
         with self.settings(FACTURAMA_EMPRESA_CODIGO="duena"):
             self.assertEqual(self._get(conta, self.CFDI).status_code, 403)
             UsuarioPermiso.objects.create(
@@ -8786,6 +8801,9 @@ class F1MotorDePolizasTests(MotorPolizasBase):
 
     def test_endpoint_cancelar_devuelve_la_contrapoliza(self):
         original = self._generar()
+        # Una póliza manual contabilizada: la automática se cancela con su documento (Fase 1 CxC,
+        # 1.8; ``tests_fase1_cxc.PolizaAutomaticaSeCancelaConSuDocumentoTests``).
+        Poliza.objects.filter(pk=original.pk).update(origen_tipo=None, origen_id=None)
 
         resp = self._client(self.a["usuario"]).post(f"{POLIZAS_URL}{original.pk}/cancelar/", {"motivo": MOTIVO_PRUEBA}, format="json")
 
@@ -16947,6 +16965,13 @@ class PagosYCobrosEC1013Tests(FinanzasBase):
         self.assertEqual(creado.status_code, 201, creado.data)
         al_validar = self._cobro([uno, uno], estatus="Borrador").data["cobro_detalles"]
         # Un Borrador anterior a #1556 con la CxC repetida: lo detecta el servicio al aplicar.
+        # Desde la Fase 1 CxC (1.9) la BD ya no lo admite (``uq_cobro_detalle_cobro_cxc``); para
+        # probar la red del servicio se quita dentro de la transacción de la prueba (PostgreSQL
+        # revierte el DDL al terminar).
+        with connection.cursor() as cursor:
+            cursor.execute("SET CONSTRAINTS ALL IMMEDIATE")  # FK diferidas pendientes: si no, no hay ALTER
+            cursor.execute('ALTER TABLE "cobro_detalle" DROP CONSTRAINT "uq_cobro_detalle_cobro_cxc"')
+            cursor.execute("SET CONSTRAINTS ALL DEFERRED")
         CobroDetalle.objects.filter(cobro_id=creado.data["id"], cxc=dos).update(cxc=uno)
 
         resp = self.client_a.patch(f"{COBROS_URL}{creado.data['id']}/", {"estatus": "Aplicado"}, format="json")
@@ -17987,7 +18012,8 @@ class TotalDeLaCxCIgualAlDeSuFacturaTests(FinanzasBase):
         self.assertEqual(form.errors, mensaje)
         # Una fila antigua que no cuadra: editar otro campo no exige corregirla, y
         # llevarla al total de la factura sí se puede.
-        CuentaPorCobrar.objects.filter(pk=cxc.pk).update(total=Decimal("99.00"))
+        # Con su saldo dentro del total: desde la Fase 1 CxC (1.9) la BD exige 0 <= saldo <= total.
+        CuentaPorCobrar.objects.filter(pk=cxc.pk).update(total=Decimal("99.00"), saldo=Decimal("99.00"))
         antigua = CuentaPorCobrar.objects.get(pk=cxc.pk)
         self.assertTrue(formulario(data={"total": "99.00", "observaciones": "nota"}, instance=antigua).is_valid())
         self.assertTrue(formulario(data={"total": "104.40", "observaciones": ""}, instance=antigua).is_valid())
@@ -21360,8 +21386,10 @@ class CobroConFacturaDeOtraEmpresaEC1111Tests(FinanzasBase):
         a_facturas = [s for s in tres if s.startswith("SELECT") and 'FROM "facturas"' in s]
         self.assertEqual(a_facturas, [])
         # Por línea, sólo lo del ``ModelChoiceField``: el SELECT de la CxC (con su factura por
-        # JOIN) y el ``SELECT 1`` con que Django valida el FK; sin la corrección eran tres.
-        self.assertEqual(len(tres) - len(una), 2 * 2, tres)
+        # JOIN) y el ``SELECT 1`` con que Django valida el FK; sin la corrección eran tres. Desde
+        # la Fase 1 CxC (1.9) Django valida además las restricciones de la línea: el CHECK del
+        # importe (con su savepoint) y el único (cobro, CxC), cuatro consultas sin ``facturas``.
+        self.assertEqual(len(tres) - len(una), 2 * 6, tres)
 
 
 class PagoConFacturaDeOtraEmpresa1889Tests(FinanzasBase):

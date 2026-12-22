@@ -43,6 +43,35 @@ class ConciliacionService:
             )})
 
     @staticmethod
+    def exigir_fecha_fuera_de_cerrada(cuenta_bancaria_id, fecha, campo="fecha"):
+        """Fase 1 CxC (1.7, C-13): un movimiento nuevo no se fecha dentro del periodo de una
+        conciliación Cerrada de su cuenta: movería el saldo en libros de un periodo ya
+        cuadrado contra el estado de cuenta. Como en ``preparar_conciliacion``, sin
+        ``fecha_inicio`` el periodo abre desde el principio; una cerrada sin ``fecha_final``
+        no tiene periodo y no cuenta. 1 consulta."""
+        cerrada = (
+            ConciliacionBancaria.objects.filter(
+                cuenta_bancaria_id=cuenta_bancaria_id,
+                estatus=ConciliacionBancaria.Estatus.CERRADA,
+                fecha_final__isnull=False,
+                fecha_final__gte=fecha,
+            )
+            .filter(Q(fecha_inicio__isnull=True) | Q(fecha_inicio__lte=fecha))
+            .order_by("fecha_final", "id")
+            .values("id", "fecha_inicio", "fecha_final")
+            .first()
+        )
+        if cerrada:
+            periodo = (
+                f"del {cerrada['fecha_inicio']} al {cerrada['fecha_final']}"
+                if cerrada["fecha_inicio"] else f"hasta el {cerrada['fecha_final']}"
+            )
+            raise ErrorDeNegocio({campo: (
+                f"La fecha {fecha} cae en la conciliación cerrada #{cerrada['id']} ({periodo}) "
+                "de la cuenta bancaria: usa una fecha posterior o cancela primero la conciliación."
+            )})
+
+    @staticmethod
     @transaction.atomic
     def preparar_conciliacion(
         *,

@@ -623,7 +623,9 @@ class CuentaPorCobrar(models.Model):
         CFDI_PENDIENTE = 'CFDI_PENDIENTE', 'CFDI pendiente de timbrar'
         SALDO_CERO = 'SALDO_CERO', 'Sin saldo por cobrar'
 
-    empresa = models.ForeignKey('nucleo.Empresa', on_delete=models.CASCADE, related_name="cuentas_por_cobrar", null=True, blank=True)
+    # Fase 1 CxC (1.9): PROTECT como el resto de documentos de finanzas; borrar una empresa
+    # nunca se lleva sus CxC (su factura ya es PROTECT).
+    empresa = models.ForeignKey('nucleo.Empresa', on_delete=models.PROTECT, related_name="cuentas_por_cobrar", null=True, blank=True)
     cliente = models.ForeignKey('terceros.Cliente', on_delete=models.PROTECT, related_name="cuentas_por_cobrar")
     factura = models.ForeignKey(Factura, on_delete=models.PROTECT, related_name="cuentas_por_cobrar")
     fecha_emision = models.DateField(default=timezone.localdate)
@@ -643,6 +645,13 @@ class CuentaPorCobrar(models.Model):
         verbose_name_plural = "Cuentas Por Cobrar"
         constraints = [
             models.UniqueConstraint(fields=["factura"], name="uq_cxc_factura"),
+            # Fase 1 CxC (1.9): la regla de ``integridad_cxc`` (saldo = max(0, total - cobros - notas)),
+            # que los servicios ya respetan, también en la BD.
+            models.CheckConstraint(
+                condition=models.Q(saldo__gte=0, saldo__lte=models.F("total")),
+                name="ck_cxc_saldo_entre_0_y_total",
+                violation_error_message="El saldo de la cuenta por cobrar debe estar entre 0 y su total.",
+            ),
         ]
 
     def __str__(self):
@@ -867,6 +876,11 @@ class Cobro(CancelacionFinanzasMixin, models.Model):
     def id_moneda_efectiva():
         return Coalesce("moneda_id", "cuenta_bancaria__moneda_id")
 
+
+# Fase 1 CxC (1.9): el 400 de la API, el de ``aplicar_cobro`` y el de la restricción de la BD.
+MENSAJE_IMPORTE_COBRO_POSITIVO = "Cada importe aplicado debe ser mayor a 0."
+
+
 class CobroDetalle(models.Model):
     cobro = models.ForeignKey(Cobro, on_delete=models.CASCADE, related_name="cobro_detalles")
     cxc = models.ForeignKey(CuentaPorCobrar, on_delete=models.PROTECT, related_name="cobro_detalles")
@@ -879,6 +893,19 @@ class CobroDetalle(models.Model):
         db_table = "cobro_detalle"
         verbose_name = "Cobro Detalle"
         verbose_name_plural = "Renglones de cobro"
+        # Fase 1 CxC (1.9): lo que la API y ``aplicar_cobro`` ya rechazan (#586), también en la BD.
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(importe_aplicado__gt=0),
+                name="ck_cobro_detalle_importe_positivo",
+                violation_error_message=MENSAJE_IMPORTE_COBRO_POSITIVO,
+            ),
+            models.UniqueConstraint(
+                fields=["cobro", "cxc"],
+                name="uq_cobro_detalle_cobro_cxc",
+                violation_error_message="La cuenta por cobrar ya está en otra línea de este cobro.",
+            ),
+        ]
 
     def __str__(self):
         return str(self.id)

@@ -8,6 +8,7 @@
   <p>
     <a href="#Productos">Productos</a> ·
     <a href="#Cfdi">CFDI</a> ·
+    <a href="#Produccion">Salida a producción</a>
   </p>
 </div>
 
@@ -140,143 +141,15 @@ Eliminar un producto del catálogo no afecta los CFDIs ya emitidos.
 <a id="Cfdi"></a>
 ## CFDI
 
-__Crear CFDI__
-```
-POST /api/v1/finanzas/facturama/cfdi/
-```
+__Crear CFDI: retirado__
 
-<h4>Body</h4>
+`POST /api/v1/finanzas/facturama/cfdi/` ya no existe (`405`, Fase 1 CxC 1.6, dic 2026): timbraba un CFDI sin ligarlo a ningún documento del ERP. Se timbra desde el documento:
 
-```json
-{
-  "NameId": "1",
-  "Currency": "MXN",
-  "Folio": "100",
-  "Serie": "FAC",
-  "CfdiType": "I",
-  "PaymentForm": "03",
-  "PaymentMethod": "PUE",
-  "OrderNumber": "TEST-001",
-  "ExpeditionPlace": "78000",
-  "Date": "2026-05-15T22:17:44",
-  "PaymentConditions": "CREDITO A SIETE DIAS",
-  "Observations": "Elemento Observaciones solo visible en PDF",
-  "Exportation": "01",
-  "Receiver": {
-    "Rfc": "URE180429TM6",
-    "CfdiUse": "CP01",
-    "Name": "UNIVERSIDAD ROBOTICA ESPAÑOLA",
-    "FiscalRegime": "601",
-    "TaxZipCode": "86991"
-  },
-  "Items": [
-    {
-      "ProductCode": "10101504",
-      "IdentificationNumber": "EDL",
-      "Description": "Estudios de laboratorio",
-      "Unit": "NO APLICA",
-      "UnitCode": "MTS",
-      "UnitPrice": 50,
-      "Quantity": 2.0,
-      "Subtotal": 100,
-      "TaxObject": "02",
-      "Taxes": [
-        {
-          "Total": 16,
-          "Name": "IVA",
-          "Base": 100,
-          "Rate": 0.16,
-          "IsRetention": false
-        }
-      ],
-      "Total": 116
-    }
-  ]
-}
-```
+- Factura: `POST /api/v1/finanzas/facturas/{id}/timbrar/`.
+- Nota de crédito: al emitirla (`POST /api/v1/finanzas/notas-credito/`).
+- Complemento de pago (REP): `POST /api/v1/finanzas/cobros/{id}/timbrar-rep/`.
 
-<h4>Respuesta (200)</h4>
-
-```json
-{
-  "Id": "DznlumtVtkA3ya4JXAeGWw2",
-  "CfdiType": "ingreso",
-  "Type": "I - ingreso",
-  "Serie": "FAC",
-  "Folio": "100",
-  "Date": "2026-06-11T16:05:51",
-  "CertNumber": "30001000000500003416",
-  "PaymentTerms": "03 - Transferencia electrónica de fondos",
-  "PaymentConditions": "CREDITO A SIETE DIAS",
-  "PaymentMethod": "PUE - Pago en una sola exhibición",
-  "PaymentAccountNumber": "",
-  "PaymentBankName": "",
-  "ExpeditionPlace": "78000",
-  "ExchangeRate": 0.0,
-  "Currency": "MXN - Peso Mexicano",
-  "Subtotal": 100.0,
-  "Discount": 0.0,
-  "Total": 116.0,
-  "Observations": "Elemento Observaciones solo visible en PDF",
-  "OrderNumber": "TEST-001",
-  "Issuer": {
-    "FiscalRegime": "601 - General de Ley Personas Morales",
-    "Rfc": "EKU9003173C9",
-    "TaxName": "ESCUELA KEMPER URGATE",
-    "Email": "correo@prueba.com",
-    "Phone": "9999999999",
-    "TaxAddress": {
-      "Street": "Calle de prueba",
-      "ExteriorNumber": "123",
-      "InteriorNumber": "",
-      "Neighborhood": "Prueba",
-      "ZipCode": "42501",
-      "Municipality": "Pruebas",
-      "State": "ESTADO DE MEXICO",
-      "Country": "México"
-    }
-  },
-  "Receiver": {
-    "Rfc": "URE180429TM6",
-    "Name": "UNIVERSIDAD ROBOTICA ESPAÑOLA",
-    "Email": ""
-  },
-  "Items": [
-    {
-      "ProductCode": "10101504",
-      "IdentificationNumber": "EDL",
-      "UnitCode": "MTS",
-      "Discount": 0.0,
-      "CuentaPredial": "",
-      "Quantity": 2.0,
-      "Unit": "MTS - NO APLICA",
-      "Description": "Estudios de laboratorio",
-      "UnitValue": 50.0,
-      "Total": 100.0
-    }
-  ],
-  "Taxes": [
-    {
-      "Total": 16.0,
-      "Name": "IVA",
-      "Rate": 0.16,
-      "Type": "transferred"
-    }
-  ],
-  "Complement": {
-    "TaxStamp": {
-      "Uuid": "5e09160f-a206-44d7-b389-4f243585e76a",
-      "Date": "2026-06-11T16:05:52",
-      "SatCertNumber": "30001000000500003456",
-      "RfcProvCertif": "SPR190613I52"
-    }
-  },
-  "Status": "active",
-  "OriginalString": "||4.0|FAC|100|2026-06-11T16:05:51|03|30001000000500003416|.......|"
-}
-```
-
-Mas informacion en: [Facturama CFDI docs.](https://facturama.mx/docs/es/api-web/crear-cfdi#tipos-de-cfdi)
+Los tres guardan el UUID y el id de Facturama en su documento. Detalle en `DOCS/api/DOCUMENTACION_API.md`, sección «Finanzas - Facturama (CFDI)».
 
 __Listar y consultar CFDIs emitidos__
 ```
@@ -284,7 +157,7 @@ GET /api/v1/finanzas/facturama/cfdi/?rfc=&status=&keyword=&taxEntityName=&folioS
 GET /api/v1/finanzas/facturama/cfdi/{cfdi_id}/
 ```
 
-Solo CFDIs emitidos (`type=issued`); la respuesta es la de Facturama tal cual (la lista no se pagina). Los filtros son opcionales y cualquier otro parámetro se ignora.
+Solo CFDIs emitidos (`type=issued`). Desde la Fase 1 CxC (1.6) la lista trae solo los CFDI de facturas, notas de crédito y REP que el usuario ve (empresa y sucursal, como `GET /facturas/`); cada CFDI va tal como lo regresa Facturama (la lista no se pagina). El detalle de un CFDI que no es de un documento visible responde `404`. Los filtros son opcionales y cualquier otro parámetro se ignora.
 
 Acceso: empresa dueña de la cuenta de Facturama + permiso `R-CONTABILIDAD-FACTURACION` (o admin/superusuario). Si no, `403`. Errores de Facturama: su código si es 4xx, `502` si es 5xx o no responde.
 
@@ -300,7 +173,7 @@ Formato del archivo a obtener (pdf | xml | html).
 
 `format` `string` `string`
 
-Tipo del CFDI (issued | payroll).
+Tipo del CFDI: solo `issued`. Otro tipo (`received`, `payroll`…) o un CFDI de un documento que el usuario no ve responde `404` (Fase 1 CxC, 1.6). El acuse de cancelación (`/cfdi/acuse/{formato}/{tipo}/{id}/`) sigue las mismas reglas.
 ​
 
 `format` `string` `string`
@@ -331,3 +204,20 @@ Respuesta: El contenido del archivo en Base64. La respuesta retorna el ‘HTTP R
     "Content": "JVBERi0xLjQKMSAwIG9iago8P....."
 }
 ```
+
+
+<a id="Produccion"></a>
+## Salida a producción
+
+Checklist de la guía oficial de Facturama ([flujo de integración](https://facturama.mx/docs/es/guias/flujo-integracion), leída el 18 dic 2026), con lo que hace o no hace Núcleo en cada punto:
+
+| # | La guía pide | En Núcleo |
+| --- | --- | --- |
+| 1 | Credenciales de producción y suscripción activa | Variables `FACTURAMA_USERNAME` y `FACTURAMA_PASSWORD` en Vercel (producción). La suscripción y los folios se revisan en la cuenta: Núcleo no los monitorea. |
+| 2 | Anualidad de la API pagada | En la cuenta de Facturama. |
+| 3 | CSD (.cer y .key) cargado: obligatorio para emitir en producción | En la cuenta de Facturama. Núcleo no avisa cuando el CSD está por vencer. |
+| 4 | Cambiar la URL base de `apisandbox.facturama.mx` a `api.facturama.mx` | `FACTURAMA_BASE_URL=https://api.facturama.mx` en Vercel (producción). Si falta, el valor por omisión es el sandbox: desde la Fase 1 CxC (1.5) el servidor de producción **no llama** a Facturama con otro host ni sin credenciales (salvo `FACTURAMA_PERMITIR_SANDBOX=true`, a propósito). |
+| 5 | Emitir una factura real de $1.00 y verificar que aparece en el portal del SAT | Manual, después del despliegue. |
+| 6 | Reintentos con backoff para errores 5xx | Núcleo no reintenta solo: un timeout o un 5xx deja el documento con `cfdi_pendiente` y se resuelve con `conciliar-cfdi/`, que busca antes de volver a timbrar (Facturama no documenta idempotencia: reintentar a ciegas podría duplicar el CFDI). |
+
+Para revisar la configuración sin ver secretos: `GET /api/v1/finanzas/facturama/estado/` (superusuario o acceso a Facturama). Con todo en orden responde `"ambiente": "produccion"`, `"credenciales": true`, `"listo": true` y `"bloquea": false`; si no, `motivo` dice qué falta.

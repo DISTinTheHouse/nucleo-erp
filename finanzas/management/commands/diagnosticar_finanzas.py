@@ -11,6 +11,10 @@ Revisa, por empresa, lo que la auditoría encontró y lo que siempre debe cumpli
 - Cobros: aplicados sin folio y cobros o REP vigentes sobre facturas canceladas (caso F-00119).
 - CFDI: notas canceladas con CFDI vigente, folios de nota repetidos, un UUID en dos documentos,
   timbrados sin confirmar, cancelaciones ante el SAT en espera o a medias.
+- Fase 1 CxC (1.4): facturas emitidas sin CFDI (empresa emisora), borradores timbrados, cobros PPD
+  sin REP con su antigüedad, REP desalineados, CxC con otro cliente que su factura, saldo bancario
+  contra sus movimientos y líneas de cobro contra ``total_cobrado``. Y (1.9) lo que impediría las
+  restricciones de BD: CxC con saldo fuera de 0..total y líneas de cobro sin importe o repetidas.
 
 No corrige nada: corre en una transacción de solo lectura (``SET TRANSACTION READ ONLY`` en
 PostgreSQL) que se revierte al terminar. Lo que encuentre se regulariza con el procedimiento de
@@ -27,7 +31,7 @@ from decimal import Decimal
 
 from django.core.management.base import BaseCommand, CommandError
 from django.db import connection, transaction
-from django.db.models import Count, DecimalField, Exists, F, OuterRef, Q, Sum, Value
+from django.db.models import Case, Count, DecimalField, Exists, F, OuterRef, Q, Sum, Value, When
 from django.db.models.functions import Coalesce, Trim, Upper
 from django.utils import timezone
 
@@ -35,13 +39,16 @@ from finanzas.models import (
     Cobro,
     CobroDetalle,
     ConceptoContable,
+    CuentaBancaria,
     CuentaPorCobrar,
     Factura,
+    MovimientoBancario,
     NotaCredito,
     Poliza,
     PolizaDetalle,
 )
 from finanzas.services.facturama.acceso import empresa_usa_facturama
+from finanzas.services.facturama.cfdi_payload import q_factura_ppd
 from finanzas.services.integridad_cxc import inconsistentes
 from finanzas.services.plan_contable_service import PlanContableService
 from finanzas.services.reporte_contable_service import ReporteContableService
@@ -395,6 +402,173 @@ class Diagnostico:
             "Facturas con el CFDI ya cancelado y la cancelación del ERP pendiente (reintentar cancelar/)"),
             filas, qs.count())
 
+    # -- Fase 1 CxC (1.4 y 1.9) ------------------------------------------------------------------
+
+    @staticmethod
+    def _sin(campo):
+        """``campo`` vacío: ``NULL`` o ``""`` (UUID y folios)."""
+        return Q(**{f"{campo}__isnull": True}) | Q(**{campo: ""})
+
+    def facturas_emitidas_sin_cfdi(self):
+        if not empresa_usa_facturama(self.empresa):
+            return None
+        # Las de timbrado sin confirmar ya salen en ``timbrados_sin_confirmar``.
+        qs = (
+            Factura.objects.filter(empresa_id=self.e, activo=True, estatus=Factura.FacturaStatus.EMITIDA,
+                                   cfdi_pendiente=False)
+            .filter(self._sin("cfdi_uuid")).order_by("fecha_emision", "pk")
+        )
+        filas = [
+            f"Factura {f.folio or f'#{f.pk}'} del {f.fecha_emision} por {_dinero(f.total)}"
+            for f in self._muestra(qs)
+        ]
+        return _hallazgo("facturas_emitidas_sin_cfdi", REVISAR, (
+            "Facturas emitidas de la empresa emisora sin timbrar (ya tienen CxC y póliza; las de "
+            "«registrar pendiente de cobro» salen aquí por diseño, ver D-19)"), filas, qs.count())
+
+    def borradores_timbrados(self):
+        grupos = (
+            ("Factura", Factura.objects.filter(empresa_id=self.e, estatus=Factura.FacturaStatus.BORRADOR)),
+            ("Nota", NotaCredito.objects.filter(factura__empresa_id=self.e, estatus=NotaCredito.Estatus.BORRADOR)),
+        )
+        filas, total = [], 0
+        for tipo, qs in grupos:
+            qs = qs.exclude(self._sin("cfdi_uuid")).order_by("pk")
+            total += qs.count()
+            filas += [f"{tipo} {d.folio or f'#{d.pk}'} en Borrador con CFDI {d.cfdi_uuid}" for d in self._muestra(qs)]
+        return _hallazgo("borradores_timbrados", CRITICO, (
+            "Borradores con CFDI vigente: el SAT ya los tiene y el ERP no tiene CxC ni póliza"),
+            filas[: self.muestras or None], total)
+
+    def cobros_ppd_sin_rep(self):
+        hoy = timezone.localdate()
+        ppd = CobroDetalle.objects.filter(q_factura_ppd("cxc__factura__"), cobro=OuterRef("pk"))
+        qs = (
+            Cobro.objects.filter(empresa_id=self.e, activo=True, estatus=Cobro.Estatus.APLICADO)
+            .filter(self._sin("rep_uuid")).filter(Exists(ppd)).order_by("fecha_cobro", "pk")
+        )
+        filas = [
+            f"Cobro {c.folio or f'#{c.pk}'} del {c.fecha_cobro} ({(hoy - c.fecha_cobro).days} días) por "
+            f"{_dinero(c.total_cobrado)}" + (": REP sin confirmar" if c.rep_pendiente else "")
+            for c in self._muestra(qs)
+        ]
+        return _hallazgo("cobros_ppd_sin_rep", REVISAR, (
+            "Cobros aplicados a facturas PPD sin REP, del más antiguo al más nuevo (el plazo del SAT no "
+            "se calcula aquí, ver D-04)"), filas, qs.count())
+
+    def rep_desalineados(self):
+        """Un REP numera las parcialidades y toma el saldo anterior de los cobros previos de la
+        misma CxC: (a) uno previo sin REP no se reportó; (b) uno previo cancelado después del
+        timbre deja al REP con un saldo anterior que ya no existe."""
+        con_rep = Cobro.objects.filter(empresa_id=self.e, activo=True, estatus=Cobro.Estatus.APLICADO).exclude(
+            self._sin("rep_uuid"))
+        previo = Q(cobro__fecha_cobro__lt=OuterRef("fecha_cobro")) | Q(
+            cobro__fecha_cobro=OuterRef("fecha_cobro"), cobro__lt=OuterRef("pk"))
+        lineas_previas = CobroDetalle.objects.filter(
+            q_factura_ppd("cxc__factura__"), previo, cxc_id=OuterRef("cobro_detalles__cxc_id"), cobro__activo=True)
+        sin_reportar = lineas_previas.filter(cobro__estatus=Cobro.Estatus.APLICADO).filter(
+            Q(cobro__rep_uuid__isnull=True) | Q(cobro__rep_uuid=""))
+        cancelado_despues = lineas_previas.filter(
+            cobro__estatus=Cobro.Estatus.CANCELADO, cobro__fecha_cancelacion__gt=OuterRef("rep_fecha_timbrado"))
+        grupos = (
+            ("con un cobro previo sin REP en la misma CxC", con_rep.filter(Exists(sin_reportar))),
+            ("con un cobro previo cancelado después de timbrarlo", con_rep.filter(Exists(cancelado_despues))),
+        )
+        filas, total = [], 0
+        for motivo, qs in grupos:
+            qs = qs.distinct().order_by("fecha_cobro", "pk")
+            total += qs.count()
+            filas += [f"REP {c.rep_uuid} del cobro {c.folio or f'#{c.pk}'} ({c.fecha_cobro}) {motivo}" for c in self._muestra(qs)]
+        return _hallazgo("rep_desalineados", REVISAR, (
+            "REP cuya parcialidad o saldo anterior no corresponde a los cobros de la CxC"),
+            filas[: self.muestras or None], total)
+
+    def cxc_cliente_distinto(self):
+        qs = (
+            CuentaPorCobrar.objects.filter(factura__empresa_id=self.e).exclude(cliente_id=F("factura__cliente_id"))
+            .select_related("factura").order_by("pk")
+        )
+        filas = [
+            f"CxC #{c.pk} (factura {c.factura.folio or c.factura_id}): cliente {c.cliente_id}, el de la factura "
+            f"{c.factura.cliente_id}"
+            for c in self._muestra(qs)
+        ]
+        return _hallazgo("cxc_cliente_distinto", REVISAR, (
+            "CxC con un cliente distinto al de su factura (se cobra, se reporta y se timbra el REP con el de la CxC)"),
+            filas, qs.count())
+
+    def bancos_saldo_vs_movimientos(self):
+        vivos = ~Q(movimientos_bancarios__estatus=MovimientoBancario.Estatus.CANCELADO)
+        signo = Case(
+            When(vivos & Q(movimientos_bancarios__tipo_movimiento=MovimientoBancario.TipoMovimiento.ABONO),
+                 then=F("movimientos_bancarios__importe")),
+            When(vivos & Q(movimientos_bancarios__tipo_movimiento=MovimientoBancario.TipoMovimiento.CARGO),
+                 then=-F("movimientos_bancarios__importe")),
+            default=_cero(), output_field=DINERO,
+        )
+        qs = (
+            CuentaBancaria.objects.filter(empresa_id=self.e)
+            .annotate(movimientos=Coalesce(Sum(signo), _cero()))
+            .exclude(saldo_actual=F("movimientos")).order_by("pk")
+        )
+        filas = [
+            f"Cuenta {c.alias or f'#{c.pk}'}: saldo {_dinero(c.saldo_actual)}, movimientos {_dinero(c.movimientos)} "
+            f"(diferencia {_dinero(Decimal(c.saldo_actual or 0) - Decimal(c.movimientos))})"
+            for c in self._muestra(qs)
+        ]
+        return _hallazgo("bancos_saldo_vs_movimientos", REVISAR, (
+            "Cuentas bancarias cuyo saldo no es la suma de sus movimientos no cancelados (posible saldo de "
+            "apertura capturado sin movimiento o un movimiento que no movió el saldo)"), filas, qs.count())
+
+    def cobros_lineas_vs_total(self):
+        qs = (
+            Cobro.objects.filter(empresa_id=self.e, activo=True, estatus=Cobro.Estatus.APLICADO)
+            .annotate(lineas=Coalesce(Sum("cobro_detalles__importe_aplicado"), _cero()))
+            .annotate(diferencia=F("total_cobrado") - F("lineas"))
+            .filter(Q(diferencia__gt=Decimal("0.01")) | Q(diferencia__lt=Decimal("-0.01")))
+            .order_by("fecha_cobro", "pk")
+        )
+        filas = [
+            f"Cobro {c.folio or f'#{c.pk}'} del {c.fecha_cobro}: total {_dinero(c.total_cobrado)}, líneas "
+            f"{_dinero(c.lineas)}"
+            for c in self._muestra(qs)
+        ]
+        return _hallazgo("cobros_lineas_vs_total", CRITICO, (
+            "Cobros aplicados cuyas líneas no suman su total: el banco recibió una cantidad y las CxC "
+            "bajaron otra"), filas, qs.count())
+
+    def cxc_saldo_fuera_de_rango(self):
+        qs = (
+            CuentaPorCobrar.objects.filter(factura__empresa_id=self.e)
+            .filter(Q(saldo__lt=0) | Q(saldo__gt=F("total"))).select_related("factura").order_by("pk")
+        )
+        filas = [
+            f"CxC #{c.pk} (factura {c.factura.folio or c.factura_id}): saldo {_dinero(c.saldo)}, total {_dinero(c.total)}"
+            for c in self._muestra(qs)
+        ]
+        return _hallazgo("cxc_saldo_fuera_de_rango", CRITICO, (
+            "CxC con saldo negativo o mayor que su total (impiden la restricción 0 ≤ saldo ≤ total)"),
+            filas, qs.count())
+
+    def cobro_lineas_invalidas(self):
+        sin_importe = (
+            CobroDetalle.objects.filter(cobro__empresa_id=self.e, importe_aplicado__lte=0)
+            .select_related("cobro").order_by("cobro_id", "pk")
+        )
+        repetidas = (
+            CobroDetalle.objects.filter(cobro__empresa_id=self.e).values("cobro_id", "cxc_id")
+            .annotate(n=Count("id")).filter(n__gt=1).order_by("cobro_id", "cxc_id")
+        )
+        filas = [
+            f"Cobro {d.cobro.folio or f'#{d.cobro_id}'} ({d.cobro.estatus}): línea #{d.pk} con importe "
+            f"{_dinero(d.importe_aplicado)}"
+            for d in self._muestra(sin_importe)
+        ]
+        filas += [f"Cobro #{g['cobro_id']}: la CxC #{g['cxc_id']} en {g['n']} líneas" for g in self._muestra(repetidas)]
+        return _hallazgo("cobro_lineas_invalidas", CRITICO, (
+            "Líneas de cobro sin importe o con la CxC repetida (impiden las restricciones importe > 0 y "
+            "única por cobro y CxC)"), filas[: self.muestras or None], sin_importe.count() + repetidas.count())
+
     def ejecutar(self):
         revisiones = (
             self.contabilizacion, self.balanza, self.polizas_descuadradas, self.polizas_sin_renglones,
@@ -403,6 +577,10 @@ class Diagnostico:
             self.cobros_sin_folio, self.cobros_sobre_facturas_canceladas, self.rep_vigentes_huerfanos,
             self.notas_canceladas_con_cfdi_vigente, self.notas_emitidas_sin_cfdi, self.notas_folio_repetido,
             self.uuid_repetidos, self.timbrados_sin_confirmar, self.cancelaciones_sat, self.cancelaciones_a_medias,
+            # Fase 1 CxC (1.4 y 1.9)
+            self.facturas_emitidas_sin_cfdi, self.borradores_timbrados, self.cobros_ppd_sin_rep,
+            self.rep_desalineados, self.cxc_cliente_distinto, self.bancos_saldo_vs_movimientos,
+            self.cobros_lineas_vs_total, self.cxc_saldo_fuera_de_rango, self.cobro_lineas_invalidas,
         )
         return [h for h in (r() for r in revisiones) if h is not None]
 
