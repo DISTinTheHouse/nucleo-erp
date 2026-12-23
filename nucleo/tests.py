@@ -11,11 +11,12 @@ producción en solo lectura o dentro de una transacción con rollback (ver
 ``CLAUDE.md``, sección Pruebas); estos casos documentan el comportamiento esperado.
 """
 
+import threading
 from unittest.mock import patch
 
 from django.contrib.auth.models import AnonymousUser
-from django.db import connection
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.db import connection, connections, transaction
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.urls import NoReverseMatch, reverse
 from rest_framework.test import APIClient
@@ -23,7 +24,7 @@ from rest_framework.test import APIClient
 from catalogo.models import Color, Producto, ProductoVariante, Talla, TipoProducto
 from finanzas.models import Factura
 from nucleo.api.search import REGISTRO
-from nucleo.models import Empresa, EmpresaSatConfig, Moneda, Sucursal
+from nucleo.models import Empresa, EmpresaSatConfig, Moneda, SerieFolio, Sucursal
 from nucleo.permisos import LecturaPorCodigo, permisos_efectivos
 from produccion.models import OrdenesBordado, OrdenesCorteManga, OrdenesReflejante
 from seguridad.models import Permiso, Rol, RolPermiso, UsuarioPermiso, UsuarioRol
@@ -3709,6 +3710,197 @@ class CatalogoRegimenesFiscalesSat1895Tests(TestCase):
             .values("codigo", "descripcion", "aplica_fisica", "aplica_moral")
         }
         self.assertEqual(guardados, {r["codigo"]: r for r in REGIMENES_FISCALES})
+
+
+class FolioLibre1957Tests(TestCase):
+    """#1957: dos sucursales con la misma serie generan los mismos folios. Se salta el ocupado
+    y no se deja configurar otra serie que los repita."""
+
+    URL = "/api/v1/nucleo/series-folios/"
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.empresa = Empresa.objects.create(codigo="fl1957", razon_social="Folios 1957 SA")
+        cls.otra = Empresa.objects.create(codigo="fl1957b", razon_social="Folios 1957 B SA")
+        cls.mty, cls.nte = (
+            Sucursal.objects.create(empresa=cls.empresa, codigo=c, nombre=n) for c, n in (("MTY", "Matriz"), ("NTE", "Norte"))
+        )
+        cls.ajena = Sucursal.objects.create(empresa=cls.otra, codigo="MTY", nombre="Ajena")
+        cls.moneda = Moneda.objects.create(codigo_iso="MXN", nombre="Peso")
+        cls.admin = Usuario.objects.create(
+            username="fl1957", email="fl1957@test.test", empresa=cls.empresa, is_admin_empresa=True)
+        cls.serie = cls._serie(cls.mty)
+
+    @staticmethod
+    def _serie(sucursal, **campos):
+        return SerieFolio.objects.create(**{
+            "empresa": sucursal.empresa, "sucursal": sucursal, "tipo_documento": "Pedido", "serie": "P", **campos})
+
+    def _pedido(self, sucursal, folio):
+        return Pedido.objects.create(
+            empresa=sucursal.empresa, sucursal=sucursal, moneda=self.moneda, folio=folio,
+            cliente=Cliente.objects.create(empresa=sucursal.empresa, nombre="C"))
+
+    def _oc(self, sucursal, folio):
+        from compras.models import OrdenCompra
+
+        return OrdenCompra.objects.create(
+            empresa=sucursal.empresa, sucursal=sucursal, moneda=self.moneda, usuario=self.admin, folio=folio,
+            fecha_oc="2026-12-23")
+
+    # --- saltar ---------------------------------------------------------------------------
+
+    def test_salta_los_ocupados_de_la_empresa(self):
+        for n in (1, 2, 4):
+            self._pedido(self.mty, f"P-{n:06d}")
+        norte = self._serie(self.nte)
+        self.assertEqual(norte.tomar_folio_libre(Pedido), ("P-000003", 3))
+        norte.refresh_from_db()
+        self.assertEqual(norte.folio_actual, 3)
+        self.assertEqual(norte.tomar_folio_libre(Pedido), ("P-000005", 5))
+        # El folio del pedido es único por empresa: los de otra no estorban.
+        self.assertEqual(self._serie(self.ajena).tomar_folio_libre(Pedido), ("P-000001", 1))
+
+    def test_folio_unico_en_toda_la_base_salta_tambien_los_de_otra_empresa(self):
+        from compras.models import OrdenCompra
+
+        self._oc(self.mty, "OC-000001")
+        ajena = self._serie(self.ajena, tipo_documento="Orden de Compra", serie="OC")
+        self.assertEqual(ajena.tomar_folio_libre(OrdenCompra), ("OC-000002", 2))
+
+    def test_consultas(self):
+        """Candado, revisión y guardado; saltar muchos solo agrega una revisión."""
+        norte = self._serie(self.nte)
+        with self.assertNumQueries(3):
+            norte.tomar_folio_libre(Pedido)
+        SerieFolio.objects.filter(pk=norte.pk).update(folio_actual=0)
+        norte.refresh_from_db()
+        for n in range(1, 41):
+            self._pedido(self.mty, f"P-{n:06d}")
+        with self.assertNumQueries(4):
+            self.assertEqual(norte.tomar_folio_libre(Pedido)[1], 41)
+
+    def test_mas_ocupados_que_un_lote(self):
+        for n in range(1, 8):
+            self._pedido(self.mty, f"P-{n:06d}")
+        with patch("nucleo.models.LOTE_FOLIOS_OCUPADOS", 3):
+            self.assertEqual(self._serie(self.nte).tomar_folio_libre(Pedido)[1], 8)
+
+    def test_rango_agotado_por_los_ocupados_no_consume(self):
+        from django.core.exceptions import ValidationError
+
+        for n in (1, 2):
+            self._pedido(self.mty, f"P-{n:06d}")
+        norte = self._serie(self.nte, folio_final=2)
+        with self.assertRaisesMessage(ValidationError, "Rango de folios agotado"):
+            SerieFolio.consumir_siguiente_folio(self.empresa, self.nte, "Pedido", unico_en=Pedido)
+        norte.refresh_from_db()
+        self.assertEqual(norte.folio_actual, 0)
+
+    # --- prevenir -------------------------------------------------------------------------
+
+    def _api(self):
+        api = APIClient()
+        api.force_authenticate(self.admin)
+        return api
+
+    def _alta(self, **campos):
+        return self._api().post(self.URL, {
+            "sucursal": self.nte.pk, "tipo_documento": "PEDIDO", "serie": "P", **campos}, format="json")
+
+    def test_alta_que_repite_los_folios_de_otra_sucursal_es_400(self):
+        resp = self._alta()
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(list(resp.json()), ["serie"])
+        self.assertIn("La sucursal Matriz ya usa esta serie", resp.json()["serie"][0])
+        self.assertEqual(SerieFolio.objects.count(), 1)
+
+    def test_altas_que_no_repiten_folios(self):
+        SerieFolio.objects.filter(pk=self.serie.pk).update(folio_final=5000)
+        for campos in (
+            {"serie": "PN"}, {"prefijo": "NTE"}, {"sufijo": "N"}, {"incluir_anio": True}, {"relleno_ceros": 4},
+            {"tipo_documento": "Packing"}, {"folio_inicial": 5001}, {"activo": False},
+        ):
+            with self.subTest(campos=campos):
+                resp = self._alta(**campos)
+                self.assertEqual(resp.status_code, 201, resp.content)
+                SerieFolio.objects.filter(pk=resp.json()["id_serie_folio"]).delete()
+        # Rangos que se enciman sí; otra empresa, no.
+        self.assertEqual(self._alta(folio_inicial=5000).status_code, 400)
+        SerieFolio.objects.filter(pk=self.serie.pk).update(empresa=self.otra, sucursal=self.ajena)
+        self.assertEqual(self._alta().status_code, 201)
+
+    def test_edicion_solo_rechaza_el_choque_que_causa(self):
+        norte = self._serie(self.nte, serie="PN")
+        url = f"{self.URL}{norte.pk}/"
+        resp = self._api().patch(url, {"serie": "P"}, format="json")
+        self.assertEqual((resp.status_code, list(resp.json())), (400, ["serie"]), resp.content)
+        # Reactivar una que choca también lo causa.
+        SerieFolio.objects.filter(pk=norte.pk).update(serie="P", activo=False)
+        self.assertEqual(self._api().patch(url, {"activo": True}, format="json").status_code, 400)
+        # La que ya chocaba se puede seguir editando, y corregir.
+        SerieFolio.objects.filter(pk=norte.pk).update(activo=True)
+        for campos in ({"folio_final": 900000}, {"activo": True}, {"serie": "PN"}):
+            with self.subTest(campos=campos):
+                resp = self._api().patch(url, campos, format="json")
+                self.assertEqual(resp.status_code, 200, resp.content)
+
+
+class FolioLibreConcurrente1957Tests(TransactionTestCase):
+    """#1957 con dos conexiones: ``A`` toma su folio y sigue dentro de su transacción; ``B``,
+    en otra sucursal con la misma serie, espera a que confirme y toma el siguiente."""
+
+    serialized_rollback = True
+    ESPERA = 10
+
+    def _fixture_teardown(self):
+        super()._fixture_teardown()
+        for alias in self._databases_names(include_mirrors=False):
+            contenido = getattr(connections[alias], "_test_serialized_contents", None)
+            if contenido:
+                connections[alias].creation.deserialize_db_from_string(contenido)
+
+    def test_dos_sucursales_a_la_vez_no_repiten_el_folio(self):
+        empresa = Empresa.objects.create(codigo="fc1957", razon_social="Folios 1957 C SA")
+        moneda = Moneda.objects.create(codigo_iso="MXN", nombre="Peso")
+        cliente = Cliente.objects.create(empresa=empresa, nombre="C")
+        sucursales = [Sucursal.objects.create(empresa=empresa, codigo=c, nombre=c) for c in ("MTY", "NTE")]
+        for sucursal in sucursales:
+            SerieFolio.objects.create(empresa=empresa, sucursal=sucursal, tipo_documento="Pedido", serie="P")
+        a_tiene_folio, soltar, resultados = threading.Event(), threading.Event(), {}
+
+        def alta(nombre, sucursal):
+            try:
+                with transaction.atomic():
+                    folio = SerieFolio.consumir_siguiente_folio(empresa, sucursal, "Pedido", unico_en=Pedido)
+                    if nombre == "B":
+                        resultados["A_confirmada"] = Pedido.objects.filter(folio="P-000001").exists()
+                    Pedido.objects.create(
+                        empresa=empresa, sucursal=sucursal, moneda=moneda, cliente=cliente, folio=folio)
+                    if nombre == "A":
+                        a_tiene_folio.set()
+                        soltar.wait(self.ESPERA)
+                resultados[nombre] = folio
+            except Exception as exc:  # el hilo no debe morir sin dejar rastro
+                resultados[nombre] = exc
+            finally:
+                connection.close()
+
+        hilos = [
+            threading.Thread(target=alta, args=par, daemon=True) for par in zip(("A", "B"), sucursales)
+        ]
+        try:
+            hilos[0].start()
+            self.assertTrue(a_tiene_folio.wait(self.ESPERA), "A no tomó su folio.")
+            hilos[1].start()
+            hilos[1].join(0.6)
+            self.assertNotIn("B", resultados)  # espera el candado de A
+        finally:
+            soltar.set()
+            for hilo in hilos:
+                if hilo.ident:
+                    hilo.join(self.ESPERA)
+        self.assertEqual(resultados, {"A": "P-000001", "B": "P-000002", "A_confirmada": True})
 
 
 class SincronizarCatalogosSatTests(TestCase):

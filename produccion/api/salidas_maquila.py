@@ -621,7 +621,7 @@ class SalidaMaquilaViewSet(ListadoEstrictoMixin, ListadoPaginableMixin, mixins.L
             _serie_sm(doc.empresa_id, doc.sucursal_id)
             folio = SerieFolio.consumir_siguiente_folio(
                 doc.empresa_id, doc.sucursal_id, TIPOS_SERIE_SM,
-                descripcion_documento="Salida a Maquila",
+                descripcion_documento="Salida a Maquila", unico_en=SalidaMaquila,  # #1957
             )
         except Exception as exc:  # serie no configurada / agotada
             raise ValidationError({"folio": [str(getattr(exc, "message", exc))]})

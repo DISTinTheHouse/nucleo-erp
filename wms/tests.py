@@ -8360,11 +8360,12 @@ class DespachosListadoEC986Tests(_ListadoWmsEC986Mixin, TestCase):
         self.assertEqual(ids, [otro.pk, self.local.pk])
 
     def test_orden_por_pedido_y_cliente(self):
-        """Por ``"{folio} {cliente}"``: con el mismo folio manda el cliente."""
+        """Por ``"{folio} {cliente}"``. Dos pedidos de una empresa no comparten folio (#1957):
+        el cliente solo decide entre los que no tienen (siguiente prueba)."""
         from ventas.models import Pedido
 
-        Pedido.objects.filter(pk=self.pedido_2.pk).update(folio=self.d["pedido"].folio)
-        # "P-A Ávila Uniformes" antes que "P-A Cliente A".
+        Pedido.objects.filter(pk=self.pedido_2.pk).update(folio="P-0")
+        # "P-0 Ávila Uniformes" antes que "P-A Cliente A".
         self.assertEqual(self._ids(ordering="cliente")[0], self.fedex.pk)
         self.assertEqual(self._ids(ordering="-cliente")[-1], self.fedex.pk)
 
@@ -9814,14 +9815,14 @@ class FolioUnicoPorEmpresaTests(_SurtidoPorEmpacarTestCase):
         from nucleo.models import SerieFolio
 
         otra = Sucursal.objects.create(empresa=self.empresa, codigo="NTE", nombre="Norte")
-        for tipo, prefijo in (("Picking", "PK"), ("Transferencia", "TR")):
+        for tipo, prefijo in (("Picking", "PK"), ("Transferencia", "TR"), ("Packing", "PA")):
             SerieFolio.objects.create(
                 empresa=self.empresa, sucursal=otra, tipo_documento=tipo, serie="A", prefijo=prefijo,
             )
         return otra
 
     def test_otra_sucursal_con_la_misma_serie_no_repite_el_folio(self):
-        from wms.models import Picking, Transferencia
+        from wms.models import Packing, Picking, Transferencia
         from wms.utils.folios import generate_folio
 
         self.assertEqual(self.picking.folio, "PK-A-000001")
@@ -9831,12 +9832,15 @@ class FolioUnicoPorEmpresaTests(_SurtidoPorEmpacarTestCase):
             self.assertEqual(generate_folio(self.empresa, otra, "Picking", unico_en=Picking), "PK-A-000002")
             self.assertEqual(
                 generate_folio(self.empresa, otra, "Transferencia", unico_en=Transferencia), "TR-A-000002")
-        # Sin ``unico_en`` (packing), como antes.
-        from nucleo.models import SerieFolio
-
-        SerieFolio.objects.create(
-            empresa=self.empresa, sucursal=otra, tipo_documento="Packing", serie="A", prefijo="PA")
-        self.assertEqual(generate_folio(self.empresa, otra, "Packing"), "PA-A-000001")
+            # #1957: packing también, y la base rechaza el repetido.
+            packing = {"empresa": self.empresa, "sucursal": otra, "pedido": self.pedido, "picking": self.picking,
+                       "operador": self.usuario, "usuario": self.usuario}
+            Packing.objects.create(folio="PA-A-000001", **packing)
+            self.assertEqual(generate_folio(self.empresa, otra, "Packing", unico_en=Packing), "PA-A-000002")
+            with self.assertRaises(IntegrityError), transaction.atomic():
+                Packing.objects.create(folio="PA-A-000001", **packing)
+        # Sin ``unico_en``, el siguiente de la serie.
+        self.assertEqual(generate_folio(self.empresa, otra, "Packing"), "PA-A-000003")
 
     def test_otra_empresa_puede_repetir_el_folio(self):
         from nucleo.models import SerieFolio

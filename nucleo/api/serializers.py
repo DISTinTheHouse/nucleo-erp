@@ -181,6 +181,27 @@ class SerieFolioSerializer(serializers.ModelSerializer):
 
         if empresa and sucursal and sucursal.empresa != empresa:
              raise serializers.ValidationError({'sucursal': 'La sucursal no pertenece a la empresa seleccionada.'})
-        
+
+        # #1957: dos sucursales con la misma serie generan los mismos folios. Solo se rechaza
+        # el choque que causa este cambio: las que ya chocaban se siguen pudiendo editar.
+        if empresa and sucursal:
+            antes = {s.pk for s in self.instance.con_los_mismos_folios()} if self.instance else set()
+            valores = {
+                c: getattr(self.instance, c) for c in (
+                    "tipo_documento", "serie", "prefijo", "sufijo", "separador", "relleno_ceros", "incluir_anio",
+                    "folio_inicial", "folio_final", "activo",
+                )
+            } if self.instance else {}
+            propuesta = SerieFolio(**{
+                **valores, **{c: v for c, v in attrs.items() if c != "sucursal"},
+                "pk": self.instance.pk if self.instance else None, "empresa": empresa, "sucursal": sucursal,
+            })
+            choca = next((s for s in propuesta.con_los_mismos_folios() if s.pk not in antes), None)
+            if choca:
+                raise serializers.ValidationError({"serie": [
+                    f"La sucursal {choca.sucursal.nombre} ya usa esta serie para {choca.tipo_documento} y las dos "
+                    "generarían los mismos folios. Usa otra serie o un prefijo distinto."
+                ]})
+
         return attrs
 

@@ -881,13 +881,9 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
             raise ValidationError({"folio": [
                 f"La sucursal no tiene serie de folios activa para {nombre_doc}. Configúrala en Series y folios."]})
         try:
-            folio_formateado, nuevo_consecutivo, anio_actual = serie_folio.get_siguiente_folio()
+            instance.folio, _ = serie_folio.tomar_folio_libre(OrdenCompra)  # #1957
         except ValueError as exc:
             raise ValidationError({"folio": [f"Serie {serie_folio.serie}: {exc}."]})
-        serie_folio.folio_actual = nuevo_consecutivo
-        serie_folio.ultimo_anio = anio_actual
-        serie_folio.save(update_fields=["folio_actual", "ultimo_anio"])
-        instance.folio = folio_formateado
 
     @staticmethod
     def _sucursales_del_usuario(user, empresa):
@@ -2649,14 +2645,9 @@ class RecepcionViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelViewS
             raise _error_detalle({"serie_codigo": mensaje})
 
         try:
-            folio_formateado, nuevo_consecutivo, anio_actual = serie_folio.get_siguiente_folio()
-        except Exception:
+            recepcion.folio, _ = serie_folio.tomar_folio_libre(Recepcion)  # #1957
+        except ValueError:
             raise _error_detalle({"folio": "No se pudo generar el folio de la recepción."})
-
-        serie_folio.folio_actual = nuevo_consecutivo
-        serie_folio.ultimo_anio = anio_actual
-        serie_folio.save(update_fields=["folio_actual", "ultimo_anio", "updated_at"])
-        recepcion.folio = folio_formateado
 
     def _cantidad_rechazada_calidad(self, **filtro_recepcion_detalle):
         # Lo que calidad rechaza deja de contar como "recibido": vuelve a ser

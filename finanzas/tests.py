@@ -8444,14 +8444,15 @@ class F0CobroEstatusYGuardsTests(FinanzasBase):
         self.assertEqual(resp.status_code, 400, resp.data)
         self.assertIn("folio", resp.data)
 
-    def test_folio_repetido_en_la_empresa_no_se_aplica(self):  # #663
+    def test_folio_ocupado_en_la_empresa_se_salta(self):
+        """#1957: como en otra sucursal con la misma serie; antes 400 en cada intento (#663)."""
         self._cobrar(self._cxc(), "10.00")
         SerieFolio.objects.filter(sucursal=self.a["sucursal"], tipo_documento="COBROS").update(folio_actual=0)
 
         resp = self._cobrar(self._cxc(), "10.00")
 
-        self.assertEqual(resp.status_code, 400, resp.data)
-        self.assertIn("folio", resp.data)
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual(resp.data["folio"], "COB-000002")
 
     def test_cobro_en_mxn_toma_la_moneda_de_la_cuenta_y_fuerza_tipo_cambio_1(self):
         resp = self._cobrar(self._cxc(), "50.00", tipo_cambio="17.5")

@@ -1,6 +1,9 @@
 from django.db import transaction
 from django.core.exceptions import ValidationError
 from nucleo.models import SerieFolio
+from produccion.models import OrdenesBordado, OrdenesCorteManga, OrdenesReflejante, OrdenProduccion
+
+# Los cuatro saltan los folios que ya tiene otra orden de su tipo (``unico_en``, #1957).
 
 
 @transaction.atomic
@@ -11,6 +14,7 @@ def generate_op_folio(empresa_id, sucursal_id):
         sucursal_id,
         ["Orden de Produccion", "ORDEN_PRODUCCION", "Orden Produccion", "OP"],
         descripcion_documento="Orden de Produccion",
+        unico_en=OrdenProduccion, campo_folio="folio_op",
     )
 
 
@@ -22,6 +26,7 @@ def generate_ob_folio(empresa_id, sucursal_id):
         sucursal_id,
         ["Orden de Bordado", "ORDEN_BORDADO", "Bordado", "OB"],
         descripcion_documento="Orden de Bordado",
+        unico_en=OrdenesBordado, campo_folio="folio_bordado",
     )
 
 @transaction.atomic
@@ -31,6 +36,7 @@ def generate_or_folio(empresa_id, sucursal_id):
         sucursal_id,
         ["Orden de Reflejante", "ORDEN_REFLEJANTE", "Reflejante", "OR"],
         descripcion_documento="Orden de Reflejante",
+        unico_en=OrdenesReflejante, campo_folio="folio_reflejante",
     )
 
 @transaction.atomic
@@ -40,6 +46,7 @@ def generate_ocm_folio(empresa_id, sucursal_id):
         sucursal_id,
         ["Orden Corte de Manga", "ORDEN_CORTE_MANGA", "Corte de Manga", "OCM"],
         descripcion_documento="Orden de Corte de Manga",
+        unico_en=OrdenesCorteManga, campo_folio="folio_ocm",
     )
 
 

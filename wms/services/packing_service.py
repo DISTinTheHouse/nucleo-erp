@@ -549,7 +549,7 @@ class PackingService:
             resolved_rows = PackingService._resolve_requested_rows(picking, packing_detalle)
             cajas_obj = []
 
-        folio = generate_folio(picking.empresa, picking.sucursal, "Packing")
+        folio = generate_folio(picking.empresa, picking.sucursal, "Packing", unico_en=Packing)
         packing = Packing.objects.create(
             folio=folio,
             empresa=picking.empresa,

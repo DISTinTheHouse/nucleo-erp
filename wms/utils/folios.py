@@ -13,7 +13,7 @@ def generate_folio(empresa_id, sucursal_id, tipo_documento: str, *, unico_en=Non
     """Shim backward-compatible. Delegación a ``SerieFolio.consumir_siguiente_folio``.
 
     ``unico_en`` (#1245): modelo con ``empresa`` y ``folio`` único por empresa
-    (``Picking``, ``Transferencia``). Toma un candado de la empresa que dura hasta el
+    (``Picking``, ``Transferencia``, ``Packing``). Toma un candado de la empresa que dura hasta el
     final de la transacción del alta (dos altas de la empresa no eligen el mismo folio)
     y salta los folios que ya tiene otro documento de la empresa: dos sucursales con la
     misma serie empezaban ambas en ``...-000001``.

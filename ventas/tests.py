@@ -14,7 +14,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import connection, transaction
+from django.db import IntegrityError, connection, transaction
 from django.test import TestCase
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
@@ -5108,6 +5108,32 @@ class FkCrossTenantEscrituraTests(TestCase):
         serie = SerieFolio.objects.get(pk=self.a["serie"].pk)
         self.assertEqual(serie.folio_actual, 101)
         self.assertEqual(resp.json()["serie_folio"], serie.pk)
+
+    def test_folio_ocupado_por_otro_pedido_de_la_empresa_se_salta(self):
+        """#1957: la serie vuelve a 100, como la de otra sucursal con la misma configuración; el
+        alta directa y la de autorizar una cotización repetían el folio sin aviso. El de otra
+        empresa no estorba."""
+        a = self.a
+
+        def alta():
+            SerieFolio.objects.filter(pk=a["serie"].pk).update(folio_actual=100)
+            resp = self._client(a["usuario"]).post(
+                PEDIDOS_URL, self._pedido_payload(a, serie_folio=a["serie"].pk), format="json")
+            self.assertEqual(resp.status_code, 201, resp.content)
+            return Pedido.objects.get(pk=resp.json()["id"])
+
+        primero, segundo = alta(), alta()
+        self.assertEqual((primero.folio_consecutivo, segundo.folio_consecutivo), (101, 102))
+        self.assertNotEqual(primero.folio, segundo.folio)
+        # El camino de ``autorizar/``.
+        SerieFolio.objects.filter(pk=a["serie"].pk).update(folio_actual=100, tipo_documento="PEDIDO")
+        Pedido.objects.filter(pk=segundo.pk).update(folio=None, folio_consecutivo=None, serie_folio=None)
+        segundo.refresh_from_db()
+        with transaction.atomic():
+            CotizacionViewSet()._asignar_folio_pedido(segundo, a["empresa"])
+        self.assertEqual(segundo.folio_consecutivo, 102)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            Pedido.objects.filter(pk=segundo.pk).update(folio=primero.folio, serie_folio=None)
 
     def test_asignar_folio_no_usa_una_serie_de_otra_empresa(self):
         """Defensa en profundidad: aunque llegue un pedido con serie ajena, no la consume."""

@@ -330,6 +330,8 @@ class Packing(CancelacionMixin):
         db_table = "packing"
         verbose_name = "Packing"
         verbose_name_plural = "Packings"
+        # #1957: como picking y transferencia (#1245); ``generate_folio(..., unico_en=Packing)``.
+        constraints = [models.UniqueConstraint(fields=["empresa", "folio"], name="uq_packing_empresa_folio")]
 
     def __str__(self):
         return self.folio
