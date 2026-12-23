@@ -168,12 +168,15 @@ def generate_cobro_folio(empresa_id, sucursal_id):
     """Folio del cobro (serie ``COBROS``) o ``None`` si la sucursal no tiene serie activa.
 
     El folio del cobro es de control interno: sin serie configurada el cobro se
-    registra igual, a diferencia de la factura.
+    registra igual, a diferencia de la factura. Salta los folios que ya tiene otro cobro de
+    la empresa (#1957).
     """
+    from finanzas.models import Cobro
+
     if SerieFolio.resolve(empresa_id, sucursal_id, TIPOS_DOCUMENTO_COBRO) is None:
         return None
     return SerieFolio.consumir_siguiente_folio(
-        empresa_id, sucursal_id, TIPOS_DOCUMENTO_COBRO, descripcion_documento="Cobro"
+        empresa_id, sucursal_id, TIPOS_DOCUMENTO_COBRO, descripcion_documento="Cobro", unico_en=Cobro,
     )
 
 

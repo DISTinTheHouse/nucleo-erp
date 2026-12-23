@@ -9713,6 +9713,16 @@ class SalidaMaquilaReglasTests(TestCase):
         SalidaMaquila.objects.filter(pk=resp.data["id"]).update(estatus=SalidaMaquila.Estatus.CANCELADA)
         self.assertEqual(self._post().status_code, 201)
 
+    def test_folio_ocupado_se_salta(self):
+        """#1957: como en otra sucursal con la misma serie; antes 500 en cada intento."""
+        folios = []
+        for _ in range(2):
+            SerieFolio.objects.filter(sucursal=self.sucursal, tipo_documento="Salida a Maquila").update(folio_actual=0)
+            resp = self._post(detalles=[{"cantidad": "1", "descripcion": "libre"}])
+            self.assertEqual(resp.status_code, 201, resp.data)
+            folios.append(resp.data["folio"])
+        self.assertEqual(folios, ["SM-00001", "SM-00002"])
+
     def test_precio_cero_rechaza(self):
         resp = self._post(detalles=[{"op_detalle": self.det.pk, "cantidad": "1", "precio_unitario": "0"}])
         self.assertEqual(resp.status_code, 400, resp.data)
@@ -14602,9 +14612,9 @@ class OnboardingPedidosSelectorTests(TestCase):
                 Pedido.objects.filter(pk__in=creados).update(activo=False)
 
     def test_onboarding_ignora_los_parametros_nuevos(self):
-        for url, *_ in self.ORDENES:
+        for n, (url, *_) in enumerate(self.ORDENES, 1):
             with self.subTest(url=url):
-                self._ok(folio="P-IGN-1")
+                self._ok(folio=f"P-IGN-{n}")
                 self.assertEqual(self._onb(self.admin, url), self._onb(self.admin, url, q="zzz", limit=1, offset=3, ids="1"))
 
     def test_q_por_folio_y_cliente(self):
@@ -15621,6 +15631,22 @@ class AltaOrdenServicioSinSerieDeFolioTests(TestCase):
                     serie.refresh_from_db()
                     self.assertEqual(getattr(orden, self.FOLIO[modelo]), f"{serie.serie}-{serie.folio_actual:06d}")
 
+    def test_folio_ocupado_se_salta(self):
+        """#1957: la serie vuelve a 0, como la de otra sucursal (u otra empresa) con la misma
+        configuración. Antes respondía 500 en cada intento."""
+        for destino, url, modelo, _, tipo_documento, _ in self.TIPOS:
+            serie = self._serie(tipo_documento)
+            for numero in (1, 2):
+                with self.subTest(destino=destino, numero=numero):
+                    SerieFolio.objects.filter(pk=serie.pk).update(folio_actual=0)
+                    pedido = self._programado(destino)
+
+                    resp = self._post(url, pedido)
+
+                    self.assertEqual(resp.status_code, 201, resp.content)
+                    folio = getattr(modelo.objects.get(pedido=pedido), self.FOLIO[modelo])
+                    self.assertEqual(folio, f"{serie.serie}-{numero:06d}")
+
     def test_otra_validation_error_de_django_sigue_siendo_500(self):
         """Sólo se traduce la del folio: una ``ValidationError`` de Django de otro paso
         (p. ej. un ``Model.clean()`` roto) es un fallo interno y sigue saliendo como 500."""
@@ -15711,6 +15737,18 @@ class CrearOpSinSerieDeFolioTests(TestCase):
         self._rechazada_sin_rastro("Rango de folios agotado")
         self.serie.refresh_from_db()
         self.assertEqual(self.serie.folio_actual, 5)
+
+    def test_folio_ocupado_se_salta(self):
+        """#1957: como en otra sucursal con la misma serie; antes 500 en cada intento."""
+        folios = []
+        for _ in range(2):
+            SerieFolio.objects.filter(pk=self.serie.pk).update(folio_actual=0)
+            pre = self._resurtido_fabricado()
+            resp = self._crear_op(pre)
+            self.assertEqual(resp.status_code, 201, resp.content)
+            pre.refresh_from_db()
+            folios.append(pre.op.folio_op)
+        self.assertEqual(folios, ["OP-000001", "OP-000002"])
 
     def test_con_serie_crea_la_op_y_consume_como_hoy(self):
         from produccion.models import PreOrdenProduccion

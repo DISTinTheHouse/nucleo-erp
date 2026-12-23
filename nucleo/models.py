@@ -1,5 +1,7 @@
+import zlib
+
 from django.contrib.postgres.indexes import OpClass
-from django.db import models, transaction
+from django.db import connection, models, transaction
 from django.db.models.functions import Upper
 from nucleo.indices import GinIndexSoloPostgres, sin_acentos
 from nucleo.choices import StatusChoices
@@ -224,6 +226,14 @@ class Departamento(StatusLifecycleModel):
 ANIO = "{anio}"  # marcador de año en prefijo/sufijo de SerieFolio (#1142)
 
 
+# #1957: espacio del candado consultivo de los folios que se toman con ``tomar_folio_libre``
+# (WMS usa el 1245, notas de crédito el 1890 y facturas el 1904).
+CANDADO_FOLIOS = 1957
+# Folios que se revisan por consulta al saltar ocupados, y consultas antes de rendirse.
+LOTE_FOLIOS_OCUPADOS = 500
+MAX_LOTES_FOLIOS_OCUPADOS = 100
+
+
 class SerieFolio(StatusLifecycleModel):
     id_serie_folio = models.BigAutoField(primary_key=True)
 
@@ -303,6 +313,72 @@ class SerieFolio(StatusLifecycleModel):
         folio_formateado = self.separador.join(partes)
         return folio_formateado, nuevo_consecutivo, anio_actual
 
+    def tomar_folio_libre(self, modelo, campo="folio"):
+        """``(folio, consecutivo)`` siguiente de la serie que ningún ``modelo`` tiene ya en
+        ``campo`` (#1957), y guarda la serie en él. Dos sucursales con la misma serie
+        generan los mismos folios: la segunda chocaba con los de la primera o los repetía.
+
+        Donde ``campo`` es único en toda la base (OC, recepción, OP...) se revisa en toda la
+        base; si no, en la empresa de la serie. Va dentro de la transacción del alta y con la
+        serie bloqueada: toma un candado de ese alcance hasta el final, para que dos altas
+        no elijan el mismo folio. 2 consultas más el guardado si el siguiente está libre.
+        ``ValueError`` con el rango agotado, como ``get_siguiente_folio``."""
+        tabla = modelo._meta.db_table
+        en_toda_la_base = modelo._meta.get_field(campo).unique
+        alcance = tabla if en_toda_la_base else f"{tabla}:{self.empresa_id}"
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT pg_advisory_xact_lock(%s, %s)", [CANDADO_FOLIOS, zlib.crc32(alcance.encode()) - 2**31]
+            )
+        existentes = modelo._base_manager.all()
+        if not en_toda_la_base:
+            existentes = existentes.filter(empresa_id=self.empresa_id)
+        cuantos = 1  # lo normal: el siguiente está libre
+        for _ in range(MAX_LOTES_FOLIOS_OCUPADOS):
+            candidatos = []
+            while len(candidatos) < cuantos:
+                try:
+                    folio, consecutivo, anio = self.get_siguiente_folio()
+                except ValueError:
+                    if not candidatos:
+                        raise
+                    break
+                self.folio_actual, self.ultimo_anio = consecutivo, anio
+                candidatos.append((folio, consecutivo))
+            ocupados = set(
+                existentes.filter(**{f"{campo}__in": [f for f, _ in candidatos]}).values_list(campo, flat=True)
+            )
+            for folio, consecutivo in candidatos:
+                if folio not in ocupados:
+                    self.folio_actual = consecutivo
+                    self.save(update_fields=["folio_actual", "ultimo_anio", "updated_at"])
+                    return folio, consecutivo
+            cuantos = LOTE_FOLIOS_OCUPADOS
+        raise ValueError("La serie choca con folios ya usados; usa otra serie o ajusta su folio inicial")
+
+    def con_los_mismos_folios(self):
+        """Otras series activas de la empresa que generan los mismos folios que esta para el
+        mismo tipo de documento, en otra sucursal (#1957). Con rangos que no se enciman
+        (1-5000 y 5001-10000) no chocan. 1 consulta; ninguna si esta no está activa."""
+        if not self.activo:
+            return []
+
+        def folio_uno(serie):
+            return SerieFolio(
+                prefijo=serie.prefijo, serie=serie.serie, sufijo=serie.sufijo, separador=serie.separador,
+                relleno_ceros=serie.relleno_ceros, incluir_anio=serie.incluir_anio,
+            ).get_siguiente_folio()[0]
+
+        def se_enciman(a, b):
+            fin_a, fin_b = a.folio_final or float("inf"), b.folio_final or float("inf")
+            return (a.folio_inicial or 1) <= fin_b and (b.folio_inicial or 1) <= fin_a
+
+        otras = SerieFolio.objects.filter(
+            empresa_id=self.empresa_id, activo=True, tipo_documento__iexact=self.tipo_documento,
+        ).exclude(sucursal_id=self.sucursal_id).exclude(pk=self.pk).select_related("sucursal")
+        propio = folio_uno(self)
+        return [o for o in otras.order_by("pk") if folio_uno(o) == propio and se_enciman(self, o)]
+
     @classmethod
     def resolve(cls, empresa_id, sucursal_id, tipos_documento, *, lock=False):
         """Busca SerieFolio activa probando uno o varios ``tipo_documento`` en orden.
@@ -341,6 +417,8 @@ class SerieFolio(StatusLifecycleModel):
         tipos_documento,
         *,
         descripcion_documento=None,
+        unico_en=None,
+        campo_folio="folio",
     ):
         """Igual que ``consumir_siguiente_folio`` pero devuelve ``(folio, consecutivo)``.
 
@@ -366,6 +444,8 @@ class SerieFolio(StatusLifecycleModel):
             )
 
         try:
+            if unico_en is not None:
+                return serie_folio.tomar_folio_libre(unico_en, campo_folio)
             folio_formateado, nuevo_consecutivo, anio_actual = serie_folio.get_siguiente_folio()
         except ValueError as e:
             raise DjangoValidationError(str(e))
@@ -383,8 +463,13 @@ class SerieFolio(StatusLifecycleModel):
         tipos_documento,
         *,
         descripcion_documento=None,
+        unico_en=None,
+        campo_folio="folio",
     ):
         """Resolve + lock TX + consume folio y persiste el consecutivo.
+
+        ``unico_en`` (#1957): modelo del documento, con su folio en ``campo_folio``; salta
+        los folios que ya tiene otro (ver ``tomar_folio_libre``).
 
         Lanza ``django.core.exceptions.ValidationError`` si:
         - No existe ninguna SerieFolio activa para esos tipos_documento
@@ -395,6 +480,8 @@ class SerieFolio(StatusLifecycleModel):
             sucursal_id,
             tipos_documento,
             descripcion_documento=descripcion_documento,
+            unico_en=unico_en,
+            campo_folio=campo_folio,
         )
         return folio_formateado
 

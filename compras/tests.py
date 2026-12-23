@@ -3838,9 +3838,10 @@ class OrdenCompraPedidosSeriesRendimientoTests(TestCase):
 
         aceptar_chico, aceptar_grande = aceptar(2), aceptar(20)
         self.assertEqual(aceptar_chico, aceptar_grande)
-        # Costo fijo de 16: los 12 de la optimización más el evento de estatus en la
-        # bitácora (3; 28e6211) y ``necesidades.exists()`` de las pre-órdenes (1; d155e00).
-        self.assertLessEqual(aceptar_grande, 16)
+        # Costo fijo de 18: los 12 de la optimización más el evento de estatus en la
+        # bitácora (3; 28e6211), ``necesidades.exists()`` de las pre-órdenes (1; d155e00) y el
+        # candado y la revisión del folio (2; #1957).
+        self.assertLessEqual(aceptar_grande, 18)
 
     def test_queries_de_edicion_no_crecen_con_los_pedidos(self):
         oc_id = self._crear({}, n=5).json()["orden_compra"]["id"]
@@ -13283,6 +13284,28 @@ class OrdenCompraRenglonesConColorTests(TestCase):
             }, format="json")
         self.assertEqual(resp.status_code, 201, resp.content)
         return resp.json()["id"]
+
+    def test_folios_ocupados_se_saltan(self):
+        """#1957: las series vuelven a 0, como las de otra sucursal (u otra empresa) con la misma
+        configuración. Antes OC y recepción respondían 409 y la devolución 500, en cada intento."""
+        from compras.models import DevolucionProveedor
+        from nucleo.models import SerieFolio
+
+        SerieFolio.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, tipo_documento="DEVOLUCION_PROVEEDOR", serie="DV")
+        folios = []
+        for _ in range(2):
+            SerieFolio.objects.filter(empresa=self.empresa).update(folio_actual=0)
+            pre = self._pre_con_material(5 * (len(folios) + 1))
+            oc_id = self._oc_autorizada(pre)
+            renglon = self._recibir(oc_id, 10)
+            self._inspeccionar(renglon, 6, 4)
+            dev = DevolucionProveedor.objects.get(pk=self._devolver(renglon, 4))
+            folios.append([OrdenCompra.objects.get(pk=oc_id).folio, renglon.recepcion.folio, dev.folio])
+        for primero, segundo in zip(*folios):
+            with self.subTest(primero=primero, segundo=segundo):
+                self.assertIn("1", primero)
+                self.assertEqual(segundo, primero.replace("1", "2", 1))
 
     def _cancelar_devolucion(self, dev_id):
         with self.captureOnCommitCallbacks(execute=True):

@@ -272,6 +272,12 @@ Obtiene las series configuradas para la empresa del usuario.
   }
   ```
 
+### Dos sucursales con la misma serie (#1957)
+
+- **Configurar**: el alta y la edición responden `400 {"serie": ["La sucursal Matriz ya usa esta serie para PEDIDO y las dos generarían los mismos folios. Usa otra serie o un prefijo distinto."]}` si otra serie activa de otra sucursal de la empresa produce los mismos folios para el mismo `tipo_documento` (sin distinguir mayúsculas). No choca si cambia la serie, el prefijo, el sufijo, los ceros o el año, ni si los rangos `folio_inicial`–`folio_final` no se enciman. Una serie que ya chocaba se puede seguir editando.
+- **Generar**: pedido, packing, OC, recepción, devolución a proveedor, OP, OB, OR, OCM, salida a maquila y cobro saltan el folio que ya tiene otro documento del mismo tipo, como ya hacían facturas (#1904), pólizas (#1573), notas de crédito, picking y transferencias (#1245). La serie avanza hasta el folio libre, así que puede dejar huecos. Antes, según el documento, se repetía el folio o cada intento respondía 400, 409 o 500.
+- El folio de pedido y el de packing son únicos por empresa (`uq_pedido_empresa_folio`, que no aplica a los pedidos sin folio, y `uq_packing_empresa_folio`). Los de compras y producción son únicos en todo el sistema: también se salta el que tenga otra empresa.
+
 ---
 
 ## 🛡️ 4. Roles y Permisos

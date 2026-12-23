@@ -531,7 +531,11 @@ class Pedido(StatusLifecycleModel):
         verbose_name = "Pedido"
         verbose_name_plural = "Pedidos"
         constraints = [
-            models.UniqueConstraint(fields=["serie_folio", "folio"], name="uq_pedido_seriefolio_folio")
+            models.UniqueConstraint(fields=["serie_folio", "folio"], name="uq_pedido_seriefolio_folio"),
+            # #1957: dos series (de dos sucursales) no repiten folio en la empresa. Los pedidos
+            # sin folio (``NULL`` o vacío) no chocan.
+            models.UniqueConstraint(
+                fields=["empresa", "folio"], condition=~models.Q(folio=""), name="uq_pedido_empresa_folio"),
         ]
         indexes = [
             # Índices del buscador global (``/api/v1/search/``). Son de EXPRESIÓN

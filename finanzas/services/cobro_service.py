@@ -158,15 +158,13 @@ class CobroService:
         )
 
         # #644: el folio se consume al aplicar (no en Borrador), con la serie COBROS de
-        # la sucursal del cobro (EC-874). Sin serie no se aplica (#662) y un folio
-        # repetido en la empresa se rechaza (#663; la BD también lo impide).
+        # la sucursal del cobro (EC-874). Sin serie no se aplica (#662) y un folio que ya
+        # tiene otro cobro de la empresa se salta (#1957; la BD también lo impide, #663).
         if not cobro.folio:
             sucursal = cobro.sucursal
             folio = generate_cobro_folio(cobro.empresa_id, sucursal.pk)
             if not folio:
                 raise ErrorDeNegocio({"folio": f"La sucursal {sucursal.nombre} no tiene serie COBROS activa: dala de alta en series y folios."})
-            if Cobro.objects.filter(empresa_id=cobro.empresa_id, folio=folio).exists():
-                raise ErrorDeNegocio({"folio": f"El folio {folio} ya existe en otro cobro: revisa que las series COBROS de las sucursales no se repitan."})
             cobro.folio = folio
             cobro.save(update_fields=["folio"])
 

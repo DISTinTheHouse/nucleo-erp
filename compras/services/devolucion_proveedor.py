@@ -49,12 +49,9 @@ def _folio(empresa_id, sucursal_id):
     serie = SerieFolio.resolve(empresa_id, sucursal_id, TIPO_DOCUMENTO_FOLIO, lock=True)
     if serie is not None:
         try:
-            folio, consecutivo, anio = serie.get_siguiente_folio()
+            return serie.tomar_folio_libre(DevolucionProveedor)[0]  # #1957
         except ValueError:
             raise ValidationError({"folio": f"Serie {serie.serie}: no fue posible generar el folio."})
-        serie.folio_actual, serie.ultimo_anio = consecutivo, anio
-        serie.save(update_fields=["folio_actual", "ultimo_anio"])
-        return folio
     return f"DVP-{timezone.now():%y%m%d%H%M%S%f}"
 
 

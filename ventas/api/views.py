@@ -867,14 +867,10 @@ class CotizacionViewSet(
                 }
             )
         try:
-            folio_formateado, nuevo_consecutivo, anio_actual = (
-                serie_folio.get_siguiente_folio()
-            )
-        except Exception:
+            # Salta los que ya tiene otro pedido de la empresa (#1957).
+            folio_formateado, nuevo_consecutivo = serie_folio.tomar_folio_libre(Pedido)
+        except ValueError:
             raise ValidationError({"folio": "No se pudo generar el folio del pedido."})
-        serie_folio.folio_actual = nuevo_consecutivo
-        serie_folio.ultimo_anio = anio_actual
-        serie_folio.save(update_fields=["folio_actual", "ultimo_anio", "updated_at"])
         pedido.serie_folio = serie_folio
         pedido.folio = folio_formateado
         pedido.folio_consecutivo = nuevo_consecutivo
@@ -3299,15 +3295,10 @@ class PedidoViewSet(viewsets.ModelViewSet):
             )
 
         try:
-            folio_formateado, nuevo_consecutivo, anio_actual = (
-                serie_folio.get_siguiente_folio()
-            )
-        except Exception:
+            # Salta los que ya tiene otro pedido de la empresa (#1957).
+            folio_formateado, nuevo_consecutivo = serie_folio.tomar_folio_libre(Pedido)
+        except ValueError:
             raise ValidationError({"folio": "No se pudo generar el folio del pedido."})
-
-        serie_folio.folio_actual = nuevo_consecutivo
-        serie_folio.ultimo_anio = anio_actual
-        serie_folio.save(update_fields=["folio_actual", "ultimo_anio", "updated_at"])
 
         pedido.serie_folio = serie_folio
         pedido.folio = folio_formateado
