@@ -208,6 +208,21 @@ class ProveedorEmpresaTests(TestCase):
 
     # --- Clasificación: qué surte o hace el proveedor ---------------------------
 
+    def test_contacto_telefono_y_correo_son_opcionales(self):
+        campos = ("contacto_principal", "telefono", "email")
+        sin_campos = {k: v for k, v in self._body().items() if k not in campos}
+        vacios = self._body(**dict.fromkeys(campos, ""))
+        for body in (sin_campos, vacios):
+            resp = self.client_api.post(self.URL, body, format="json")
+            self.assertEqual(resp.status_code, 201, resp.data)
+            self.assertEqual([resp.data[c] for c in campos], ["", "", ""])
+        # Editarlo tampoco los exige; un correo mal escrito sigue siendo 400.
+        url = f"{self.URL}{resp.data['id']}/"
+        self.assertEqual(self.client_api.put(url, vacios, format="json").status_code, 200)
+        resp = self.client_api.patch(url, {"email": "S/C"}, format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("email", resp.data)
+
     def test_clasificacion_por_defecto_vacia(self):
         resp = self.client_api.post(self.URL, self._body(), format="json")
         self.assertEqual(resp.status_code, 201, resp.data)

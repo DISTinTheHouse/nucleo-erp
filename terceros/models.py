@@ -121,14 +121,15 @@ class Proveedor(StatusLifecycleModel):
     colonia = models.CharField(max_length=120, blank=True, null=True)
     ciudad = models.CharField(max_length=120, blank=True, null=True)
     codigo_postal = models.CharField(max_length=10, blank=True, null=True)
-    telefono = models.CharField(max_length=30)
+    # Teléfono, contacto y correo: opcionales, vacíos si no se conocen.
+    telefono = models.CharField(max_length=30, blank=True)
     estado = models.CharField(max_length=120, blank=True, null=True)
     fax = models.CharField(max_length=30, blank=True, null=True) #opcional
-    contacto_principal = models.CharField(max_length=120)
+    contacto_principal = models.CharField(max_length=120, blank=True)
     observaciones = models.TextField(max_length=255, blank=True, null=True)
     curp = models.CharField(max_length=18, blank=True, null=True)
     rfc = models.CharField(max_length=20)
-    email = models.EmailField(max_length=120)
+    email = models.EmailField(max_length=120, blank=True)
     tipo = models.CharField(max_length=50, choices=TipoProveedor.choices, default=TipoProveedor.GENERAL)
     # Maquilero (centro de confección externo): puede ser ``centro_confeccion``
     # de una OP. El listado filtra con ``?es_maquilero=true``.

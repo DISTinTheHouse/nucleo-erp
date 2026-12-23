@@ -1500,6 +1500,7 @@ Una categoría sin ninguna talla configurada rechaza el alta de variante por com
 
 - `empresa` es **solo lectura**: la asigna el servidor con la empresa del usuario. Si el body la manda, se ignora; un PATCH/PUT no la cambia.
 - Usuario sin empresa → `400 {"empresa": ...}` en el POST.
+- `contacto_principal`, `telefono` y `email` son opcionales: si no se conocen, se omiten o van como `""` (no `null`). Un `email` con formato inválido sigue siendo `400`.
 - `moneda`: global o privada de la empresa del proveedor; de otra empresa → `400 {"moneda": ...}`.
 - `DELETE` es baja lógica: `activo = false` y `fecha_baja` = fecha del día.
 - **Clasificación** (booleanos opcionales, `false` por defecto; un proveedor puede tener varias): `es_proveedor_mp` (compras de materia prima), `es_proveedor_pt` (compras de producto terminado), `es_internacional` (compras internacionales), `es_bordador` (centro de bordado) y `es_maquilero` (centro de confección de producción). El listado filtra con `?es_proveedor_mp=true`, etc.; varios filtros se combinan con AND.
