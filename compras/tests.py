@@ -12973,6 +12973,27 @@ class OrdenCompraRenglonesConColorTests(TestCase):
         OrdenCompra.objects.filter(pk=otra.pk).update(created_at=otra.created_at + timedelta(minutes=5))
         self.assertEqual([o["id"] for o in reintentar()["ordenes_compra"]], creadas[:1])
 
+    def test_reintento_con_la_primera_oc_eliminada_responde_la_que_sigue_viva(self):
+        """#1947: antes, un 409 de "ya fue eliminada" que no decía que la de PT seguía viva."""
+        clave = str(uuid.uuid4())
+        data, ids, reintentar = self._crear_ocs(self.playera, self.tela_negra, clave=clave)
+        mp, pt = [o["id"] for o in data["ordenes_compra"]]
+
+        def eliminar(oc_id):
+            with self.captureOnCommitCallbacks(execute=True):
+                self.assertEqual(self.api.delete(f"{ORDENES_URL}{oc_id}/").status_code, 204)
+
+        eliminar(mp)
+        repetida = reintentar()  # 201, como el alta
+        self.assertEqual((repetida["orden_compra"]["id"], [o["id"] for o in repetida["ordenes_compra"]]), (pt, [pt]))
+        self.assertEqual(OrdenCompra.objects.count(), 2)
+        # Eliminadas las dos, sí es un 409.
+        eliminar(pt)
+        resp = self.api.post(f"{ORDENES_URL}desde-necesidades/", {
+            "proveedor": self.proveedor.pk, "necesidades": list(ids.values())}, format="json", HTTP_IDEMPOTENCY_KEY=clave)
+        self.assertEqual(resp.status_code, 409, resp.content)
+        self.assertIn("ya fue eliminada", resp.json()["detail"])
+
     def test_lote_mixto_es_atomico(self):
         from compras.models import NecesidadCompra
 
@@ -13002,6 +13023,74 @@ class OrdenCompraRenglonesConColorTests(TestCase):
         # Confirmar otra vez no duplica ni quita nada.
         self._confirmar(pre)
         self.assertEqual(self._necesidades(pre), esperadas)
+
+    def _entra_por_otra_via(self, cantidad):
+        """Existencia de tela negra que no viene de la OC."""
+        Existencia.objects.create(
+            almacen=self.almacen, producto=self.tela, producto_variante=self.tela_negra,
+            ubicacion=Ubicacion.objects.create(almacen=self.almacen, pasillo="OTRA"),
+            cantidad=cantidad,
+        )
+
+    def test_cerrar_saldo_solo_pide_lo_que_todavia_falta(self):
+        """#1953: lo que ya se cubrió por otra vía no vuelve a Pendiente. De 10 se reciben 6."""
+        from produccion.services.pre_orden_service import recalcular_ids
+
+        for otra_via, estatus, pendientes in ((4, "lista", []), (3, "en_compra", [Decimal("1")])):
+            with self.subTest(otra_via=otra_via), transaction.atomic():
+                pre = self._pre_con_material()
+                oc_id = self._oc_autorizada(pre)
+                self._inspeccionar(self._recibir(oc_id, 6), 6)
+                self._entra_por_otra_via(otra_via)
+                recalcular_ids([pre.pk])
+                self.assertEqual(self._cerrar_saldo(oc_id).status_code, 200)
+                pre.refresh_from_db()
+                self.assertEqual((pre.estatus, self._necesidades(pre)), (estatus, [
+                    ("recibida", Decimal("6"), Decimal("6")), *[("pendiente", c, Decimal("0")) for c in pendientes]]))
+                # Es justo lo que pediría confirmar existencias.
+                antes = self._necesidades(pre)
+                self._confirmar(pre)
+                self.assertEqual(self._necesidades(pre), antes)
+                transaction.set_rollback(True)
+
+    def test_cerrar_saldo_de_compra_directa_conserva_lo_recibido_en_el_avance(self):
+        """#1953: la compra directa de un SKU sigue liberándose completa, haya la existencia
+        que haya. #1958: el avance del renglón suma sus necesidades, no solo la última."""
+        from compras.models import NecesidadCompra
+        from produccion.models import PreOrdenProduccion, PreOrdenProduccionDetalle
+
+        pre = PreOrdenProduccion.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, origen="resurtido",
+            estatus=PreOrdenProduccion.Estatus.EN_COMPRA,
+        )
+        renglon = PreOrdenProduccionDetalle.objects.create(
+            pre_orden=pre, tipo_linea="compra", producto_variante=self.tela_negra, cantidad=10,
+        )
+
+        def avance():
+            resp = self.api.get(f"/api/v1/produccion/pre-ordenes/{pre.pk}/")
+            self.assertEqual(resp.status_code, 200, resp.content)
+            a = resp.json()["detalles"][0]["avance"]
+            return a["estado"], a["orden_compra"], a["cantidad_recibida"], a["cantidad_pendiente"]
+
+        self.assertEqual(avance(), ("pendiente", None, 0, 10))
+        NecesidadCompra.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, pre_orden=pre, pre_orden_detalle=renglon,
+            producto=self.tela, producto_variante=self.tela_negra, cantidad=Decimal("10"),
+        )
+        self.assertEqual(avance(), ("por_comprar", None, 0, 10))
+        primera = self._oc_autorizada(pre)
+        self._entra_por_otra_via(50)
+        self._inspeccionar(self._recibir(primera, 4), 4)
+        self.assertEqual(avance(), ("en_compra", primera, 4, 6))
+        self.assertEqual(self._cerrar_saldo(primera).status_code, 200)
+        self.assertEqual(self._necesidades(pre), [
+            ("recibida", Decimal("4"), Decimal("4")), ("pendiente", Decimal("6"), Decimal("0"))])
+        self.assertEqual(avance(), ("por_comprar", primera, 4, 6))
+        segunda = self._oc_autorizada(pre)
+        self.assertEqual(avance(), ("en_compra", segunda, 4, 6))
+        self._inspeccionar(self._recibir(segunda, 6), 6)
+        self.assertEqual(avance(), ("recibido", segunda, 10, 0))
 
     def test_recepcion_parcial_en_calidad_y_aprobada_no_genera_sobrante(self):
         pre = self._pre_con_material()

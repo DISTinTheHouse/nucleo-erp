@@ -3185,7 +3185,7 @@ Respuesta (`GET` lista/detalle, y `orden_compra` de onboarding/PUT/aceptar) aña
 - **Tipo de compra (EC-1155)**: los SKU de producto terminado (necesidad con variante de un producto de tipo PT) van en una OC `PT`: folio de la serie `O` al autorizar y recepción solo en `ALM-00` (EC-1123). Lo demás va en una `MP`, incluidos los colores de materia prima. No hay que cambiar el tipo después.
 - **Lote mixto**: se crean dos OC en la misma transacción, una por tipo, cada una con sus necesidades y sus pedidos.
 - **Respuesta**: `{"orden_compra": {...}, "ordenes_compra": [{...}]}`. `ordenes_compra` trae todas las creadas (una, o dos en un lote mixto) y `orden_compra` es la primera (en un lote mixto, la `MP`).
-- Con `Idempotency-Key`, el reintento responde las mismas OC en su estado actual; en un lote mixto, si la segunda ya se canceló o eliminó, sale solo la primera.
+- Con `Idempotency-Key`, el reintento responde las mismas OC en su estado actual; en un lote mixto, si la segunda ya se canceló o eliminó, sale solo la primera. Si se eliminó la primera (#1947), `orden_compra` y `ordenes_compra` traen la que sigue viva; solo con todas eliminadas responde el `409` "ya fue eliminada".
 
 ### Cancelar una orden de compra
 
@@ -3839,7 +3839,7 @@ Para cuando el proveedor surtió parcial y ya no mandará el resto.
 - Con material en cuarentena → `400 {"recepciones": "La OC tiene material en cuarentena, todavía pendiente de Calidad: revierte la inspección para liberarlo o rechazarlo, o devuélvelo al proveedor, antes de cerrar el saldo."}`: cerrada, ya no se podría revertir su calidad. La cuarentena ya devuelta no lo impide: cuenta como rechazo.
 - Aplica a una OC **Parcialmente recibida** (`estatus: 4`), o **Autorizada** (`3`) porque Calidad rechazó todo lo que recibió, o se devolvió desde cuarentena (EC-1155: tiene alguna recepción no cancelada y ningún renglón conserva algo recibido); en los dos casos, sin recepciones esperando calidad. Si no → `400`; una Autorizada sin recepciones se cancela, no se cierra. La recepción, el rechazo y las devoluciones a proveedor no se tocan.
 - La OC pasa a **Recibida** (`estatus: 5`) con `saldo_cerrado: true`, `motivo_cierre`, `fecha_cierre`, `cerrada_por` y `cerrada_por_nombre` (#1373) (en el detalle, el listado y el historial de OC del proveedor; de solo lectura). El detalle de la pre-orden (`GET /api/v1/produccion/pre-ordenes/{id}/`) también trae `saldo_cerrado` en cada `ordenes_compra[]` (#1376). No se reabre, y su calidad ya no se puede revertir.
-- Necesidades de pre-orden en la OC: cada una se queda con lo que sí llegó (Recibida). **Lo que faltaba vuelve a ser una necesidad Pendiente sin OC**, para comprarlo en otra OC, siempre que su pre-orden siga abierta. Después se recalculan las pre-órdenes.
+- Necesidades de pre-orden en la OC: cada una se queda con lo que sí llegó (Recibida). **Lo que faltaba vuelve a ser una necesidad Pendiente sin OC**, para comprarlo en otra OC, siempre que su pre-orden siga abierta. Un material del BOM, solo por lo que la pre-orden todavía necesita comprar (#1953): si ya se cubrió por otra vía (la pre-orden está Lista) no nace ninguna. La compra directa de un SKU de resurtido vuelve siempre completa. Después se recalculan las pre-órdenes.
 - Responde `200` con la OC (forma del retrieve). Auditoría `compras/CERRAR_SALDO`.
 
 ### Encuadre RFID: cancelar y auditoría
@@ -5275,6 +5275,17 @@ Toda cancelación pide `motivo` y guarda en la orden `motivo_cancelacion`, `fech
 - Es la regla de `catalogo-resurtido/?skus=`, que ya dejaba esos SKU en `no_encontrados`: catálogo y alta piden variante activa de un producto activo de la empresa.
 - Todo o nada: con un renglón así no se crea la pre-orden; los demás errores de renglón salen igual, por su índice.
 - Sin cambio: una variante inactiva sigue respondiendo `"SKU no encontrado."` / `"Variante no encontrada."`, y el renglón por `producto` ya exigía producto activo (`"Producto no encontrado."`). Las consultas no crecen con los renglones.
+
+### `avance` de un renglón de compra de un resurtido (#1958)
+
+`detalles[].avance` de un renglón con `tipo_linea: "compra"` sale de **todas** sus necesidades activas, no solo de la última. Al cerrar el saldo de una OC, una necesidad se queda con lo recibido y otra nace con lo que falta; antes el renglón volvía a "Por comprar" sin OC y con 0 recibido.
+
+- `estado`: el de lo que falta: `pendiente` (sin necesidades), `por_comprar`, `en_compra` o `recibido` (ya no falta nada).
+- `cantidad_recibida`: la suma de lo recibido en todas sus OC.
+- `cantidad_pendiente` (**nuevo**): lo que falta por recibir, comprado o no.
+- `orden_compra` y `orden_compra_folio`: la OC más reciente del renglón, aunque lo que falta todavía no tenga una.
+- Ejemplo, recibidas 4 de 10 y saldo cerrado: `{"estado": "por_comprar", "orden_compra": 1353, "orden_compra_folio": "OC-00030-2026", "cantidad_recibida": 4.0, "cantidad_pendiente": 6.0}`.
+- Los renglones fabricados no cambian. Sin consultas extra.
 
 ### Orden de `detalles` de la pre-orden (#1828)
 

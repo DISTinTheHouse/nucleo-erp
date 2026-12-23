@@ -3891,19 +3891,27 @@ class PreOrdenProduccionDetalleSerializer(serializers.ModelSerializer):
 
     def get_avance(self, obj):
         """Resurtido, por renglón: fabricado → ``pendiente``/``con_op``; de compra →
-        ``por_comprar``/``en_compra``/``recibido`` (de su necesidad directa)."""
+        ``por_comprar``/``en_compra``/``recibido``, de todas sus necesidades directas: cerrar
+        el saldo de una OC deja una con lo recibido y otra con lo que falta (#1958).
+        ``estado`` es el de lo que falta, ``cantidad_recibida`` lo que ha llegado en total,
+        ``cantidad_pendiente`` lo que falta por llegar y la OC, la más reciente."""
         pre = obj.pre_orden
         if obj.tipo_linea == "fabricado":
             return {"estado": "con_op" if pre.op_id else "pendiente", "op": pre.op_id,
                     "op_folio": pre.op.folio_op if pre.op_id else None}
         necs = [n for n in obj.necesidades.all() if n.estatus not in ("cancelada", "huerfana")]
         if not necs:
-            return {"estado": "pendiente", "orden_compra": None, "orden_compra_folio": None, "cantidad_recibida": 0.0}
-        n = necs[-1]
-        estado = {"pendiente": "por_comprar", "en_oc": "en_compra", "recibida": "recibido"}.get(n.estatus, n.estatus)
-        return {"estado": estado, "orden_compra": n.orden_compra_id,
-                "orden_compra_folio": n.orden_compra.folio if n.orden_compra_id else None,
-                "cantidad_recibida": float(n.cantidad_recibida)}
+            return {"estado": "pendiente", "orden_compra": None, "orden_compra_folio": None,
+                    "cantidad_recibida": 0.0, "cantidad_pendiente": float(obj.cantidad)}
+        # Ordenadas por id (``PreOrdenProduccionViewSet``): la última es la más nueva.
+        abiertas = [n for n in necs if n.estatus != "recibida"]
+        estatus = (abiertas or necs)[-1].estatus
+        estado = {"pendiente": "por_comprar", "en_oc": "en_compra", "recibida": "recibido"}.get(estatus, estatus)
+        oc = next((n.orden_compra for n in reversed(necs) if n.orden_compra_id), None)
+        return {"estado": estado, "orden_compra": oc.pk if oc else None,
+                "orden_compra_folio": oc.folio if oc else None,
+                "cantidad_recibida": float(sum(n.cantidad_recibida for n in necs)),
+                "cantidad_pendiente": float(sum(max(n.cantidad - n.sobrante - n.cantidad_recibida, 0) for n in abiertas))}
 
 
 class PreOrdenProduccionDetailSerializer(PreOrdenProduccionListSerializer):

@@ -227,6 +227,12 @@ class AltaIdempotenteBase:
         lo mismo que la baja (204)."""
         return None
 
+    def sustituto_del_eliminado(self, registro):
+        """Documento con el que se repite un alta cuyo documento ya se eliminó (``None``:
+        409). La sobrescribe un alta que crea varios: la clave solo guarda el primero y
+        los demás pueden seguir vivos (#1947)."""
+        return None
+
     def alta_idempotente(self, request, alta):
         """El cuerpo de ``create``. ``alta``: función sin argumentos que crea el
         documento y regresa la respuesta del alta (con ``id`` en ``data``)."""
@@ -286,9 +292,11 @@ class AltaIdempotenteBase:
                 existe = existe.filter(activo=True)  # borrado lógico (cobros, pagos)
             if existe.exists():
                 get_object_or_404(self.visibles_para_repetir(), pk=registro.objeto_id)  # el 404 del detalle
-            raise DocumentoIdempotenteYaNoExiste(
-                mensaje(MENSAJE_YA_NO_EXISTE, self.idempotencia_documento, self.idempotencia_femenino)
-            )
+            instancia = self.sustituto_del_eliminado(registro)
+            if instancia is None:
+                raise DocumentoIdempotenteYaNoExiste(
+                    mensaje(MENSAJE_YA_NO_EXISTE, self.idempotencia_documento, self.idempotencia_femenino)
+                )
         data = self.respuesta_repetida(instancia)
         encabezados = self.get_success_headers(data) if hasattr(self, "get_success_headers") else None
         return Response(data, status=registro.status_code, headers=encabezados)
