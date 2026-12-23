@@ -41,6 +41,7 @@ from nucleo.listados import (
     PaginacionOpcionalLimitOffset,
     booleano_param,
 )
+from inventarios.api.listados_estrictos import valores_param
 from terceros.cartera import cartera_de_cliente
 from terceros import csf, facturama
 from finanzas.services.facturama.acceso import puede_consultar_cfdis
@@ -626,6 +627,26 @@ def _fecha_param(request, nombre):
     return fecha
 
 
+# Tipos de proveedor que filtra el listado: cada uno con su ``?es_...=`` y todos como
+# valores de ``?clasificacion=``.
+FILTROS_CLASIFICACION = (
+    "es_maquilero", "es_proveedor_mp", "es_proveedor_pt", "es_bordador", "es_internacional",
+)
+
+
+@extend_schema_view(list=extend_schema(parameters=[
+    OpenApiParameter("clasificacion", OpenApiTypes.STR, description=(
+        "EC-1172: uno o varios tipos separados por coma, unidos con OR "
+        f"(`es_maquilero,es_bordador`): {', '.join(f'`{c}`' for c in FILTROS_CLASIFICACION)}. "
+        "Vacío no filtra; otro valor → 400. Con los demás filtros se combina con AND."
+    )),
+    *[
+        OpenApiParameter(campo, OpenApiTypes.BOOL, description=(
+            "`true` o `false`; otro valor → 400. Varios `es_...` se combinan con AND."
+        ))
+        for campo in FILTROS_CLASIFICACION
+    ],
+]))
 class ProveedorViewSet(viewsets.ModelViewSet):
     queryset = Proveedor.objects.all()
     serializer_class = ProveedorSerializer
@@ -642,10 +663,6 @@ class ProveedorViewSet(viewsets.ModelViewSet):
         "email", "telefono", "fecha_alta", "fecha_baja", "fecha_ultima_compra", "plazo_dias", "dias_credito",
         "activo", "created_at", "updated_at",
     ]
-    # ``?es_bordador=true``...: se combinan entre sí (AND).
-    FILTROS_CLASIFICACION = (
-        "es_maquilero", "es_proveedor_mp", "es_proveedor_pt", "es_bordador", "es_internacional",
-    )
     # Las bajas que lista ``?activo=false`` también se abren: detalle, historial
     # y ``kpis-detalle`` en solo lectura; editarlas o darlas de baja es 400 (#888).
     ACCIONES_CON_BAJAS = {
@@ -665,9 +682,17 @@ class ProveedorViewSet(viewsets.ModelViewSet):
         if self.action == "list":
             # ``?activo=false`` lista las bajas (#863).
             qs = qs.filter(activo=booleano_param(self.request, "activo", True))
-            for campo in self.FILTROS_CLASIFICACION:
+            # ``?es_bordador=true``...: se combinan con AND, entre sí y con los demás filtros.
+            for campo in FILTROS_CLASIFICACION:
                 if campo in self.request.query_params:
                     qs = qs.filter(**{campo: booleano_param(self.request, campo, True)})
+            # ``?clasificacion=es_maquilero,es_bordador`` (EC-1172): sus valores, con OR.
+            tipos = valores_param(
+                self.request, "clasificacion", FILTROS_CLASIFICACION,
+                f"Clasificación inexistente. Admite: {', '.join(FILTROS_CLASIFICACION)}.",
+            )
+            if tipos:
+                qs = qs.filter(Q(*((tipo, True) for tipo in tipos), _connector=Q.OR))
             return qs
         if self.action in self.ACCIONES_CON_BAJAS:
             return qs

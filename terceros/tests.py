@@ -248,6 +248,86 @@ class ProveedorEmpresaTests(TestCase):
         self.assertEqual(ids("es_internacional=false"), {textil, taller})
         self.assertEqual(self.client_api.get(f"{self.URL}?es_bordador=x").status_code, 400)
 
+    def _por_clasificacion(self):
+        """EC-1172: uno por caso; ``baja`` y ``ajeno`` son bordadores que no deben salir."""
+        casos = {
+            "maquilero": {"es_maquilero": True, "nombre": "Zeta"},
+            "bordador": {"es_bordador": True, "nombre": "Alfa"},
+            "ambos": {"es_maquilero": True, "es_bordador": True, "nombre": "Medio"},
+            "ninguno": {"es_proveedor_mp": True, "nombre": "Alfa telas"},
+            "baja": {"es_bordador": True, "activo": False},
+            "ajeno": {"es_bordador": True, "empresa": self.otra},
+        }
+        pks = {}
+        for caso, campos in casos.items():
+            pks[caso] = self._proveedor().pk
+            Proveedor.objects.filter(pk=pks[caso]).update(**campos)
+        return pks
+
+    def test_clasificacion_une_tipos_con_or(self):
+        """EC-1172: ``?clasificacion=`` une sus valores con OR; los ``es_...`` siguen en AND."""
+        p = self._por_clasificacion()
+        maquilero, bordador, ambos, ninguno = (p[c] for c in ("maquilero", "bordador", "ambos", "ninguno"))
+        # El más reciente primero; en lista y no en conjunto: ``ambos`` sale una sola vez.
+        for query, esperado in (
+            ({"clasificacion": "es_maquilero,es_bordador"}, [ambos, bordador, maquilero]),
+            ({"clasificacion": "es_bordador"}, [ambos, bordador]),
+            ({"clasificacion": "es_bordador,es_bordador"}, [ambos, bordador]),
+            ({"clasificacion": " es_maquilero , es_bordador "}, [ambos, bordador, maquilero]),
+            ({"clasificacion": "es_internacional"}, []),
+            ({}, [ninguno, ambos, bordador, maquilero]),
+            ({"clasificacion": ""}, [ninguno, ambos, bordador, maquilero]),
+            ({"clasificacion": "es_maquilero,es_bordador", "activo": "false"}, [p["baja"]]),
+            ({"clasificacion": "es_maquilero,es_bordador", "es_bordador": "false"}, [maquilero]),
+            ({"clasificacion": "es_proveedor_mp,es_bordador", "es_maquilero": "true"}, [ambos]),
+            ({"clasificacion": "es_maquilero,es_bordador", "search": "alfa"}, [bordador]),
+            ({"clasificacion": "es_maquilero,es_bordador", "ordering": "nombre"}, [bordador, ambos, maquilero]),
+            ({"es_maquilero": "true", "es_bordador": "true"}, [ambos]),
+        ):
+            with self.subTest(query=query):
+                resp = self.client_api.get(self.URL, query)
+                self.assertEqual(resp.status_code, 200, resp.data)
+                self.assertEqual([fila["id"] for fila in resp.json()], esperado)
+
+    def test_clasificacion_pagina_con_count(self):
+        p = self._por_clasificacion()
+        query = {"clasificacion": "es_maquilero,es_bordador", "ordering": "nombre", "limit": 2}
+        paginas = [self.client_api.get(self.URL, {**query, "offset": o}).json() for o in (0, 2)]
+        self.assertEqual([pagina["count"] for pagina in paginas], [3, 3])
+        self.assertEqual(
+            [[fila["id"] for fila in pagina["results"]] for pagina in paginas],
+            [[p["bordador"], p["ambos"]], [p["maquilero"]]],
+        )
+
+    def test_clasificacion_invalida_responde_400(self):
+        mensaje = (
+            "Clasificación inexistente. Admite: es_maquilero, es_proveedor_mp, es_proveedor_pt, "
+            "es_bordador, es_internacional."
+        )
+        for valor in ("true", "false", "maquilero", "activo", ",", "es_maquilero,x"):
+            with self.subTest(valor=valor):
+                resp = self.client_api.get(self.URL, {"clasificacion": valor})
+                self.assertEqual(resp.status_code, 400)
+                self.assertEqual(resp.json(), {"clasificacion": [mensaje]})
+
+    def test_clasificacion_solo_aplica_al_listado(self):
+        p = self._por_clasificacion()
+        resp = self.client_api.get(f"{self.URL}{p['ninguno']}/", {"clasificacion": "es_bordador"})
+        self.assertEqual(resp.status_code, 200)
+        resp = self.client_api.get(f"{self.URL}kpis/", {"clasificacion": "es_bordador"})
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(list(resp.json()), ["parametros"])
+
+    def test_clasificacion_no_agrega_consultas(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        self._por_clasificacion()
+        with CaptureQueriesContext(connection) as sin_filtro:
+            self.client_api.get(self.URL)
+        with self.assertNumQueries(len(sin_filtro)):
+            self.client_api.get(self.URL, {"clasificacion": "es_maquilero,es_bordador"})
+
     def test_internacional_exige_que_surte_y_pais(self):
         for extra, campo in (
             ({"es_internacional": True, "pais": "China"}, "es_internacional"),
