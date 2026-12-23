@@ -12,7 +12,7 @@ from rest_framework.permissions import SAFE_METHODS, BasePermission, IsAuthentic
 from rest_framework.response import Response
 from catalogo.codigos import siguiente_codigo_producto
 from catalogo.tallas import expresion_orden_talla, talla_sort_key
-from catalogo.validaciones import mensaje_variante_existente, talla_permitida_para_producto
+from catalogo.validaciones import mensaje_sku_repetido, mensaje_variante_existente, talla_permitida_para_producto
 from catalogo.models import TipoProducto, CategoriaProducto, Color, Talla, Producto, ProductoVariante, CategoriaProductoProceso, VarianteProductoProduccion
 from catalogo.api.serializers import ANOTACIONES_PRODUCTO, ANOTACIONES_UNIDAD, REGLA_DUPLICADA, CategoriaProductoProcesoSerializer, TipoProductoSerializer, CategoriaProductoSerializer, ColorSerializer, TallaSerializer, ProductoSerializer, ProductoOnboardingSerializer, ProductoSelectorSerializer,ProductoVarianteSerializer, ProductoVarianteOnboardingSerializer, ProductoVarianteSelectorSerializer
 from nucleo.kpis import error_de_parametro
@@ -757,7 +757,7 @@ class ProductoVarianteViewSet(viewsets.ModelViewSet):
             raise ValidationError({"sku": mensaje})
         # ``empresa`` es la del producto (guarda de arriba); usarla ahorra leer ``producto.empresa``.
         if ProductoVariante.objects.filter(empresa=empresa, sku=sku).exists():
-            raise ValidationError({"sku": f"El SKU '{sku}' ya existe."})
+            raise ValidationError({"sku": mensaje_sku_repetido(sku)})
 
         extra = {} if producto.codigo else {"cod_proscai": sku}
         try:
@@ -768,8 +768,26 @@ class ProductoVarianteViewSet(viewsets.ModelViewSet):
         except IntegrityError as error:
             if not self._choca_el_sku(error, empresa, sku):
                 raise
-            raise ValidationError({"sku": f"El SKU '{sku}' ya existe."})
+            raise ValidationError({"sku": mensaje_sku_repetido(sku)})
         return Response(ProductoVarianteSerializer(variante).data, status=201)
+
+    def perform_create(self, serializer):
+        self._guardar(serializer, serializer.validated_data.get("empresa"))
+
+    def perform_update(self, serializer):
+        self._guardar(serializer, serializer.instance.empresa_id)
+
+    def _guardar(self, serializer, empresa):
+        """#1949: si otra petición guardó el mismo SKU después de validarlo, el mismo 400 en
+        ``sku`` en vez de un 500. Cualquier otro ``IntegrityError`` se propaga."""
+        sku = serializer.validated_data.get("sku")
+        try:
+            with transaction.atomic():
+                serializer.save()
+        except IntegrityError as error:
+            if sku is None or not self._choca_el_sku(error, empresa, sku):
+                raise
+            raise ValidationError({"sku": [mensaje_sku_repetido(sku)]})
 
     @staticmethod
     def _choca_el_sku(error, empresa, sku):

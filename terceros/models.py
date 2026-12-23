@@ -215,6 +215,26 @@ class DireccionCliente(StatusLifecycleModel):
         db_table = "direcciones_cliente"
         verbose_name = "Direccion Cliente"
         verbose_name_plural = "Direcciones Clientes"
+        constraints = [
+            # #1956: a lo más una predeterminada activa por cliente.
+            models.UniqueConstraint(
+                fields=["cliente"], condition=models.Q(is_default=True, activo=True),
+                name="uq_direccion_default_por_cliente",
+            ),
+        ]
+
+    def soft_delete(self):
+        """La baja pierde la marca de predeterminada (#1956): no se asciende otra en su lugar
+        y, si se restaura, no compite con la que se haya elegido después."""
+        self.activo = False
+        self.is_default = False
+        self.save(update_fields=["activo", "is_default"])
+
+    def restore(self):
+        """Vuelve sin la marca, también una dada de baja antes de #1956."""
+        self.activo = True
+        self.is_default = False
+        self.save(update_fields=["activo", "is_default"])
 
 class Transportista(models.Model):
     empresa = models.ForeignKey(Empresa, on_delete=models.CASCADE, related_name="transportistas")

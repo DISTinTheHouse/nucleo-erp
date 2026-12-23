@@ -36,3 +36,8 @@ def mensaje_variante_existente(producto, color, talla, excluir_pk=None):
         f"Ya existe una variante inactiva de este producto con ese color y talla (SKU '{sku}'); "
         "reactívala en lugar de crear otra."
     )
+
+
+def mensaje_sku_repetido(sku):
+    """Mensaje del 400 en ``sku``: el SKU es único por empresa (``uq_variante_empresa_sku``)."""
+    return f"El SKU '{sku}' ya existe."

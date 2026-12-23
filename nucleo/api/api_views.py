@@ -4,7 +4,7 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from rest_framework import status, viewsets, permissions
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from django.db import connections, models, transaction
 from ..choices import StatusChoices
 from ..models import (
@@ -27,6 +27,7 @@ from drf_spectacular.utils import OpenApiParameter, extend_schema
 from seguridad.api.api_views import IsSuperUserOrReadOnly
 from ..indices import sin_acentos
 from ..listados import BusquedaSoloListadoFilter, OrdenamientoPorCodigoFilter, PaginacionOpcionalDocumentada
+from ..permisos import CODIGOS_CONFIGURACION_ESCRITURA, EscrituraPorCodigoMixin, SoloAdministradoresEscriben
 from ..scope import empresas_activas
 from ..selectores import q_param
 
@@ -74,11 +75,12 @@ class EmpresaViewSet(viewsets.ModelViewSet):
 class SucursalViewSet(viewsets.ModelViewSet):
     """
     API endpoint para ver y editar sucursales.
+    Crear, editar y desactivar es solo del administrador de la empresa o el superusuario (#1946).
     """
     queryset = Sucursal.objects.all()
     serializer_class = SucursalSerializer
     lookup_field = 'codigo'
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [SoloAdministradoresEscriben]
 
     def get_queryset(self):
         user = self.request.user
@@ -123,11 +125,13 @@ class DepartamentoViewSet(viewsets.ModelViewSet):
     def perform_destroy(self, instance):
         instance.soft_delete()
 
-class MonedaViewSet(viewsets.ModelViewSet):
+class MonedaViewSet(EscrituraPorCodigoMixin, viewsets.ModelViewSet):
     """
     API endpoint para ver y editar monedas.
     Admite monedas Globales (System) y Privadas (Empresa).
+    Escribir exige C-, E- o D-CONFIGURACION (#1946); una global, además, ser superusuario (#1959).
     """
+    codigos_escritura = CODIGOS_CONFIGURACION_ESCRITURA
     queryset = Moneda.objects.all()
     serializer_class = MonedaSerializer
     lookup_field = 'codigo_iso'
@@ -146,6 +150,20 @@ class MonedaViewSet(viewsets.ModelViewSet):
 
         return self.queryset.filter(q_global)
 
+    def get_object(self):
+        moneda = super().get_object()
+        if (
+            self.request.method not in permissions.SAFE_METHODS
+            and moneda.empresa_id is None
+            and not self.request.user.is_superuser
+        ):
+            # #1959: es de todas las empresas; ni el administrador de una puede cambiarla.
+            raise PermissionDenied(
+                f"La moneda {moneda.codigo_iso} es global, de todas las empresas: "
+                "solo el superusuario puede modificarla o darla de baja."
+            )
+        return moneda
+
     def perform_create(self, serializer):
         user = self.request.user
         # Moneda privada de la empresa activa, superusuario incluido (#1059).
@@ -157,11 +175,13 @@ class MonedaViewSet(viewsets.ModelViewSet):
         instance.soft_delete()
 
 
-class SerieFolioViewSet(viewsets.ModelViewSet):
+class SerieFolioViewSet(EscrituraPorCodigoMixin, viewsets.ModelViewSet):
     """
     API endpoint para gestionar Series y Folios de documentos.
     Filtrado por empresa del usuario.
+    Escribir exige C-, E- o D-CONFIGURACION (#1946).
     """
+    codigos_escritura = CODIGOS_CONFIGURACION_ESCRITURA
     queryset = SerieFolio.objects.all()
     serializer_class = SerieFolioSerializer
     permission_classes = [permissions.IsAuthenticated]

@@ -2,7 +2,7 @@ from django.db.models import F
 from rest_framework import serializers
 from catalogo.models import TipoProducto, CategoriaProducto, Color, Talla, Producto, ProductoVariante, CategoriaProductoProceso
 from catalogo.compatibilidad import normalizar_ubicacion
-from catalogo.validaciones import mensaje_variante_existente, talla_permitida_para_producto
+from catalogo.validaciones import mensaje_sku_repetido, mensaje_variante_existente, talla_permitida_para_producto
 from finanzas.api.serializers import EmpresaResueltaEnServidorMixin
 
 # Mismo 400 para el chequeo del serializer y para la carrera que llega al
@@ -240,6 +240,10 @@ class ProductoVarianteSerializer(EmpresaValidadaEnCreateMixin, serializers.Model
     class Meta:
         model = ProductoVariante
         fields = '__all__'
+        # #1949: ``uq_variante_empresa_sku`` la revisa ``validate`` y responde en ``sku``. El
+        # validador de DRF sólo aplicaba al alta (en update ``empresa`` es de sólo lectura) y
+        # respondía en ``non_field_errors``.
+        validators = []
 
     def validate(self, attrs):
         producto = attrs.get('producto') or getattr(self.instance, 'producto', None)
@@ -265,6 +269,14 @@ class ProductoVarianteSerializer(EmpresaValidadaEnCreateMixin, serializers.Model
             )
             if mensaje:
                 raise serializers.ValidationError({"sku": mensaje})
+        # #1949: SKU único por empresa. En update sólo si cambia: editar el precio no lo revisa.
+        sku = attrs.get('sku')
+        if sku is not None and (self.instance is None or sku != self.instance.sku):
+            repetidas = ProductoVariante.objects.filter(empresa_id=empresa_id, sku=sku)
+            if self.instance is not None:
+                repetidas = repetidas.exclude(pk=self.instance.pk)
+            if repetidas.exists():
+                raise serializers.ValidationError({"sku": mensaje_sku_repetido(sku)})
         return attrs
 
 

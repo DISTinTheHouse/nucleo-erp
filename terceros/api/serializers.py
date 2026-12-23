@@ -284,6 +284,9 @@ class DireccionClienteSerializer(serializers.ModelSerializer):
         fields = "__all__"
         # ``empresa`` la fija el servidor con la del cliente; antes la mandaba el cliente HTTP.
         read_only_fields = ["activo", "empresa"]
+        # #1956: marcar otra predeterminada no es un error (``uq_direccion_default_por_cliente``):
+        # la vista desmarca la anterior al guardar.
+        validators = []
         extra_kwargs = {
             "telefono_envio": {"validators": [validate_telefono]},
             "celular_envio": {"validators": [validate_telefono]},

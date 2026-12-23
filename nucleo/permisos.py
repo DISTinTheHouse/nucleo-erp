@@ -204,6 +204,40 @@ def exigir_codigo(request, *codigos):
         raise PermissionDenied(f"No tienes permiso para esta acción ({' o '.join(codigos)}).")
 
 
+class EscrituraPorCodigoMixin:
+    """Alta, edición (PUT y PATCH) y baja de un ViewSet con su código (#1946, #1960), exigido
+    al entrar a la acción: antes de leer el body o de buscar el objeto, como en clientes
+    (#1896). El ViewSet declara ``codigos_escritura`` con las claves ``create``, ``update`` y
+    ``destroy``; basta uno de los códigos de cada tupla. Las lecturas no cambian."""
+
+    codigos_escritura = {}
+
+    def create(self, request, *args, **kwargs):
+        exigir_codigo(request, *self.codigos_escritura.get("create", ()))
+        return super().create(request, *args, **kwargs)
+
+    def update(self, request, *args, **kwargs):  # ``partial_update`` llama a ``update``
+        exigir_codigo(request, *self.codigos_escritura.get("update", ()))
+        return super().update(request, *args, **kwargs)
+
+    def destroy(self, request, *args, **kwargs):
+        exigir_codigo(request, *self.codigos_escritura.get("destroy", ()))
+        return super().destroy(request, *args, **kwargs)
+
+
+class SoloAdministradoresEscriben(BasePermission):
+    """Leer, cualquier usuario con sesión; escribir, solo el superusuario o el administrador
+    de la empresa (#1946). El alcance por empresa lo sigue poniendo cada ViewSet."""
+
+    message = "Solo un administrador de la empresa puede hacer este cambio."
+
+    def has_permission(self, request, view):
+        user = request.user
+        if not (user and user.is_authenticated):
+            return False
+        return request.method in SAFE_METHODS or user.is_superuser or bool(getattr(user, "is_admin_empresa", False))
+
+
 class LecturaPorCodigo(BasePermission):
     """Exige uno de los códigos ``R-*`` que el ViewSet declara por acción.
 
@@ -312,6 +346,18 @@ CODIGOS_CLIENTES_SELECTOR = (*CODIGOS_CLIENTES, "R-CONTABILIDAD-FACTURACION")
 CODIGO_CLIENTES_CREAR = "C-CRM-CLIENTES"
 CODIGO_CLIENTES_EDITAR = "E-CRM-CLIENTES"
 CODIGO_CLIENTES_BORRAR = "D-CRM-CLIENTES"
+# Escrituras de proveedores (#1960): el front usa la misma lista en Compras y en
+# Configuración, cada una con sus códigos; basta uno.
+CODIGOS_PROVEEDORES_ESCRITURA = {
+    "create": ("C-COMPRAS-PROV", "C-CONFIGURACION"),
+    "update": ("E-COMPRAS-PROV", "E-CONFIGURACION"),
+    "destroy": ("D-COMPRAS-PROV", "D-CONFIGURACION"),
+}
+# Escrituras de monedas y de series y folios (#1946): los códigos con que el front muestra
+# sus botones en Configuración.
+CODIGOS_CONFIGURACION_ESCRITURA = {
+    "create": ("C-CONFIGURACION",), "update": ("E-CONFIGURACION",), "destroy": ("D-CONFIGURACION",),
+}
 
 # Planeación (EC-875): tablero de rotación y necesidades de materia prima leen ventas,
 # clientes, existencias y BOM. Mismo código que la regla de módulo ``/manufacturing``
