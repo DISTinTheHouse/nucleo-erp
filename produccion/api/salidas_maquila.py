@@ -237,9 +237,13 @@ class SalidaMaquilaSerializer(CanceladoPorNombreMixin, serializers.ModelSerializ
         if maquilero is None:
             sigla = "OP" if op else "OB" if ob else "OR"
             raise ValidationError({"centro_confeccion": f"Indica el centro de confección (la {sigla} no tiene)."})
-        # La OB también sale a un centro de bordado, que no confecciona OP.
-        habilitado = maquilero.es_maquilero or (ob is not None and maquilero.es_bordador)
-        if not (maquilero.activo and habilitado):
+        # La OB también sale a un centro de bordado, que no confecciona OP; su rechazo dice la causa.
+        if ob is not None:
+            if not maquilero.activo:
+                raise ValidationError({"centro_confeccion": "El proveedor está dado de baja."})
+            if not (maquilero.es_maquilero or maquilero.es_bordador):
+                raise ValidationError({"centro_confeccion": "El proveedor no es maquilero ni bordador."})
+        elif not (maquilero.activo and maquilero.es_maquilero):
             raise ValidationError({"centro_confeccion": "El proveedor no está activo como maquilero."})
         attrs["centro_confeccion"] = maquilero
         envio = attrs.get("fecha_envio") or timezone.localdate()

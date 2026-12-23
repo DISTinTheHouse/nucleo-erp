@@ -9839,6 +9839,38 @@ class SalidaMaquilaOrigenServicioTests(SalidaMaquilaReglasTests):
             {"ob_detalle": self.ob_det.pk, "cantidad": "1", "precio_unitario": "2"}]})
         self.assertEqual(resp.status_code, 400, resp.data)
 
+    def test_rechazo_del_centro_dice_la_causa_en_la_ob(self):
+        """EC-1172: la OB distingue la baja del tipo; OP y OR conservan su texto."""
+        ob = {"ob": self.ob.pk, "detalles": [
+            {"ob_detalle": self.ob_det.pk, "cantidad": "1", "precio_unitario": "2"}]}
+        baja, sin_tipo = "El proveedor está dado de baja.", "El proveedor no es maquilero ni bordador."
+        for activo, es_maquilero, es_bordador, texto_ob in (
+            (True, False, False, sin_tipo),
+            (False, False, False, baja),
+            (False, True, False, baja),
+            (False, False, True, baja),
+        ):
+            type(self.maquilero).objects.filter(pk=self.maquilero.pk).update(
+                activo=activo, es_maquilero=es_maquilero, es_bordador=es_bordador)
+            for origen, body, texto in (
+                ("OB", ob, texto_ob),
+                ("OB con centro", {**ob, "centro_confeccion": self.maquilero.pk}, texto_ob),
+                ("OP", {"op": self.op.pk}, "El proveedor no está activo como maquilero."),
+                ("OR", self._or(), "El proveedor no está activo como maquilero."),
+            ):
+                with self.subTest(origen=origen, activo=activo, maquilero=es_maquilero, bordador=es_bordador):
+                    resp = self._alta(body)
+                    self.assertEqual(resp.status_code, 400, resp.data)
+                    self.assertEqual(resp.json(), {"centro_confeccion": [texto]})
+
+        # Un bordador activo sigue sin servir para OP ni OR.
+        type(self.maquilero).objects.filter(pk=self.maquilero.pk).update(
+            activo=True, es_maquilero=False, es_bordador=True)
+        for body in ({"op": self.op.pk}, self._or()):
+            with self.subTest(body=body):
+                self.assertEqual(self._alta(body).json(), {
+                    "centro_confeccion": ["El proveedor no está activo como maquilero."]})
+
     def test_or_con_renglon_de_muestra_sin_producto(self):
         """EC-964: una OR de muestra (renglón sin ``producto``) sale a maquila como la OB."""
         orr = OrdenesReflejante.objects.create(
