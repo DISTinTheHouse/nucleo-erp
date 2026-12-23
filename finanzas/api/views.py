@@ -1838,6 +1838,40 @@ class LecturaConDatosPdfMixin:
         return super().get_serializer_class()
 
 
+class BloqueaAlEscribirMixin:
+    # #1950-#1952: editar, eliminar y cancelar un cobro o un pago trabajan sobre su fila
+    # bloqueada y releída, desde antes de validar y hasta confirmar. Con la leída antes del
+    # bloqueo, una petición simultánea movía saldos dos veces, regresaba a Borrador uno
+    # recién aplicado u ocultaba uno aplicado creyéndolo Borrador. (Comentario y no
+    # docstring: ver ``ListadoPaginableMixin``.)
+
+    acciones_que_bloquean = ("update", "partial_update", "destroy", "cancelar")
+
+    def get_object(self):
+        leido = super().get_object()  # alcance y permisos, sin bloquear documentos ajenos
+        if self.action not in self.acciones_que_bloquean:
+            return leido
+        bloqueado = type(leido).objects.select_for_update().filter(pk=leido.pk, activo=True).first()
+        if bloqueado is None:
+            raise NotFound()  # otra petición lo eliminó mientras se esperaba el bloqueo
+        if self.action == "destroy" and bloqueado.estatus != leido.estatus:
+            # Quien pidió eliminar vio otro estatus: no se cancela en su lugar uno que
+            # otra petición acaba de aplicar.
+            raise ConcurrentOperationConflict([
+                f"El documento cambió a {bloqueado.get_estatus_display()} mientras lo eliminabas. "
+                "Recarga y revisa antes de volver a intentar."
+            ])
+        return bloqueado
+
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        return super().update(request, *args, **kwargs)
+
+    @transaction.atomic
+    def destroy(self, request, *args, **kwargs):
+        return super().destroy(request, *args, **kwargs)
+
+
 class ListadoLigeroMixin:
     # ``?ligero=1`` del listado (#1566, EC-1015, #1663): ``serializer_ligero`` en lugar
     # de la lectura con las líneas anidadas; el viewset anota lo que lo reemplaza. Solo
@@ -2887,7 +2921,7 @@ def _validar_transicion_estatus_cobro_pago(Estatus, anterior, nuevo, documento):
     parameters=[_param_ligero("`num_partidas` (entero)", "cobro_detalles")],
     responses=respuesta_listado_paginable("Cobros", CobroLecturaSerializer, CobroLigeraSerializer),
 ))
-class CobroViewSet(ListadoLigeroMixin, ListadoPaginableMixin, AltaIdempotenteMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
+class CobroViewSet(BloqueaAlEscribirMixin, ListadoLigeroMixin, ListadoPaginableMixin, AltaIdempotenteMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
     idempotencia_endpoint = "finanzas.cobros"
     idempotencia_documento = "cobro"
     filtros_id = ("cliente", "cuenta_bancaria", "sucursal", "moneda", "factura", "cuenta_por_cobrar")
@@ -3099,8 +3133,8 @@ class CobroViewSet(ListadoLigeroMixin, ListadoPaginableMixin, AltaIdempotenteMix
     def perform_update(self, serializer):
         user = self.request.user
         _exigir_de_la_empresa_del_usuario(user, serializer.instance.empresa_id)
-        # Bloqueo: dos PATCH a la vez aplicaban o revertían dos veces (#575).
-        bloqueado = Cobro.objects.select_for_update().get(pk=serializer.instance.pk)
+        # Ya viene bloqueado y releído de ``get_object`` (#575, #1951).
+        bloqueado = serializer.instance
         if bloqueado.estatus == Cobro.Estatus.CANCELADO:
             raise ValidationError("No se puede editar un cobro cancelado.")
         # EC-541: en Borrador las líneas se reemplazan completas; Aplicado no las admite (#573).
@@ -3164,15 +3198,15 @@ class CobroViewSet(ListadoLigeroMixin, ListadoPaginableMixin, AltaIdempotenteMix
 
     @extend_schema(request=CancelacionInputSerializer, responses=CobroSerializer)  # #1399
     @action(detail=True, methods=["post"], url_path="cancelar")
+    @transaction.atomic
     def cancelar(self, request, pk=None):
         cobro = self.get_object()
         canc.exigir_permiso(request.user, canc.PERMISO_COBROS)
         canc.exigir_no_cancelado(cobro)
         motivo = canc.motivo_requerido(request)
         antes = cobro.estatus
-        with transaction.atomic():
-            CobroService.cancelar_cobro(cobro, request.user)
-            canc.registrar_cancelacion(cobro, request, motivo, antes)
+        CobroService.cancelar_cobro(cobro, request.user)
+        canc.registrar_cancelacion(cobro, request, motivo, antes)
         return Response(CobroSerializer(cobro).data)
 
     @action(detail=True, methods=["post"], url_path="timbrar-rep", url_name="timbrar-rep")
@@ -3219,7 +3253,7 @@ class CobroViewSet(ListadoLigeroMixin, ListadoPaginableMixin, AltaIdempotenteMix
     parameters=[_param_ligero("`num_partidas` (entero)", "pago_detalles")],
     responses=respuesta_listado_paginable("Pagos", PagoLecturaSerializer, PagoLigeraSerializer),
 ))
-class PagoViewSet(ListadoLigeroMixin, ListadoPaginableMixin, AltaIdempotenteMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
+class PagoViewSet(BloqueaAlEscribirMixin, ListadoLigeroMixin, ListadoPaginableMixin, AltaIdempotenteMixin, LecturaConDatosPdfMixin, FinanzasBaseViewSet):
     idempotencia_endpoint = "finanzas.pagos"
     idempotencia_documento = "pago"
     filtros_id = ("proveedor", "cuenta_bancaria")
@@ -3348,15 +3382,15 @@ class PagoViewSet(ListadoLigeroMixin, ListadoPaginableMixin, AltaIdempotenteMixi
 
     @extend_schema(request=CancelacionInputSerializer, responses=PagoSerializer)  # #1399
     @action(detail=True, methods=["post"], url_path="cancelar")
+    @transaction.atomic
     def cancelar(self, request, pk=None):
         pago = self.get_object()
         canc.exigir_permiso(request.user, canc.PERMISO_PAGOS)
         canc.exigir_no_cancelado(pago)
         motivo = canc.motivo_requerido(request)
         antes = pago.estatus
-        with transaction.atomic():
-            PagoService.cancelar_pago(pago, request.user)
-            canc.registrar_cancelacion(pago, request, motivo, antes)
+        PagoService.cancelar_pago(pago, request.user)
+        canc.registrar_cancelacion(pago, request, motivo, antes)
         return Response(PagoSerializer(pago).data)
 
 

@@ -83,6 +83,7 @@ from finanzas.services.cuenta_por_pagar_service import CuentaPorPagarService
 from finanzas.services.plan_contable_service import PlanContableService
 from finanzas.services.factura_poliza_service import FacturaPolizaService
 from finanzas.services.factura_vendedor import filtrar_por_vendedor
+from finanzas.services.pago_service import PagoService
 from finanzas.services.poliza_motor_service import PolizaMotorService
 from finanzas.services.poliza_service import PolizaService
 from inventarios.models import Almacen
@@ -21671,3 +21672,182 @@ class PedidoPagoConCfdiVigente1886Tests(FinanzasBase):
         Factura.objects.filter(pk=factura.pk).update(cfdi_cancelado=True)
         self.assertNotIn("metodo_pago", modelo_admin.get_readonly_fields(request, self.pedido))
         self.assertNotIn("forma_pago", modelo_admin.get_readonly_fields(request, None))
+
+
+class EscriturasSimultaneasCobroPago1950Tests(TransactionTestCase):
+    """#1950, #1951 y #1952: lo que otra petición cambió entre la lectura del cobro o del
+    pago y su bloqueo. La otra petición corre completa, en su propia conexión, justo después
+    de la lectura sin bloquear."""
+
+    serialized_rollback = True  # como ``IdempotencyKeyConcurrenciaEC1031Tests``
+    ESPERA = 30
+    _datos = classmethod(FinanzasBase.setUpTestData.__func__)
+    _tenant = classmethod(FinanzasBase._tenant.__func__)
+    _client = FinanzasBase._client
+    _crear_cuenta_bancaria = FinanzasBase._crear_cuenta_bancaria
+    _crear_oc_recepcion_y_factura_proveedor = FinanzasBase._crear_oc_recepcion_y_factura_proveedor
+
+    def _fixture_teardown(self):
+        super()._fixture_teardown()
+        for alias in self._databases_names(include_mirrors=False):
+            contenido = getattr(connections[alias], "_test_serialized_contents", None)
+            if contenido:
+                connections[alias].creation.deserialize_db_from_string(contenido)
+
+    def setUp(self):
+        self._datos()
+        self.api = self._client(self.a["usuario"])
+        self.cuenta = self._crear_cuenta_bancaria(self.a["empresa"])
+        Usuario.objects.filter(pk=self.a["usuario"].pk).update(is_admin_empresa=True)
+        self.a["usuario"].refresh_from_db()
+
+    def _cobro(self, estatus="Borrador"):
+        factura = Factura.objects.create(
+            empresa=self.a["empresa"], sucursal=self.a["sucursal"], cliente=self.a["cliente"], moneda=self.moneda,
+        )
+        self.cxc = CuentaPorCobrar.objects.create(
+            empresa=self.a["empresa"], cliente=self.a["cliente"], factura=factura,
+            total=Decimal("100.00"), saldo=Decimal("100.00"),
+        )
+        resp = self.api.post(COBROS_URL, {
+            "cliente": self.a["cliente"].pk, "cuenta_bancaria": self.cuenta.pk, "total_cobrado": "40.00",
+            "estatus": estatus, "cobro_detalles": [{"cxc": self.cxc.pk, "importe_aplicado": "40.00"}],
+        }, format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        return f"{COBROS_URL}{resp.data['id']}/", Cobro.objects.get(pk=resp.data["id"]), self.cxc
+
+    def _pago(self, estatus="Borrador"):
+        with transaction.atomic():
+            proveedor, *_, factura = self._crear_oc_recepcion_y_factura_proveedor(
+                self.a["empresa"], self.a["sucursal"], self.a["usuario"])
+        FacturaProveedor.objects.filter(pk=factura.pk).update(
+            estatus=FacturaProveedor.FacturaProveedorStatus.REGISTRADA, moneda=self.moneda)
+        cxp = CuentaPorPagar.objects.create(
+            empresa=self.a["empresa"], proveedor=proveedor, factura_proveedor=factura,
+            total=Decimal("100.00"), saldo=Decimal("100.00"),
+        )
+        resp = self.api.post(PAGOS_URL, {
+            "proveedor": proveedor.pk, "cuenta_bancaria": self.cuenta.pk, "total_pagado": "40.00",
+            "estatus": estatus, "pago_detalles": [{"cxp": cxp.pk, "importe_aplicado": "40.00"}],
+        }, format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        return f"{PAGOS_URL}{resp.data['id']}/", Pago.objects.get(pk=resp.data["id"]), cxp
+
+    def _con_otra_en_medio(self, otra, peticion):
+        """Corre ``otra`` cuando ``peticion`` ya leyó el documento y aún no lo bloquea."""
+        from rest_framework.generics import GenericAPIView
+
+        original, pendientes, respuestas = GenericAPIView.get_object, [otra], []
+
+        def correr(llamar):
+            try:
+                respuestas.append(llamar())
+            finally:
+                connection.close()
+
+        def leer(vista):
+            obj = original(vista)
+            if pendientes:
+                hilo = threading.Thread(target=correr, args=(pendientes.pop(),), daemon=True)
+                hilo.start()
+                hilo.join(self.ESPERA)
+                self.assertFalse(hilo.is_alive(), "La otra petición se quedó esperando.")
+            return obj
+
+        with patch.object(GenericAPIView, "get_object", leer):
+            resp = peticion()
+        self.assertEqual([r.status_code // 100 for r in respuestas], [2], [r.data for r in respuestas])
+        return resp
+
+    def _estado(self, doc, cuenta_por):
+        doc.refresh_from_db()
+        cuenta_por.refresh_from_db()
+        self.cuenta.refresh_from_db()
+        return doc.estatus, cuenta_por.saldo, self.cuenta.saldo_actual
+
+    def _casos(self, estatus="Borrador"):
+        """(url, documento, su CxC o CxP, saldo del banco sin aplicarlo, saldo aplicado). El
+        cobro entra y el pago sale: con los dos aplicados el banco vuelve a su saldo."""
+        for crear, signo in ((self._cobro, 1), (self._pago, -1)):
+            self.cuenta.refresh_from_db()
+            saldo = self.cuenta.saldo_actual  # antes del alta
+            url, doc, cuenta_por = crear(estatus)
+            yield url, doc, cuenta_por, saldo, saldo + signo * Decimal("40.00")
+
+    def _aplicar(self, url):
+        return self.api.patch(url, {"estatus": "Aplicado"}, format="json")
+
+    def _al_eliminar_uno_recien_aplicado_es_409_y_no_lo_oculta(self):
+        for url, doc, cuenta_por, _, banco in self._casos():
+            resp = self._con_otra_en_medio(
+                lambda: self._aplicar(url), lambda: self.api.delete(f"{url}?motivo=prueba"))
+            self.assertEqual((resp.status_code, resp["X-Error-Code"]), (409, "operacion_concurrente"), resp.data)
+            self.assertEqual(self._estado(doc, cuenta_por), ("Aplicado", Decimal("60.00"), banco))
+            self.assertTrue(doc.activo)
+            self.assertFalse(doc.motivo_cancelacion)
+
+    def _al_editar_uno_recien_aplicado_no_regresa_a_borrador(self):
+        for url, doc, cuenta_por, _, banco in self._casos():
+            resp = self._con_otra_en_medio(
+                lambda: self._aplicar(url), lambda: self.api.patch(url, {"observaciones": "nota"}, format="json"))
+            self.assertEqual(resp.status_code, 200, resp.data)
+            self.assertEqual((resp.data["estatus"], resp.data["observaciones"]), ("Aplicado", "nota"))
+            self.assertEqual(self._estado(doc, cuenta_por), ("Aplicado", Decimal("60.00"), banco))
+            if isinstance(doc, Cobro):
+                self.assertTrue(doc.folio)
+
+    def _al_aplicar_dos_veces_mueve_saldos_una(self):
+        for url, doc, cuenta_por, _, banco in self._casos():
+            self._con_otra_en_medio(lambda: self._aplicar(url), lambda: self._aplicar(url))
+            self.assertEqual(self._estado(doc, cuenta_por), ("Aplicado", Decimal("60.00"), banco))
+            self.assertEqual(doc.movimientos_bancarios.count(), 1)
+
+    def _al_cancelar_dos_veces_devuelve_saldos_una(self):
+        for url, doc, cuenta_por, banco, _ in self._casos("Aplicado"):
+            def cancelar(motivo):
+                return self.api.post(f"{url}cancelar/", {"motivo": motivo}, format="json")
+            resp = self._con_otra_en_medio(lambda: cancelar("primera"), lambda: cancelar("segunda"))
+            self.assertEqual(resp.status_code, 400, resp.data)
+            self.assertEqual(self._estado(doc, cuenta_por), ("Cancelado", Decimal("100.00"), banco))
+            self.assertEqual(doc.motivo_cancelacion, "primera")
+
+    def _al_editar_uno_recien_eliminado_es_404(self):
+        for url, doc, cuenta_por, banco, _ in self._casos():
+            resp = self._con_otra_en_medio(lambda: self.api.delete(url), lambda: self._aplicar(url))
+            self.assertEqual(resp.status_code, 404, resp.data)
+            self.assertFalse(type(doc).objects.filter(pk=doc.pk).exists())  # un borrador se borra
+            cuenta_por.refresh_from_db()
+            self.cuenta.refresh_from_db()
+            self.assertEqual((cuenta_por.saldo, self.cuenta.saldo_actual), (Decimal("100.00"), banco))
+
+    def test_carreras(self):
+        # En una sola prueba: cada TransactionTestCase vacía y repone toda la base (~10 s).
+        for carrera in (
+            self._al_eliminar_uno_recien_aplicado_es_409_y_no_lo_oculta,
+            self._al_editar_uno_recien_aplicado_no_regresa_a_borrador,
+            self._al_aplicar_dos_veces_mueve_saldos_una,
+            self._al_cancelar_dos_veces_devuelve_saldos_una,
+            self._al_editar_uno_recien_eliminado_es_404,
+        ):
+            with self.subTest(carrera.__name__.strip("_")):
+                carrera()
+
+
+class PagoServicioUnaSolaVez1952Tests(FinanzasBase):
+    _pago = EscriturasSimultaneasCobroPago1950Tests._pago
+
+    def setUp(self):
+        self.api = self._client(self.a["usuario"])
+        self.cuenta = self._crear_cuenta_bancaria(self.a["empresa"])
+
+    def test_el_servicio_no_reaplica_ni_revierte_dos_veces_un_pago(self):
+        _, pago, cxp = self._pago("Aplicado")
+        viejo = Pago.objects.get(pk=pago.pk)
+        with self.assertRaises(ErrorDeNegocio):
+            PagoService.aplicar_pago(pago)
+        PagoService.cancelar_pago(pago)
+        saldo = CuentaBancaria.objects.get(pk=self.cuenta.pk).saldo_actual
+        PagoService.cancelar_pago(viejo)  # su estatus en memoria sigue siendo Aplicado
+        cxp.refresh_from_db()
+        self.assertEqual(cxp.saldo, Decimal("100.00"))
+        self.assertEqual(CuentaBancaria.objects.get(pk=self.cuenta.pk).saldo_actual, saldo)

@@ -5190,6 +5190,8 @@ Al cancelar quedan en el documento (solo lectura en el serializer) `motivo_cance
 | Conciliación | `POST conciliaciones-bancarias/{id}/cancelar/` | `CANCELAR-FIN-BANCOS` |
 | Cuenta por pagar | `DELETE cuentas-por-pagar/{id}/?motivo=` con pagos ligados (la cancela) o `PUT`/`PATCH estatus=Cancelada` con `motivo` en el body (#1399) | `CANCELAR-FIN-PAGOS` |
 
+**Cobros y pagos, peticiones simultáneas (#1950-#1952):** `PUT`/`PATCH`, `DELETE` y `cancelar/` trabajan sobre el documento bloqueado y releído. Si otra petición cambió su estatus mientras se eliminaba (por ejemplo, lo aplicó), el `DELETE` responde `409` con `X-Error-Code: operacion_concurrente` y no toca nada: recargar antes de reintentar.
+
 Los `DELETE` de borradores (factura, póliza, cobro/pago, NC, conciliación, factura de proveedor, CxP sin pagos) no cancelan: borran y dejan `accion="BAJA"`; ahí `?motivo=` es opcional y va al evento.
 
 **Cuenta por pagar (#1399):** ahora guarda `motivo_cancelacion`, `fecha_cancelacion`, `cancelado_por` y `cancelado_por_nombre` (solo lectura) al cancelarse por `DELETE`, por `PUT`/`PATCH estatus=Cancelada` (que ahora también exige `CANCELAR-FIN-PAGOS` y `motivo`; sin ellos, `403`/`400`) o por `POST facturas-proveedor/{id}/cancelar/` (la CxP queda con el motivo de su factura). Si la CxP se revive (factura re-registrada o `PATCH` a un estatus vivo), esos campos se vacían; el rastro sigue en su `AuditoriaEvento`.
