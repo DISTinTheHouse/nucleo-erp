@@ -482,6 +482,41 @@ def _en_calidad(pre):
     return out
 
 
+def _cobertura(pre):
+    """``(activo, necesidades, netos)`` de las necesidades activas, por material (producto +
+    el color que pide el BOM): cuánto cubren, cuáles son (las más nuevas primero) y cuánto
+    cubre cada una. Una en OC cuenta por lo que falta recibir más lo que sigue en Calidad."""
+    from compras.models import NecesidadCompra as N
+    necesidades = defaultdict(list)
+    activo = defaultdict(lambda: CERO)
+    en_calidad = _en_calidad(pre)
+    netos = {}
+    for n in _necesidades_activas(pre).order_by("-id"):
+        aprobado = n.cantidad_recibida - en_calidad.get(n, CERO)
+        netos[n.pk] = max(n.cantidad - n.sobrante - aprobado, CERO)
+        llave = (n.producto_id, n.producto_variante_id)
+        activo[llave] += netos[n.pk]
+        necesidades[llave].append(n)
+    # Una ya recibida que sigue en Calidad está comprada: no se vuelve a pedir (EC-1155).
+    for n, cantidad in en_calidad.items():
+        if n.estatus == N.Estatus.RECIBIDA:
+            activo[(n.producto_id, n.producto_variante_id)] += cantidad
+    return activo, necesidades, netos
+
+
+def por_comprar(pre):
+    """``{(producto, variante): cantidad}``: el faltante de cada material que ninguna
+    necesidad activa cubre todavía; lo que ``_ajustar_necesidades`` pediría (#1953)."""
+    activo = _cobertura(pre)[0]
+    out = {}
+    for m in materiales(pre):
+        llave = (m["producto_id"], m.get("producto_variante_id"))
+        falta = (m["faltante"] - activo[llave]).quantize(Q4)
+        if falta > EPS:
+            out[llave] = falta
+    return out
+
+
 def _ajustar_necesidades(pre, mats, usuario=None):
     """Iguala las necesidades activas de la pre-orden a sus faltantes: crea las
     que faltan (o la diferencia), reduce las pendientes que sobran y, si ya
@@ -491,20 +526,7 @@ def _ajustar_necesidades(pre, mats, usuario=None):
     Devuelve las necesidades creadas."""
     from compras.models import NecesidadCompra as N
     # Por material: producto + el color que pide el BOM (``producto_variante``).
-    pendiente_por_prod = defaultdict(list)
-    activo_por_prod = defaultdict(lambda: CERO)
-    en_calidad = _en_calidad(pre)
-    netos = {}
-    for n in _necesidades_activas(pre).order_by("-id"):
-        aprobado = n.cantidad_recibida - en_calidad.get(n, CERO)
-        netos[n.pk] = max(n.cantidad - n.sobrante - aprobado, CERO)
-        llave = (n.producto_id, n.producto_variante_id)
-        activo_por_prod[llave] += netos[n.pk]
-        pendiente_por_prod[llave].append(n)
-    # Una ya recibida que sigue en Calidad está comprada: no se vuelve a pedir (EC-1155).
-    for n, cantidad in en_calidad.items():
-        if n.estatus == N.Estatus.RECIBIDA:
-            activo_por_prod[(n.producto_id, n.producto_variante_id)] += cantidad
+    activo_por_prod, pendiente_por_prod, netos = _cobertura(pre)
     fecha_req = compromiso(pre)
     creadas = []
     faltante = {(m["producto_id"], m.get("producto_variante_id")): m for m in mats}

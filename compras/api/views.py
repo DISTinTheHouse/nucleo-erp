@@ -374,18 +374,38 @@ def _avisar_oc_autorizada_a_almacen(oc):
 def _liberar_saldo_necesidades(oc):
     """Necesidades de la OC sin recibir completas: se quedan con lo recibido
     (RECIBIDA) y lo que faltaba nace como necesidad Pendiente sin OC, si su
-    pre-orden sigue abierta. Regresa los ids nuevos; recalcula al confirmar."""
+    pre-orden sigue abierta. Un material del BOM, solo por lo que la pre-orden todavía
+    necesita comprar (#1953): pudo cubrirse por otra vía. La compra directa de un SKU
+    de resurtido no sale de las existencias: por todo lo que faltaba.
+    Regresa los ids nuevos; recalcula al confirmar."""
     from compras.models import NecesidadCompra as N
-    from produccion.services.pre_orden_service import CANCELABLES, recalcular_ids
+    from produccion.models import PreOrdenProduccion
+    from produccion.services.pre_orden_service import CANCELABLES, RECALCULABLES, por_comprar, recalcular_ids
 
-    nuevas, afectadas = [], set()
-    for n in N.objects.select_for_update().filter(orden_compra=oc, estatus=N.Estatus.EN_OC).select_related("pre_orden"):
-        resto = (n.cantidad or 0) - (n.cantidad_recibida or 0) - (n.sobrante or 0)
+    nuevas, restos = [], []
+    en_oc = N.objects.filter(orden_compra=oc, estatus=N.Estatus.EN_OC)
+    # Pre-órdenes y luego necesidades, como ``confirmar-existencias`` y ``liberar_necesidades_oc``.
+    pre_ordenes = {
+        p.pk: p for p in PreOrdenProduccion.objects.select_for_update(of=("self",))
+        .filter(pk__in=set(en_oc.values_list("pre_orden_id", flat=True))).order_by("pk")
+    }
+    for n in en_oc.select_for_update().order_by("pk"):
+        restos.append((n, (n.cantidad or 0) - (n.cantidad_recibida or 0) - (n.sobrante or 0)))
         n.cantidad = n.cantidad_recibida or 0
         n.estatus = N.Estatus.RECIBIDA
         n.save(update_fields=["cantidad", "estatus", "updated_at"])
-        afectadas.add(n.pre_orden_id)
-        if resto > 0 and n.pre_orden.estatus in CANCELABLES:
+    afectadas = {n.pre_orden_id for n, _ in restos}
+    faltan = {}  # {pre-orden: {material: lo que falta comprar}}, ya sin las de esta OC
+    for n, resto in restos:
+        pre = pre_ordenes[n.pre_orden_id]
+        if resto > 0 and n.pre_orden_detalle_id is None and pre.estatus in RECALCULABLES:
+            if pre.pk not in faltan:
+                faltan[pre.pk] = por_comprar(pre)
+            material = (n.producto_id, n.producto_variante_id)
+            resto = min(resto, faltan[pre.pk].get(material, 0))
+            if resto > 0:
+                faltan[pre.pk][material] -= resto
+        if resto > 0 and pre.estatus in CANCELABLES:
             nuevas.append(N.objects.create(
                 empresa_id=n.empresa_id, sucursal_id=n.sucursal_id, producto_id=n.producto_id,
                 unidad_id=n.unidad_id, cantidad=resto, pre_orden_id=n.pre_orden_id, pedido_id=n.pedido_id,
@@ -1439,6 +1459,16 @@ class OrdenCompraViewSet(_AltaComprasIdempotenteMixin, viewsets.ReadOnlyModelVie
         if self.action == "desde_necesidades":
             return self._respuesta_desde_necesidades(self._ocs_del_envio(instancia)).data
         return self._respuesta_oc(instancia).data
+
+    def sustituto_del_eliminado(self, registro):
+        """#1947: eliminada la primera OC de un lote mixto, el reintento responde la que
+        sigue viva. Con el 409 de "ya fue eliminada" nadie se enteraba de que existe."""
+        if self.action != "desde_necesidades":
+            return None
+        # La baja es lógica: su ``created_at`` sigue ubicando el envío.
+        eliminada = OrdenCompra.objects.filter(pk=registro.objeto_id, empresa_id=registro.empresa_id).first()
+        vivas = self._ocs_del_envio(eliminada)[1:] if eliminada else []
+        return vivas[0] if vivas else None
 
     def _alta_onboarding(self, request):
         user = request.user
