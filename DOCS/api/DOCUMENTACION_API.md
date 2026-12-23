@@ -1502,6 +1502,9 @@ Una categoría sin ninguna talla configurada rechaza el alta de variante por com
 - Usuario sin empresa → `400 {"empresa": ...}` en el POST.
 - `moneda`: global o privada de la empresa del proveedor; de otra empresa → `400 {"moneda": ...}`.
 - `DELETE` es baja lógica: `activo = false` y `fecha_baja` = fecha del día.
+- **Clasificación** (booleanos opcionales, `false` por defecto; un proveedor puede tener varias): `es_proveedor_mp` (compras de materia prima), `es_proveedor_pt` (compras de producto terminado), `es_internacional` (compras internacionales), `es_bordador` (centro de bordado) y `es_maquilero` (centro de confección de producción). El listado filtra con `?es_proveedor_mp=true`, etc.; varios filtros se combinan con AND.
+- **Internacional**: `es_internacional=true` exige al menos uno de `internacional_telas`, `internacional_avios`, `internacional_prendas` (si no, `400 {"es_internacional": ...}`) y `pais` (`400 {"pais": ...}`). Marcar uno de los tres sin `es_internacional` → `400 {"es_internacional": ...}`. `tax_id` es opcional.
+- Un `es_bordador` puede ser `centro_confeccion` de una salida a maquila con origen **OB**; para OP y OR sigue siendo obligatorio `es_maquilero`.
 - Solo lectura (POST/PATCH los ignoran): `saldo_anterior`, `saldo_actual`, `saldo_acumulado`, `plazo_real_dias`, `fecha_ultima_compra`, `fecha_ultimo_pago`, `fecha_baja`.
 
 ### Histórico de Órdenes de Compra por Proveedor (EC-399)

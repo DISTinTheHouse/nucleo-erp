@@ -226,6 +226,26 @@ class ProveedorSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("La moneda no está disponible para la empresa del proveedor.")
         return moneda
 
+    CAMPOS_INTERNACIONAL = ("internacional_telas", "internacional_avios", "internacional_prendas")
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        # Solo si la petición toca estos campos: editar lo demás no los exige.
+        if not {"es_internacional", "pais", *self.CAMPOS_INTERNACIONAL} & attrs.keys():
+            return attrs
+        valor = lambda campo: attrs.get(campo, getattr(self.instance, campo, None))
+        surte = any(valor(campo) for campo in self.CAMPOS_INTERNACIONAL)
+        if valor("es_internacional"):
+            if not surte:
+                raise serializers.ValidationError(
+                    {"es_internacional": "Indica qué se le compra: telas, avíos o prendas."})
+            if not valor("pais"):
+                raise serializers.ValidationError({"pais": "Indica el país del proveedor internacional."})
+        elif surte:
+            raise serializers.ValidationError(
+                {"es_internacional": "Telas, avíos y prendas internacionales solo aplican a un proveedor internacional."})
+        return attrs
+
     class Meta:
         model = Proveedor
         fields = "__all__"

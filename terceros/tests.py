@@ -206,6 +206,53 @@ class ProveedorEmpresaTests(TestCase):
         self.assertEqual(self.client_api.get(self.URL).json(), [])
 
 
+    # --- Clasificación: qué surte o hace el proveedor ---------------------------
+
+    def test_clasificacion_por_defecto_vacia(self):
+        resp = self.client_api.post(self.URL, self._body(), format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        for campo in ("es_proveedor_mp", "es_proveedor_pt", "es_bordador", "es_internacional", "es_maquilero",
+                      "internacional_telas", "internacional_avios", "internacional_prendas"):
+            self.assertIs(resp.data[campo], False, campo)
+        self.assertEqual((resp.data["pais"], resp.data["tax_id"]), ("", ""))
+
+    def test_clasificacion_multiple_y_filtros(self):
+        textil = self.client_api.post(self.URL, self._body(es_proveedor_mp=True), format="json").data["id"]
+        taller = self.client_api.post(
+            self.URL, self._body(es_bordador=True, es_maquilero=True), format="json").data["id"]
+        china = self.client_api.post(self.URL, self._body(
+            es_internacional=True, internacional_telas=True, internacional_prendas=True, pais="China", tax_id="CN-1",
+        ), format="json").data["id"]
+        ids = lambda q: {p["id"] for p in self.client_api.get(f"{self.URL}?{q}").json()}
+
+        self.assertEqual(ids("es_proveedor_mp=true"), {textil})
+        self.assertEqual(ids("es_proveedor_pt=true"), set())
+        self.assertEqual(ids("es_bordador=true"), {taller})
+        self.assertEqual(ids("es_bordador=true&es_maquilero=true"), {taller})
+        self.assertEqual(ids("es_internacional=true"), {china})
+        self.assertEqual(ids("es_internacional=false"), {textil, taller})
+        self.assertEqual(self.client_api.get(f"{self.URL}?es_bordador=x").status_code, 400)
+
+    def test_internacional_exige_que_surte_y_pais(self):
+        for extra, campo in (
+            ({"es_internacional": True, "pais": "China"}, "es_internacional"),
+            ({"es_internacional": True, "internacional_telas": True}, "pais"),
+            ({"internacional_avios": True}, "es_internacional"),
+        ):
+            with self.subTest(extra=extra):
+                resp = self.client_api.post(self.URL, self._body(**extra), format="json")
+                self.assertEqual(resp.status_code, 400, resp.data)
+                self.assertEqual(list(resp.data), [campo])
+
+        proveedor = self._proveedor()
+        url = f"{self.URL}{proveedor.pk}/"
+        datos = {"es_internacional": True, "internacional_telas": True, "pais": "China"}
+        self.assertEqual(self.client_api.patch(url, datos, format="json").status_code, 200)
+        # Se valida contra lo ya guardado, no solo contra lo enviado.
+        self.assertEqual(self.client_api.patch(url, {"pais": ""}, format="json").status_code, 400)
+        self.assertEqual(self.client_api.patch(url, {"internacional_avios": True}, format="json").status_code, 200)
+        self.assertEqual(self.client_api.patch(url, {"nombre": "Otro"}, format="json").status_code, 200)
+
     # --- #315: acumulados de solo lectura -------------------------------------
 
     ACUMULADOS = {

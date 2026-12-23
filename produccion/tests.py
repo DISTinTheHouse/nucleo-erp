@@ -9824,6 +9824,21 @@ class SalidaMaquilaOrigenServicioTests(SalidaMaquilaReglasTests):
         self.assertEqual(resp.data["origen"], "OB")
         self.assertEqual(resp.data["folio_display"], f"{resp.data['folio']} · OB-SM-1")
 
+    def test_centro_de_bordado_recibe_ob_pero_no_op_ni_or(self):
+        type(self.maquilero).objects.filter(pk=self.maquilero.pk).update(es_maquilero=False, es_bordador=True)
+        resp = self._alta({"ob": self.ob.pk, "detalles": [
+            {"ob_detalle": self.ob_det.pk, "cantidad": "4", "precio_unitario": "2"}]})
+        self.assertEqual(resp.status_code, 201, resp.data)
+        for body in (self._or(), {"op": self.op.pk}):
+            resp = self._alta(body)
+            self.assertEqual(resp.status_code, 400, resp.data)
+            self.assertIn("centro_confeccion", resp.data)
+
+        type(self.maquilero).objects.filter(pk=self.maquilero.pk).update(activo=False)
+        resp = self._alta({"ob": self.ob.pk, "detalles": [
+            {"ob_detalle": self.ob_det.pk, "cantidad": "1", "precio_unitario": "2"}]})
+        self.assertEqual(resp.status_code, 400, resp.data)
+
     def test_or_con_renglon_de_muestra_sin_producto(self):
         """EC-964: una OR de muestra (renglón sin ``producto``) sale a maquila como la OB."""
         orr = OrdenesReflejante.objects.create(
