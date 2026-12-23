@@ -23,7 +23,7 @@ from rest_framework.test import APIClient
 from catalogo.models import Color, Producto, ProductoVariante, Talla, TipoProducto
 from finanzas.models import Factura
 from nucleo.api.search import REGISTRO
-from nucleo.models import Empresa, EmpresaSatConfig, Moneda, Sucursal
+from nucleo.models import Empresa, EmpresaSatConfig, Moneda, SerieFolio, Sucursal
 from nucleo.permisos import LecturaPorCodigo, permisos_efectivos
 from produccion.models import OrdenesBordado, OrdenesCorteManga, OrdenesReflejante
 from seguridad.models import Permiso, Rol, RolPermiso, UsuarioPermiso, UsuarioRol
@@ -3832,3 +3832,134 @@ class SincronizarCatalogosSatTests(TestCase):
                 with self.assertRaises(CommandError):
                     self._correr("--aplicar")
                 self.assertEqual(self._foto(), antes)
+
+
+class EscrituraCatalogosNucleo1946Tests(TestCase):
+    """#1946 y #1959: quién escribe sucursales, monedas y series y folios. Las lecturas no
+    cambian."""
+
+    SUCURSALES = "/api/v1/nucleo/sucursales/"
+    MONEDAS = "/api/v1/nucleo/monedas/"
+    SERIES = "/api/v1/nucleo/series-folios/"
+
+    def setUp(self):
+        self.empresa = Empresa.objects.create(codigo="e1946", razon_social="E1946")
+        self.otra = Empresa.objects.create(codigo="o1946", razon_social="O1946")
+        self.sucursal = Sucursal.objects.create(empresa=self.empresa, codigo="S1", nombre="Uno")
+        self.ajena = Sucursal.objects.create(empresa=self.otra, codigo="AJ", nombre="Ajena")
+        self.privada = Moneda.objects.create(empresa=self.empresa, codigo_iso="EUR", nombre="Euro")
+        self.global_ = Moneda.objects.create(codigo_iso="XTS", nombre="Prueba", decimales=2)
+        self.serie = SerieFolio.objects.create(
+            empresa=self.empresa, sucursal=self.sucursal, tipo_documento="Factura", serie="A")
+        self._n = 0
+
+    def _api(self, *claves, **campos):
+        from seguridad.models import Permiso, UsuarioPermiso
+
+        self._n += 1
+        user = Usuario.objects.create(
+            username=f"u{self._n}@1946.test", email=f"u{self._n}@1946.test", empresa=self.empresa, **campos)
+        user.sucursales.add(self.sucursal)
+        for clave in claves:
+            permiso, _ = Permiso.objects.get_or_create(clave=clave, defaults={"nombre": clave})
+            UsuarioPermiso.objects.create(
+                usuario=user, permiso=permiso, tipo=UsuarioPermiso.TIPO_GRANT, empresa=self.empresa)
+        api = APIClient()
+        api.force_authenticate(user)
+        return api
+
+    # -- sucursales: solo administradores -------------------------------------
+
+    def _acciones_sucursal(self, api):
+        detalle = f"{self.SUCURSALES}{self.sucursal.codigo}/"
+        return {
+            "create": api.post(self.SUCURSALES, {"codigo": "S2", "nombre": "Dos"}, format="json"),
+            "partial_update": api.patch(detalle, {"nombre": "Cambiada"}, format="json"),
+            "destroy": api.delete(detalle),
+        }
+
+    def test_usuario_regular_no_escribe_sucursales_ni_con_configuracion(self):
+        api = self._api("R-CONFIGURACION", "C-CONFIGURACION", "E-CONFIGURACION", "D-CONFIGURACION")
+        for accion, resp in self._acciones_sucursal(api).items():
+            self.assertEqual(resp.status_code, 403, (accion, resp.data))
+        self.sucursal.refresh_from_db()
+        self.assertEqual((self.sucursal.nombre, self.sucursal.activo), ("Uno", True))
+        self.assertFalse(Sucursal.objects.filter(codigo="S2").exists())
+        self.assertEqual(api.get(self.SUCURSALES).status_code, 200)
+        self.assertEqual(APIClient().get(self.SUCURSALES).status_code, 401)
+
+    def test_administradores_escriben_sucursales_de_su_empresa(self):
+        for campos in ({"is_admin_empresa": True}, {"is_superuser": True}):
+            with self.subTest(**campos):
+                Sucursal.objects.filter(codigo="S2").delete()
+                Sucursal.objects.filter(pk=self.sucursal.pk).update(activo=True)
+                resp = self._acciones_sucursal(self._api(**campos))
+                self.assertEqual(
+                    {a: r.status_code for a, r in resp.items()},
+                    {"create": 201, "partial_update": 200, "destroy": 204})
+
+    def test_nadie_escribe_sucursales_de_otra_empresa(self):
+        for campos in ({"is_admin_empresa": True}, {"is_superuser": True}):
+            with self.subTest(**campos):
+                api = self._api(**campos)
+                ajena = f"{self.SUCURSALES}{self.ajena.codigo}/"
+                self.assertEqual(api.patch(ajena, {"nombre": "x"}, format="json").status_code, 404)
+                self.assertEqual(api.delete(ajena).status_code, 404)
+                # La empresa del body se ignora: ni se crea en otra ni se mueve.
+                codigo = f"N{self._n}"
+                alta = api.post(self.SUCURSALES, {"codigo": codigo, "nombre": codigo, "empresa": self.otra.pk}, format="json")
+                self.assertEqual(alta.status_code, 201, alta.data)
+                self.assertEqual(Sucursal.objects.get(codigo=codigo).empresa_id, self.empresa.pk)
+                self.assertEqual(api.patch(
+                    f"{self.SUCURSALES}{codigo}/", {"empresa": self.otra.pk}, format="json").status_code, 200)
+                self.assertEqual(Sucursal.objects.get(codigo=codigo).empresa_id, self.empresa.pk)
+        self.ajena.refresh_from_db()
+        self.assertEqual((self.ajena.nombre, self.ajena.activo), ("Ajena", True))
+
+    # -- monedas y series: C-, E- y D-CONFIGURACION ----------------------------
+
+    def _acciones_configuracion(self):
+        moneda, serie = f"{self.MONEDAS}EUR/", f"{self.SERIES}{self.serie.pk}/"
+        return (
+            ("C-CONFIGURACION", 201, lambda a: a.post(self.MONEDAS, {"codigo_iso": "CAD", "nombre": "Dólar"}, format="json")),
+            ("E-CONFIGURACION", 200, lambda a: a.patch(moneda, {"nombre": "Euro 2"}, format="json")),
+            ("D-CONFIGURACION", 204, lambda a: a.delete(moneda)),
+            ("C-CONFIGURACION", 201, lambda a: a.post(self.SERIES, {
+                "sucursal": self.sucursal.pk, "tipo_documento": "Pedido", "serie": "P"}, format="json")),
+            ("E-CONFIGURACION", 200, lambda a: a.patch(serie, {"relleno_ceros": 7}, format="json")),
+            ("D-CONFIGURACION", 204, lambda a: a.delete(serie)),
+        )
+
+    def test_monedas_y_series_exigen_su_codigo(self):
+        todos = {"R-CONFIGURACION", "C-CONFIGURACION", "E-CONFIGURACION", "D-CONFIGURACION"}
+        for i, (codigo, bien, llamar) in enumerate(self._acciones_configuracion()):
+            with self.subTest(i=i, codigo=codigo):
+                resp = llamar(self._api(*(todos - {codigo})))
+                self.assertEqual(resp.status_code, 403, resp.data)
+                self.assertIn(codigo, str(resp.data["detail"]))
+                resp = llamar(self._api(codigo))
+                self.assertEqual(resp.status_code, bien, resp.data)
+        self.assertEqual(self._api().get(self.MONEDAS).status_code, 200)
+        self.assertEqual(self._api().get(self.SERIES).status_code, 200)
+
+    def test_moneda_global_solo_la_escribe_el_superusuario(self):
+        url = f"{self.MONEDAS}XTS/"
+        cambios = ({"nombre": "Otra"}, {"activo": False}, {"decimales": 6})
+        regular = self._api("C-CONFIGURACION", "E-CONFIGURACION", "D-CONFIGURACION")
+        for nombre, api in (("regular", regular), ("admin", self._api(is_admin_empresa=True))):
+            with self.subTest(nombre):
+                for body in cambios:
+                    resp = api.patch(url, body, format="json")
+                    self.assertEqual(resp.status_code, 403, resp.data)
+                    self.assertIn("es global", str(resp.data["detail"]))
+                completo = {"codigo_iso": "XTS", "nombre": "Otra"}
+                self.assertEqual(api.put(url, completo, format="json").status_code, 403)
+                self.assertEqual(api.delete(url).status_code, 403)
+                self.assertEqual(api.get(url).status_code, 200)
+        self.global_.refresh_from_db()
+        self.assertEqual((self.global_.nombre, self.global_.activo, self.global_.decimales), ("Prueba", True, 2))
+        superusuario = self._api(is_superuser=True)
+        for body in cambios:
+            self.assertEqual(superusuario.patch(url, body, format="json").status_code, 200)
+        self.assertEqual(superusuario.put(url, {"codigo_iso": "XTS", "nombre": "Otra"}, format="json").status_code, 200)
+        self.assertEqual(superusuario.delete(url).status_code, 204)

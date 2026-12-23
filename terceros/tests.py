@@ -166,7 +166,8 @@ class ProveedorEmpresaTests(TestCase):
         self.assertIn("moneda", resp.data)
 
     def test_usuario_sin_empresa_no_crea_proveedor(self):
-        sin_empresa = Usuario.objects.create(username="libre", email="libre@acme.test")
+        # Superusuario: sin empresa no tiene códigos y otro usuario recibe antes el 403 (#1960).
+        sin_empresa = Usuario.objects.create(username="libre", email="libre@acme.test", is_superuser=True)
         self.client_api.force_authenticate(user=sin_empresa)
 
         resp = self.client_api.post(self.URL, self._body(), format="json")
@@ -3998,3 +3999,124 @@ class ClienteSelectorTests(TestCase):
         filas_despues, despues = consultas()
         self.assertEqual((filas_antes, filas_despues), (2, 12))
         self.assertEqual(antes, despues)
+
+
+class ProveedorEscrituraExigeCodigo1960Tests(TestCase):
+    """#1960: alta, edición y baja de proveedores exigen su código, el de Compras o el de
+    Configuración (las dos pantallas del front), antes de leer el body o de buscarlo."""
+
+    URL = ProveedorEmpresaTests.URL
+    setUpTestData = classmethod(ProveedorEmpresaTests.setUpTestData.__func__)
+    setUp = ProveedorEmpresaTests.setUp
+    _body = ProveedorEmpresaTests._body
+    _proveedor = ProveedorEmpresaTests._proveedor
+
+    def _api_con(self, *claves):
+        n = Usuario.objects.count()
+        user = Usuario.objects.create(username=f"u{n}@1960.test", email=f"u{n}@1960.test", empresa=self.empresa)
+        _otorgar(user, *claves)
+        api = APIClient()
+        api.force_authenticate(user)
+        return api
+
+    def _escrituras(self):
+        detalle = f"{self.URL}{self._proveedor().pk}/"
+        return (
+            ("C", 201, lambda api, body: api.post(self.URL, body, format="json")),
+            ("E", 200, lambda api, body: api.patch(detalle, body, format="json")),
+            ("E", 200, lambda api, body: api.put(detalle, body, format="json")),
+            ("D", 204, lambda api, body: api.delete(detalle)),
+        )
+
+    def test_sin_codigo_es_403_antes_del_body_y_del_proveedor(self):
+        todos = {f"{letra}-{seccion}" for letra in "RCED" for seccion in ("COMPRAS-PROV", "CONFIGURACION")}
+        antes = Proveedor.objects.count() + 1
+        for letra, _, llamar in self._escrituras():
+            with self.subTest(letra):
+                api = self._api_con(*(c for c in todos if not c.startswith(f"{letra}-")))
+                for body in (self._body(nombre="Cambiado"), {"rfc": "mal"}):
+                    resp = llamar(api, body)
+                    self.assertEqual(resp.status_code, 403, resp.data)
+                    self.assertIn(f"{letra}-COMPRAS-PROV o {letra}-CONFIGURACION", str(resp.data["detail"]))
+        self.assertEqual(Proveedor.objects.filter(nombre="Telas SA", activo=True).count(), antes)
+        lector = self._api_con()
+        self.assertEqual(lector.patch(f"{self.URL}999999999/", {}, format="json").status_code, 403)
+        self.assertEqual(lector.get(self.URL).status_code, 200)
+
+    def test_con_el_codigo_de_compras_o_de_configuracion_pasa(self):
+        for seccion in ("COMPRAS-PROV", "CONFIGURACION"):
+            for letra, bien, llamar in self._escrituras():
+                with self.subTest(seccion=seccion, letra=letra):
+                    resp = llamar(self._api_con(f"{letra}-{seccion}"), self._body(nombre="Con código"))
+                    self.assertEqual(resp.status_code, bien, resp.data)
+
+
+class DireccionPredeterminadaUnica1956Tests(TestCase):
+    """#1956: a lo más una dirección de envío predeterminada activa por cliente."""
+
+    def setUp(self):
+        from terceros.models import DireccionCliente
+
+        self.Direccion = DireccionCliente
+        self.empresa = Empresa.objects.create(codigo="dir-1956", razon_social="Dir 1956")
+        self.cliente = Cliente.objects.create(empresa=self.empresa, nombre="C1")
+        self.otro = Cliente.objects.create(empresa=self.empresa, nombre="C2")
+        user = Usuario.objects.create(
+            username="a@1956.test", email="a@1956.test", empresa=self.empresa, is_admin_empresa=True)
+        self.api = APIClient()
+        self.api.force_authenticate(user)
+
+    def _alta(self, cliente=None, **extra):
+        datos = DireccionClienteTests._datos_modelo(**extra)
+        resp = self.api.post(DIRECCIONES_URL, {"cliente": (cliente or self.cliente).pk, **datos}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        return resp.data["id"]
+
+    def _patch(self, pk, **datos):
+        resp = self.api.patch(f"{DIRECCIONES_URL}{pk}/", datos, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        return resp.data
+
+    def _marcadas(self, cliente=None):
+        return list(self.Direccion.objects.filter(
+            cliente=cliente or self.cliente, is_default=True, activo=True).values_list("pk", flat=True))
+
+    def test_marcar_una_desmarca_la_anterior_en_alta_y_edicion(self):
+        ajena = self._alta(self.otro, is_default=True)
+        una = self._alta(is_default=True)
+        sin_marca = self._alta()
+        self.assertEqual(self._marcadas(), [una])
+        dos = self._alta(is_default=True)
+        self.assertEqual(self._marcadas(), [dos])
+        self._patch(sin_marca, is_default=True)
+        self.assertEqual(self._marcadas(), [sin_marca])
+        self._patch(una, destinatario="Otro")  # sin mandar la marca no la recupera
+        self.assertEqual(self._marcadas(), [sin_marca])
+        self._patch(sin_marca, is_default=False)  # quedarse sin ninguna está permitido
+        self.assertEqual(self._marcadas(), [])
+        self.assertEqual(self._marcadas(self.otro), [ajena])
+        # El desmarcado queda en el historial.
+        self.assertEqual(self.Direccion.history.filter(id=dos).first().is_default, False)
+
+    def test_mover_la_predeterminada_a_otro_cliente(self):
+        una, suya = self._alta(is_default=True), self._alta(self.otro, is_default=True)
+        self._patch(una, cliente=self.otro.pk)
+        self.assertEqual((self._marcadas(), self._marcadas(self.otro)), ([], [una]))
+        self.assertTrue(self.Direccion.objects.get(pk=suya).activo)
+
+    def test_baja_y_restauracion(self):
+        una, dos = self._alta(is_default=True), self._alta()
+        self.assertEqual(self.api.delete(f"{DIRECCIONES_URL}{una}/").status_code, 204)
+        self.assertEqual(self._marcadas(), [])  # no se asciende otra sola
+        self._patch(dos, is_default=True)
+        self.Direccion.objects.filter(pk=una).update(is_default=True)  # baja anterior a #1956
+        self.Direccion.objects.get(pk=una).restore()
+        self.assertEqual(self._marcadas(), [dos])
+
+    def test_la_base_rechaza_dos_predeterminadas(self):
+        from django.db import IntegrityError, transaction
+
+        self._alta(is_default=True)
+        otra = self._alta()
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            self.Direccion.objects.filter(pk=otra).update(is_default=True)

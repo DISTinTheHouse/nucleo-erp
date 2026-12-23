@@ -51,7 +51,8 @@ from terceros.scope import clientes_base, clientes_con_cartera_visible, clientes
 import logging
 from nucleo.permisos import (
     CODIGO_CLIENTES_BORRAR, CODIGO_CLIENTES_CREAR, CODIGO_CLIENTES_EDITAR, CODIGOS_CLIENTES,
-    CODIGOS_CLIENTES_SELECTOR, CODIGOS_PEDIDO_NEUTRO, LecturaPorCodigo, exigir_codigo, permisos_de_la_peticion,
+    CODIGOS_CLIENTES_SELECTOR, CODIGOS_PEDIDO_NEUTRO, CODIGOS_PROVEEDORES_ESCRITURA, EscrituraPorCodigoMixin,
+    LecturaPorCodigo, exigir_codigo, permisos_de_la_peticion,
 )
 
 logger = logging.getLogger(__name__)
@@ -647,7 +648,8 @@ FILTROS_CLASIFICACION = (
         for campo in FILTROS_CLASIFICACION
     ],
 ]))
-class ProveedorViewSet(viewsets.ModelViewSet):
+class ProveedorViewSet(EscrituraPorCodigoMixin, viewsets.ModelViewSet):
+    codigos_escritura = CODIGOS_PROVEEDORES_ESCRITURA  # #1960
     queryset = Proveedor.objects.all()
     serializer_class = ProveedorSerializer
     # ``?search=`` se publicaba en el schema y se ignoraba sin esto (#839).
@@ -980,18 +982,36 @@ class DireccionClienteViewSet(viewsets.ModelViewSet):
         exigir_codigo(request, CODIGO_CLIENTES_EDITAR)
         return super().create(request, *args, **kwargs)
 
+    @staticmethod
+    def _dejar_unica_predeterminada(cliente_id, excluir_pk=None):
+        """Desmarca la predeterminada anterior del cliente (#1956), con el cliente bloqueado
+        para que dos altas simultáneas no dejen dos. Con ``save`` para que quede en el historial."""
+        Cliente.objects.select_for_update().only("pk").get(pk=cliente_id)
+        for otra in DireccionCliente.objects.filter(
+            cliente_id=cliente_id, is_default=True, activo=True,
+        ).exclude(pk=excluir_pk):
+            otra.is_default = False
+            otra.save(update_fields=["is_default"])
+
+    @transaction.atomic
     def perform_create(self, serializer):
         # ``validate_cliente`` ya garantizó que el cliente es de la empresa y tiene empresa.
-        serializer.save(empresa=serializer.validated_data["cliente"].empresa)
+        cliente = serializer.validated_data["cliente"]
+        if serializer.validated_data.get("is_default"):
+            self._dejar_unica_predeterminada(cliente.pk)
+        serializer.save(empresa=cliente.empresa)
 
     def update(self, request, *args, **kwargs):
         # PUT y PATCH (``partial_update`` llama a ``update``).
         exigir_codigo(request, CODIGO_CLIENTES_EDITAR)
         return super().update(request, *args, **kwargs)
 
+    @transaction.atomic
     def perform_update(self, serializer):
         # Un cliente heredado sin empresa conserva la de la dirección: nunca NULL.
         cliente = serializer.validated_data.get("cliente", serializer.instance.cliente)
+        if serializer.validated_data.get("is_default", serializer.instance.is_default):
+            self._dejar_unica_predeterminada(cliente.pk, excluir_pk=serializer.instance.pk)
         serializer.save(empresa=cliente.empresa if cliente.empresa_id else serializer.instance.empresa)
 
     def destroy(self, request, *args, **kwargs):

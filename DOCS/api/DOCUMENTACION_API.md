@@ -222,8 +222,8 @@ Permite ver detalles y editar sucursales.
 **Permisos**:
 
 - **Superusuario**: Acceso total.
-- **Admin Empresa**: Puede ver y editar (`PUT`/`PATCH`) las sucursales de su propia empresa.
-- **Usuario Normal**: Solo lectura (filtrado por permisos).
+- **Admin Empresa**: Puede ver, crear, editar (`PUT`/`PATCH`) y desactivar (`DELETE`) las sucursales de su propia empresa.
+- **Usuario Normal**: Solo lectura. Escribir responde `403 {"detail": "Solo un administrador de la empresa puede hacer este cambio."}` (#1946; antes se podía).
 - **Listar**: `GET /api/v1/nucleo/sucursales/`
 - **Detalle**: `GET /api/v1/nucleo/sucursales/{codigo}/`
 - **Editar**: `PATCH /api/v1/nucleo/sucursales/{codigo}/` (Requiere `is_admin_empresa=True`)
@@ -233,6 +233,8 @@ Permite ver detalles y editar sucursales.
 ## 🔢 3. Series y Folios
 
 Configuración de series y folios consecutivos para documentos (Facturas, Pedidos, etc.) por sucursal.
+
+**Permisos de escritura (#1946), también en `/api/v1/nucleo/monedas/`:** `POST` exige `C-CONFIGURACION`, `PUT`/`PATCH` `E-CONFIGURACION` y `DELETE` `D-CONFIGURACION`; sin el código, `403 {"detail": "No tienes permiso para esta acción (E-CONFIGURACION)."}`. Superusuario y administrador de empresa pasan siempre. Las lecturas no cambian. Una moneda **global** (`empresa: null`) es de todas las empresas: solo el superusuario la edita o la da de baja; los demás, administrador incluido, reciben `403` (#1959).
 
 ### Listar Series
 
@@ -1299,6 +1301,7 @@ Gestiona las combinaciones específicas (SKU, color, talla, precio).
   ```
 - **Crear**: `POST /api/v1/catalogo/producto-variante/` — rechaza (`400`) si `talla` no está permitida para la categoría del `producto` (ver `CategoriaProductoTalla` abajo); sin categoría en el producto, no hay restricción.
 - **Editar**: `PATCH /api/v1/catalogo/producto-variante/{id}/` — misma validación si cambias `producto` o `talla`.
+- **SKU repetido (#1949)**: si otra variante de la empresa ya tiene ese `sku`, alta y edición responden `400 {"sku": ["..."]}`. Antes, `500`.
 - **Eliminar**: `DELETE /api/v1/catalogo/producto-variante/{id}/`
 
 ### Onboarding de Alta (SKU simplificado)
@@ -1498,6 +1501,7 @@ Una categoría sin ninguna talla configurada rechaza el alta de variante por com
 
 ### Proveedores: escritura (`/api/v1/terceros/proveedores/`)
 
+- **Permisos (#1960)**: `POST` exige `C-COMPRAS-PROV` o `C-CONFIGURACION`; `PUT`/`PATCH`, `E-COMPRAS-PROV` o `E-CONFIGURACION`; `DELETE`, `D-COMPRAS-PROV` o `D-CONFIGURACION`. Sin ninguno, `403 {"detail": "No tienes permiso para esta acción (E-COMPRAS-PROV o E-CONFIGURACION)."}` antes de leer el body o de buscar al proveedor. Superusuario y administrador de empresa pasan siempre. Las lecturas no cambian.
 - `empresa` es **solo lectura**: la asigna el servidor con la empresa del usuario. Si el body la manda, se ignora; un PATCH/PUT no la cambia.
 - Usuario sin empresa → `400 {"empresa": ...}` en el POST.
 - `contacto_principal`, `telefono` y `email` son opcionales: si no se conocen, se omiten o van como `""` (no `null`). Un `email` con formato inválido sigue siendo `400`.
@@ -1590,6 +1594,7 @@ Listado de direcciones registradas de los clientes, incluyendo información de u
 - **Filtros** (EC-775):
   - `?cliente=<id>`: solo las direcciones de ese cliente. Se aplica después del alcance por empresa: un cliente de otra empresa o inexistente regresa `200 []`. Un valor no entero es `400` para cualquier usuario, también sin empresa (`{"cliente": ["Debe ser un entero válido."]}`, lista como todo error de campo, #1627). Sin el parámetro (o vacío), la lista completa de la empresa.
   - Solo el listado: el detalle `{id}/` lo ignora.
+- **Una sola predeterminada por cliente (#1956)**: guardar una dirección con `is_default: true` le quita la marca a la anterior en la misma operación; las demás no hay que editarlas. Dar de baja una dirección le quita la marca. La base también lo impide (`uq_direccion_default_por_cliente`).
 - **Orden**: la predeterminada primero (`is_default=true`) y luego `id` ascendente. `?ordering=` lo reemplaza.
 - **Paginación**: no; arreglo plano.
 - **Respuesta**:

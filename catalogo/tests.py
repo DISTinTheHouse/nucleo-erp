@@ -2968,3 +2968,80 @@ class VarianteCombinacionUnicaApiTests(TestCase):
         self.assertEqual(resp.status_code, 200, resp.content)
         resp = c.put(f"{VARIANTES_URL}{self.existente.pk}/", self._body(sku="A00007MARM"), format="json")
         self.assertEqual(resp.status_code, 200, resp.content)
+
+
+class VarianteSkuRepetido1949Tests(TestCase):
+    """#1949: un SKU que ya usa otra variante de la empresa es 400 en ``sku``, al crear y al
+    editar, también cuando otra petición lo guarda entre la validación y el guardado."""
+
+    setUpTestData = classmethod(VarianteCombinacionUnicaApiTests.setUpTestData.__func__)
+    _client = VarianteCombinacionUnicaApiTests._client
+    _body = VarianteCombinacionUnicaApiTests._body
+
+    REPETIDO = {"sku": ["El SKU 'A00007NEGM' ya existe."]}
+
+    def _url(self, variante):
+        return f"{VARIANTES_URL}{variante.pk}/"
+
+    def _escrituras(self):
+        c = self._client()
+        return (
+            ("post", lambda sku: c.post(VARIANTES_URL, self._body(talla=self.g.pk, sku=sku), format="json")),
+            ("patch", lambda sku: c.patch(self._url(self.existente), {"sku": sku}, format="json")),
+            ("put", lambda sku: c.put(self._url(self.existente), self._body(sku=sku), format="json")),
+        )
+
+    def test_sku_repetido_es_400_en_sku(self):
+        for metodo, llamar in self._escrituras():
+            with self.subTest(metodo):
+                resp = llamar("A00007NEGM")
+                self.assertEqual((resp.status_code, resp.json()), (400, self.REPETIDO))
+        self.existente.refresh_from_db()
+        self.assertEqual(self.existente.sku, "A00007MARM")
+
+    def test_el_propio_y_el_de_otra_empresa_se_permiten(self):
+        otra = Empresa.objects.create(codigo="comb-2", razon_social="Comb 2")
+        producto = Producto.objects.create(empresa=otra, nombre="Bata", cod_proscai="A00007")
+        ProductoVariante.objects.create(
+            producto=producto, empresa=otra, color=self.color, talla=self.m, sku="DE-OTRA", precio_base="1")
+        for metodo, llamar in self._escrituras()[1:]:
+            for sku in ("A00007MARM", "DE-OTRA", "A00007MARM"):
+                with self.subTest(metodo=metodo, sku=sku):
+                    self.assertEqual(llamar(sku).status_code, 200)
+
+    def test_editar_otro_campo_no_revisa_el_sku(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        with CaptureQueriesContext(connection) as consultas:
+            self._client().patch(self._url(self.existente), {"precio_base": "1"}, format="json")
+        self.assertFalse([q for q in consultas if '"sku" = ' in q["sql"] and "SELECT 1" in q["sql"]])
+
+    def test_carrera_es_400_y_no_500(self):
+        from unittest import mock
+
+        from catalogo.api.serializers import ProductoVarianteSerializer
+
+        # La otra petición aún no guardaba cuando se validó.
+        original = ProductoVarianteSerializer.validate
+
+        def sin_ver_la_otra(serializer, attrs):
+            sku = attrs.pop("sku")
+            attrs = original(serializer, attrs)
+            return {**attrs, "sku": sku}
+
+        for metodo, llamar in self._escrituras():
+            with self.subTest(metodo), mock.patch.object(ProductoVarianteSerializer, "validate", sin_ver_la_otra):
+                resp = llamar("A00007NEGM")
+                self.assertEqual((resp.status_code, resp.json()), (400, self.REPETIDO))
+
+    def test_otro_integrity_error_no_se_presenta_como_sku_repetido(self):
+        from unittest import mock
+
+        from django.db import IntegrityError
+
+        from catalogo.api.serializers import ProductoVarianteSerializer
+
+        with mock.patch.object(ProductoVarianteSerializer, "save", side_effect=IntegrityError("otra")):
+            with self.assertRaises(IntegrityError):
+                self._client().patch(self._url(self.existente), {"sku": "NUEVO"}, format="json")
