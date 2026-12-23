@@ -133,6 +133,18 @@ class Proveedor(StatusLifecycleModel):
     # Maquilero (centro de confección externo): puede ser ``centro_confeccion``
     # de una OP. El listado filtra con ``?es_maquilero=true``.
     es_maquilero = models.BooleanField(default=False, db_index=True)
+    # Qué nos surte o hace; un proveedor puede tener varias. ``db_default``: el
+    # código anterior sigue insertando mientras la migración ya corrió.
+    es_proveedor_mp = models.BooleanField("Compras de materia prima", default=False, db_default=False)
+    es_proveedor_pt = models.BooleanField("Compras de producto terminado", default=False, db_default=False)
+    es_bordador = models.BooleanField("Centro de bordado", default=False, db_default=False)
+    es_internacional = models.BooleanField("Compras internacionales", default=False, db_default=False)
+    # Qué se le compra en el extranjero; solo con ``es_internacional``.
+    internacional_telas = models.BooleanField(default=False, db_default=False)
+    internacional_avios = models.BooleanField(default=False, db_default=False)
+    internacional_prendas = models.BooleanField(default=False, db_default=False)
+    pais = models.CharField("País", max_length=60, blank=True, default="", db_default="")
+    tax_id = models.CharField("Tax ID", max_length=40, blank=True, default="", db_default="")
     #condiciones
     lista_precios = models.PositiveSmallIntegerField(default=1)
     descuento_monto = models.DecimalField(max_digits=12,decimal_places=2, default=0)

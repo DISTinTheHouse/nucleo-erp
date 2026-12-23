@@ -642,6 +642,10 @@ class ProveedorViewSet(viewsets.ModelViewSet):
         "email", "telefono", "fecha_alta", "fecha_baja", "fecha_ultima_compra", "plazo_dias", "dias_credito",
         "activo", "created_at", "updated_at",
     ]
+    # ``?es_bordador=true``...: se combinan entre sí (AND).
+    FILTROS_CLASIFICACION = (
+        "es_maquilero", "es_proveedor_mp", "es_proveedor_pt", "es_bordador", "es_internacional",
+    )
     # Las bajas que lista ``?activo=false`` también se abren: detalle, historial
     # y ``kpis-detalle`` en solo lectura; editarlas o darlas de baja es 400 (#888).
     ACCIONES_CON_BAJAS = {
@@ -661,8 +665,9 @@ class ProveedorViewSet(viewsets.ModelViewSet):
         if self.action == "list":
             # ``?activo=false`` lista las bajas (#863).
             qs = qs.filter(activo=booleano_param(self.request, "activo", True))
-            if "es_maquilero" in self.request.query_params:
-                qs = qs.filter(es_maquilero=booleano_param(self.request, "es_maquilero", True))
+            for campo in self.FILTROS_CLASIFICACION:
+                if campo in self.request.query_params:
+                    qs = qs.filter(**{campo: booleano_param(self.request, campo, True)})
             return qs
         if self.action in self.ACCIONES_CON_BAJAS:
             return qs

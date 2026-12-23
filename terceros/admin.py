@@ -32,7 +32,10 @@ class ClienteAdmin(admin.ModelAdmin):
 @admin.register(Proveedor)
 class ProveedorAdmin(admin.ModelAdmin):
     list_display = ("codigo", "nombre", "razon_social", "rfc", "empresa", "telefono", "email", "moneda", "activo", "fecha_alta")
-    list_filter = ("empresa", "activo", "moneda", "sat_regimen_fiscal", "sat_forma_pago", "sat_metodo_pago")
+    list_filter = (
+        "empresa", "activo", "es_proveedor_mp", "es_proveedor_pt", "es_internacional", "es_bordador", "es_maquilero",
+        "moneda", "sat_regimen_fiscal", "sat_forma_pago", "sat_metodo_pago",
+    )
     search_fields = (
         "id",
         "codigo",
