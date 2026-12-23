@@ -36,6 +36,8 @@ DOCUMENTOS_CONFIG = [
         "fecha_field": "fecha_oc",
         "estatus_field": "estatus",
         "estatus_label_field": "get_estatus_display",
+        # #1954: una OC con el saldo cerrado llega como "Recibida"; así se distingue.
+        "campos_extra": ("saldo_cerrado",),
     },
     {
         "tipo": "factura",
@@ -288,6 +290,7 @@ def campos_de_documento(cfg, modelo):
     leidos = {
         modelo._meta.pk.name, cfg["folio_field"], cfg["estatus_field"], cfg["fecha_field"],
         "activo", "empresa", "sucursal", "vendedor",  # vendedor: alcance de cotizaciones (#1311)
+        *cfg.get("campos_extra", ()),
     }
     return sorted(c for c in leidos if c in existentes)
 
@@ -315,6 +318,7 @@ def fila_de_documento(cfg, doc):
         "estatus": getattr(doc, cfg["estatus_field"]),
         "estatus_label": _estatus_label(doc, cfg["estatus_field"], cfg["estatus_label_field"]),
         "fecha": getattr(doc, cfg["fecha_field"]),
+        **{campo: getattr(doc, campo) for campo in cfg.get("campos_extra", ())},
     }
 
 

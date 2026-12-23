@@ -6759,6 +6759,33 @@ class PedidoDocumentosTests(TestCase):
 
     # --- facturas y cobros ---------------------------------------------------
 
+    def test_oc_con_saldo_cerrado_se_distingue_sin_consultas_por_fila(self):
+        """#1954: llega como "Recibida", igual que una completa; ``saldo_cerrado`` lo dice."""
+        from compras.models import OrdenCompra
+
+        pedido = self._pedido()
+
+        def oc(cerrado):
+            return OrdenCompra.objects.create(
+                pedido=pedido, folio=self._siguiente("OC"), empresa=self.empresa, sucursal=self.sucursal,
+                proveedor=self.maquilero, moneda=self.moneda, usuario=self.usuario, fecha_oc=timezone.localdate(),
+                estatus=OrdenCompra.EstatusOrdenCompra.RECIBIDA, saldo_cerrado=cerrado,
+            ).pk
+
+        def consultar():
+            with CaptureQueriesContext(connection) as consultas:
+                data = self._data(pedido)
+            return data, len(consultas)
+
+        cerrada = oc(True)
+        _, con_una = consultar()
+        completa = oc(False)
+        data, con_dos = consultar()
+        self.assertEqual({o["id"]: o["saldo_cerrado"] for o in data["ordenes_compra"]}, {cerrada: True, completa: False})
+        self.assertEqual({o["estatus_label"] for o in data["ordenes_compra"]}, {"Recibida"})
+        self.assertEqual(con_una, con_dos)
+        self.assertNotIn("saldo_cerrado", (data["cotizaciones"] or [{}])[0])
+
     def test_factura_y_cobro_de_otra_empresa_no_aparecen(self):
         """#1203: una factura de B que apunta al pedido de A no es de A."""
         pedido = self._pedido()
@@ -7272,7 +7299,9 @@ class PedidoDocumentosTests(TestCase):
         self._documentos_de_produccion_y_compras(pedido)
         data = self._data(pedido)
         for bloque in self._BLOQUES_EC920:
-            self.assertEqual(set(data[bloque][0]), {"id", "folio", "estatus", "estatus_label", "fecha"}, bloque)
+            extra = {"saldo_cerrado"} if bloque == "ordenes_compra" else set()  # #1954
+            self.assertEqual(
+                set(data[bloque][0]), {"id", "folio", "estatus", "estatus_label", "fecha"} | extra, bloque)
 
     def test_bloques_de_pedido_documentos_de_otra_empresa_no_aparecen(self):
         """Datos legados de B ligados al pedido de A por cualquier camino (FK
@@ -9189,7 +9218,9 @@ class RechazoCotizacionComentarioTests(TestCase):
             kwargs = avisar.call_args.kwargs
             self.assertEqual((kwargs["tipo"], kwargs["codigo_rol"]), ("cotizacion_cambios_solicitados", "MESA-DE-CONTROL"))
             self.assertEqual(kwargs["data"]["cotizacion_id"], self.cotizacion.pk)
-            self._como(self.vendedor).patch(self.url, {"oc": "OC-1316-B"}, format="json")
+            # #1948: en Cambios solicitados ya no se edita.
+            resp = self._como(self.vendedor).patch(self.url, {"oc": "OC-1316-B"}, format="json")
+            self.assertEqual(resp.status_code, 400, resp.content)
             self.assertEqual(avisar.call_count, 1)
 
     def test_cambios_solicitados_no_se_envian_a_revision(self):  # #710
@@ -9633,6 +9664,8 @@ class CotizacionFlujoEndurecidoTests(TestCase):
         return c
 
     def test_patch_ignora_estatus_y_campos_de_flujo(self):
+        # En Borrador: En revisión ya no se edita (#1948).
+        Cotizacion.objects.filter(pk=self.cotizacion.pk).update(estatus=1)
         for payload in (
             {"estatus": 3}, {"estatus": 4}, {"estatus": 5},
             {"autorizada_at": "2026-01-01T00:00:00Z"},
@@ -9643,7 +9676,7 @@ class CotizacionFlujoEndurecidoTests(TestCase):
                 resp = self._como(self.vendedor).patch(self.url, payload, format="json")
                 self.assertEqual(resp.status_code, 200, resp.content)
                 self.cotizacion.refresh_from_db()
-                self.assertEqual(self.cotizacion.estatus, 2)
+                self.assertEqual(self.cotizacion.estatus, 1)
                 self.assertIsNone(self.cotizacion.autorizada_at)
                 self.assertIsNone(self.cotizacion.cambios_solicitados_at)
                 self.assertIsNone(self.cotizacion.aprobado_snapshot)
@@ -17245,3 +17278,96 @@ class RecordatoriosCrmTests(OportunidadesBase):
         with mock.patch("ventas.services.recordatorios_crm.generar", side_effect=RuntimeError("x")):
             resp = self._client(self.ana).get(self.CONTADOR)
         self.assertEqual(resp.status_code, 200)
+
+class CotizacionSinEdicion1948Tests(TestCase):
+    """#1948: En revisión (2) y Cambios solicitados (5) no se editan por ninguna ruta, ni por
+    un administrador o el superusuario; en los demás estatus todo sigue igual."""
+
+    _payload = CotizacionOnboardingRendimientoTests._payload
+    N_PRODUCTOS, N_TALLAS = 1, 1
+
+    @classmethod
+    def setUpTestData(cls):
+        CotizacionOnboardingRendimientoTests.setUpTestData.__func__(cls)
+        cls.superusuario = Usuario.objects.create(
+            username="su@perf.test", email="su@perf.test", empresa=cls.empresa, is_superuser=True)
+        cls.vendedor = Usuario.objects.create(username="ve@perf.test", email="ve@perf.test", empresa=cls.empresa)
+
+    def setUp(self):
+        resp = self._api(self.vendedor).post(COTIZACION_ONBOARDING_URL, self._payload(), format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.cot = Cotizacion.objects.get(pk=resp.json()["cotizacion"]["id"])
+        self.renglon = CotizacionDetalle.objects.get(cotizacion=self.cot)
+
+    def _api(self, user):
+        api = APIClient()
+        api.force_authenticate(user)
+        return api
+
+    def _estatus(self, estatus, **campos):
+        Cotizacion.objects.filter(pk=self.cot.pk).update(estatus=estatus, **campos)
+
+    def _ediciones(self, user):
+        """(clave del 400, respuesta) de cada ruta que edita la cotización."""
+        api = self._api(user)
+        payload = self._payload(self.cot.pk)
+        payload["detalle"][0]["precio_unitario"] = "99.00"
+        renglon = {"cotizacion": self.cot.pk, "producto": self.productos[0].pk, "precio_unitario": "5.00"}
+        return (
+            ("cotizacion_id", api.post(COTIZACION_ONBOARDING_URL, payload, format="json")),
+            ("cotizacion", api.patch(f"{COTIZACIONES_URL}{self.cot.pk}/", {"oc": "CAMBIO"}, format="json")),
+            ("cotizacion", api.patch(
+                f"{COTIZACION_DETALLE_URL}{self.renglon.pk}/", {"precio_unitario": "99.00"}, format="json")),
+            ("cotizacion", api.post(COTIZACION_DETALLE_URL, renglon, format="json")),
+        )
+
+    def test_en_revision_y_con_cambios_solicitados_es_400_para_todos(self):
+        for estatus in (2, 5):
+            self._estatus(estatus)
+            for user in (self.vendedor, self.usuario, self.superusuario):
+                for i, (clave, resp) in enumerate(self._ediciones(user)):
+                    with self.subTest(estatus=estatus, user=user.username, ruta=i):
+                        self.assertEqual(resp.status_code, 400, resp.content)
+                        self.assertEqual(list(resp.json()), [clave])
+                        self.assertIn("no se puede editar", str(resp.json()[clave]))
+            self.cot.refresh_from_db()
+            self.assertEqual((self.cot.estatus, self.cot.oc), (estatus, Cotizacion._meta.get_field("oc").get_default()))
+            self.assertEqual(
+                list(CotizacionDetalle.objects.filter(cotizacion=self.cot).values_list("pk", "precio_unitario")),
+                [(self.renglon.pk, Decimal("10.00"))])
+
+    def test_los_demas_estatus_siguen_editables(self):
+        editar = lambda: self._api(self.vendedor).patch(
+            f"{COTIZACIONES_URL}{self.cot.pk}/", {"oc": "CAMBIO"}, format="json")
+        guardar = lambda: self._api(self.vendedor).post(
+            COTIZACION_ONBOARDING_URL, self._payload(self.cot.pk), format="json")
+        for llamar, casos in (
+            (editar, ((1, {}, 200, 1), (4, {}, 200, 4), (3, {"autorizada_at": timezone.now()}, 200, 5))),
+            (guardar, ((1, {}, 201, 1), (4, {}, 201, 1), (3, {"autorizada_at": timezone.now()}, 201, 5))),
+        ):
+            for antes, campos, codigo, despues in casos:
+                with self.subTest(antes=antes, codigo=codigo):
+                    self._estatus(antes, **campos)
+                    resp = llamar()
+                    self.assertEqual(resp.status_code, codigo, resp.content)
+                    self.cot.refresh_from_db()
+                    self.assertEqual(self.cot.estatus, despues)
+
+    def test_patch_relee_el_estatus_bajo_el_bloqueo(self):
+        # Se leyó en Borrador y otra petición la envió a revisión antes de guardar: antes el
+        # guardado la regresaba a Borrador.
+        leida = Cotizacion.objects.get(pk=self.cot.pk)
+        self._estatus(2)
+        with patch("ventas.api.views.CotizacionViewSet.get_object", return_value=leida):
+            resp = self._api(self.vendedor).patch(f"{COTIZACIONES_URL}{self.cot.pk}/", {"oc": "X"}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.cot.refresh_from_db()
+        self.assertEqual(self.cot.estatus, 2)
+
+    def test_un_renglon_no_se_mueve_a_una_en_revision(self):
+        otra = Cotizacion.objects.create(empresa=self.empresa, vendedor=self.vendedor, estatus=2)
+        resp = self._api(self.vendedor).patch(
+            f"{COTIZACION_DETALLE_URL}{self.renglon.pk}/", {"cotizacion": otra.pk}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.renglon.refresh_from_db()
+        self.assertEqual(self.renglon.cotizacion_id, self.cot.pk)

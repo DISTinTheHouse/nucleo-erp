@@ -1891,6 +1891,7 @@ El vendedor realiza el onboarding desde **Cotizaciones**. Al guardar la cotizaci
 
 - **Endpoint**: `PATCH /api/v1/ventas/cotizaciones/{id}/`
 - Regla: la edición está permitida dentro del periodo configurado. Si la cotización ya estaba `Autorizada (3)`, al editar pasa a `Cambios Por Autorizar (5)` y mesa de control debe decidir.
+- **En revisión (2) y Cambios por autorizar (5) no se editan (#1948)**, tampoco un administrador o el superusuario: `400 {"cotizacion_id": "..."}` en `onboarding/` y `400 {"cotizacion": "..."}` en `PATCH cotizaciones/{id}/` y en `POST`/`PATCH cotizacion-detalle/`. Desde 2, Mesa de Control la rechaza (4) y el vendedor la corrige; desde 5, Mesa acepta o rechaza los cambios.
 - La edición **no** modifica el `Pedido` automáticamente en este flujo de vendedor. El `Pedido` solo se actualiza si mesa de control ejecuta `aceptar-cambios` o usa el endpoint directo de edición de pedido documentado más abajo.
 - Para editar también el detalle (productos/tallas/bordado), re-envía `POST /api/v1/ventas/cotizaciones/onboarding/` agregando `cotizacion_id` (y el detalle completo actualizado).
 
@@ -2403,7 +2404,7 @@ Cada documento que nació del pedido, para la pestaña "Documentos" del detalle.
     "cobros": [{ "cobro_id": 9, "importe_aplicado": "500.00", "folio": "COB-00009", "estatus": "Aplicado", "fecha": "2026-11-15",
                  "factura_folio": "FAC-00028", "moneda_codigo": "MXN" }],
     "cotizaciones": [{ "id": 51, "folio": null, "estatus": 3, "estatus_label": "AUTORIZADA", "fecha": "2026-11-01T17:02:11Z" }],
-    "ordenes_compra": [{ "id": 235, "folio": "O-00002", "estatus": 3, "estatus_label": "Autorizada", "fecha": "2026-11-05" }],
+    "ordenes_compra": [{ "id": 235, "folio": "O-00002", "estatus": 3, "estatus_label": "Autorizada", "fecha": "2026-11-05", "saldo_cerrado": false }],
     "ordenes_produccion": [{ "id": 8, "folio": "OP-00008", "estatus": 1, "estatus_label": "Pendiente", "fecha": "..." }],
     "ordenes_bordado": [{ "id": 45, "folio": "OB-00045", "estatus": 2, "estatus_label": "Programado", "fecha": "..." }],
     "ordenes_reflejante": [],
@@ -2412,6 +2413,7 @@ Cada documento que nació del pedido, para la pestaña "Documentos" del detalle.
   }
   ```
 - **`cotizaciones`, `ordenes_compra`, `ordenes_produccion`, `ordenes_bordado`, `ordenes_reflejante`, `ordenes_corte_manga`, `packings`** (EC-920): los mismos documentos que `documentos[]` del detalle del pedido (`GET /pedidos/{id}/`), con la misma relación y el mismo alcance (`documentos_visibles` en `ventas/services/pedido_documentos_service.py`): activos, de la empresa del pedido y, para quien no es admin ni superusuario, las OB/OR/OCM y packings solo de sus sucursales (#536). La OC cuenta en todos los pedidos que surte (#1263): los de `OrdenCompra.pedidos` (M2M) y el de la FK `pedido` (su primero); también en `documentos[]` del detalle. La OP, la principal o ligada por `pedidos_ids`. `folio` es `null` en la cotización (el modelo no tiene folio; se identifica por `id`). `estatus` es el valor guardado (entero o texto según el documento) y `estatus_label` su etiqueta; `fecha` es `created_at` (cotización y packing), `fecha_oc` (OC, solo fecha) o `fecha_inicio` (órdenes de producción). Sin importes: la pestaña no los necesita.
+- **`ordenes_compra[].saldo_cerrado`** (#1954, solo lectura): `true` si la OC se dio por terminada sin recibir todo. Llega con `estatus: 5` y `estatus_label: "Recibida"`, igual que una recibida completa: usar este campo para distinguirla. Solo en las OC.
 - **`facturas` / `cobros`**: `null` sin el permiso de su sección (tabla de arriba): ocultar esas secciones. Facturas activas; cobros activos y no cancelados aplicados a ellas. `moneda_codigo` es el código ISO (en un cobro sin moneda, la de su cuenta bancaria).
 - **`salidas_maquila[].total`**: `null` sin `R-PRODUCCION-COSTOS` (mismo permiso que `GET /produccion/salidas-maquila/`); la sección entera es `null` sin `R-PRODUCCION-OP`. Es el total del documento SM, que puede cubrir más de un pedido; no es la parte de este pedido.
 - **`movimientos_inventario`**: los ligados al pedido (p. ej. la salida del despacho) y los de las transferencias (TR) de sus pickings, alta y cada traslado, por `Transferencia.picking` (EC-916). Una TR manual nunca aparece aunque su texto mencione un picking.

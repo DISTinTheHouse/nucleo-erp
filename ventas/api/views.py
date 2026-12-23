@@ -637,6 +637,28 @@ def _notificar_cambios_solicitados(cotizacion):
     )
 
 
+#: #1948: estatus en que Mesa de Control tiene la cotización y nadie la edita (tampoco un
+#: administrador o el superusuario): autorizaría o aceptaría algo distinto de lo que revisó.
+COTIZACION_SIN_EDICION = {
+    2: (
+        "La cotización está en revisión de Mesa de Control y no se puede editar. "
+        "Para cambiarla, Mesa de Control debe rechazarla."
+    ),
+    5: (
+        "La cotización tiene cambios pendientes de que Mesa de Control los acepte o los rechace "
+        "y no se puede editar."
+    ),
+}
+
+
+def exigir_cotizacion_editable(cotizacion, clave):
+    """``400`` en ``clave`` si la cotización está en ``COTIZACION_SIN_EDICION``. Se llama con
+    la fila ya bloqueada: así no compite con ``enviar-revision`` ni con ``autorizar``."""
+    mensaje = COTIZACION_SIN_EDICION.get(cotizacion.estatus)
+    if mensaje:
+        raise ValidationError({clave: mensaje})
+
+
 class CotizacionViewSet(
     ConcurrencyConflictsAs409Mixin, CodigoDeErrorEnEncabezadoMixin, AltaIdempotenteBase, viewsets.ModelViewSet,
 ):
@@ -715,7 +737,7 @@ class CotizacionViewSet(
     def perform_update(self, serializer):
         user = self.request.user
         empresa = getattr(user, "empresa", None)
-        cotizacion = self.get_object()
+        cotizacion = serializer.instance
         if not empresa or cotizacion.empresa_id != empresa.pk:  # superusuario incluido (EC-798)
             raise ValidationError({"cotizacion": "No tienes acceso a esta cotización."})
         if not getattr(user, "is_superuser", False) and not getattr(
@@ -730,33 +752,33 @@ class CotizacionViewSet(
         edit_minutes = int(getattr(settings, "COTIZACION_EDIT_WINDOW_MINUTES", 30))
         edit_minutes = max(1, edit_minutes)
 
-        if cotizacion.estatus == 3 and cotizacion.autorizada_at:
-            limite = cotizacion.autorizada_at + timedelta(minutes=edit_minutes)
-            if (
-                timezone.now() > limite
-                and not getattr(user, "is_superuser", False)
-                and not getattr(user, "is_admin_empresa", False)
-            ):
-                raise ValidationError(
-                    {
-                        "cotizacion": "La cotización ya no está dentro del periodo permitido para edición."
-                    }
-                )
-            cotizacion.estatus = 5
-            cotizacion.cambios_solicitados_at = timezone.now()
-            entra_a_cambios = True
-        else:
-            entra_a_cambios = False
-
         with transaction.atomic():
+            # #1948: bloqueada y releída. Con lo leído antes, guardar regresaba el estatus de
+            # una cotización que otra petición acababa de enviar a revisión.
+            cotizacion.refresh_from_db(from_queryset=Cotizacion.objects.select_for_update())
+            exigir_cotizacion_editable(cotizacion, "cotizacion")
+            entra_a_cambios = cotizacion.estatus == 3 and bool(cotizacion.autorizada_at)
+            if entra_a_cambios:
+                limite = cotizacion.autorizada_at + timedelta(minutes=edit_minutes)
+                if (
+                    timezone.now() > limite
+                    and not getattr(user, "is_superuser", False)
+                    and not getattr(user, "is_admin_empresa", False)
+                ):
+                    raise ValidationError(
+                        {
+                            "cotizacion": "La cotización ya no está dentro del periodo permitido para edición."
+                        }
+                    )
+                # Los guarda ``serializer.save()``, que escribe la fila completa.
+                cotizacion.estatus = 5
+                cotizacion.cambios_solicitados_at = timezone.now()
             # Hotfix go-live (2D). El anticipo contra el total sólo si el PATCH trae montos
             # (EC-571/EC-1084); lo guardado lo revisan enviar-revision y autorizar.
             subtotales.recalcular_totales_cotizacion(
                 serializer.save(),
                 revisar_anticipo=not subtotales.CAMPOS_QUE_REVISAN_ANTICIPO.isdisjoint(serializer.validated_data),
             )
-            if cotizacion.estatus == 5:
-                cotizacion.save(update_fields=["estatus", "cambios_solicitados_at"])
             if entra_a_cambios:  # #1316: solo al entrar a 5 (desde Autorizada)
                 _notificar_cambios_solicitados(cotizacion)
 
@@ -1880,6 +1902,7 @@ class CotizacionViewSet(
                         .first()
                     )
                     self._exigir_acceso_cotizacion_onboarding(cotizacion, user, empresa)
+                    exigir_cotizacion_editable(cotizacion, "cotizacion_id")  # #1948
 
                     entra_a_cambios = cotizacion.estatus == 3 and bool(cotizacion.autorizada_at)
                     if cotizacion.estatus == 3 and cotizacion.autorizada_at:
@@ -3004,6 +3027,24 @@ class CotizacionDetalleViewSet(viewsets.ModelViewSet):
         if empresa:
             return qs.filter(cotizacion__empresa=empresa)
         return qs.none()
+
+    @staticmethod
+    def _exigir_editables(ids):
+        """#1948: los renglones, con la misma regla que la cotización (bloqueada en orden)."""
+        for cotizacion in Cotizacion.objects.select_for_update().filter(pk__in=ids).order_by("pk"):
+            exigir_cotizacion_editable(cotizacion, "cotizacion")
+
+    @transaction.atomic
+    def perform_create(self, serializer):
+        self._exigir_editables({serializer.validated_data["cotizacion"].pk})
+        serializer.save()
+
+    @transaction.atomic
+    def perform_update(self, serializer):
+        actual = serializer.instance.cotizacion_id
+        destino = serializer.validated_data.get("cotizacion")
+        self._exigir_editables({actual, destino.pk if destino else actual})
+        serializer.save()
 
 
 def _nombre_corto(nombre, largo=40):
