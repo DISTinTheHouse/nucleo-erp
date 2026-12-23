@@ -23,6 +23,12 @@ class PagoService:
     @staticmethod
     @transaction.atomic
     def aplicar_pago(pago: Pago, usuario=None):
+        # #1952: el pago primero, y uno que ya movió saldos no se aplica otra vez. El estatus
+        # no lo dice (la vista ya guardó Aplicado); su movimiento bancario sí.
+        Pago.objects.select_for_update().get(pk=pago.pk)
+        mb = MovimientoBancario.objects.filter(pago=pago).first()
+        if mb is not None and mb.estatus != MovimientoBancario.Estatus.CANCELADO:
+            raise ErrorDeNegocio({"estatus": "El pago ya está aplicado."})
         # Facturas antes que CxP, el mismo orden que el registro de la factura y la
         # edición de la CxP: así la factura no deja de estar Registrada entre la
         # comprobación de abajo y el guardado.
@@ -161,7 +167,6 @@ class PagoService:
         cuenta.saldo_actual = (saldo_anterior - total_pagado).quantize(Decimal("0.01"))
         cuenta.save()
 
-        mb = MovimientoBancario.objects.filter(pago=pago).first()
         if mb is None:
             MovimientoBancario.objects.create(
                 cuenta_bancaria=cuenta,
@@ -187,6 +192,8 @@ class PagoService:
     @staticmethod
     @transaction.atomic
     def cancelar_pago(pago: Pago, usuario=None):
+        # Bloqueo (#1952), como en cobros (#575): dos cancelaciones devolvían saldos dos veces.
+        pago.estatus = Pago.objects.select_for_update().get(pk=pago.pk).estatus
         if pago.estatus == Pago.Estatus.CANCELADO:
             return
         # #1417: su movimiento no se cancela mientras lo ampare una conciliación Cerrada.
